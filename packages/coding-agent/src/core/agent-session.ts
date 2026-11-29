@@ -301,6 +301,7 @@ import { type DurableUsageReading, SessionAnalytics, type SpawnedUsageOptions } 
 import { SessionCacheController } from "./session-cache-controller.ts";
 import { SessionEdgeIntentController } from "./session-edge-intent-controller.ts";
 import { SessionImageStore } from "./session-image-store.ts";
+import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
 import { isWorkerSession } from "./session-role.ts";
 import { SessionRuntimeAdmissionController } from "./session-runtime-admission-controller.ts";
 import { SessionSemanticPlaneController } from "./session-semantic-plane-controller.ts";
@@ -1028,7 +1029,10 @@ export class AgentSession {
 				if (skill.promoted) this._skillCurator.recordUse(skill.name, Date.now());
 			},
 			getSessionManager: () => this.sessionManager,
-			appendPolicyEntry: (customType, data) => this.sessionManager.appendCustomEntry(customType, data),
+			appendPolicyEntry: (customType, data) =>
+				runOrQueueSessionMutation(this.sessionManager, () =>
+					this.sessionManager.appendCustomEntry(customType, data),
+				) ?? "",
 		});
 		this._toolProtocol = new ToolProtocolController({
 			agent: this.agent,
@@ -1392,6 +1396,7 @@ export class AgentSession {
 			refreshToolRegistry: () => this._runtimeBuilder.refreshToolRegistry(),
 			getContextWindow: () => this.model?.contextWindow,
 			allowsHistoryTokens: (model, tokens) => this._compactionSupport.allowsOptionalHistory(model, tokens),
+			onTurnFrameRebuilt: (reason, target) => this._cache.custody.sanction("icm_turn_frame", reason, target),
 			getPromptHeadroom: (messages) =>
 				estimatePromptHeadroom({
 					model: this.model,
@@ -1633,7 +1638,9 @@ export class AgentSession {
 				};
 			},
 			persistRetentionAudit: (audit) => {
-				this.sessionManager.appendCustomEntry(RETENTION_AUDIT_CUSTOM_TYPE, audit);
+				runOrQueueSessionMutation(this.sessionManager, () =>
+					this.sessionManager.appendCustomEntry(RETENTION_AUDIT_CUSTOM_TYPE, audit),
+				);
 				this._operatorProjection.eventBridge.recordCompactionResult(audit.summaryEvent);
 			},
 			getLastSentRequest: () => this._cache.lastSentRequest,
@@ -1660,7 +1667,7 @@ export class AgentSession {
 			waitForForegroundIdle: () => this._foregroundRecovery.waitForIdle(),
 			isDisposed: () => this._disposed,
 			isAwaitingOwner: () => getResumableHumanInputSnapshot(this.sessionManager)?.status === "pending",
-			onTurnContextReleased: () => this._cache.onSelfCompactionTurnReleased(),
+			onTurnContextReleased: (outcome) => this._cache.onSelfCompactionTurnReleased(outcome),
 			onHandoffSettled: () => this._scheduleIdleWork(undefined, false),
 			warn: (message) => this._emit({ type: "warning", message }),
 		});
@@ -1682,6 +1689,8 @@ export class AgentSession {
 			cwd: () => this._cwd,
 			taskProjection: () => this._backgroundLanes.getTaskRuntimeSnapshot(),
 			foreground: () => this._foregroundRecovery,
+			onSkillHeadersUpdated: (reason, lane) =>
+				this._cache.custody.sanction("skill_headers", reason, lane ? { lane } : undefined),
 			warn: (message) => this._foregroundLifecycle.warn(message),
 		});
 		this._ownerReturnBrief = returnBrief;
@@ -3395,7 +3404,10 @@ export class AgentSession {
 		return {
 			getModel: () => this.model,
 			formatModel: (model) => formatModelRouterModel(model),
-			appendCustomEntry: (customType, record) => this.sessionManager.appendCustomEntry(customType, record),
+			appendCustomEntry: (customType, record) =>
+				runOrQueueSessionMutation(this.sessionManager, () =>
+					this.sessionManager.appendCustomEntry(customType, record),
+				),
 			recoverGoalFromHarnessGuard: (info) => this._goals.recoverFromHarnessGuard(info),
 			setCapabilityTierDemotion: (modelKey, demotion) => {
 				this._modelAdaptationStore.setCapabilityTier(modelKey, demotion);

@@ -18,6 +18,7 @@ import {
 	type BackgroundToolTerminalDeliveryResult,
 	loadBackgroundToolTaskRecordsNewestFirst,
 } from "./background-tool-task-controller.ts";
+import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 
 export interface SessionBackgroundToolTaskDeps {
@@ -74,17 +75,20 @@ export function createSessionBackgroundToolTasks(deps: SessionBackgroundToolTask
 		loadPersistedRecordsNewestFirst: () => loadBackgroundToolTaskRecordsNewestFirst(deps.getSessionManager()),
 		queueMutation: (commit) => deps.getSessionManager().queueMutation(commit),
 		persist: (record, kind) => {
+			const manager = deps.getSessionManager();
 			if (kind === "delivery_receipt") {
 				if (!record.completedAt) throw new Error("Background tool delivery receipt requires completion identity.");
-				deps.getSessionManager().appendCustomEntry(BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE, {
-					sessionId: record.sessionId,
-					taskId: record.taskId,
-					completedAt: record.completedAt,
-					terminalDelivery: "delivered",
-				});
+				runOrQueueSessionMutation(manager, () =>
+					manager.appendCustomEntry(BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE, {
+						sessionId: record.sessionId,
+						taskId: record.taskId,
+						completedAt: record.completedAt,
+						terminalDelivery: "delivered",
+					}),
+				);
 				return;
 			}
-			deps.getSessionManager().appendCustomEntry(BACKGROUND_TOOL_TASK_CUSTOM_TYPE, record);
+			runOrQueueSessionMutation(manager, () => manager.appendCustomEntry(BACKGROUND_TOOL_TASK_CUSTOM_TYPE, record));
 		},
 		notifyTerminal: (records, options) => deps.notifyTerminal(records, options.wakeParent),
 		onLiveTasksChanged: (tasks) => {

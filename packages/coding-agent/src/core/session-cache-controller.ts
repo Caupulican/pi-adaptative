@@ -274,10 +274,26 @@ export class SessionCacheController {
 		}
 	}
 
-	/** Sanctions the next turn's history reset after ICM `self_compact` releases the previous turn's context. */
-	onSelfCompactionTurnReleased(): void {
+	/**
+	 * Sanctions the next turn's history reset after ICM `self_compact` releases the previous turn's context,
+	 * and records the measured compaction outcome so cache-priced early-compaction gating is informed under ICM.
+	 */
+	onSelfCompactionTurnReleased(outcome?: {
+		readonly tokensBefore: number;
+		readonly tokensAfter: number;
+		readonly outputTokens: number;
+	}): void {
 		this.custody.sanction("compaction", "self-compaction released the turn context");
 		this.atColdMoment("self-compaction");
+		const model = this.deps.getModel();
+		if (outcome && model) {
+			this.recordCompactionOutcome({
+				model,
+				tokensBefore: outcome.tokensBefore,
+				tokensAfter: outcome.tokensAfter,
+				outputTokens: outcome.outputTokens,
+			});
+		}
 	}
 
 	/**

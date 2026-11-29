@@ -25,7 +25,8 @@ export type OwnerForbiddenPractice =
 	| "tdd_workflow"
 	| "full_suite_per_edit"
 	| "full_repo_gate_per_edit"
-	| "repeated_expensive_green_validation";
+	| "repeated_expensive_green_validation"
+	| "local_test_execution_without_request";
 
 export type OwnerPreferredPractice =
 	| "targeted_compile_or_typecheck"
@@ -88,6 +89,14 @@ const FORBIDDEN_DIRECTIVES: readonly DirectiveMatcher[] = [
 		patterns: [
 			/\b(?:no|never|don'?t|avoid|stop)\s+(?:re)?running\s+(?:already[-\s]green|passing|green)\b/i,
 			/\b(?:no|never|avoid)\s+(?:repeated|redundant)\s+(?:expensive\s+)?(?:validation|verification|gates?)\b/i,
+		],
+	},
+	{
+		practice: "local_test_execution_without_request",
+		patterns: [
+			/\b(?:do\s+not|don'?t|never|avoid|not)\s+run\s+(?:any\s+)?(?:local\s+)?tests?\s+(?:locally\s+)?(?:unless|without)\b/i,
+			/\blocal\s+test\s+execution\s+is\s+(?:strictly\s+)?on[-\s]demand\s+only\b/i,
+			/\b(?:no|never)\s+run\s+local\s+tests?\b/i,
 		],
 	},
 ];
@@ -174,6 +183,9 @@ function describeOwnerRule(forbid: readonly OwnerForbiddenPractice[], fastPaced:
 	if (forbid.includes("full_suite_per_edit")) clauses.push("no full test suite after an edit");
 	if (forbid.includes("full_repo_gate_per_edit")) clauses.push("no whole-repository gate after an edit");
 	if (forbid.includes("repeated_expensive_green_validation")) clauses.push("no rerun of an already-green gate");
+	if (forbid.includes("local_test_execution_without_request")) {
+		clauses.push("local test execution is on demand only unless explicitly requested");
+	}
 	if (fastPaced) clauses.push("use the cheapest targeted check that establishes the current fact");
 	return `During build and adapt: ${clauses.join("; ")}. Broad verification belongs to verify and deliver.`;
 }

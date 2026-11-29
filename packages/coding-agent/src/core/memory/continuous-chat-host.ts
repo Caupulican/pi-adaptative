@@ -162,6 +162,7 @@ export class ContinuousChatHost {
 		sessionId: () => string,
 		ownerScope: () => boolean,
 		allowsHistoryTokens: ContinuousChatProjectionSource["allowsHistoryTokens"],
+		onTurnFrameRebuilt?: ContinuousChatProjectionSource["onTurnFrameRebuilt"],
 	): ContinuousChatProjectionSource {
 		const restricted = new WeakSet<object>();
 		let rendered:
@@ -176,6 +177,7 @@ export class ContinuousChatHost {
 				return { handle, stateText: renderContinuousChatTurnState(handle) };
 			},
 			allowsHistoryTokens,
+			...(onTurnFrameRebuilt ? { onTurnFrameRebuilt } : {}),
 			readLiveTerminalReceipt: (message) => {
 				if (this.closed || sessionId() !== this.options.sessionId || message.role !== "custom") return undefined;
 				if (message.customType !== BACKGROUND_TOOL_COMPLETION_TYPE || typeof message.content !== "string")

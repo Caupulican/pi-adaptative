@@ -604,6 +604,7 @@ export interface EdgeSettings {
 	 */
 	thirdPartyAllow?: string[];
 	deny?: string[]; // shell-command globs that remain blocked in yolo; empty by default
+	repoTier?: "personal" | "shared" | "client"; // optional repo trust override from global or directory-profile settings
 }
 
 export interface ResolvedEdgeSettings {
@@ -612,6 +613,7 @@ export interface ResolvedEdgeSettings {
 	/** `edge.thirdPartyAllow` from the global and directory-profile settings: the settings grants that stand for a third party's run. */
 	thirdPartyAllow: EdgeClass[];
 	deny: string[];
+	repoTier?: "personal" | "shared" | "client";
 }
 
 /** Windows shell contract engine tier (`src/core/tools/windows-shell-engine.ts`). */

@@ -118,6 +118,7 @@ import type { ReflectionController } from "./reflection-controller.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import type { RuntimeBuilder } from "./runtime-builder.ts";
 import type { SessionEdgeIntentController } from "./session-edge-intent-controller.ts";
+import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
 import type { SessionSemanticPlaneController } from "./session-semantic-plane-controller.ts";
 import type { SessionWorkState } from "./session-work-state.ts";
 import type { SettingsManager } from "./settings-manager.ts";
@@ -341,7 +342,9 @@ export function createSessionProjectRules(deps: SessionProjectRulesWiringDeps): 
 		getDecisionEngine: () => deps.systemOne.semanticDecisionEngine(),
 		isSystemOneConfigured: () => deps.systemOne.configured,
 		recordRepairWork: (repair) => {
-			deps.sessionManager.appendCustomEntry(PROJECT_RULE_REPAIR_CUSTOM_TYPE, repair);
+			runOrQueueSessionMutation(deps.sessionManager, () =>
+				deps.sessionManager.appendCustomEntry(PROJECT_RULE_REPAIR_CUSTOM_TYPE, repair),
+			);
 		},
 		emitViolation: (result) => {
 			const violation = result.violations[0];
@@ -842,6 +845,7 @@ export interface SessionProviderRequestContextOwners {
 	readonly taskProjection: () => TaskRuntimeProjection | undefined;
 	/** The foreground run in progress: the submission it belongs to and the origin that decided it. */
 	readonly foreground: () => Pick<ForegroundRecoveryController, "getCurrentSubmissionEpoch" | "turnOrigin">;
+	readonly onSkillHeadersUpdated?: (reason: string, modelScope?: string) => void;
 	readonly warn: (message: string) => void;
 }
 
@@ -888,7 +892,9 @@ export function createSessionProviderRequestContext(
 			pipeline.runPromptEnforcement(messages, report, undefined, context),
 		enqueueRelevanceCuration: (messages, report) => pipeline.enqueueRelevanceCuration(messages, report),
 		maybeDrainBrainCuration: () =>
-			pipeline.maybeDrainBrainCuration((type, data) => owners.sessionManager.appendCustomEntry(type, data)),
+			pipeline.maybeDrainBrainCuration((type, data) =>
+				runOrQueueSessionMutation(owners.sessionManager, () => owners.sessionManager.appendCustomEntry(type, data)),
+			),
 		appendMemoryEvidence: (messages, report, wire) => memory.appendPromptMemory(messages, report, wire),
 		previewReflectionCue: () => owners.reflection().previewCurrentTurnCue(),
 		previewTaskDirectoryContext: () => captureSessionTaskDirectoryContext(owners.sessionManager),
@@ -900,6 +906,8 @@ export function createSessionProviderRequestContext(
 		}),
 		getGoalState: owners.getGoalState,
 		skillVault,
+		discoverTurnSkillHeaders: (prompt, signal) => skillVault.discoverForTurnPrompt(prompt, { signal }),
+		onSkillHeadersUpdated: owners.onSkillHeadersUpdated,
 		getRoutedGoalContext: () => goals.getRoutedGoalContext(),
 		getGoalAutoContinueNote: () => goals.autoContinueNote(),
 		getEdgeGrants: () => edgeIntent.getRunEdgeGrants(),

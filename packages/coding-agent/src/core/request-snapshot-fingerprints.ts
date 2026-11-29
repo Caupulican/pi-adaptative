@@ -562,7 +562,9 @@ function recordRequestPrefix(
 	if (
 		previous &&
 		index !== undefined &&
-		(divergence.firstDivergentKind === "toolResult" || divergence.firstDivergentKind === "user")
+		(divergence.firstDivergentKind === "toolResult" ||
+			divergence.firstDivergentKind === "user" ||
+			divergence.firstDivergentKind === "assistant")
 	) {
 		harnessLog.debug("context", "request history row changed", () => {
 			const message = wire[index];

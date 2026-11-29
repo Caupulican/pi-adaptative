@@ -24,6 +24,7 @@ import { humanInputToolName } from "./human-input-request.ts";
 import type { ModelRouterController } from "./model-router-controller.ts";
 import { dumpProviderRequest } from "./request-dump.ts";
 import { buildRequestSnapshotInput } from "./request-snapshot-fingerprints.ts";
+import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
 import { announceToolCall, retireToolCall } from "./tools/file-mutation-queue.ts";
 
 /**
@@ -296,16 +297,18 @@ export class ForegroundLifecycleController {
 			) {
 				throw new Error("Tool preflight rejection is missing its canonical failure receipt");
 			}
-			this.deps.sessionManager.appendCustomEntry(TOOL_PREFLIGHT_REJECTION_CUSTOM_TYPE, {
-				version: 1,
-				requestId: context.requestId,
-				assistantMessageEntryId,
-				callId: context.toolCall.id,
-				toolName: context.toolCall.name,
-				message: message || "Tool preflight failed before execution.",
-				invocation,
-				failureMemory,
-			} satisfies ToolPreflightRejectionRecord);
+			runOrQueueSessionMutation(this.deps.sessionManager, () =>
+				this.deps.sessionManager.appendCustomEntry(TOOL_PREFLIGHT_REJECTION_CUSTOM_TYPE, {
+					version: 1,
+					requestId: context.requestId,
+					assistantMessageEntryId,
+					callId: context.toolCall.id,
+					toolName: context.toolCall.name,
+					message: message || "Tool preflight failed before execution.",
+					invocation,
+					failureMemory,
+				} satisfies ToolPreflightRejectionRecord),
+			);
 		});
 	}
 

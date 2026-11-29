@@ -443,20 +443,16 @@ export interface MemoryControllerDeps {
 	/** Re-derive the tool registry after (re)init so the newly-surfaced memory tools take effect. */
 	refreshToolRegistry(): void;
 	/**
-	 * Acquire the existing foreground submission lease only when all session work is idle. `switch` is an operator's
-	 * memory change; `recovery` repairs a missing chat. The scopes differ only where a queued next-turn message would
-	 * make a switch wait (see the session's predicate).
+	 * Acquire the foreground submission lease only when all session work is idle (`switch` vs `recovery`
+	 * differ only when a queued next-turn message is present).
 	 */
 	acquireSystemSwitchLease?(scope: SystemSwitchScope): (() => void) | undefined;
-	/**
-	 * Fires whenever a condition that refused the lease may have cleared: foreground activity, running lanes and tool
-	 * tasks, and the detached reflection turn. The listener re-checks, so a spurious call is harmless. Returns the
-	 * unsubscribe. Absent in narrow hosts: a missing chat then cannot recover.
-	 */
+	/** Fires when lease availability may have cleared; returns the unsubscribe callback. */
 	subscribeSystemSwitchLeaseAvailability?(listener: () => void): () => void;
 	/** Active model context window, used to cap prompt-visible memory. */
 	getContextWindow(): number | undefined;
 	allowsHistoryTokens?: ContinuousChatProjectionSource["allowsHistoryTokens"];
+	onTurnFrameRebuilt?: ContinuousChatProjectionSource["onTurnFrameRebuilt"];
 	/** Latest active goal state, used for short-term current-work memory. */
 	getGoalState(): GoalState | undefined;
 	/**
@@ -2696,6 +2692,7 @@ export class MemoryController {
 					this.deps.getSessionId,
 					() => !this.deps.isThirdPartyRun?.(),
 					this.deps.allowsHistoryTokens,
+					this.deps.onTurnFrameRebuilt,
 				),
 			),
 		);

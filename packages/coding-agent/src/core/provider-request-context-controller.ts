@@ -111,6 +111,13 @@ export interface ProviderRequestContextControllerDeps {
 	getGoalAutoContinueNote?(): string | undefined;
 	skillVault?: Pick<SkillVaultController, "captureRequestContext" | "acceptRequestContext">;
 	skillDiscovery?: Pick<SkillDiscovery, "previewSkillHeaders" | "restoreSkillHeaders">;
+	/** Automatic turn-start top-K skill discovery (never re-run mid-turn on tool results). */
+	discoverTurnSkillHeaders?: (
+		userTurnPrompt: string,
+		signal?: AbortSignal,
+	) => Promise<{ readonly changed: boolean; readonly headers: readonly SkillPromptSection[] }>;
+	/** Called when turn-start automatic skill discovery changed the header set so cache custody can sanction it. */
+	onSkillHeadersUpdated?: (reason: string, modelScope?: string) => void;
 	/**
 	 * Edge authority grants the run in progress may use (`effectiveEdgeGrants`: the session's on the owner's own runs and
 	 * outside a run and on a full-authority phone run, fewer on a fenced or guarded phone run); projected after compaction or whenever active.
@@ -459,6 +466,7 @@ export class ProviderRequestContextController {
 	 * so a kind that leaves the head does not move the others, and a kind that joins it lands after those already carried.
 	 */
 	private readonly carryOrder: string[] = [];
+	private lastDiscoveredUserTurnKey: string | undefined;
 
 	constructor(deps: ProviderRequestContextControllerDeps) {
 		this.deps = deps;
@@ -664,6 +672,28 @@ export class ProviderRequestContextController {
 		const beforeSkill = injectCompactGoalContext(withMemory, goalState, goalContextProjection);
 		if (!sameMessagePrefix(beforeSkill, compactableMessages)) {
 			throw new Error("Provider request transient contributors changed compactable history");
+		}
+		if (this.deps.discoverTurnSkillHeaders) {
+			let lastUserIndex = -1;
+			let lastAssistantIndex = -1;
+			for (let index = 0; index < messages.length; index++) {
+				const role = messages[index]?.role;
+				if (role === "user") lastUserIndex = index;
+				else if (role === "assistant") lastAssistantIndex = index;
+			}
+			if (lastUserIndex >= 0 && lastUserIndex > lastAssistantIndex) {
+				const userMessage = messages[lastUserIndex]!;
+				const text = collectWireTexts(userMessage).join("\n").trim();
+				const digest = createHash("sha256").update(text).digest("hex").slice(0, 16);
+				const turnKey = `${lastUserIndex}:${String((userMessage as { timestamp?: unknown }).timestamp ?? "")}:${digest}`;
+				if (text && turnKey !== this.lastDiscoveredUserTurnKey) {
+					this.lastDiscoveredUserTurnKey = turnKey;
+					const discovery = await this.deps.discoverTurnSkillHeaders(text, signal);
+					if (discovery.changed) {
+						this.deps.onSkillHeadersUpdated?.("turn-start automatic skill discovery", modelScope);
+					}
+				}
+			}
 		}
 		const skillVault = this.deps.skillVault;
 		const skillContext = skillVault?.captureRequestContext();

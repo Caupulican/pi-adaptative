@@ -19,6 +19,7 @@ ready --> held : held
 ready --> superseded : superseded
 ready --> cancelled : cancelled
 admitted --> planned : planned
+admitted --> ready : ready
 admitted --> running : running
 admitted --> settled : settled
 admitted --> held : held

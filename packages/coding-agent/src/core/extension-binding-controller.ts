@@ -53,6 +53,7 @@ import type { ModelRegistry } from "./model-registry.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { type RuntimeWorkLease, runtimeGenerationAdmission } from "./runtime-generation-admission.ts";
+import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
 import type {
 	ResourceProfileFilterSettings,
 	ResourceProfileKind,
@@ -372,7 +373,8 @@ export class ExtensionBindingController {
 				appendEntry: (customType, data) => {
 					assertResourceMutation();
 					assertExtensionCustomType(customType);
-					this.deps.getSessionManager().appendCustomEntry(customType, data);
+					const manager = this.deps.getSessionManager();
+					runOrQueueSessionMutation(manager, () => manager.appendCustomEntry(customType, data));
 				},
 				queueSessionMutation: (commit) => {
 					assertResourceMutation();

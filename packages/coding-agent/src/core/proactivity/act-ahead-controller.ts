@@ -33,6 +33,7 @@ import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import type { RoutineHostEventFact, RoutineHostEventFeed } from "../routines/routine-contract.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
+import { runOrQueueSessionMutation } from "../session-mutation-queue.ts";
 import type { ResolvedActAheadSettings } from "../settings/settings-schema.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import {
@@ -230,7 +231,8 @@ export class ActAheadController {
 	}
 
 	private append(record: Omit<ActAheadRecord, "v">): void {
-		this.deps.getSessionManager().appendCustomEntry(ACT_AHEAD_CUSTOM_TYPE, { v: 1, ...record });
+		const manager = this.deps.getSessionManager();
+		runOrQueueSessionMutation(manager, () => manager.appendCustomEntry(ACT_AHEAD_CUSTOM_TYPE, { v: 1, ...record }));
 	}
 
 	private async pass(): Promise<void> {

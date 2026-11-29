@@ -18,7 +18,7 @@ export const EMPTY_SKILL_PROMPT_SECTIONS: readonly SkillPromptSection[] = Object
 const MAX_SEARCH_DESCRIPTION_CHARS = 240;
 const MAX_SKILL_SEARCH_QUERY_CHARS = 500;
 const MAX_SEMANTIC_SKILL_CANDIDATES = 200;
-const MAX_DISCOVERED_SKILL_HEADERS = 8;
+export const MAX_DISCOVERED_SKILL_HEADERS = 8;
 /** Rank bonus for a text match whose skill declares paths matching the session's recent file work. */
 const PATH_MATCH_SCORE = 10;
 const COMMON_QUERY_WORDS = new Set(
@@ -420,6 +420,71 @@ export class SkillDiscovery {
 			return semantic.reused ? { ...result, semantic: "reused" } : result;
 		}
 		return this.lexicalResult(prepared.ranked, "unavailable");
+	}
+
+	/**
+	 * Automatically selects up to top-K (`<= MAX_DISCOVERED_SKILL_HEADERS`) eligible skills matching a user
+	 * turn prompt using fast deterministic lexical/path scoring (plus semantic fallback when lexical scores zero),
+	 * remembering them in bounded header slots without evicting slots unnecessarily.
+	 */
+	async discoverTopK(
+		rawQuery: string,
+		options: SkillDiscoveryOptions & { readonly limit?: number } = {},
+	): Promise<readonly SkillHeader[]> {
+		options.signal?.throwIfAborted();
+		const query = rawQuery.trim().slice(0, MAX_SKILL_SEARCH_QUERY_CHARS);
+		if (!query) return [];
+		const limit = Math.max(1, Math.min(options.limit ?? MAX_DISCOVERED_SKILL_HEADERS, MAX_DISCOVERED_SKILL_HEADERS));
+		const normalizedQuery = query.toLowerCase();
+		const explicitFormat = demandedFormatSkill(normalizedQuery);
+		let eligible = this.deps.getEligibleSkills();
+		const picked = new Map<string, SkillHeader>();
+		const collect = (skill: Skill, ranking: NonNullable<SkillSearchResult["ranking"]>): void => {
+			if (picked.has(skill.name) || picked.size >= limit) return;
+			const remembered = this.remember(skill, ranking);
+			const header = remembered.candidates[0];
+			if (header) picked.set(skill.name, header);
+		};
+		const exact = eligible.find((skill) => skill.name.toLowerCase() === normalizedQuery);
+		if (exact) collect(exact, "exact");
+		const formatSkill = explicitFormat ? eligible.find((skill) => skill.name === explicitFormat) : undefined;
+		if (formatSkill) collect(formatSkill, "format");
+		const terms = searchTerms(query);
+		if (terms.size > 0 && picked.size < limit) {
+			let prepared = this.prepareSearch(this.captureCatalog(eligible), normalizedQuery, terms);
+			if (prepared.ranked.filter((entry) => entry.score > 0).length === 0 && this.deps.refreshSkills) {
+				this.deps.refreshSkills();
+				eligible = this.deps.getEligibleSkills();
+				prepared = this.prepareSearch(this.captureCatalog(eligible), normalizedQuery, terms);
+			}
+			for (const entry of prepared.ranked) {
+				if (entry.score <= 0 || picked.size >= limit) break;
+				collect(entry.entry.skill, "lexical");
+			}
+			if (picked.size === 0 && prepared.ranked.length > 0) {
+				const source = this.semanticSource();
+				if (source) {
+					const generation = this.generation;
+					const semantic = await this.semanticRanking.rank({
+						source,
+						query,
+						catalogDigest: prepared.catalog.digest,
+						candidates: prepared.candidates,
+						origin: this.deps.getOrigin?.(),
+						evaluationScope: options.evaluationScope,
+						signal: options.signal,
+						timeoutMs: SKILL_RANKING_TIMEOUT_MS,
+					});
+					options.signal?.throwIfAborted();
+					if (generation === this.generation && semantic.kind === "match") {
+						const current = this.captureCatalog(this.deps.getEligibleSkills());
+						const chosen = current.byName.get(semantic.name);
+						if (chosen) collect(chosen.skill, "semantic");
+					}
+				}
+			}
+		}
+		return [...picked.values()];
 	}
 
 	private findDirect(

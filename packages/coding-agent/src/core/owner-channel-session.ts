@@ -28,6 +28,7 @@ import { IndependentObserverSet } from "./observer-dispatch.ts";
 import { isMeteredSpend, type ModelBilling } from "./orchestration/risk-budget.ts";
 import type { OrdinaryWorkController } from "./ordinary-work-controller.ts";
 import type { OwnerDecisionItem } from "./owner-decisions/owner-decision-queue.ts";
+import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
 import { isRemoteOwnerOrigin } from "./turn-origin.ts";
 
 /**
@@ -111,7 +112,8 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		const decisions = createOwnerDraftDecisions({
 			getBranch: () => this.getSessionManager().getBranch(),
 			appendCustomEntry: (customType, data) => {
-				this.getSessionManager().appendCustomEntry(customType, data);
+				const manager = this.getSessionManager();
+				runOrQueueSessionMutation(manager, () => manager.appendCustomEntry(customType, data));
 			},
 			getLiveRun: () => this.getForeground().turnOrigin.live(),
 			isApprovalDeliveryPending: (ref) => this.isApprovalDeliveryPending(ref),

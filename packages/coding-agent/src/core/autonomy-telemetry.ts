@@ -32,6 +32,7 @@ import {
 import type { GoalState } from "./goals/goal-state.ts";
 import type { LearningAuditRecord } from "./learning/learning-audit.ts";
 import { getRecentModelRouterDecisions, type ModelRouterDecisionStatus } from "./model-router/status.ts";
+import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
 
 /** Custom-entry type for G3 autonomy telemetry. Distinct from the router/lane record types so a
  * telemetry consumer can filter on it without decoding operational snapshots. */
@@ -84,7 +85,10 @@ export class AutonomyTelemetry {
 	emitTelemetry(event: AutonomyTelemetryEvent): void {
 		try {
 			const redacted = redactTelemetryValue(event) as Record<string, unknown>;
-			this.deps.getSessionManager().appendCustomEntry(AUTONOMY_TELEMETRY_CUSTOM_TYPE, { version: 1, ...redacted });
+			const manager = this.deps.getSessionManager();
+			runOrQueueSessionMutation(manager, () =>
+				manager.appendCustomEntry(AUTONOMY_TELEMETRY_CUSTOM_TYPE, { version: 1, ...redacted }),
+			);
 		} catch {
 			// Telemetry is best-effort: swallow so a sink failure cannot break the observed turn.
 		}

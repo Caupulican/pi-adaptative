@@ -7,6 +7,7 @@ import { createGoalState } from "../src/core/goals/goal-state.ts";
 import { getLatestGoalStateSnapshot } from "../src/core/goals/session-goal-state.ts";
 import { GoalExecutionCustody } from "../src/core/objective-execution/current-objective-execution.ts";
 import { appendQueuedInputRecord, readQueuedInputRecord } from "../src/core/queued-input-record.ts";
+import { awaitSessionMutation, runOrQueueSessionMutation } from "../src/core/session-mutation-queue.ts";
 import { currentWorkUnit, WORK_UNIT_CUSTOM_TYPE, workUnitWindow } from "../src/core/work-units.ts";
 import { SessionMutationBusyError } from "../src/kernel/session/session-append-order.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
@@ -98,19 +99,25 @@ it.skipIf(process.platform !== "linux")(
 			expect(manager.getEntry(nestedId!)?.parentId).toBe(afterId);
 
 			const tail = publish("during shutdown");
+			const queuedBestEffort = runOrQueueSessionMutation(manager, () =>
+				manager.appendCustomEntry("queued-best-effort", { ok: true }),
+			);
+			expect(queuedBestEffort).toBeUndefined();
+			const awaitedBusyId = await awaitSessionMutation(manager, () =>
+				manager.appendCustomEntry("awaited-after-busy", { ok: true }),
+			);
 			await manager.settleBackgroundAppends();
 			const [tailId] = await tail;
 			expect(manager.getEntry(tailId!)?.parentId).toBe(nestedId);
+			expect(manager.getEntry(awaitedBusyId)).toBeDefined();
 			const reopened = SessionManager.openReadOnly(manager.getSessionFile()!, roots);
-			expect(reopened.getBranch().map((entry) => entry.id)).toEqual([
-				firstId,
-				secondId,
-				beforeId,
-				queuedId,
-				afterId,
-				nestedId,
-				tailId,
-			]);
+			expect(
+				reopened
+					.getBranch()
+					.map((entry) => entry.id)
+					.slice(0, 7),
+			).toEqual([firstId, secondId, beforeId, queuedId, afterId, nestedId, tailId]);
+			expect(reopened.getBranch().some((entry) => entry.id === awaitedBusyId)).toBe(true);
 		} finally {
 			rmSync(directory, { recursive: true, force: true });
 		}

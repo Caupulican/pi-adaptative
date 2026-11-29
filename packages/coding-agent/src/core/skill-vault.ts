@@ -21,6 +21,7 @@ import {
 } from "./session-skill-policy.ts";
 import {
 	EMPTY_SKILL_PROMPT_SECTIONS,
+	MAX_DISCOVERED_SKILL_HEADERS,
 	SkillDiscovery,
 	type SkillDiscoveryOptions,
 	type SkillPromptSection,
@@ -479,6 +480,19 @@ export class SkillVaultController {
 	search(rawQuery: string, options?: SkillDiscoveryOptions): Promise<SkillSearchResult> {
 		this.syncExclusions();
 		return this.discovery.search(rawQuery, options);
+	}
+
+	/** Automatically discovers up to top-K skill headers for a new user turn and reports whether headers changed. */
+	async discoverForTurnPrompt(
+		rawQuery: string,
+		options: SkillDiscoveryOptions & { readonly limit?: number } = {},
+	): Promise<{ readonly changed: boolean; readonly headers: readonly SkillPromptSection[] }> {
+		this.syncExclusions();
+		const before = this.captureRequestContext(false).headers;
+		const limit = Math.min(options.limit ?? MAX_DISCOVERED_SKILL_HEADERS, MAX_DISCOVERED_SKILL_HEADERS);
+		await this.discovery.discoverTopK(rawQuery, { ...options, limit });
+		const after = this.captureRequestContext(false).headers;
+		return { changed: after !== before, headers: after };
 	}
 
 	previewSkillHeaders(): readonly SkillPromptSection[] {

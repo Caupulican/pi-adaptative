@@ -13,6 +13,7 @@ import {
 	type ResumeWorkerLaunchOutcome,
 	startProcessMatrixRuntime,
 } from "./process-matrix/runtime.ts";
+import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
 import { getBoundWorktreeLaneKey } from "./worktree-sync/lane-binding.ts";
 import type { WorktreeSyncRuntimeHandle } from "./worktree-sync/runtime.ts";
 import { startWorktreeSyncRuntime } from "./worktree-sync/runtime.ts";
@@ -145,7 +146,10 @@ export class SessionSupervisionRuntime implements AgentSessionRuntimeResource {
 					settings: settingsManager.getProcessMatrixSettings(),
 					observeProcess: this.options.observeProcess,
 					notify: (text) => this.notify(session, "process-matrix-notice", text),
-					recordClockJump: (record) => void sessionManager.appendCustomEntry(CLOCK_JUMP_CUSTOM_TYPE, record),
+					recordClockJump: (record) =>
+						runOrQueueSessionMutation(sessionManager, () =>
+							sessionManager.appendCustomEntry(CLOCK_JUMP_CUSTOM_TYPE, record),
+						),
 					onDiagnostic: this.options.onDiagnostic,
 					requestExit: this.options.requestExit,
 					requestOwnerCleanupDecision: (request, signal) => this.askOwnerAboutOrphan(active, request, signal),

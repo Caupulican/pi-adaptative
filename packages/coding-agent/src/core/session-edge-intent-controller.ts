@@ -32,8 +32,8 @@ import {
 	type EdgeConfirmationHandler,
 	type EdgeGrantView,
 } from "./autonomy/edge-policy.ts";
-import { thirdPartyProtectedWritePaths } from "./autonomy/lane-private-paths.ts";
 import { appendOutwardDraftReleased, registerOutwardDraftRelease } from "./autonomy/owner-draft-decisions.ts";
+import { createSessionBoundaryGates } from "./autonomy/repo-tier-policy.ts";
 import type { WorkerEdgeSource } from "./delegation/worker-edge-policy.ts";
 import type { ToolInfo } from "./extensions/index.ts";
 import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
@@ -82,7 +82,7 @@ import { DelegationGate, type DirectorySource, orchestrationDirectoriesOf } from
 import type { OperationCaller, OperationGate } from "./system-one/operation-gate.ts";
 import { createSessionOperationGate, prewarmOperationGate } from "./system-one/operation-gate-wiring.ts";
 import { OwnerPolicyQueue, type PendingOwnerRequest } from "./system-one/owner-policy-queue.ts";
-import { appendOwnerFollowUp, ownerFollowUpPath } from "./system-one/owner-question-routing.ts";
+import { sessionOwnerFollowUpWriter } from "./system-one/owner-question-routing.ts";
 import { SYSTEM_ONE_NO_ENGINE_CAUSE } from "./system-one/semantic-plane-health.ts";
 import {
 	MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS,
@@ -242,6 +242,7 @@ export interface SessionEdgeIntentControllerDeps extends DirectorySource {
 
 export class SessionEdgeIntentController {
 	private readonly deps: SessionEdgeIntentControllerDeps;
+	private readonly boundaryGates: ReturnType<typeof createSessionBoundaryGates>;
 	readonly ownerPolicy: OwnerPolicyQueue<OwnerRequestClassificationOutcome>;
 	readonly modelPolicy: OwnerModelPolicy;
 	private operationGateInstance?: OperationGate;
@@ -292,6 +293,7 @@ export class SessionEdgeIntentController {
 
 	constructor(deps: SessionEdgeIntentControllerDeps) {
 		this.deps = deps;
+		this.boundaryGates = createSessionBoundaryGates(deps);
 		this.ownerPolicy = new OwnerPolicyQueue<OwnerRequestClassificationOutcome>({
 			classify: async (words) => {
 				const note = await this.deps.withTaskDirectoryContext(
@@ -386,6 +388,7 @@ export class SessionEdgeIntentController {
 				this.deps.getForegroundRun().turnOrigin.authority() !== "owner" && !this.runsFullOwner(),
 			runsGuardedRemoteOwner: () => this.runsRemoteOwner() && !this.runsFullOwner(),
 			settleApprovedCall: (args: unknown, started: boolean) => this.settleApprovedCall(args, started),
+			checkLocalTestExecution: this.boundaryGates.checkLocalTestExecution,
 		};
 	}
 
@@ -441,6 +444,7 @@ export class SessionEdgeIntentController {
 			getOperationGate: () => this.operationGate,
 			localCommitBranch: () => this.localCommitBranch(),
 			getModelPolicy: () => this.modelPolicy,
+			checkWorkerBoundary: this.boundaryGates.checkWorkerBoundary,
 		};
 	}
 
@@ -569,24 +573,21 @@ export class SessionEdgeIntentController {
 			getSettingsAllow: () => this.deps.getSettingsManager().getEdgeSettings().allow,
 			getThirdPartySettingsAllow: () => this.deps.getSettingsManager().getEdgeSettings().thirdPartyAllow,
 			getDenyCommands: () => this.deps.getSettingsManager().getEdgeSettings().deny,
-			getProtectedWritePaths: () =>
-				thirdPartyProtectedWritePaths(this.deps.getCwd(), this.deps.getAgentDir(), this.deps.getSessionManager()),
+			...this.boundaryGates.edgeDeps,
 			appendCustomEntry: (customType, data) => this.deps.getSessionManager().appendCustomEntry(customType, data),
 			getCwd: () => this.deps.getCwd(),
 			standing: this.deps.standing,
 			getConfirmation: () => (this.handoffValue ? undefined : this.edgeConfirmation),
-			deferOwnerOperation: (operation) => {
-				if (!this.handoffValue || !this.deps.standing.keepsOwnerFollowUps) return undefined;
-				return appendOwnerFollowUp(
-					ownerFollowUpPath(this.deps.getAgentDir(), this.deps.getSessionManager().getSessionId()),
-					{
-						question: `Authorize ${operation.class}: ${englishText().interactive.edgeOperation(operation)}?`,
-						reason: operation.reason,
-						request: this.deps.getLastUserRequest(),
-						at: new Date().toISOString(),
-					},
-				);
-			},
+			deferOwnerOperation: (operation) =>
+				this.handoffValue && this.deps.standing.keepsOwnerFollowUps
+					? sessionOwnerFollowUpWriter(this.deps.getAgentDir(), () =>
+							this.deps.getSessionManager().getSessionId(),
+						)({
+							question: `Authorize ${operation.class}: ${englishText().interactive.edgeOperation(operation)}?`,
+							reason: operation.reason,
+							request: this.deps.getLastUserRequest(),
+						})
+					: undefined,
 			mayHoldUnownedWorktreeChanges: (signal) =>
 				mayHoldUnownedWorktreeChanges(this.deps.getCwd(), [...this.deps.getWrittenMutationPaths()], signal),
 			getRunOrigin: () => this.deps.getForegroundRun().turnOrigin.origin(),

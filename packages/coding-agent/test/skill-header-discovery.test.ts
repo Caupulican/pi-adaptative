@@ -436,3 +436,72 @@ it("retains the accepted header across worker attempts without appending a dupli
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+it("automatically discovers up to top-8 skill headers once per user turn and sanctions the cache change", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-auto-skill-discovery-"));
+	try {
+		for (let index = 1; index <= 10; index++) {
+			writeSkill(root, `deploy-check-${index}`, `Verify deploy pipeline staging release checks iteration ${index}.`);
+		}
+		writeSkill(root, "unrelated-skill", "Manage local calendar reminders.");
+		const inventory = loadSkillsFromDir({ dir: root, source: "user" }).skills;
+		const vault = new SkillVaultController({ getSkills: () => inventory });
+		const updates: Array<{ reason: string; modelScope?: string }> = [];
+		const planner = new ProviderRequestContextController({
+			skillVault: vault,
+			discoverTurnSkillHeaders: (prompt, signal) => vault.discoverForTurnPrompt(prompt, { signal }),
+			onSkillHeadersUpdated: (reason, modelScope) => updates.push({ reason, modelScope }),
+			applyContextGc: (messages) => applyContextGc(messages, { enabled: false }),
+			applyPathAliases: (messages) => ({ messages }),
+		});
+
+		const userTurn = [{ role: "user" as const, content: "deploy pipeline staging release checks", timestamp: 100 }];
+		const plan = await planner.plan(userTurn, 0, undefined, {}, "anthropic/claude-sonnet-4-5");
+		const headers = vault.previewSkillHeaders();
+		expect(headers).toHaveLength(8);
+		expect(headers.every((header) => header.name.startsWith("deploy-check-"))).toBe(true);
+		expect(updates).toEqual([
+			{ reason: "turn-start automatic skill discovery", modelScope: "anthropic/claude-sonnet-4-5" },
+		]);
+		expect(
+			plan.transientMessages?.some(
+				(message) =>
+					message.role === "custom" && message.customType.startsWith(DISCOVERED_SKILL_RECORD_KIND_PREFIX),
+			),
+		).toBe(true);
+
+		// Mid-turn tool results on the same user turn must not trigger re-discovery or extra header sanctions.
+		const midTurn = [
+			...userTurn,
+			{
+				role: "assistant" as const,
+				content: [{ type: "text" as const, text: "checking" }],
+				api: "anthropic-messages" as const,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				usage: {
+					input: 10,
+					output: 5,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 15,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse" as const,
+				timestamp: 101,
+			},
+			{
+				role: "toolResult" as const,
+				toolCallId: "t1",
+				toolName: "bash",
+				content: [{ type: "text" as const, text: "ok" }],
+				isError: false,
+				timestamp: 102,
+			},
+		];
+		await planner.plan(midTurn, 1, undefined, {}, "anthropic/claude-sonnet-4-5");
+		expect(updates).toHaveLength(1);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

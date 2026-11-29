@@ -1,0 +1,207 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+	classifyTier1BoundaryOperations,
+	enforceRepoTierBoundary,
+	resolveRepoTier,
+} from "../src/core/autonomy/repo-tier-policy.ts";
+import {
+	classifyTestExecutionCommand,
+	enforceLocalTestOnDemand,
+	ownerTurnRequestsLocalTests,
+} from "../src/core/autonomy/test-execution-guard.ts";
+import { normalizeOwnerRule } from "../src/core/project-rules/durable-owner-rules.ts";
+import { resolveEdgeSettings } from "../src/core/settings/autonomy-edge-settings.ts";
+
+describe("repo-tier two-tier approval policy", () => {
+	it("resolves precedence overrides > client > shared > personal > defaultTier from repo-tiers.json", () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-repo-tiers-"));
+		try {
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const personalRoot = join(root, "personal");
+			const personalRepo = join(personalRoot, "app");
+			const siteOverride = join(personalRoot, "public-site");
+			const clientOverride = join(personalRoot, "client-qa");
+			const clientRepo = join(root, "work", "acme-app");
+			const unknownRepo = join(root, "other", "public-fork");
+			for (const dir of [personalRepo, siteOverride, clientOverride, clientRepo, unknownRepo]) {
+				mkdirSync(join(dir, ".git"), { recursive: true });
+			}
+			writeFileSync(
+				join(clientRepo, ".git", "config"),
+				'[remote "origin"]\n\turl = git@work.example.com:acme/app.git\n',
+			);
+			writeFileSync(
+				join(personalRepo, ".git", "config"),
+				'[remote "origin"]\n\turl = git@personal.example.com:alice/app.git\n',
+			);
+			writeFileSync(
+				join(agentDir, "repo-tiers.json"),
+				JSON.stringify({
+					schemaVersion: 1,
+					defaultTier: "shared",
+					precedence: ["overrides", "client", "shared", "personal", "defaultTier"],
+					rules: [
+						{ tier: "client", matchPaths: [join(root, "work/**")], matchRemotes: ["git@work.example.com:*"] },
+						{
+							tier: "personal",
+							matchPaths: [join(personalRoot, "**")],
+							matchRemotes: ["git@personal.example.com:alice/*"],
+						},
+					],
+					overrides: [
+						{ path: siteOverride, tier: "shared" },
+						{ path: clientOverride, tier: "client" },
+					],
+				}),
+			);
+
+			expect(resolveRepoTier({ cwd: personalRepo, agentDir })).toBe("personal");
+			expect(resolveRepoTier({ cwd: siteOverride, agentDir })).toBe("shared");
+			expect(resolveRepoTier({ cwd: clientOverride, agentDir })).toBe("client");
+			expect(resolveRepoTier({ cwd: clientRepo, agentDir })).toBe("client");
+			expect(resolveRepoTier({ cwd: unknownRepo, agentDir })).toBe("shared");
+			expect(resolveRepoTier({ cwd: personalRepo, agentDir, explicitTier: "client" })).toBe("client");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("returns undefined when neither repo-tiers.json nor explicit setting exists", () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-no-repo-tiers-"));
+		try {
+			expect(resolveRepoTier({ cwd: root, agentDir: join(root, "empty-agent") })).toBeUndefined();
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps universal Tier 1 gated on personal repos while allowing ordinary Tier 2 work", () => {
+		const scopeCwd = join(homedir(), "projects/demo");
+		expect(
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command: "git push origin main" },
+				cwd: scopeCwd,
+				scopeCwd,
+				repoTier: "personal",
+			}),
+		).toEqual([]);
+		expect(
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command: "git push --force origin main" },
+				cwd: scopeCwd,
+				scopeCwd,
+				repoTier: "personal",
+			}),
+		).toHaveLength(1);
+		expect(
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command: "git tag v1.0.0 && npm publish" },
+				cwd: scopeCwd,
+				scopeCwd,
+				repoTier: "personal",
+			}),
+		).toHaveLength(2);
+		expect(
+			classifyTier1BoundaryOperations({
+				toolName: "write",
+				args: { path: ".env.production", content: "SECRET=1" },
+				cwd: scopeCwd,
+				scopeCwd,
+				repoTier: "personal",
+			}),
+		).toHaveLength(1);
+	});
+
+	it("hard-gates pushes, PR writes, and discards on client and shared repos even in yolo", async () => {
+		const scopeCwd = "/tmp/acme-app";
+		for (const command of ["git push origin main", "gh pr create --fill", "git reset --hard HEAD"]) {
+			expect(
+				classifyTier1BoundaryOperations({
+					toolName: "bash",
+					args: { command },
+					cwd: scopeCwd,
+					scopeCwd,
+					repoTier: "client",
+				}),
+			).toHaveLength(1);
+		}
+		const headlessBlock = await enforceRepoTierBoundary(
+			{
+				getRepoTier: () => "client",
+				getCwd: () => scopeCwd,
+				standing: { asksOwnerLive: false },
+				getConfirmation: () => undefined,
+			},
+			"bash",
+			{ command: "git push origin main" },
+			scopeCwd,
+			undefined,
+		);
+		expect(headlessBlock?.block).toBe(true);
+		expect(headlessBlock?.reason).toContain("Tier 1 gate (client repo)");
+	});
+
+	it("resolves directory-profile edge.repoTier before global without trusting repo settings", () => {
+		const resolved = resolveEdgeSettings({ edge: { mode: "yolo" } }, null, [
+			{ repoTier: "client" },
+			{ repoTier: "personal" },
+		]);
+		expect(resolved.repoTier).toBe("client");
+	});
+});
+
+describe("local-test-on-demand guard", () => {
+	it("recognizes durable rule phrases and blocks unsolicited test runners while allowing static checks", () => {
+		const policy = normalizeOwnerRule(
+			"Local test execution is on demand only; do not run tests locally unless requested.",
+		);
+		expect(policy?.forbid).toContain("local_test_execution_without_request");
+
+		for (const cmd of [
+			"npm test",
+			"npx vitest run",
+			"npm run check:harness-journeys",
+			"cargo test",
+			"pytest -q",
+			"node --test a.test.mjs",
+		]) {
+			expect(classifyTestExecutionCommand("bash", { command: cmd })?.matched).toBe(true);
+		}
+		for (const safeCmd of [
+			"npm run check:static",
+			"npm run build",
+			"npx tsc --noEmit",
+			"biome check .",
+			"cargo check",
+		]) {
+			expect(classifyTestExecutionCommand("bash", { command: safeCmd })).toBeUndefined();
+		}
+
+		expect(ownerTurnRequestsLocalTests("Implement the feature cleanly.")).toBe(false);
+		expect(ownerTurnRequestsLocalTests("Do not run tests locally unless asked.")).toBe(false);
+		expect(ownerTurnRequestsLocalTests("Please run vitest on repo-tier-policy now.")).toBe(true);
+
+		const blocked = enforceLocalTestOnDemand({
+			toolName: "bash",
+			args: { command: "npx vitest run test/foo.test.ts" },
+			ownerRules: policy ? [policy] : [],
+			ownerTurnText: "Refactor the helper and build.",
+		});
+		expect(blocked?.block).toBe(true);
+
+		const allowed = enforceLocalTestOnDemand({
+			toolName: "bash",
+			args: { command: "npx vitest run test/foo.test.ts" },
+			ownerRules: policy ? [policy] : [],
+			ownerTurnText: "Please run tests locally for the helper.",
+		});
+		expect(allowed).toBeUndefined();
+	});
+});

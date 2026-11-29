@@ -32,6 +32,7 @@ import type {
 } from "../system-one/semantic-evaluation-ledger.ts";
 import { getBoundWorktreeLaneKey } from "../worktree-sync/lane-binding.ts";
 import { cacheObservationRows } from "./cache-observation-row.ts";
+import { maybePruneDecisionLedger } from "./decision-ledger-retention.ts";
 import type {
 	DecisionStage,
 	DecisionStageSink,
@@ -462,6 +463,7 @@ export class DecisionLedgerStore {
 					if (database.isTransaction) database.exec("ROLLBACK");
 					throw error;
 				}
+				maybePruneDecisionLedger(database);
 				return database;
 			},
 		);

@@ -25,12 +25,12 @@ self-compaction checkpoint, with no packed-to-original flip. The gate's cache re
 rewrites: bytes the provider could not serve from its prefix cache, overall and on rewrites, each
 rewrite's depth before the previous request's end, and packed stubs replaced by their original,
 because a rewrite 30 messages deep and one 300 messages deep are not the same cost.
-Enforced by: prose only
+Enforced by: packages/coding-agent/src/core/context/cache-custody.ts; packages/coding-agent/src/core/request-snapshot-fingerprints.ts; packages/coding-agent/test/cache-trace.test.ts; packages/coding-agent/test/request-snapshot-fingerprints.test.ts
 
 **Sent bytes are never rewritten.** Deduplication and erasure act only on history the provider has
 not seen (`sentPrefixCount`); host records are opaque to path aliasing so their bytes are the same
 on the request that introduces them and every request after.
-Enforced by: prose only
+Enforced by: packages/coding-agent/src/core/context/path-alias-table.ts; packages/coding-agent/src/core/context/prefix-stability.ts; packages/coding-agent/test/context-gc-policy-snapshot.test.ts
 
 **Query visibility preserves prefix custody and reports its signed cost.** A relevance verdict is
 scoped to the exact query and bounded evidence revision it judged. An unsent stale result may become
@@ -40,7 +40,7 @@ GC retrieval key only after the original is readable; until then it fails open t
 Missing judgments also fail open, and a changed verdict invalidates the request plan before send.
 The context dashboard subtracts only in-place reductions, adds tail-projection tokens, and counts an
 advisory eviction only when high-confidence irrelevant evidence was actually hidden.
-Enforced by: prose only
+Enforced by: packages/coding-agent/src/core/context/context-prompt-enforcement.ts; packages/coding-agent/test/context-gc-policy-snapshot.test.ts
 
 **A host record carries only what changed, and the sent prefix survives a new prompt.** Append
 once per change was not enough: measured on the owner's 0.97.25 sessions the alias legend was
@@ -67,7 +67,7 @@ stays packed while frozen. Rewrites therefore happen at most once per stride, ne
 because a run started; the long-session gate counts them against the number of crossings instead of a
 flat append share. Compaction summarizes the packed projection, and a deterministic checkpoint is
 recorded as `fallback` with its cause, never `success`.
-Enforced by: prose only
+Enforced by: packages/coding-agent/src/core/context-gc.ts; packages/coding-agent/src/core/memory/continuous-chat-projection.ts; packages/coding-agent/test/continuous-chat-provider-history.test.ts
 
 **A cache break passes the custody gate, or it is a defect.** Every foreground and worker request is
 classified against its lane's previous one: an append, the lane's first request, a break the gate
@@ -83,7 +83,7 @@ a lane keeps the level it last sent against a host adjustment (host-turn and boo
 while its cache is warm; the owner's own level, a return to it, and the owner's cost ceiling always
 pass. Why: measured on the owner's sessions a reasoning-only change made a cold cache five times as
 likely (47% against a 9% baseline).
-Enforced by: prose only
+Enforced by: packages/coding-agent/src/core/context/cache-custody.ts; packages/coding-agent/src/core/context/cache-lane-guard.ts; packages/coding-agent/src/core/session-cache-controller.ts; packages/coding-agent/test/harness-long-run-stalls.test.ts
 
 **A live knowledge replacement authorizes only its own proved wire interval.** The request planner
 marks the exact final provider-message range occupied by request-only projections. A replacement may
@@ -1240,10 +1240,31 @@ measures each subsystem's cost and benefit from session files; a subsystem witho
 measurement gains no new surface.
 Enforced by: prose only
 
+## Host Policy & Reliability Contracts
+
+**Two-tier repository boundaries stay hard-gated in every execution mode.** Repository tier (`personal`, `shared`, `client`) resolves exclusively from host-owned configuration (`~/.pi/agent/repo-tiers.json` and global/directory profile `edge.repoTier`), never from repo-local settings. Force pushes, tags/releases/publishes, credential writes, non-git deletions, authority changes, and shared/client writes that require owner approval never bypass gating even under `yolo`.
+Enforced by: packages/coding-agent/src/core/autonomy/repo-tier-policy.ts; packages/coding-agent/src/core/agent-session-edge.ts; packages/coding-agent/test/repo-tier-and-test-guard.test.ts
+
+**Local test execution is gated on explicit current-turn owner demand.** Root sessions and workers block local test-runner invocations (`vitest`, `jest`, `pytest`, `cargo test`, `npm test`, harness journey/regression runners, `node --test`) in `ToolGateController` unless the current owner prompt explicitly requests test execution, while build and static checks remain unrestricted.
+Enforced by: packages/coding-agent/src/core/autonomy/test-execution-guard.ts; packages/coding-agent/src/core/tool-gate-controller.ts; packages/coding-agent/test/repo-tier-and-test-guard.test.ts
+
+**Interactive disposal is bounded and session writes serialize centrally.** Non-critical shutdown hooks bound within `NON_CRITICAL_SHUTDOWN_STEP_MS` under `SIGNAL_SHUTDOWN_DEADLINE_MS` so ICM drains cleanly without `exit 1`, while concurrent `core/` session mutations serialize through `runOrQueue` / `awaitSessionMutation` rather than colliding on `PI_SESSION_WRITE_BUSY`.
+Enforced by: packages/coding-agent/src/modes/interactive/signal-lifecycle.ts; packages/coding-agent/src/core/session-shutdown.ts; packages/coding-agent/src/core/session-mutation-queue.ts; packages/coding-agent/test/session-shutdown.test.ts; packages/coding-agent/test/session-background-append.test.ts
+
+**Automatic turn-start skill header discovery never mutates mid-turn.** `ProviderRequestContextController` discovers up to `MAX_DISCOVERED_SKILL_HEADERS` (8) headers once per new user turn and sanctions changed headers on `cache.custody`, skipping mid-turn tool-result loops.
+Enforced by: packages/coding-agent/src/core/skill-header-discovery.ts; packages/coding-agent/src/core/provider-request-context-controller.ts; packages/coding-agent/test/skill-header-discovery.test.ts
+
+**Durable stores enforce bounded age, count, and byte retention.** `decision-ledger.sqlite` prunes expired/over-cap rows with PASSIVE WAL checkpointing (`decision-ledger-retention.ts`), and `tool-performance.json` bounds per-host and cross-host growth via `HostStateStore.pruneHosts`.
+Enforced by: packages/coding-agent/src/core/operator-projection/decision-ledger-retention.ts; packages/coding-agent/src/core/tool-selection/tool-performance-store.ts; packages/coding-agent/test/state-store-retention.test.ts
+
+**ICM self-compaction records outcomes and plan nodes declare valid transitions.** Turn-end ICM release records `compaction_outcomes` alongside custody sanctioning, and `PLAN_NODE_MACHINE` explicitly declares `admitted -> ready`.
+Enforced by: packages/coding-agent/src/core/compaction/self-compaction-controller.ts; packages/coding-agent/src/core/plan/plan-node-machine.ts; packages/coding-agent/test/harness-long-run-stalls.test.ts
+
 ## Changes to this file
 
 | Date | Change |
 |---|---|
+| 2026-11-29 | Rebuilt `contracts.json` (9 contract test suites), lowered `proseOnly` baseline from 58 to 53, and codified contracts for host-owned two-tier repo policy, local-test-on-demand gating, bounded session shutdown & centralized write serialization, turn-start skill discovery, state-store retention, ICM `self_compact` outcomes, and `PLAN_NODE_MACHINE` `admitted -> ready`. |
 | 2026-09-30 | Goal work evidence uses branch-owned dirty-tree baselines in the actual task repositories; repeated same-lane verification without new proof replans autonomously while preserving findings. Claim tests distinguish historical reports from current success, resolution diagnostics name receipt-specific missing proof, and the TUI reads live mandatory peer counts separately from advisory doubts. |
 | 2026-09-30 | Recovery admits observational effects and canonical evidence inspection without clearing mandatory findings; unknown effects retain semantic judgment and invalid probabilities preserve retry. The `repo_read` contract now executes `diff --check` with passing/failing unchanged-file controls and retains both diagnostic streams so a stderr warning cannot conceal stdout failure evidence. |
 | 2026-09-30 | Provider-neutral `systemone` replaces the native tool and skill names; root assignment/integration and worker local autonomy remain explicit. Ordinary peer review admits supported effort without strength judgment; explicit stronger review retains its checks. Standing operation authority avoids redundant evaluator calls, scoped grants remain exact, advisory management remains available during outages, and supervision rejects obsolete or aborted attempt judgments. Existing prompt and schema ceilings remain unchanged. |

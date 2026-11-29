@@ -30,7 +30,7 @@ export const PLAN_NODE_MACHINE = defineMachine<PlanNodeState, PlanNodeState>({
 	transitions: {
 		planned: onward("ready", "admitted", "settled", "held", "superseded", "cancelled"),
 		ready: onward("planned", "admitted", "running", "settled", "held", "superseded", "cancelled"),
-		admitted: onward("planned", "running", "settled", "held", "superseded", "cancelled"),
+		admitted: onward("planned", "ready", "running", "settled", "held", "superseded", "cancelled"),
 		running: onward("planned", "admitted", "settled", "held", "superseded", "cancelled"),
 		held: onward("planned", "ready", "settled", "superseded", "cancelled"),
 		settled: onward("planned", "ready", "held", "superseded", "cancelled"),

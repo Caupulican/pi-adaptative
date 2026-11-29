@@ -10,6 +10,7 @@ import type { AgentMessage } from "../../kernel/types.ts";
 import type { ContextUsage, ToolDefinition } from "../extensions/types.ts";
 import { IndependentObserverSet } from "../observer-dispatch.ts";
 import { resolveSessionEntryIndex } from "../session-entry-index.ts";
+import { awaitSessionMutation } from "../session-mutation-queue.ts";
 import {
 	batchSelfCompactionNote,
 	deriveSelfCompactionState,
@@ -77,7 +78,11 @@ export interface SelfCompactionControllerDeps {
 	waitForForegroundIdle(): Promise<void>;
 	isDisposed(): boolean;
 	isAwaitingOwner(): boolean;
-	onTurnContextReleased?(): void;
+	onTurnContextReleased?(outcome?: {
+		readonly tokensBefore: number;
+		readonly tokensAfter: number;
+		readonly outputTokens: number;
+	}): void;
 	onHandoffSettled(): void;
 	warn(message: string): void;
 }
@@ -654,14 +659,29 @@ export class SelfCompactionController {
 					}
 					if (this.deps.releasesAtTurnEnd()) {
 						// The turn's end is the release: wait until the turn holding the note has ended, then record it.
+						const tokensBefore = this.deps.getContextUsage()?.tokens;
 						await this.deps.waitForForegroundIdle();
 						if (this.deps.isDisposed() || this.deps.isAwaitingOwner()) return settled;
 						const after = this.state();
 						if (after.status !== "pending" || after.request?.id !== request.id) continue;
-						this.deps
-							.getSessionManager()
-							.appendCustomEntry(SELF_COMPACTION_RELEASED_CUSTOM_TYPE, { handoffId: request.id });
-						this.deps.onTurnContextReleased?.();
+						const manager = this.deps.getSessionManager();
+						await awaitSessionMutation(manager, () =>
+							manager.appendCustomEntry(SELF_COMPACTION_RELEASED_CUSTOM_TYPE, { handoffId: request.id }),
+						);
+						const floorTokens = this.deps.turnReleaseFloorTokens();
+						const noteTokens = Math.max(1, Math.ceil(request.note.length / 4));
+						const tokensAfter =
+							typeof floorTokens === "number" && Number.isFinite(floorTokens)
+								? Math.max(0, Math.round(floorTokens) + noteTokens)
+								: undefined;
+						const outcome =
+							typeof tokensBefore === "number" &&
+							Number.isFinite(tokensBefore) &&
+							tokensAfter !== undefined &&
+							tokensBefore >= tokensAfter
+								? { tokensBefore, tokensAfter, outputTokens: noteTokens }
+								: undefined;
+						this.deps.onTurnContextReleased?.(outcome);
 						continue;
 					}
 					if (!this.deps.hasCompactableHistory()) {

@@ -113,6 +113,7 @@ import {
 import { hasKnownNoToolPath, shouldEscalateModelRouterTool } from "./model-router/tool-escalation.ts";
 import type { ModelToolProbeVerdict } from "./models/adaptation-store.ts";
 import { type FitnessReportLookup, FitnessStore } from "./models/fitness-store.ts";
+import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 import type {
 	ModelCapabilitySettings,
 	ModelRouterPoolPreference,
@@ -170,7 +171,7 @@ function persistModelRouterDecision(
 	sessionManager: Pick<SessionManager, "appendCustomEntry">,
 	decision: ModelRouterDecisionStatus,
 ): void {
-	sessionManager.appendCustomEntry(MODEL_ROUTER_DECISION_CUSTOM_TYPE, decision);
+	runOrQueueCustomEntry(sessionManager, MODEL_ROUTER_DECISION_CUSTOM_TYPE, decision);
 }
 
 export interface ModelRouterControllerDeps extends RoutedSessionAppendPort {

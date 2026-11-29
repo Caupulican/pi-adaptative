@@ -10,12 +10,14 @@ import { isRecordObject } from "../util/value-guards.ts";
 
 const STORE_VERSION = 1;
 const MAX_STATS_PER_HOST = 500;
-const MAX_OBSERVATIONS_PER_HOST = 1_000;
-const MAX_OBSERVATION_BYTES_PER_HOST = 256 * 1024;
-const TARGET_OBSERVATION_BYTES_PER_HOST = 192 * 1024;
+const MAX_OBSERVATIONS_PER_HOST = 500;
+const MAX_OBSERVATION_BYTES_PER_HOST = 128 * 1024;
+const TARGET_OBSERVATION_BYTES_PER_HOST = 96 * 1024;
 const MAX_INTENT_AGREEMENT_PER_HOST = 500;
-const MAX_EVIDENCE_MAP_BYTES = 256 * 1024;
-const TARGET_EVIDENCE_MAP_BYTES = 192 * 1024;
+const MAX_EVIDENCE_MAP_BYTES = 128 * 1024;
+const TARGET_EVIDENCE_MAP_BYTES = 96 * 1024;
+export const MAX_TOOL_PERFORMANCE_HOSTS = 4;
+export const TOOL_PERFORMANCE_TOTAL_BYTES_BUDGET = 512 * 1024;
 const MAX_RANKED_TOOLS = 6;
 const MAX_SHORTLIST_TOOLS = 3;
 const EWMA_ALPHA = 0.25;
@@ -479,6 +481,51 @@ function foldLegacyToolPerformanceHosts(
 	};
 }
 
+function hostLastActivityMs(data: HostToolPerformanceData): number {
+	let latest = 0;
+	for (const stat of Object.values(data.stats)) {
+		const parsed = Date.parse(stat.lastUsedAt);
+		if (Number.isFinite(parsed) && parsed > latest) latest = parsed;
+	}
+	for (const observation of data.observations) {
+		const parsed = Date.parse(observation.at);
+		if (Number.isFinite(parsed) && parsed > latest) latest = parsed;
+	}
+	for (const agreement of Object.values(data.intentAgreement)) {
+		const parsed = Date.parse(agreement.lastUpdatedAt);
+		if (Number.isFinite(parsed) && parsed > latest) latest = parsed;
+	}
+	return latest;
+}
+
+/** Retains the current host plus the most recent bounded peer hosts within host-count and byte caps. */
+export function pruneToolPerformanceHosts(
+	hosts: Readonly<Record<string, HostToolPerformanceData>>,
+	currentHostId: string,
+	maxHosts = MAX_TOOL_PERFORMANCE_HOSTS,
+	totalBytesBudget = TOOL_PERFORMANCE_TOTAL_BYTES_BUDGET,
+): Record<string, HostToolPerformanceData> {
+	const result: Record<string, HostToolPerformanceData> = {};
+	const current = hosts[currentHostId];
+	let totalBytes = 2;
+	if (current) {
+		result[currentHostId] = current;
+		totalBytes += Buffer.byteLength(JSON.stringify(current), "utf8");
+	}
+	const others = Object.entries(hosts)
+		.filter(([id]) => id !== currentHostId)
+		.map(([id, data]) => ({ id, data, lastActivityMs: hostLastActivityMs(data) }))
+		.sort((left, right) => right.lastActivityMs - left.lastActivityMs || left.id.localeCompare(right.id));
+	for (const entry of others) {
+		if (Object.keys(result).length >= maxHosts) break;
+		const encodedBytes = Buffer.byteLength(JSON.stringify(entry.data), "utf8");
+		if (totalBytes + encodedBytes > totalBytesBudget) continue;
+		result[entry.id] = entry.data;
+		totalBytes += encodedBytes;
+	}
+	return result;
+}
+
 export class ToolPerformanceStore {
 	private readonly storage: HostStateStore<HostToolPerformanceData>;
 
@@ -497,6 +544,7 @@ export class ToolPerformanceStore {
 			readOnly: options.readOnly ?? isWorkerSession(),
 			parseHost,
 			foldLegacyHosts: foldLegacyToolPerformanceHosts,
+			pruneHosts: pruneToolPerformanceHosts,
 			writeBehind: options.writeBehind,
 		});
 	}

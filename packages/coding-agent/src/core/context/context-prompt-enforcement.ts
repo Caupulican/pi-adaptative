@@ -32,6 +32,7 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import { immutableHistoryMessage, isImmutableHistoryMessage } from "../../kernel/message-revision.ts";
+import { HOST_REQUEST_ONLY_DETAILS } from "../../kernel/transient-records.ts";
 import { type AcceptedPromptPreviews, acceptedPreview } from "./accepted-prompt-previews.ts";
 import {
 	type ContextRelevanceScope,
@@ -205,6 +206,7 @@ function projectionMessage(
 		content: [{ type: "text", text }],
 		display: false,
 		details: {
+			...HOST_REQUEST_ONLY_DETAILS,
 			contextVisibility: {
 				sourceToolCallId: source.toolCallId,
 				sourceMessageIndex: details.messageIndex,

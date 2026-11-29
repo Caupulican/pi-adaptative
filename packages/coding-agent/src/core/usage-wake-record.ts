@@ -11,6 +11,7 @@
  */
 
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
 
 export const USAGE_WAKE_CUSTOM_TYPE = "usage_wake";
 
@@ -32,7 +33,8 @@ export interface UsageWakeRecord {
 /** Where the records are read from: the session's branch. */
 export type UsageWakeLog = Pick<SessionManager, "getLatestCustomEntryOnBranch">;
 /** Where a record is written: the session's transcript. */
-export type UsageWakeWriter = Pick<SessionManager, "appendCustomEntry">;
+export type UsageWakeWriter = Pick<SessionManager, "appendCustomEntry"> &
+	Partial<Pick<SessionManager, "queueMutation">>;
 
 /** The first delay after a failed continuation. */
 const USAGE_WAKE_RETRY_BASE_MS = 60_000;
@@ -73,7 +75,7 @@ export function recordUsageWake(
 	failures: number,
 ): void {
 	const record: UsageWakeRecord = { version: 1, outcome, stopAt, at, failures };
-	writer.appendCustomEntry(USAGE_WAKE_CUSTOM_TYPE, record);
+	runOrQueueSessionMutation(writer, () => writer.appendCustomEntry(USAGE_WAKE_CUSTOM_TYPE, record));
 }
 
 /**
@@ -85,7 +87,7 @@ export function declineUsageWaitForOwner(transcript: UsageWakeLog & UsageWakeWri
 	const latest = latestUsageWake(transcript);
 	if (latest?.outcome === "declined" && latest.by === "owner" && latest.stopAt === stopAt) return;
 	const record: UsageWakeRecord = { version: 1, outcome: "declined", stopAt, at, failures: 0, by: "owner" };
-	transcript.appendCustomEntry(USAGE_WAKE_CUSTOM_TYPE, record);
+	runOrQueueSessionMutation(transcript, () => transcript.appendCustomEntry(USAGE_WAKE_CUSTOM_TYPE, record));
 }
 
 /** The delay before the next try after `failures` failed continuations in a row. */

@@ -204,8 +204,10 @@ export interface ToolGateControllerDeps {
 	noteMutatingCall?(toolName: string, assistantMessage: AssistantMessage): void;
 	/** The tool's own `readOnly` declaration, when it made one. */
 	isToolReadOnly?(toolName: string): boolean | undefined;
-	/** Branch this task must commit onto. Set only after System One classifies the request as local commits. */
+	/** Local-commit branch this task must commit onto. Set only after System One classifies the request as local commits. */
 	localCommitBranch?(): string | undefined;
+	/** Deterministic guard blocking unsolicited local test execution unless requested in the active owner turn. */
+	checkLocalTestExecution?(toolName: string, args: unknown): BeforeToolCallResult | undefined;
 	/**
 	 * The edge classes an admitted call carries (empty for ordinary work), for the delivery projection. What it returns
 	 * ends the note when the call is released: a sub-call has no execution end event of its own.
@@ -433,6 +435,8 @@ export class ToolGateController {
 			args,
 		);
 		if (refusedPush) return blockedCall(toolCall.name, "local_push", refusedPush);
+		const refusedTest = this.deps.checkLocalTestExecution?.(toolCall.name, args);
+		if (refusedTest) return blockedCall(toolCall.name, "local_test_on_demand", refusedTest);
 
 		// The capability envelope is evaluated twice per call - once on the raw arguments before any
 		// extension hook can see them, once on the arguments the hooks actually hand to the tool (a

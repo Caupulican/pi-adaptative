@@ -12,7 +12,13 @@
  */
 
 import type { Api, AssistantMessage, Message, Model, Usage } from "@caupulican/pi-ai";
-import type { AgentContextPlan, AgentContextWire, AgentMessage, AgentTool } from "../../kernel/index.ts";
+import type {
+	AgentContextPlan,
+	AgentContextWire,
+	AgentMessage,
+	AgentTool,
+	BeforeToolCallResult,
+} from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import type { SessionRequestSnapshotInput } from "../../kernel/session/session-manager.ts";
@@ -301,6 +307,13 @@ export interface ParentExecutionPolicy {
 	): Promise<{ block: true; reason: string } | undefined>;
 	/** Set when the parent task is bound to local commits. Workers refuse git push on this branch. */
 	localCommitBranch?(): string | undefined;
+	/** Host-enforced Tier 1 repo boundary and local-test-on-demand guard shared with workers. */
+	checkWorkerBoundary?(
+		toolName: string,
+		args: unknown,
+		executionCwd: string,
+		purpose?: NestedCallPurpose,
+	): Promise<BeforeToolCallResult | undefined>;
 	/**
 	 * The parent's semantic duplicate review of code a worker's edit or write added. Its note is appended
 	 * to that tool result so the worker reuses existing logic, exactly as the root's own edits are steered.

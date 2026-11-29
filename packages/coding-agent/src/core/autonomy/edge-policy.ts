@@ -329,26 +329,26 @@ export function classifyAllEdgeOperations(
 	return options.includeConditional ? operations : operations.filter((operation) => operation.condition === undefined);
 }
 
-function classifyEveryEdgeOperation(input: ClassifyEdgeInput): EdgeOperation[] {
-	const args = input.args && typeof input.args === "object" ? (input.args as Record<string, unknown>) : {};
-	const name = input.toolName.toLowerCase();
-	if (name === "write" || name === "edit" || name === "edit-diff") return [];
+/** Extract raw invoked argument vectors from a bash/powershell/shell/run_process tool call. */
+export function extractToolShellArgvs(name: string, args: Record<string, unknown>): readonly (readonly string[])[] {
 	if (name === "run_process" || name === "run-process") {
 		const executable = typeof args.executable === "string" ? args.executable.trim() : "";
 		if (!executable) return [];
 		const processArgs = Array.isArray(args.args)
 			? args.args.filter((item): item is string => typeof item === "string")
 			: [];
-		return classifyInvokedArgv([executable, ...processArgs], input.cwd, input.scopeCwd);
+		return [[executable, ...processArgs]];
 	}
 	if (name !== "bash" && name !== "powershell" && name !== "shell") return [];
 	const command = typeof args.command === "string" ? args.command : "";
-	if (!command.trim()) return [];
-	const operations: EdgeOperation[] = [];
-	for (const argv of shellInvocations(command, toolDialect(name))) {
-		operations.push(...classifyInvokedArgv(argv, input.cwd, input.scopeCwd));
-	}
-	return operations;
+	return command.trim() ? shellInvocations(command, toolDialect(name)) : [];
+}
+
+function classifyEveryEdgeOperation(input: ClassifyEdgeInput): EdgeOperation[] {
+	const args = input.args && typeof input.args === "object" ? (input.args as Record<string, unknown>) : {};
+	const name = input.toolName.toLowerCase();
+	if (name === "write" || name === "edit" || name === "edit-diff") return [];
+	return extractToolShellArgvs(name, args).flatMap((argv) => classifyInvokedArgv(argv, input.cwd, input.scopeCwd));
 }
 
 export type YoloBoundaryDecision = { kind: "block" | "confirm"; reason: string };
@@ -412,29 +412,27 @@ const PACKAGE_PUBLISHERS: Readonly<Record<string, { verbs: ReadonlySet<string>; 
 	vsce: { verbs: new Set(["publish"]), values: new Set(["-p", "--pat", "-i", "--packagePath"]) },
 };
 /** gh commands that only read; every other gh invocation acts on the forge (`forge.write`) or publishes a release. */
-const GH_READ_ONLY: ReadonlyMap<string, ReadonlySet<string> | "every"> = new Map<string, ReadonlySet<string> | "every">(
-	[
-		["alias", new Set(["list"])],
-		["auth", new Set(["status"])],
-		["cache", new Set(["list"])],
-		["completion", "every"],
-		["config", new Set(["get", "list"])],
-		["extension", new Set(["list", "search"])],
-		["gist", new Set(["list", "view"])],
-		["help", "every"],
-		["issue", new Set(["list", "status", "view"])],
-		["label", new Set(["list"])],
-		["pr", new Set(["checks", "diff", "list", "status", "view"])],
-		["release", new Set(["download", "list", "view"])],
-		["repo", new Set(["list", "view"])],
-		["run", new Set(["download", "list", "view", "watch"])],
-		["search", "every"],
-		["status", "every"],
-		["variable", new Set(["get", "list"])],
-		["version", "every"],
-		["workflow", new Set(["list", "view"])],
-	],
-);
+export const GH_READ_ONLY: ReadonlyMap<string, ReadonlySet<string> | "every"> = new Map([
+	["alias", new Set(["list"])],
+	["auth", new Set(["status"])],
+	["cache", new Set(["list"])],
+	["completion", "every" as ReadonlySet<string> | "every"],
+	["config", new Set(["get", "list"])],
+	["extension", new Set(["list", "search"])],
+	["gist", new Set(["list", "view"])],
+	["help", "every"],
+	["issue", new Set(["list", "status", "view"])],
+	["label", new Set(["list"])],
+	["pr", new Set(["checks", "diff", "list", "status", "view"])],
+	["release", new Set(["download", "list", "view"])],
+	["repo", new Set(["list", "view"])],
+	["run", new Set(["download", "list", "view", "watch"])],
+	["search", "every"],
+	["status", "every"],
+	["variable", new Set(["get", "list"])],
+	["version", "every"],
+	["workflow", new Set(["list", "view"])],
+]);
 const GH_API_WRITE_OPTIONS = new Set(["-f", "-F", "--field", "--raw-field", "--input"]);
 
 /** The operands of an invocation: words that are not options or the values `values` options take. */

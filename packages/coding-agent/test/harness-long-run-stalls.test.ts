@@ -44,6 +44,7 @@ import {
 	createContinuousChatView,
 	refreshContinuousChatView,
 } from "../src/core/memory/continuous-chat-view.ts";
+import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { projectParentInputs } from "../src/core/parent-input-projection.ts";
 import { RuntimeSupervisor } from "../src/core/runtime-supervisor.ts";
@@ -629,6 +630,93 @@ describe("harness long-run stall and failure regressions", () => {
 			classification: "sanctioned",
 			kind: "compaction",
 		});
+	});
+
+	it("records compaction_outcomes into DecisionLedgerStore when ICM self_compact releases at turn end", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-icm-outcome-"));
+		let ledger: DecisionLedgerStore | undefined;
+		try {
+			ledger = new DecisionLedgerStore({ databasePath: join(dir, "decisions.sqlite") });
+			const manager = SessionManager.inMemory(ownerSessionStorageRoots(dir), dir);
+			const model = {
+				api: "openai-responses",
+				provider: "openai",
+				id: "gpt-5",
+				input: ["text"],
+				reasoning: true,
+				contextWindow: 100_000,
+				maxTokens: 16_384,
+				cost: { input: 1, output: 1, cacheRead: 0.1, cacheWrite: 1.25 },
+			} as never;
+			const cache = new SessionCacheController({
+				getSessionManager: () => manager,
+				getSessionId: () => "sess-icm-outcome",
+				getCwd: () => "/tmp",
+				getMessages: () => [],
+				getForegroundLineage: () => "fg",
+				setMessages: () => undefined,
+				getModel: () => model,
+				getContextUsage: () => ({ tokens: 60_000, contextWindow: 100_000, percent: 60 }),
+				getDecisionLedger: () => ledger,
+				advancePromptDate: () => false,
+				refreshBaseSystemPrompt: () => undefined,
+				resetSanitizerPrefixHorizon: () => undefined,
+				previewWorkerModel: () => undefined,
+				getGoalState: () => undefined,
+				getObjective: () => undefined,
+				executeObjectiveRootRoute: async () => undefined,
+				runWorkerDelegationOnce: async () => ({ status: "failed", reason: "unused" }) as never,
+				sendNextTurnCustomMessage: async () => undefined,
+				warn: () => undefined,
+			} as unknown as SessionCacheControllerDeps);
+
+			let awaitingNote = true;
+			const controller = new SelfCompactionController({
+				getSessionManager: () => manager,
+				getSettings: () => DEFAULT_SELF_COMPACTION_SETTINGS,
+				isToolActive: () => true,
+				getContextUsage: () => ({ tokens: 60_000, contextWindow: 100_000, percent: 60 }),
+				getCachedTokens: () => null,
+				getHardTriggerTokens: () => 90_000,
+				getEarlyTriggerTokens: () => undefined,
+				hasCompactableHistory: () => true,
+				releasesAtTurnEnd: () => true,
+				turnReleaseFloorTokens: () => 4_000,
+				compact: async () => {
+					throw new Error("ICM turn release should not run foreground compact()");
+				},
+				deliverNote: async () => {
+					awaitingNote = false;
+				},
+				askForHandoff: async () => undefined,
+				continueFromHandoff: async () => undefined,
+				isForegroundBusy: () => false,
+				waitForForegroundIdle: async () => undefined,
+				isDisposed: () => !awaitingNote,
+				isAwaitingOwner: () => false,
+				onTurnContextReleased: (outcome) => cache.onSelfCompactionTurnReleased(outcome),
+				onHandoffSettled: () => undefined,
+				warn: () => undefined,
+			});
+
+			const outcome = controller.request("Goal and NEXT ACTION: record ICM compaction economics.");
+			expect(outcome.accepted).toBe(true);
+			controller.schedule();
+			await controller.whenSettled();
+
+			const rows = ledger.compactionOutcomesSince(0);
+			expect(rows).toHaveLength(1);
+			expect(rows[0]).toMatchObject({
+				sessionId: "sess-icm-outcome",
+				tokensBefore: 60_000,
+			});
+			expect(rows[0]!.tokensAfter).toBeGreaterThan(4_000);
+			expect(rows[0]!.tokensAfter).toBeLessThan(60_000);
+			expect(cache.compactionEconomics(model, Date.now()).outcome).toBeDefined();
+		} finally {
+			ledger?.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	it("surfaces accounting hold notices and clears them through /memory history repair-accounting", async () => {

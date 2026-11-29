@@ -5,6 +5,7 @@
  */
 
 import { EDGE_CLASSES, isEdgeClass } from "../autonomy/edge-policy.ts";
+import { isRepoTier } from "../autonomy/repo-tier-policy.ts";
 import {
 	MAX_GOAL_AUTO_CONTINUE_DELAY_MS,
 	MAX_GOAL_CONTINUE_MAX_STALL_TURNS,
@@ -157,6 +158,9 @@ export function resolveEdgeSettings(
 	const thirdPartyAllow = Array.isArray(thirdPartyWritten)
 		? [...new Set(allow)].filter((edgeClass) => thirdPartyWritten.includes(edgeClass))
 		: [];
+	const configuredRepoTier = edgeLayers
+		.map((layer) => (isPlainRecord(layer) ? layer.repoTier : undefined))
+		.find((value) => isRepoTier(value));
 	const configuredDeny = settings.edge?.deny;
 	// A deny list that cannot be read cannot be enforced, so YOLO waits until it is corrected. The
 	// standing grants do not depend on it and stay as configured.
@@ -164,12 +168,19 @@ export function resolveEdgeSettings(
 		configuredDeny !== undefined &&
 		(!Array.isArray(configuredDeny) || configuredDeny.some((value) => typeof value !== "string" || !value.trim()))
 	) {
-		return { mode: "guarded", allow: [...new Set(allow)], thirdPartyAllow, deny: [] };
+		return {
+			mode: "guarded",
+			allow: [...new Set(allow)],
+			thirdPartyAllow,
+			deny: [],
+			...(configuredRepoTier ? { repoTier: configuredRepoTier } : {}),
+		};
 	}
 	return {
 		mode: settings.edge?.mode === "yolo" ? "yolo" : "guarded",
 		allow: [...new Set(allow)],
 		thirdPartyAllow,
 		deny: [...new Set((configuredDeny ?? []).map((value) => value.trim()))],
+		...(configuredRepoTier ? { repoTier: configuredRepoTier } : {}),
 	};
 }

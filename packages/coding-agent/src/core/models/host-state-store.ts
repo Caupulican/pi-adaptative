@@ -99,6 +99,8 @@ export interface HostStateStoreOptions<THostData> {
 	 * second fold of the same rows cannot double-count. Without it, legacy rows are only readable by id.
 	 */
 	foldLegacyHosts?(legacy: readonly THostData[], host: HostFingerprint): { data: THostData; rows: number };
+	/** Optional cross-host retention invoked before persisting to bound host-keyed state files. */
+	pruneHosts?(hosts: Readonly<Record<string, THostData>>, currentHostId: string): Record<string, THostData>;
 	/**
 	 * Apply mutations in memory immediately and persist them in batches (see
 	 * {@link HostStateStore.flush}) instead of one durable transaction per mutation. For stores
@@ -143,6 +145,7 @@ export class HostStateStore<THostData> {
 	private readonly readOnly: boolean;
 	private readonly parseHost: (value: unknown, hostId: string) => THostData | undefined;
 	private readonly foldLegacyHosts: HostStateStoreOptions<THostData>["foldLegacyHosts"];
+	private readonly pruneHosts: HostStateStoreOptions<THostData>["pruneHosts"];
 	/** A fold the latest parse computed that no write has persisted yet; reported once, when it is written. */
 	private unpersistedFold: { hosts: number; rows: number } | undefined;
 	/**
@@ -188,6 +191,7 @@ export class HostStateStore<THostData> {
 		this.readOnly = options.readOnly ?? false;
 		this.parseHost = options.parseHost;
 		this.foldLegacyHosts = options.foldLegacyHosts;
+		this.pruneHosts = options.pruneHosts;
 		this.writeBehind =
 			options.writeBehind && !this.readOnly
 				? {
@@ -285,14 +289,19 @@ export class HostStateStore<THostData> {
 			file.hosts[host.id] = data;
 			const mutation = mutate(data, host);
 			if (mutation.changed && !this.readOnly) {
-				const text = `${JSON.stringify(file)}\n`;
-				writeFileAtomicSync(this.filePath, text);
-				this.parsed = { text, file: deepFreeze(file) };
-				this.reportPersistedFold();
+				this.persistFile(file, host.id);
 			}
 			return mutation.result;
 		};
 		return this.readOnly ? execute() : withFileLockSync(this.filePath, execute);
+	}
+
+	private persistFile(file: HostStateFile<THostData>, currentHostId: string): void {
+		const bounded = this.pruneHosts ? { ...file, hosts: this.pruneHosts(file.hosts, currentHostId) } : file;
+		const text = `${JSON.stringify(bounded)}\n`;
+		writeFileAtomicSync(this.filePath, text);
+		this.parsed = { text, file: deepFreeze(bounded) };
+		this.reportPersistedFold();
 	}
 
 	/**
@@ -324,10 +333,7 @@ export class HostStateStore<THostData> {
 			} else {
 				next = this.replayPending(current, host);
 			}
-			const text = `${JSON.stringify(next)}\n`;
-			writeFileAtomicSync(this.filePath, text);
-			this.parsed = { text, file: deepFreeze(next) };
-			this.reportPersistedFold();
+			this.persistFile(next, host.id);
 		});
 		this.pending = [];
 		this.discardWorkingState();

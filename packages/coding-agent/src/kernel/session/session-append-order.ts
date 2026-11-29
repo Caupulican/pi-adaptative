@@ -161,8 +161,18 @@ export class SessionAppendOrder {
 		return new Promise((resolve) => this.idleWaiters.push(resolve));
 	}
 
+	/** Whether a background worker append or queued mutation currently owns the write fence. */
+	isBusy(): boolean {
+		return this.operationDepth === 0 && (this.pending || this.queue.length > 0);
+	}
+
 	assertSynchronousAdmission(): void {
-		if (this.operationDepth === 0 && (this.pending || this.queue.length > 0)) throw new SessionMutationBusyError();
+		if (this.isBusy()) throw new SessionMutationBusyError();
+	}
+
+	/** Run `operation` synchronously when idle, or enqueue it strictly behind active background writes. */
+	runOrQueue<T>(operation: () => T): T | Promise<T> {
+		return this.isBusy() ? this.mutate(operation) : operation();
 	}
 
 	sync<T>(operation: SessionAppendOperation<T>): T {

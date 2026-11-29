@@ -23,6 +23,7 @@ import { truncateWithEllipsis } from "../provider-tool-text.ts";
 import { registerInFlightWork } from "../reload-blockers.ts";
 import { clampLaneMaxUsd, type LaneModelResolver } from "../research/lane-model-resolver.ts";
 import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
+import { runOrQueueSessionMutation } from "../session-mutation-queue.ts";
 import { getActiveSessionBranchEntries } from "../session-snapshot.ts";
 import type { SessionCapabilities } from "../session-standing.ts";
 import type { ResolvedProactivityFeedbackSettings, ResolvedProactivitySettings } from "../settings/settings-schema.ts";
@@ -473,7 +474,11 @@ export class ProactivityController {
 					now: Date.now(),
 				});
 				assertCurrent();
-				for (const record of records) manager.appendCustomEntry(PROACTIVITY_FEEDBACK_CUSTOM_TYPE, record);
+				for (const record of records) {
+					runOrQueueSessionMutation(manager, () =>
+						manager.appendCustomEntry(PROACTIVITY_FEEDBACK_CUSTOM_TYPE, record),
+					);
+				}
 				const now = Date.now();
 				if (isTopicSuppressed(foldFeedback(getActiveSessionBranchEntries(manager), feedback, now), subject, now)) {
 					this._lastSkipReason = "topic_suppressed";

@@ -16,6 +16,8 @@ import {
 	renderPathAliasLegend,
 	renderPathAliasLegendFrame,
 } from "../src/core/comms/host-injection-records.ts";
+import { CacheCustody } from "../src/core/context/cache-custody.ts";
+import { cacheLaneKey } from "../src/core/context/cache-observation-recorder.ts";
 import {
 	liveWorkerHandoffOf,
 	recordLiveWorkerHandoff,
@@ -99,6 +101,7 @@ function fixture(certified = false) {
 		totalMessages: 0,
 		transform: async (messages: AgentMessage[]) =>
 			certified ? messages.map((message) => immutableHistoryMessage(message)!) : messages,
+		onTurnFrameRebuilt: undefined as ((reason: string, target?: { lane?: string }) => void) | undefined,
 	};
 	const turns = new IcmTurnCoordinator({
 		started: Promise.resolve(),
@@ -130,6 +133,7 @@ function fixture(certified = false) {
 				: undefined,
 		readLiveTerminalReceipt: (message) => controls.terminalReceipt?.(message),
 		allowsHistoryTokens: (_model, tokens) => tokens <= controls.budget,
+		onTurnFrameRebuilt: (reason, target) => controls.onTurnFrameRebuilt?.(reason, target),
 	});
 	const config: AgentLoopConfig = {
 		model,
@@ -843,4 +847,36 @@ it("requires a live session message for every intervening project record", async
 			isReportOnBranch: () => true,
 		}),
 	).toBeUndefined();
+});
+
+it("sanctions intentional new-turn ICM frame rebuilds without sanctioning mid-turn prefix breaks", async () => {
+	const f = fixture();
+	const custody = new CacheCustody();
+	const rebuilds: Array<{ reason: string; lane?: string }> = [];
+	f.controls.onTurnFrameRebuilt = (reason, target) => {
+		rebuilds.push({ reason, lane: target?.lane });
+		custody.sanction("icm_turn_frame", reason, target);
+	};
+	await f.begin("Turn 1");
+	await f.send();
+	expect(rebuilds).toEqual([]);
+	const lane = cacheLaneKey(model.api, model.provider, model.id);
+	expect(custody.classify({ lane, prefixIntact: "unknown" }).classification).toBe("first");
+
+	// Turn 2 intentionally declines prefix reuse because coverage changed: sanctioned as icm_turn_frame.
+	f.controls.covered = false;
+	await f.begin("Turn 2");
+	await f.send();
+	expect(rebuilds).toHaveLength(1);
+	const verdict = custody.classify({
+		lane,
+		prefixIntact: false,
+		firstDivergentKind: "user",
+		firstDivergentIndex: 0,
+	});
+	expect(verdict).toMatchObject({ classification: "sanctioned", kind: "icm_turn_frame" });
+
+	// A second request in the SAME turn never emits an icm_turn_frame sanction.
+	await f.send();
+	expect(rebuilds).toHaveLength(1);
 });

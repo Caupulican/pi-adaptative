@@ -20,7 +20,6 @@ import type {
 	SessionShutdownEvent,
 	SessionStartEvent,
 } from "./extensions/index.ts";
-import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import { type OwnerTextRange, ownerPasteRestorer } from "./learning/owner-evidence-ledger.ts";
 import { SessionBundleLeaseReleaseError, withSessionBundleLeases } from "./orchestration/session-bundle-lifecycle.ts";
 import {
@@ -31,6 +30,7 @@ import {
 } from "./orchestration-homes.ts";
 import type { CreateAgentSessionResult } from "./sdk.ts";
 import { assertSessionCwdExists } from "./session-cwd.ts";
+import { emitBoundedSessionShutdown, stopSessionResourceBounded } from "./session-shutdown.ts";
 import {
 	refuseHostedSessionFile,
 	SessionReplacementCallbackError,
@@ -867,11 +867,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 			} satisfies RuntimeShutdownProgress);
 		if (!progress.shutdownEventEmitted) {
 			try {
-				await emitSessionShutdownEvent(target.getExtensionRunner(), {
-					type: "session_shutdown",
-					reason,
-					targetSessionFile,
-				});
+				await emitBoundedSessionShutdown(target.getExtensionRunner(), reason, targetSessionFile);
 				progress.shutdownEventEmitted = true;
 			} catch (error: unknown) {
 				errors.push(error);
@@ -881,7 +877,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 			for (const resource of this.sessionResources) {
 				if (progress.stoppedResources.has(resource)) continue;
 				try {
-					await resource.stop();
+					await stopSessionResourceBounded(resource);
 					progress.stoppedResources.add(resource);
 				} catch (error: unknown) {
 					errors.push(error);

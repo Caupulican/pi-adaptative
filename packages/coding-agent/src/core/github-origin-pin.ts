@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { awaitSessionMutation } from "./session-mutation-queue.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -35,6 +36,7 @@ export async function reportGithubOriginPinForSession(
 			display: boolean,
 			details?: { status: GithubOriginPinResult["status"]; reason?: string },
 		): string;
+		queueMutation?<T>(commit: () => T): Promise<T>;
 	},
 	host: { isDisposed: () => boolean; warn: (message: string) => void },
 	git?: GithubOriginGitRunner,
@@ -43,10 +45,12 @@ export async function reportGithubOriginPinForSession(
 		const pin = await pinGithubOriginForSession(cwd, git);
 		const diagnostic = githubOriginPinDiagnostic(pin);
 		if (!diagnostic || host.isDisposed()) return;
-		sessionManager.appendCustomMessageEntry("github_origin_pin", diagnostic, true, {
-			status: pin.status,
-			reason: pin.status === "failed" ? pin.reason : undefined,
-		});
+		await awaitSessionMutation(sessionManager, () =>
+			sessionManager.appendCustomMessageEntry("github_origin_pin", diagnostic, true, {
+				status: pin.status,
+				reason: pin.status === "failed" ? pin.reason : undefined,
+			}),
+		);
 	} catch (error) {
 		host.warn(
 			`github_origin_pin: failed to record pin diagnostic: ${error instanceof Error ? error.message : String(error)}`,

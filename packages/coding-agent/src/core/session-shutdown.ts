@@ -1,3 +1,5 @@
+import type { ExtensionRunner, SessionShutdownEvent } from "./extensions/index.ts";
+import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import { interfaceText } from "./language/interface-text.ts";
 import { monotonicNow } from "./util/timer-port.ts";
 
@@ -168,4 +170,46 @@ export async function runSettlesWithin(run: Promise<void>, ms: number): Promise<
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+export const NON_CRITICAL_SHUTDOWN_STEP_MS = 5_000;
+
+/** Bound non-critical teardown steps (extension shutdown hooks, auxiliary resources) so they cannot exhaust the process deadline before session disposal runs. */
+export async function runBoundedShutdownStep(
+	label: string,
+	action: () => Promise<unknown> | unknown,
+	timeoutMs = NON_CRITICAL_SHUTDOWN_STEP_MS,
+): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const pending = Promise.resolve().then(() => action());
+	// Observe late rejection if the timeout wins so the step never surfaces an unhandled rejection.
+	void pending.catch(() => undefined);
+	try {
+		await Promise.race([
+			pending,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => {
+					reject(new Error(`${label} exceeded ${timeoutMs}ms during runtime shutdown`));
+				}, timeoutMs);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** Run `emitSessionShutdownEvent` bounded by `NON_CRITICAL_SHUTDOWN_STEP_MS`. */
+export async function emitBoundedSessionShutdown(
+	runner: ExtensionRunner,
+	reason: SessionShutdownEvent["reason"],
+	targetSessionFile?: string,
+): Promise<void> {
+	await runBoundedShutdownStep("session_shutdown hooks", () =>
+		emitSessionShutdownEvent(runner, { type: "session_shutdown", reason, targetSessionFile }),
+	);
+}
+
+/** Stop an auxiliary session resource within `NON_CRITICAL_SHUTDOWN_STEP_MS`. */
+export async function stopSessionResourceBounded(resource: { stop(): void | Promise<void> }): Promise<void> {
+	await runBoundedShutdownStep("session resource stop", () => resource.stop());
 }

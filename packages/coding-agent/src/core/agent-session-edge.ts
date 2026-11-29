@@ -36,6 +36,7 @@ import {
 } from "./autonomy/edge-policy.ts";
 import { boundedHeldLine, describedOperation, heldPurpose, withPurpose } from "./autonomy/held-action-line.ts";
 import { ownerCallDigest, renderOwnerDraftCall } from "./autonomy/owner-draft-rendering.ts";
+import { enforceRepoTierBoundary, type RepoTier } from "./autonomy/repo-tier-policy.ts";
 import type { ToolDecision } from "./autonomy-status/tool-manifest.ts";
 import type { OwnerDraftView } from "./channels/owner-channel-types.ts";
 import { type HarnessNotice, wordedNotice } from "./harness-notice.ts";
@@ -62,6 +63,8 @@ export interface SessionEdgeDeps {
 	/** `edge.thirdPartyAllow` (`ResolvedEdgeSettings.thirdPartyAllow`): settings grants that stand for a third party's run. */
 	getThirdPartySettingsAllow?(): readonly string[];
 	getDenyCommands?(): readonly string[];
+	/** Repository trust tier when configured via `repo-tiers.json` or `edge.repoTier`. */
+	getRepoTier?(): RepoTier | undefined;
 	appendCustomEntry(customType: string, data: unknown): void;
 	getCwd(): string;
 	/** Whether the session may ask the owner live. */
@@ -1123,6 +1126,8 @@ async function enforceEdgeRules(
 	signal: AbortSignal | undefined,
 	purpose?: NestedCallPurpose,
 ): Promise<BeforeToolCallResult | undefined> {
+	const tierBlock = await enforceRepoTierBoundary(deps, toolName, args, executionCwd, signal, purpose);
+	if (tierBlock) return tierBlock;
 	const scopeCwd = deps.getCwd();
 	if (deps.getMode?.() === "yolo") {
 		const boundary = classifyYoloBoundary({

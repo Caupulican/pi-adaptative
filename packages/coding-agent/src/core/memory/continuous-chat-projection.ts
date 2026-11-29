@@ -9,6 +9,7 @@ import { immutableHistoryMessage, messageSourceOf } from "../../kernel/message-r
 import { createCustomMessage } from "../../kernel/messages.ts";
 import { isContextPlanDispatchCurrent } from "../../kernel/provider-request-planner.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
+import { cacheLaneKey } from "../context/cache-observation-recorder.ts";
 import { PATH_ALIAS_LEGEND_CUSTOM_TYPE } from "../context/path-alias-table.ts";
 import type { ContinuousChatAudit } from "../extensions/builtin.ts";
 import type { ContinuousChatCacheTextContent, ContinuousChatViewCache } from "./continuous-chat-cache.ts";
@@ -30,6 +31,8 @@ const VIEW_CLOSING_TAG = "</chat>";
 /** The running turn, with the live state fixed for its whole duration. */
 export interface ContinuousChatProjectionSource extends Partial<ProviderHistoryRetentionSource> {
 	current(): { handle: IcmTurnHandle; stateText: string } | undefined;
+	/** Called when a new ICM turn commits a rebuilt frame instead of extending the previous turn's wire prefix. */
+	onTurnFrameRebuilt?(reason: string, target?: { lane?: string }): void;
 }
 
 /** The turn's live state: its start instant in RFC 3339. Fixed per turn, so every plan of the turn stays current. */
@@ -329,6 +332,7 @@ export function createContinuousChatPlanWrapper(
 	let legendSent: readonly string[] = [];
 	// The running turn's carried head, memoized on its first request.
 	let carried: CarriedTurnHead | undefined;
+	let lastCommittedTurnHandle: IcmTurnHandle | undefined;
 	const retention = source.proveContinuation
 		? new ContinuousChatProviderHistory({
 				proveContinuation: source.proveContinuation,
@@ -407,6 +411,12 @@ export function createContinuousChatPlanWrapper(
 		dependencies?.add(head.wire);
 		dependencies?.add(plan.messages);
 		if (plan.transientMessages) dependencies?.add(plan.transientMessages);
+		const notifyTurnFrameRebuilt = (): void => {
+			const lane = request.model
+				? cacheLaneKey(request.model.api, request.model.provider, request.model.id)
+				: undefined;
+			source.onTurnFrameRebuilt?.("ICM rebuilt the turn frame", lane ? { lane } : undefined);
+		};
 		const history =
 			dependencies &&
 			retention?.plan(
@@ -433,6 +443,13 @@ export function createContinuousChatPlanWrapper(
 					request.attempt === 0 &&
 					(plan.nonCompactableHead ?? 0) === 0,
 				(frame, lineage) => {
+					const rebuiltNewTurn =
+						lastCommittedTurnHandle !== undefined &&
+						handle !== lastCommittedTurnHandle &&
+						frame.length === 0 &&
+						handle.latestCompaction === undefined;
+					if (rebuiltNewTurn) notifyTurnFrameRebuilt();
+					lastCommittedTurnHandle = handle;
 					if (isTurnCurrent()) handle.noteFrame(frame.length > 0 ? frame : freshFrame, lineage);
 				},
 			);
@@ -451,7 +468,17 @@ export function createContinuousChatPlanWrapper(
 				plan.commit?.();
 				carried = head;
 				legendSent = legendBlocks;
-				if (!history) handle.noteFrame(freshFrame);
+				if (!history) {
+					if (
+						lastCommittedTurnHandle !== undefined &&
+						handle !== lastCommittedTurnHandle &&
+						handle.latestCompaction === undefined
+					) {
+						notifyTurnFrameRebuilt();
+					}
+					lastCommittedTurnHandle = handle;
+					handle.noteFrame(freshFrame);
+				}
 			},
 		};
 	};

@@ -5397,6 +5397,8 @@ export class WorkerDelegationController {
 					args,
 				);
 				if (refusedPush) return refusedPush;
+				const boundaryRefusal = await this.deps.checkWorkerBoundary?.(toolName, args, executionCwd, purpose);
+				if (boundaryRefusal) return boundaryRefusal;
 				// YOLO is no grant: a run carrying a third party's words acts only under the owner's standing grants, on
 				// the session gate's outward classification (`enforceThirdPartyEdge`), refused instead of prepared. The
 				// session's closed table of reading actions is not applied: it names the parent's tools, not a worker's.

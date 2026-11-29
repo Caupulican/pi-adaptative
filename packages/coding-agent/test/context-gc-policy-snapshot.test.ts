@@ -155,6 +155,7 @@ it("replays only accepted artifact views and puts a later full disclosure at the
 	expect(next.messages[0]).toBe(preview);
 	expect(next.compressionPolicy).toBe(first.compressionPolicy);
 	expect(next.transientMessages).toHaveLength(1);
+	expect(next.transientMessages[0]).toMatchObject({ details: { requestOnly: true } });
 	expect(next.report.items[0]).toMatchObject({ projectionPlacement: "tail_overlay", deliveredVisibility: "full" });
 	expect(plan(source.length, true, "other").messages[0]).toBe(source[0]);
 	available = false;
