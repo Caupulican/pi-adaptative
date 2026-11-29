@@ -5024,6 +5024,10 @@ export class AgentSession {
 		return this._reflection.rollbackLearningWrite(auditId);
 	}
 
+	get cwd(): string {
+		return this._cwd;
+	}
+
 	/** Apply the read-only learner's proposals under session policy and report each disposition. */
 	applyAutoLearnProposals(
 		set: AutoLearnProposalSet,

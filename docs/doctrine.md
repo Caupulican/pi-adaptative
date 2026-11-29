@@ -1260,10 +1260,14 @@ Enforced by: packages/coding-agent/src/core/operator-projection/decision-ledger-
 **ICM self-compaction records outcomes and plan nodes declare valid transitions.** Turn-end ICM release records `compaction_outcomes` alongside custody sanctioning, and `PLAN_NODE_MACHINE` explicitly declares `admitted -> ready`.
 Enforced by: packages/coding-agent/src/core/compaction/self-compaction-controller.ts; packages/coding-agent/src/core/plan/plan-node-machine.ts; packages/coding-agent/test/harness-long-run-stalls.test.ts
 
+**User-agnostic `AGENTS.md` stewardship stays proposal-only and symlink-safe.** AutoLearn `agents_md` suggestions route recurring lessons through the 4-way layer hierarchy (code guard, skill, project `AGENTS.md`, global `AGENTS.md`), enforce `learningPolicy` line/byte budgets via 1-in/1-out trims, track code-superseded and override-decay prunes with rejection cooldowns, never auto-apply edits without explicit owner confirmation, and resolve symlinks before atomic writes on standard `<agentDir>`/`<cwd>` paths.
+Enforced by: packages/coding-agent/src/core/learning/agents-md-stewardship.ts; packages/coding-agent/src/core/learning/auto-learn-proposals.ts; packages/coding-agent/test/agents-md-stewardship.test.ts
+
 ## Changes to this file
 
 | Date | Change |
 |---|---|
+| 2026-11-29 | Added proposal-only, user-agnostic `AGENTS.md` stewardship (`agents-md-stewardship.test.ts` registered in `contracts.json`), sanitized repo-tier test fixtures, and documented the 4-way stewardship layer contract. |
 | 2026-11-29 | Rebuilt `contracts.json` (9 contract test suites), lowered `proseOnly` baseline from 58 to 53, and codified contracts for host-owned two-tier repo policy, local-test-on-demand gating, bounded session shutdown & centralized write serialization, turn-start skill discovery, state-store retention, ICM `self_compact` outcomes, and `PLAN_NODE_MACHINE` `admitted -> ready`. |
 | 2026-09-30 | Goal work evidence uses branch-owned dirty-tree baselines in the actual task repositories; repeated same-lane verification without new proof replans autonomously while preserving findings. Claim tests distinguish historical reports from current success, resolution diagnostics name receipt-specific missing proof, and the TUI reads live mandatory peer counts separately from advisory doubts. |
 | 2026-09-30 | Recovery admits observational effects and canonical evidence inspection without clearing mandatory findings; unknown effects retain semantic judgment and invalid probabilities preserve retry. The `repo_read` contract now executes `diff --check` with passing/failing unchanged-file controls and retains both diagnostic streams so a stderr warning cannot conceal stdout failure evidence. |

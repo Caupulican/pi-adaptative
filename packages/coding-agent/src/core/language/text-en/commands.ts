@@ -34,6 +34,7 @@ export const COMMANDS = {
 	"toolrule-remove": "Remove a learned tool repair standing rule (/toolrule-remove <model> <mode>)",
 	"toolprotocol-reset": "Reset text tool protocol calibration for a model (/toolprotocol-reset <provider/model>)",
 	"auto-learn": "Show Auto Learn/reflection status or run now (/auto-learn run)",
+	learn: "Review, apply, or reject batched AGENTS.md stewardship proposals (/learn [review|apply <id>|reject <id>])",
 	goal: "Goal lifecycle: view, edit, pause, resume, complete, clear, or replace (/goal to inspect)",
 	"goal-continue": "Continue the current goal loop explicitly (/goal-continue [turns] [stalls])",
 	task: "Manage native session task steps (/task to list; /task add <text>)",

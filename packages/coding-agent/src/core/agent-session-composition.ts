@@ -121,6 +121,7 @@ import type { SessionEdgeIntentController } from "./session-edge-intent-controll
 import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
 import type { SessionSemanticPlaneController } from "./session-semantic-plane-controller.ts";
 import type { SessionWorkState } from "./session-work-state.ts";
+import type { ResolvedEdgeSettings, ResolvedLearningPolicySettings } from "./settings/settings-schema.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import type { SkillVaultController } from "./skill-vault.ts";
 import type { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
@@ -973,7 +974,10 @@ function createLessonRoutePort(owners: {
 /** Bind learner writes to this session, reading the active model and effort again at the write boundary. */
 export function createSessionAutoLearnPorts(
 	session: Pick<AgentSession, "model" | "thinkingLevel" | "skillVault">,
-	settingsManager: AutoLearnApplyPorts["settingsManager"],
+	settingsManager: AutoLearnApplyPorts["settingsManager"] & {
+		getLearningPolicySettings?(): ResolvedLearningPolicySettings;
+		getEdgeSettings?(): ResolvedEdgeSettings;
+	},
 	agentDir: string,
 	cwd: string,
 	reflection: Pick<ReflectionController, "captureLearningContext" | "applyLearnerWrites">,
@@ -988,6 +992,12 @@ export function createSessionAutoLearnPorts(
 		skillVault: session.skillVault,
 		applyWrites: (rawWrites, id, guard) => reflection.applyLearnerWrites(rawWrites, { runId: id, guard }),
 		routeLesson: createLessonRoutePort({ agentDir: () => agentDir, engine }),
+		agentsMdStewardship: {
+			agentDir,
+			cwd,
+			getLearningPolicy: () => settingsManager.getLearningPolicySettings?.() ?? {},
+			getExplicitRepoTier: () => settingsManager.getEdgeSettings?.().repoTier,
+		},
 	};
 }
 

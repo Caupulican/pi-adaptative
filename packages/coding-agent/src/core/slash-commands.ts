@@ -95,6 +95,11 @@ export const BUILTIN_SLASH_COMMANDS = [
 	},
 	{ name: "auto-learn", description: "Show Auto Learn/reflection status or run now (/auto-learn run)" },
 	{
+		name: "learn",
+		description:
+			"Review, apply, or reject batched AGENTS.md stewardship proposals (/learn [review|apply <id>|reject <id>])",
+	},
+	{
 		name: "goal",
 		description: "Goal lifecycle: view, edit, pause, resume, complete, clear, or replace (/goal to inspect)",
 	},

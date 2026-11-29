@@ -643,6 +643,11 @@ export interface LearningPolicySettings {
 	requireRollbackPlan?: boolean; // default: true — durable writes need a rollback plan to auto-apply
 	reflectionSourceConfidence?: number; // default: 50 — trust assigned to single-session reflection cues (0-100)
 	autoApplySupersessions?: boolean; // default: false — a memory_replace/memory_remove (supersedes/deletes an existing fact) stays a proposal even when otherwise eligible, unless explicitly opted in
+	agentsMdMaxLines?: number; // default: 80 — hard line budget for AGENTS.md stewardship (1-in, 1-out above cap)
+	agentsMdMaxBytes?: number; // default: 4096 — hard UTF-8 byte budget for AGENTS.md stewardship
+	agentsMdOverrideDecayThreshold?: number; // default: 3 — rolling-window rule overrides before proposing decay/removal
+	agentsMdOverrideWindowDays?: number; // default: 30 — rolling window in days for override-decay tracking
+	agentsMdRejectionCooldownDays?: number; // default: 30 — suppression window after an owner rejects an AGENTS.md proposal
 }
 
 export type ResolvedLearningPolicySettings = Required<LearningPolicySettings>;

@@ -1,7 +1,8 @@
 {
-	"$comment": "Contract tests: the invariants in docs/doctrine.md. A file listed here may change only in a commit that also changes docs/doctrine.md (npm run check:contract-doctrine).",
+	"$comment": "Contract tests: the invariants in docs/doctrine.md. A file listed here may change only in a commit that also changes docs/doctrine.md (npm run check:contract-doctrine). The suite was removed on 2026-10-04 and is rebuilt by area from git history, so the list is empty until a rebuilt test is registered here.",
 	"doctrine": "docs/doctrine.md",
 	"contracts": [
+		"packages/coding-agent/test/agents-md-stewardship.test.ts",
 		"packages/coding-agent/test/cache-trace.test.ts",
 		"packages/coding-agent/test/context-gc-policy-snapshot.test.ts",
 		"packages/coding-agent/test/continuous-chat-provider-history.test.ts",

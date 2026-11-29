@@ -39,6 +39,7 @@ import type { ToolInfo } from "./extensions/index.ts";
 import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
 import { type HarnessNoticeController, wordedNotice } from "./harness-notice.ts";
 import { englishText } from "./language/interface-text.ts";
+import { resolveRuleAuthorityAndTrackOverride } from "./learning/agents-md-stewardship.ts";
 import type { OwnerWords } from "./learning/owner-evidence-ledger.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import type { RouterCandidatePool } from "./model-router/candidate-pool.ts";
@@ -55,8 +56,6 @@ import { isLocalOrManagedRouterModel } from "./model-router/tool-escalation.ts";
 import {
 	deliveryClassificationUnavailableNote,
 	RULE_CONFLICT_NOTE,
-	RULE_SETTLED_USER_NOTE,
-	RULE_SETTLED_WRITTEN_NOTE,
 	readHeadBranch,
 	resolveDeliveryBinding,
 	resolveRuleAuthority,
@@ -354,9 +353,8 @@ export class SessionEdgeIntentController {
 			);
 		}
 		if (this.ruleAuthorityValue === "ask") lines.push(RULE_CONFLICT_NOTE);
-		if (this.ruleAuthorityValue === "user") {
+		if (this.ruleAuthorityValue === "user")
 			lines.push("RULE AUTHORITY: the user's request is above AGENTS.md and standing user rules for this task.");
-		}
 		return lines.filter((line) => line.length > 0).join("\n");
 	}
 
@@ -1176,11 +1174,7 @@ export class SessionEdgeIntentController {
 		}
 		// The rule notes speak for the words that decided rule authority; newer owner words already said theirs.
 		if (!decidesRules) return undefined;
-		if (this.ruleAuthorityValue === "ask") return RULE_CONFLICT_NOTE;
-		if (classified.fullHandoff && classified.rulesDiffer) {
-			return this.ruleAuthorityValue === "user" ? RULE_SETTLED_USER_NOTE : RULE_SETTLED_WRITTEN_NOTE;
-		}
-		return undefined;
+		return resolveRuleAuthorityAndTrackOverride(this.deps, this.ruleAuthorityValue, classified);
 	}
 
 	/**

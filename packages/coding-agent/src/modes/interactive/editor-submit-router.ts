@@ -276,7 +276,12 @@ export class EditorSubmitRouter {
 			await this.slashCommands.handleSecretsCommand();
 			return;
 		}
-		if (text === "/auto-learn" || text.startsWith("/auto-learn ")) {
+		if (
+			text === "/auto-learn" ||
+			text.startsWith("/auto-learn ") ||
+			text === "/learn" ||
+			text.startsWith("/learn ")
+		) {
 			this.host.handleAutoLearnCommand(text);
 			this.host.editor.setText("");
 			return;

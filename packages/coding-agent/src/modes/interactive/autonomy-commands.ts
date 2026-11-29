@@ -11,13 +11,22 @@
 
 import type { Container, TUI } from "@caupulican/pi-tui";
 import { Spacer, Text } from "@caupulican/pi-tui";
+import { getAgentDir } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { formatAutonomyDiagnostics } from "../../core/autonomy/status.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
+import {
+	applyApprovedAgentsMdProposal,
+	formatAgentsMdStewardshipProposal,
+	rejectAgentsMdProposal,
+	reviewAgentsMdStewardship,
+} from "../../core/learning/agents-md-stewardship.ts";
 import type {
 	AutoLearnSettings,
 	AutonomyMode,
 	AutonomySettings,
+	ResolvedEdgeSettings,
+	ResolvedLearningPolicySettings,
 	SettingsScope,
 } from "../../core/settings/settings-schema.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
@@ -28,6 +37,8 @@ import { presentModelFitnessOutcome } from "./model-fitness-presentation.ts";
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface AutonomyCommandsSettingsSource {
 	getAutonomySettings(): Required<AutonomySettings>;
+	getLearningPolicySettings?(): ResolvedLearningPolicySettings;
+	getEdgeSettings?(): ResolvedEdgeSettings;
 }
 
 export interface AutonomyHost {
@@ -190,8 +201,58 @@ export function handleAutonomyCommand(host: AutonomyHost, text: string): void {
 	host.showStatus(words.usage);
 }
 
+function handleAgentsMdStewardshipCommand(host: AutonomyHost, argsText: string): void {
+	const [subcommand = "review", ...rest] = argsText.trim().split(/\s+/).filter(Boolean);
+	const proposalId = rest[0] ?? "";
+	const agentDir = getAgentDir();
+	const learningPolicy = host.settingsManager.getLearningPolicySettings?.();
+	if (subcommand === "apply") {
+		try {
+			const res = applyApprovedAgentsMdProposal({ agentDir, proposalId, approvedByOwner: true });
+			host.showStatus(res.reason);
+		} catch (error) {
+			host.showStatus(error instanceof Error ? error.message : String(error));
+		}
+		return;
+	}
+	if (subcommand === "reject" || subcommand === "dismiss") {
+		const res = rejectAgentsMdProposal({
+			agentDir,
+			proposalId,
+			cooldownDays: learningPolicy?.agentsMdRejectionCooldownDays,
+		});
+		host.showStatus(res.reason);
+		return;
+	}
+	if (subcommand === "review" || subcommand === "status") {
+		const result = reviewAgentsMdStewardship({
+			agentDir,
+			cwd: host.session.cwd,
+			learningPolicy,
+			explicitRepoTier: host.settingsManager.getEdgeSettings?.().repoTier,
+		});
+		if (!result.proposal) {
+			host.showStatus("No pending AGENTS.md stewardship updates.");
+			return;
+		}
+		host.chatContainer.addChild(new Spacer(1));
+		host.chatContainer.addChild(new Text(formatAgentsMdStewardshipProposal(result.proposal), 1, 0));
+		host.ui.requestRender();
+		return;
+	}
+	host.showStatus("Usage: /learn [review|apply <id>|reject <id>]");
+}
+
 export function handleAutoLearnCommand(host: AutonomyHost, text: string): void {
+	if (text === "/learn" || text.startsWith("/learn ")) {
+		handleAgentsMdStewardshipCommand(host, text.slice("/learn".length).trim());
+		return;
+	}
 	const action = text.slice("/auto-learn".length).trim() || "status";
+	if (action === "agents-md" || action.startsWith("agents-md ")) {
+		handleAgentsMdStewardshipCommand(host, action.slice("agents-md".length).trim());
+		return;
+	}
 	const match =
 		/^(comparison|export-comparison|reoffer-comparison) ([A-Za-z0-9._-]+) (\d+)(?: ([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))?$/.exec(
 			action,

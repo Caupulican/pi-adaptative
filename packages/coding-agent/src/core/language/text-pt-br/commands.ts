@@ -36,6 +36,7 @@ export const COMMANDS = {
 	"toolprotocol-reset":
 		"Zerar a calibração do protocolo de ferramentas de texto de um modelo (/toolprotocol-reset <provider/model>)",
 	"auto-learn": "Mostrar o estado do Auto Learn e da reflexão, ou rodar agora (/auto-learn run)",
+	learn: "Revisar, aplicar ou rejeitar propostas em lote para AGENTS.md (/learn [review|apply <id>|reject <id>])",
 	goal: "Ciclo de vida do objetivo: ver, editar, pausar, retomar, concluir, limpar ou substituir (/goal para ver)",
 	"goal-continue": "Continuar explicitamente o ciclo do objetivo atual (/goal-continue [turns] [stalls])",
 	task: "Gerenciar as etapas de tarefa da sessão (/task para listar; /task add <text>)",

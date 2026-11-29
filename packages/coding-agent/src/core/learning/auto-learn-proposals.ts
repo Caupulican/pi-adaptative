@@ -9,16 +9,26 @@
  */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
+import type { RepoTier } from "../autonomy/repo-tier-policy.ts";
+import type { OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
 import type { GatedWriteOutcome } from "../reflection-controller.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { checkSkillEvolutionEligibility, isValidSkillName } from "../session-skill-policy.ts";
-import type { AutoLearnSettings, AutonomyMode } from "../settings/settings-schema.ts";
+import type { AutoLearnSettings, AutonomyMode, ResolvedLearningPolicySettings } from "../settings/settings-schema.ts";
 import type { SkillInspectResult, SkillRepairInput, SkillRepairResult } from "../skill-repair.ts";
 import { MAX_ACTIVE_SKILL_BODY_BYTES } from "../skill-vault.ts";
 import { MAX_SKILL_DESCRIPTION_LENGTH, MAX_SKILL_NAME_LENGTH } from "../skills.ts";
 import { utf8PrefixByBytes } from "../util/bounded-value.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
+import {
+	type AgentsMdScope,
+	formatAgentsMdStewardshipProposal,
+	normalizeStewardshipRuleKey,
+	reviewAgentsMdStewardship,
+	routeStewardshipLesson,
+	type StewardshipLessonInput,
+} from "./agents-md-stewardship.ts";
 import {
 	type AutoLearnSkillBaselines,
 	type AutoLearnSkillContext,
@@ -98,6 +108,10 @@ export interface AutoLearnSettingProposal {
 	rationale: string;
 }
 
+export interface AutoLearnAgentsMdProposal extends StewardshipLessonInput {
+	index: number;
+}
+
 /** A proposal whose owner is the orchestrator (extension or source changes have no host write path). */
 export interface AutoLearnForwardedProposal {
 	index: number;
@@ -118,6 +132,7 @@ export interface AutoLearnProposalSet {
 	writes: Array<{ index: number; raw: unknown }>;
 	skillUpdates: AutoLearnSkillUpdateProposal[];
 	settings: AutoLearnSettingProposal[];
+	agentsMd?: AutoLearnAgentsMdProposal[];
 	forwarded: AutoLearnForwardedProposal[];
 	malformed: AutoLearnMalformedEntry[];
 }
@@ -180,6 +195,7 @@ export function parseAutoLearnProposals(output: string): AutoLearnParseResult {
 		writes: [],
 		skillUpdates: [],
 		settings: [],
+		agentsMd: [],
 		forwarded: [],
 		malformed: [],
 	};
@@ -246,6 +262,37 @@ export function parseAutoLearnProposals(output: string): AutoLearnParseResult {
 					typeof entry.rationale === "string" ? entry.rationale : "",
 					MAX_AUTO_LEARN_SETTING_RATIONALE_BYTES,
 				),
+			});
+			return;
+		}
+		if (entry.kind === "agents_md") {
+			const summary = boundedString(entry.summary, 240);
+			const content = entry.content === undefined ? undefined : boundedString(entry.content, 2048);
+			const ruleKey =
+				boundedString(entry.ruleKey, 128) ?? (summary ? normalizeStewardshipRuleKey(summary) : undefined);
+			if (!summary?.trim() || !ruleKey || (entry.content !== undefined && !content)) {
+				set.malformed.push({ index, reason: "agents_md needs a bounded summary and optional content" });
+				return;
+			}
+			const scope: AgentsMdScope = entry.scope === "project" ? "project" : "global";
+			set.agentsMd ??= [];
+			set.agentsMd.push({
+				index,
+				ruleKey,
+				summary: summary.trim(),
+				...(content ? { content } : {}),
+				scope,
+				...(typeof entry.deterministicInvariant === "boolean"
+					? { deterministicInvariant: entry.deterministicInvariant }
+					: {}),
+				...(typeof entry.repeatableWorkflow === "boolean" ? { repeatableWorkflow: entry.repeatableWorkflow } : {}),
+				...(typeof entry.singleRepoOnly === "boolean" ? { singleRepoOnly: entry.singleRepoOnly } : {}),
+				...(typeof entry.recurringSessions === "number" && Number.isInteger(entry.recurringSessions)
+					? { recurringSessions: entry.recurringSessions }
+					: {}),
+				...(typeof entry.recurringRepos === "number" && Number.isInteger(entry.recurringRepos)
+					? { recurringRepos: entry.recurringRepos }
+					: {}),
 			});
 			return;
 		}
@@ -323,6 +370,14 @@ export interface AutoLearnApplyPorts {
 	 * because the route never gates the write.
 	 */
 	routeLesson?(lesson: LessonCandidate, facts: Pick<LessonFacts, "skillLoadedThisSession">): Promise<BacklogRow>;
+	/** Optional proposal-only AGENTS.md stewardship ports; edits are never auto-applied. */
+	agentsMdStewardship?: {
+		readonly agentDir: string;
+		readonly cwd: string;
+		getLearningPolicy(): Partial<ResolvedLearningPolicySettings>;
+		getExplicitRepoTier?(): RepoTier | undefined;
+		getOwnerRules?(): readonly OwnerRulePolicy[];
+	};
 }
 
 function validateSettingValue(key: TunableAutoLearnSettingKey, value: unknown): string | undefined {
@@ -597,6 +652,88 @@ export async function applyAutoLearnProposals(
 			detail: "No host write path: the orchestrator evaluates this and acts under owner authority.",
 		});
 	}
+
+	const rawAgentsMd = set.agentsMd ?? [];
+	const routedAdditions: AutoLearnAgentsMdProposal[] = [];
+	for (const item of rawAgentsMd) {
+		if (recordIfContextChanged(item.index, "agents_md", item.ruleKey)) continue;
+		const routed = routeStewardshipLesson(item);
+		if (routed.layer === "code_guard" || routed.layer === "skill") {
+			report.push({
+				index: item.index,
+				kind: "agents_md",
+				subject: item.ruleKey,
+				outcome: "forwarded",
+				reasonCode: "routed_to_lower_layer",
+				detail: `${routed.layer}: ${routed.reason}`,
+			});
+			continue;
+		}
+		if (routed.layer === "none") {
+			report.push({
+				index: item.index,
+				kind: "agents_md",
+				subject: item.ruleKey,
+				outcome: "rejected",
+				reasonCode: "below_recurrence_threshold",
+				detail: routed.reason,
+			});
+			continue;
+		}
+		routedAdditions.push(item);
+	}
+
+	const stewardship = ports.agentsMdStewardship;
+	if (stewardship) {
+		const contextMismatch = routedAdditions.length === 0 && rawAgentsMd.length === 0 ? ports.context() : undefined;
+		if (!contextMismatch) {
+			const review = reviewAgentsMdStewardship({
+				agentDir: stewardship.agentDir,
+				cwd: stewardship.cwd,
+				learningPolicy: stewardship.getLearningPolicy(),
+				explicitRepoTier: stewardship.getExplicitRepoTier?.(),
+				ownerRules: stewardship.getOwnerRules?.(),
+				additions: routedAdditions,
+			});
+			for (const held of review.heldAdditions) {
+				const matching = rawAgentsMd.find((item) => item.ruleKey === held.ruleKey);
+				if (matching) {
+					report.push({
+						index: matching.index,
+						kind: "agents_md",
+						subject: matching.ruleKey,
+						outcome: "rejected",
+						reasonCode: "agents_md_held",
+						detail: held.reason,
+					});
+				}
+			}
+			if (review.proposal) {
+				const baseIndex = rawAgentsMd.find((item) =>
+					review.proposal!.items.some((p) => p.ruleKey === normalizeStewardshipRuleKey(item.ruleKey)),
+				)?.index;
+				report.push({
+					index: baseIndex ?? Math.max(0, report.length),
+					kind: "agents_md",
+					subject: review.proposal.id,
+					outcome: "proposed",
+					reasonCode: "agents_md_owner_confirmation_required",
+					detail: formatAgentsMdStewardshipProposal(review.proposal),
+				});
+			}
+		}
+	} else {
+		for (const item of routedAdditions) {
+			report.push({
+				index: item.index,
+				kind: "agents_md",
+				subject: item.ruleKey,
+				outcome: "proposed",
+				reasonCode: "agents_md_owner_confirmation_required",
+				detail: `Route to ${item.scope === "project" ? "<cwd>/AGENTS.md" : "<agentDir>/AGENTS.md"}: ${item.summary}`,
+			});
+		}
+	}
 	return report
 		.map((entry) => {
 			const routeFailure = routeFailures.get(entry.index);
@@ -664,6 +801,10 @@ export function formatAutoLearnHandoffNote(record: AutoLearnHandoffRecord): stri
 		if (entry.kind === "skill_update" && entry.outcome === "proposed" && entry.skillEvidence) {
 			lines.push(`  Export comparison inputs with /auto-learn export-comparison ${record.runId} ${entry.index}`);
 		}
+	}
+	const agentsMdProposal = record.entries.find((e) => e.kind === "agents_md" && e.outcome === "proposed" && e.detail);
+	if (agentsMdProposal?.detail) {
+		lines.push("", agentsMdProposal.detail);
 	}
 	if (unresolved.length > MAX_AUTO_LEARN_NOTE_ENTRIES) {
 		lines.push(

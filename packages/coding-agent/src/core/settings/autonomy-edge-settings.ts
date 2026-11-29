@@ -19,6 +19,11 @@ import {
 	DEFAULT_AUTONOMY_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTES,
 	DEFAULT_AUTONOMY_GOAL_CONTINUE_TURNS,
 	DEFAULT_AUTONOMY_MAX_STALL_TURNS,
+	DEFAULT_LEARNING_POLICY_AGENTS_MD_MAX_BYTES,
+	DEFAULT_LEARNING_POLICY_AGENTS_MD_MAX_LINES,
+	DEFAULT_LEARNING_POLICY_AGENTS_MD_OVERRIDE_DECAY_THRESHOLD,
+	DEFAULT_LEARNING_POLICY_AGENTS_MD_OVERRIDE_WINDOW_DAYS,
+	DEFAULT_LEARNING_POLICY_AGENTS_MD_REJECTION_COOLDOWN_DAYS,
 	DEFAULT_LEARNING_POLICY_ALLOWED_AUTO_APPLY_LAYERS,
 	DEFAULT_LEARNING_POLICY_AUTO_APPLY_ENABLED,
 	DEFAULT_LEARNING_POLICY_AUTO_APPLY_SUPERSESSIONS,
@@ -127,6 +132,36 @@ export function resolveLearningPolicySettings(
 			typeof configured.autoApplySupersessions === "boolean"
 				? configured.autoApplySupersessions
 				: DEFAULT_LEARNING_POLICY_AUTO_APPLY_SUPERSESSIONS,
+		agentsMdMaxLines: sanitizeIntegerSetting(
+			configured.agentsMdMaxLines,
+			DEFAULT_LEARNING_POLICY_AGENTS_MD_MAX_LINES,
+			10,
+			500,
+		),
+		agentsMdMaxBytes: sanitizeIntegerSetting(
+			configured.agentsMdMaxBytes,
+			DEFAULT_LEARNING_POLICY_AGENTS_MD_MAX_BYTES,
+			512,
+			65_536,
+		),
+		agentsMdOverrideDecayThreshold: sanitizeIntegerSetting(
+			configured.agentsMdOverrideDecayThreshold,
+			DEFAULT_LEARNING_POLICY_AGENTS_MD_OVERRIDE_DECAY_THRESHOLD,
+			2,
+			20,
+		),
+		agentsMdOverrideWindowDays: sanitizeIntegerSetting(
+			configured.agentsMdOverrideWindowDays,
+			DEFAULT_LEARNING_POLICY_AGENTS_MD_OVERRIDE_WINDOW_DAYS,
+			1,
+			365,
+		),
+		agentsMdRejectionCooldownDays: sanitizeIntegerSetting(
+			configured.agentsMdRejectionCooldownDays,
+			DEFAULT_LEARNING_POLICY_AGENTS_MD_REJECTION_COOLDOWN_DAYS,
+			1,
+			365,
+		),
 	};
 }
 
