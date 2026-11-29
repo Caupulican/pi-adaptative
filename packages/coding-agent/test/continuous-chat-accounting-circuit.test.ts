@@ -681,7 +681,7 @@ describe("continuous chat response accounting circuit", () => {
 			() => 10,
 			h.timers,
 			{
-				own: () => ({ pid: 4242, startTime: "100", hostname: "host-a", machineId: "m-a" }),
+				own: () => ({ pid: 4242, startTime: "100", hostname: "host-a", machineId: "a".repeat(32) }),
 				judge: () => "alive",
 			},
 			undefined,
