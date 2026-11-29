@@ -2330,3 +2330,45 @@ that each relied-on record was materialized on the wire.
 
 Source and static verification only. Runtime composition and provider cache behavior have not
 been measured.
+
+### Live telemetry and structural audit, November 29
+
+An inspection comparing the target harness design against the current implementation and read-only
+runtime telemetry (`decision-ledger.sqlite`, `harness-*.jsonl` logs, and `crashes/` headers; zero
+session content inspected) recorded eight open system-interaction issues (tracked as open threads in
+[AGENTS.md](../AGENTS.md)):
+
+1. **10s hard shutdown deadline (`exit 1`) stranding dirty tails:** When runtime disposal exceeds
+   `SIGNAL_SHUTDOWN_DEADLINE_MS` (`10_000` ms) on long ICM sessions,
+   [signal-lifecycle.ts](../packages/coding-agent/src/modes/interactive/signal-lifecycle.ts) forces
+   `shutdown-failed` (`exit 1` — observed on `2026-11-17`, `2026-11-22`, and `2026-11-29`), leaving
+   un-imported tails for the next boot.
+2. **Unhandled `PI_SESSION_WRITE_BUSY` across `core/`:** [session-append-order.ts](../packages/coding-agent/src/kernel/session/session-append-order.ts)
+   throws `SessionMutationBusyError` during concurrent background writes, yet 106 of 107 synchronous
+   `sessionManager.append*` callers in `packages/coding-agent/src/core/` do not catch it (only
+   [semantic-usage-delivery.ts](../packages/coding-agent/src/core/cost/semantic-usage-delivery.ts) does).
+3. **Every-turn `assistant@N` prefix rewrite on `command-code/deepseek/deepseek-v4.1-flash`:**
+   Recent ledger rows record consecutive `unsanctioned:assistant@1000..1030` cache breaks on that
+   model path, re-prefilling the entire prefix each turn.
+4. **Unsanctioned intentional ICM turn-frame rebuilds masking defects:** When
+   [continuous-chat-provider-history.ts](../packages/coding-agent/src/core/memory/continuous-chat-provider-history.ts)
+   declines carrying a prior turn's wire prefix (updated view or `> 192_000` token bound),
+   [cache-custody.ts](../packages/coding-agent/src/core/context/cache-custody.ts) receives no sanction
+   token (`789` `admit=0` vs `93` `admit=1` breaks in 14d; `149+` `unsanctioned:user@0/1/2` breaks).
+5. **Undeclared live state transition in `plan-node`:** [machine-spec.ts](../packages/coding-agent/src/kernel/machine-spec.ts)
+   logged two live `admitted -> ready` warnings on `2026-11-25` while continuing execution along an
+   unmodeled path.
+6. **Starved `early_compaction` learning under ICM:** `compaction_outcomes` holds `0` rows in the
+   live ledger because ICM `self_compact` releases turns without calling
+   [compaction-controller.ts](../packages/coding-agent/src/core/compaction-controller.ts), leaving
+   [session-cache-controller.ts](../packages/coding-agent/src/core/session-cache-controller.ts) and
+   [cache-lane-guard.ts](../packages/coding-agent/src/core/context/cache-lane-guard.ts) stuck on
+   `insufficient_evidence`.
+7. **Unbounded append-only state stores:** `decision-ledger.sqlite` (20 MB, 18k+ cache observations;
+   [decision-ledger-store.ts](../packages/coding-agent/src/core/operator-projection/decision-ledger-store.ts)),
+   `tool-performance.json` (1.15 MB; [tool-performance-store.ts](../packages/coding-agent/src/core/tool-selection/tool-performance-store.ts)),
+   and state `*.jsonl` files lack retention pruning/compaction.
+8. **Governance and seam concentration:** [docs/doctrine.md](./doctrine.md) remains 61% prose-only
+   (`58/95` rules, `"contracts": []` in [contracts.json](../contracts.json)), `16/19` outward call
+   sites are outbox exceptions, and `78` modules exceed the 1,200-line ceiling in
+   [file-size-ratchet.json](../scripts/file-size-ratchet.json).
