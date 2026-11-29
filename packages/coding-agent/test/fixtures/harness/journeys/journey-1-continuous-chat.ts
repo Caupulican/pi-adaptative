@@ -1,7 +1,9 @@
 import "../builtin-install.ts";
+import type { AssistantMessage } from "@caupulican/pi-ai";
 import { OAuthRefreshRejectedError, registerOAuthProvider, unregisterOAuthProvider } from "@caupulican/pi-ai/oauth";
 import { expect } from "vitest";
 import { AuthStorage } from "../../../../src/core/auth-storage.ts";
+import { resolveSemanticUsageEntry } from "../../../../src/core/cost/usage-records.ts";
 import type { ContinuousChatCacheTextContent } from "../../../../src/core/memory/continuous-chat-cache.ts";
 import { CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES } from "../../../../src/core/memory/continuous-chat-index.ts";
 import { CONTINUOUS_CHAT_SYSTEM_PROMPT } from "../../../../src/core/memory/continuous-chat-prompt.ts";
@@ -229,451 +231,530 @@ export async function runJourney1ContinuousChatPhase(world: HarnessWorld): Promi
 			sessionManager: world.createSessionManager(icmAgentDir),
 			settings: icmContinuousSettings(),
 		});
-		const splitPiReply = `SPLIT-START-Retry limit is seven per hour-${"p".repeat(29_998)}-SPLIT-END`;
-		world.provider.enqueue(
-			"worker-c",
-			{
-				name: "icm-leaf-3-oversized",
-				check: (request) => {
-					const text = JSON.stringify(request.context.messages);
-					expect(text, "derived knowledge never becomes a chat compaction source").not.toContain(
-						"K-ORIGINAL-PREFERENCE",
-					);
-					if (!text.includes("SPLIT-START-Retry limit is seven per hour")) {
-						throw new Error("worker-c did not receive the 30,000-char first chunk of the split assistant reply");
-					}
-				},
-				reply: { content: [{ type: "text", text: `pi: ${"oversized-summary-".repeat(35)}` }] },
-			},
-			{
-				name: "icm-leaf-3-retry-accepted",
-				check: (request) => {
-					const text = JSON.stringify(request.context.messages);
-					if (!text.includes("Too long: your line is")) {
-						throw new Error("worker-c did not receive the >512 B size-retry prompt");
-					}
-					world.faultMatrix.witness("R10", { control: true });
-				},
-				reply: { content: [{ type: "text", text: "pi: Retry limit is seven per hour (part 1)." }] },
-			},
-			{
-				name: "icm-merge-2-3",
-				check: (request) => {
-					if (!JSON.stringify(request.context.messages).includes("Compaction: merge lines 2+1 and 3+1")) {
-						throw new Error("worker-c did not receive the merge task for the read result and the split reply");
-					}
-				},
-				reply: {
-					content: [
-						{ type: "text", text: "echo: HEAD-MARKER..TAIL-MARKER. pi: Retry limit is seven per hour (part 1)." },
-					],
-				},
-			},
-		);
-		let turn1SystemPrompt = "";
-		let turn1ToolNames: string[] = [];
-		world.provider.enqueue(
-			"root",
-			{
-				name: "icm-turn-1-call",
-				check: (request) => {
-					const blocks = chatBlocks(request);
-					expect(blocks[0], "an empty chat declares zero stable rows explicitly").toMatchObject({
-						icmCache: { stablePrefixLineCount: 0, lines: [] },
-					});
-					expect(
-						blocks.some((block) => block.cacheBoundary),
-						"an empty chat has no cache marker",
-					).toBe(false);
-					turn1SystemPrompt = request.context.systemPrompt ?? "";
-					turn1ToolNames = (request.context.tools ?? []).map((tool) => tool.name);
-					const projected = currentKnowledge(request);
-					expect(projected, "the real ICM request receives canonical owner knowledge").toContain(
-						"K-ORIGINAL-PREFERENCE",
-					);
-					for (const excluded of ["K-FUTURE", "K-EXPIRED", "K-OTHER-AUDIENCE"])
-						expect(projected).not.toContain(excluded);
-					expect(turn1SystemPrompt, "mutable knowledge stays outside the cached system prompt").not.toContain(
-						"K-ORIGINAL-PREFERENCE",
-					);
-					seed(fact.key, {
-						...fact,
-						revision: 2,
-						text: "K-CORRECTED-PREFERENCE",
-						lastEvidencedAt: "2022-01-01T00:00:00.000Z",
-						citations: [
-							{
-								sessionId: "prior-owner",
-								sourceId: "prior-owner/correction",
-								quote: "K-CORRECTED-PREFERENCE",
-								at: "2022-01-01T00:00:00.000Z",
-							},
-						],
-					});
-				},
-				reply: {
-					content: [
-						{ type: "thinking", thinking: "Read the long echo fixture." },
-						{ type: "toolCall", id: "icm-turn-1-read", name: "read", arguments: { path: icmLongPath } },
-					],
-					stopReason: "toolUse",
-				},
-			},
-			{
-				name: "icm-turn-1-reply",
-				check: (request) => {
-					const projected = currentKnowledge(request);
-					expect(projected, "a committed correction is visible within the same tool loop").toContain(
-						"K-CORRECTED-PREFERENCE",
-					);
-					expect(projected).not.toContain("K-ORIGINAL-PREFERENCE");
-					expect(
-						JSON.stringify(request.context.messages),
-						"the old projection is absent from the entire request",
-					).not.toContain("K-ORIGINAL-PREFERENCE");
-				},
-				reply: {
-					content: [{ type: "text", text: splitPiReply }],
-				},
-			},
-		);
-		world.systemOne.enterPhase("icm-turn-1", ICM_INTAKE_JUDGMENTS);
-		await withDeadline(
-			trace,
-			"ICM turn 1",
-			icmRoot.session.prompt("Record the retry limit decision and read the long echo file."),
-		);
-		await icmWaitForChatIdle(world, icmAgentDir, 5, (_records, nodes) =>
-			nodes.some((node) => node.level === 2 && node.ordinal === 0),
-		);
-		const echoLeaf = icmReadContinuousNodes(world, icmStore).find((node) => node.level === 0 && node.ordinal === 2);
-		expect(
-			{
-				text: echoLeaf?.text.slice(0, 40),
-				clippedNote: echoLeaf?.text.includes("(clipped from "),
-				retentionNote: echoLeaf?.text.includes(
-					"auto-summary: zoom for clipped record; no original artifact recorded",
-				),
-				withinTarget: (echoLeaf?.size ?? Number.POSITIVE_INFINITY) <= 512,
-			},
-			"the over-512-byte read result becomes a code-built leaf: no summary request was scripted for it",
-		).toEqual({
-			text: expect.stringMatching(/^echo: \d+ bytes \(clipped from /),
-			clippedNote: true,
-			retentionNote: true,
-			withinTarget: true,
+		const icmHoldLine = "Memory summaries wait for response usage accounting to recover.";
+		const icmWarningMark = world.warnings.length;
+		const icmSummaryReplies: AssistantMessage[] = [];
+		let icmOverlapHolds = 0;
+		const observeIcmHold = icmRoot.session.subscribe((event) => {
+			if (event.type === "warning" && event.message === icmHoldLine) icmOverlapHolds++;
 		});
-		expect(
-			{
-				hasPromptBlock: turn1SystemPrompt.includes(CONTINUOUS_CHAT_SYSTEM_PROMPT),
-				hasPiReplyLine: turn1SystemPrompt.includes("- pi: Pi's replies"),
-				hasCurrentDateInSystemPrompt: turn1SystemPrompt.includes("Current date:"),
-				hasZoom: turn1ToolNames.includes("zoom"),
-				hasDate: turn1ToolNames.includes("date"),
-				hasLegacyMemory: turn1ToolNames.includes("memory"),
-				hasLegacyMemorySearch: turn1ToolNames.includes("memory_search"),
-			},
-			"ICM root exposes the Pi-adaptative-memory system prompt (without Current date:) and only zoom + date tools",
-		).toEqual({
-			hasPromptBlock: true,
-			hasPiReplyLine: true,
-			hasCurrentDateInSystemPrompt: false,
-			hasZoom: true,
-			hasDate: true,
-			hasLegacyMemory: false,
-			hasLegacyMemorySearch: false,
-		});
-		expect(turn1ToolNames, "ICM exposes the canonical knowledge reader").toContain("knowledge");
-
-		// I3 (<chat> view projection + root zoom & date navigation):
-		// - Root calls zoom(0, 2) (tree children 0 and 1, <=512 B echo), zoom(2, 1, 0) (raw source of clipped record 2;
-		//   30,000 B fits on 1 root page of 32,768 B; its echo is message 9, a code-built leaf near the node target, so worker-c
-		//   merges 8+1 and 9+1 and meets one transient 503 on the way), and date(3) (timestamp of Pi's reply).
-		let merge89RetriedOnWorkerC = false;
-		const merge89RequestMark = world.provider.reached.length;
-		world.provider.enqueue(
-			"worker-c",
-			{
-				name: "icm-merge-8-9-transient-503",
-				reply: {
-					stopReason: "error",
-					errorMessage: "HTTP 503 Service Unavailable: upstream overloaded",
-					content: [],
-				},
-			},
-			{
-				name: "icm-merge-8-9-accepted",
-				check: (request) => {
-					if (!JSON.stringify(request.context.messages).includes("Compaction: merge lines 8+1 and 9+1")) {
-						throw new Error("worker-c did not receive the merge task for the raw zoom call and its echo");
-					}
-					merge89RetriedOnWorkerC = true;
-				},
-				reply: {
-					content: [{ type: "text", text: "tool: zoom(2, 1) page 0; echo: zoom(2, 1) raw clipped source." }],
-				},
-			},
-			{
-				name: "icm-merge-0-8",
-				check: (request) => {
-					if (!JSON.stringify(request.context.messages).includes("Compaction: merge lines 0+4 and 4+4"))
-						throw new Error("worker-c did not receive the expanded root zoom frontier for messages 0 to 7");
-				},
-				reply: {
-					content: [{ type: "text", text: "The owner recorded the retry limit and inspected the summary tree." }],
-				},
-			},
-		);
-		const icmNavOutputs: Record<string, string> = {};
-		let turn2ChatView = "";
-		let turn2StateText = "";
-		// The revised live projection forces a fresh view at this turn boundary.
-		seed(fact.key, {
-			...fact,
-			revision: 3,
-			text: "K-CORRECTED-PREFERENCE, confirmed before navigation.",
-			lastEvidencedAt: "2022-06-01T00:00:00.000Z",
-			citations: [
-				{
-					sessionId: "prior-owner",
-					sourceId: "prior-owner/confirmation",
-					quote: "K-CORRECTED-PREFERENCE, confirmed before navigation.",
-					at: "2022-06-01T00:00:00.000Z",
-				},
-			],
-		});
-		world.provider.enqueue(
-			"root",
-			{
-				name: "icm-turn-2-zoom-tree",
-				check: (request) => {
-					const blocks = chatBlocks(request);
-					expect(blocks[0], "normal-order summaries expose five stable rows").toMatchObject({
-						icmCache: { stablePrefixLineCount: 5 },
-					});
-					expect(
-						blocks.map((block) => block.text).join(""),
-						"text-block boundaries preserve the fifth row's newline",
-					).toContain("\n4+1|");
-					expect(
-						blocks.map((block) => block.cacheBoundary ?? false),
-						"only the complete four-row prefix is marked",
-					).toEqual([true, false]);
-					const raw = JSON.stringify(request.context.messages);
-					expect(currentKnowledge(request), "the corrected fact survives the turn boundary").toContain(
-						"K-CORRECTED-PREFERENCE",
-					);
-					knowledge.forget(
-						fact.id,
-						3,
-						[
-							{
-								sessionId: "prior-owner",
-								sourceId: "prior-owner/forget",
-								quote: "Forget that preference",
-								at: "2023-01-01T00:00:00.000Z",
-							},
-						],
-						() => {},
-					);
-					if (raw.includes("<chat>")) turn2ChatView = raw;
-					if (raw.includes("Current time: ")) turn2StateText = raw;
-				},
-				reply: {
-					content: [
-						{ type: "thinking", thinking: "Expand 0+2 in the summary tree." },
-						{ type: "toolCall", id: "icm-zoom-tree", name: "zoom", arguments: { id: 0, n: 2 } },
-					],
-					stopReason: "toolUse",
-				},
-			},
-			{
-				name: "icm-turn-2-zoom-raw",
-				check: (request) => {
-					icmNavOutputs.tree = icmLatestResult(request, "zoom").text;
-					expect(currentKnowledge(request), "forgetting publishes an explicit empty current view").toContain(
-						"No applicable accepted facts.",
-					);
-					expect(currentKnowledge(request), "forgotten facts leave the next current projection").not.toContain(
-						"K-CORRECTED-PREFERENCE",
-					);
-					expect(
-						JSON.stringify(request.context.messages),
-						"the forgotten projection is absent from the entire request",
-					).not.toContain("K-CORRECTED-PREFERENCE");
-				},
-				reply: {
-					content: [
-						{ type: "thinking", thinking: "Read raw page 0 of message 2." },
-						{ type: "toolCall", id: "icm-zoom-raw", name: "zoom", arguments: { id: 2, page: 0 } },
-					],
-					stopReason: "toolUse",
-				},
-			},
-			{
-				name: "icm-turn-2-date",
-				check: (request) => {
-					icmNavOutputs.raw2 = icmLatestResult(request, "zoom").text;
-				},
-				reply: {
-					content: [
-						{ type: "thinking", thinking: "Read timestamp of message 3." },
-						{ type: "toolCall", id: "icm-date-3", name: "date", arguments: { id: 3 } },
-					],
-					stopReason: "toolUse",
-				},
-			},
-			{
-				name: "icm-turn-2-reply",
-				check: (request) => {
-					icmNavOutputs.date3 = icmLatestResult(request, "date").text;
-				},
-				reply: {
-					content: [{ type: "text", text: "Observed the summary tree, raw echo, and date." }],
-				},
-			},
-		);
-		world.systemOne.enterPhase("icm-turn-2", ICM_INTAKE_JUDGMENTS);
-		await withDeadline(trace, "ICM turn 2", icmRoot.session.prompt("Inspect the summary tree, raw echo, and date."));
-		await icmEndForegroundQuiet(world);
-		await advanceIcmTransportBackoff(
-			world,
-			"ICM merge 8+9",
-			2000,
-			merge89RequestMark,
-			["worker-c:icm-merge-8-9-transient-503"],
-			"worker-c:icm-merge-8-9-accepted",
-		);
-		await icmWaitForChatIdle(world, icmAgentDir, 13);
-		expect(world.provider.reached.slice(merge89RequestMark)).toContain("worker-c:icm-merge-0-8");
-
-		const icmRecords = icmReadContinuousRecords(world, icmStore);
-		const snapshots = icmRoot.sessionManager.getEntries().filter((entry) => entry.type === "request_snapshot");
-		expect(
-			snapshots.some((entry) => entry.requestOnlyProjectionReplacement === true),
-			"a knowledge-only replacement keeps its exact request-only prefix custody evidence",
-		).toBe(true);
-		expect(JSON.stringify(icmRecords), "knowledge projections are never re-ingested into chat history").not.toContain(
-			"K-CORRECTED-PREFERENCE",
-		);
-		const icmIdxBytes = Buffer.byteLength(world.io.readFileSync(icmStore.messagesIdx));
-		expect(
-			{
-				recordCount: icmRecords.length,
-				indexBytes: icmIdxBytes,
-				kindsFirstFive: icmRecords.slice(0, 5).map((record) => record.kind),
-				echo2Clipped:
-					icmRecords[2]!.text.length <= 30_000 &&
-					icmRecords[2]!.toolClipping !== undefined &&
-					icmRecords[2]!.text.includes("HEAD-MARKER-") &&
-					icmRecords[2]!.text.includes("-TAIL-MARKER"),
-				piSplitLengths: [icmRecords[3]!.text.length, icmRecords[4]!.text.length],
-				piSplitTail: icmRecords[4]!.text.endsWith("-SPLIT-END"),
-				hasChatView:
-					turn2ChatView.includes("0+1|user: Record the retry limit decision") &&
-					turn2ChatView.includes("3+1|pi: Retry limit is seven per hour (part 1)."),
-				hasCurrentTimeState: turn2StateText.includes("Current time: "),
-				zoomTreeHasChildren:
-					icmNavOutputs.tree?.includes("0+1|user: Record the retry limit decision") &&
-					icmNavOutputs.tree?.includes("1+1|tool: read"),
-				zoomRawHeader: icmNavOutputs.raw2?.startsWith("message 2 (echo, "),
-				zoomRawHasClipBanner: icmNavOutputs.raw2?.includes("tool output clipped:"),
-				zoomRawHasMarkers:
-					icmNavOutputs.raw2?.includes("HEAD-MARKER-") && icmNavOutputs.raw2?.includes("-TAIL-MARKER"),
-				date3MatchesRecord: icmNavOutputs.date3 === icmRecords[3]!.date,
-				merge89RetriedOnWorkerC,
-			},
-			`Pi-adaptative-memory persists daily JSONL + index, clips tool output at 30k chars, splits assistant output at 30k chars, retries transient compaction errors without blacklisting the model, and serves zoom/date; raw zoom evidence: ${JSON.stringify({ length: icmNavOutputs.raw2?.length, head: icmNavOutputs.raw2?.slice(0, 1_024), recordHead: icmRecords[9]?.text.slice(0, 1_024) })}`,
-		).toEqual({
-			recordCount: 13,
-			indexBytes: 13 * CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES,
-			kindsFirstFive: ["user", "tool", "echo", "pi", "pi"],
-			echo2Clipped: true,
-			piSplitLengths: [30_000, splitPiReply.length - 30_000],
-			piSplitTail: true,
-			hasChatView: true,
-			hasCurrentTimeState: true,
-			zoomTreeHasChildren: true,
-			zoomRawHeader: true,
-			zoomRawHasClipBanner: true,
-			zoomRawHasMarkers: true,
-			date3MatchesRecord: true,
-			merge89RetriedOnWorkerC: true,
-		});
-		// Hold only after the real owner has recorded the accepted snapshot, before its physical provider handoff.
-		const dispatchFact = seed("K-DISPATCH", { text: "K-DISPATCH-PRIVATE" });
-		const snapshotSeen = createBarrier();
-		const releaseSnapshot = createBarrier();
-		const originalSnapshot = icmRoot.session.agent.onProviderRequestSnapshot;
-		let snapshotText = "";
-		let snapshotId = "";
-		const requestMark = world.provider.requests.length;
-		icmRoot.session.agent.onProviderRequestSnapshot = async (snapshot, signal) => {
-			await originalSnapshot?.(snapshot, signal);
-			snapshotId = snapshot.requestId;
-			snapshotText = JSON.stringify(snapshot.context.messages);
-			snapshotSeen.release();
-			await releaseSnapshot.promise;
-		};
 		try {
-			// This turn fails before provider dispatch; its owner-input intake is deferred to the next turn.
-			world.systemOne.enterPhase("icm-dispatch-withdrawal", {});
-			const held = icmRoot.session.prompt("Use the current dispatch preference.");
-			await withDeadline(trace, "ICM dispatch snapshot", snapshotSeen.promise);
-			expect(snapshotText).toContain("K-DISPATCH-PRIVATE");
-			knowledge.forget(
-				dispatchFact.id,
-				1,
-				[
+			const splitPiReply = `SPLIT-START-Retry limit is seven per hour-${"p".repeat(29_998)}-SPLIT-END`;
+			world.provider.enqueue(
+				"worker-c",
+				{
+					name: "icm-leaf-3-oversized",
+					check: (request) => {
+						const text = JSON.stringify(request.context.messages);
+						expect(text, "derived knowledge never becomes a chat compaction source").not.toContain(
+							"K-ORIGINAL-PREFERENCE",
+						);
+						if (!text.includes("SPLIT-START-Retry limit is seven per hour")) {
+							throw new Error(
+								"worker-c did not receive the 30,000-char first chunk of the split assistant reply",
+							);
+						}
+					},
+					onTerminal: (_request, reply) => {
+						icmSummaryReplies.push(reply);
+					},
+					reply: { content: [{ type: "text", text: `pi: ${"oversized-summary-".repeat(35)}` }] },
+				},
+				{
+					name: "icm-leaf-3-retry-accepted",
+					check: (request) => {
+						const text = JSON.stringify(request.context.messages);
+						if (!text.includes("Too long: your line is")) {
+							throw new Error("worker-c did not receive the >512 B size-retry prompt");
+						}
+						world.faultMatrix.witness("R10", { control: true });
+					},
+					onTerminal: (_request, reply) => {
+						icmSummaryReplies.push(reply);
+					},
+					reply: { content: [{ type: "text", text: "pi: Retry limit is seven per hour (part 1)." }] },
+				},
+				{
+					name: "icm-merge-2-3",
+					check: (request) => {
+						if (!JSON.stringify(request.context.messages).includes("Compaction: merge lines 2+1 and 3+1")) {
+							throw new Error("worker-c did not receive the merge task for the read result and the split reply");
+						}
+					},
+					onTerminal: (_request, reply) => {
+						icmSummaryReplies.push(reply);
+					},
+					reply: {
+						content: [
+							{
+								type: "text",
+								text: "echo: HEAD-MARKER..TAIL-MARKER. pi: Retry limit is seven per hour (part 1).",
+							},
+						],
+					},
+				},
+			);
+			let turn1SystemPrompt = "";
+			let turn1ToolNames: string[] = [];
+			world.provider.enqueue(
+				"root",
+				{
+					name: "icm-turn-1-call",
+					check: (request) => {
+						const blocks = chatBlocks(request);
+						expect(blocks[0], "an empty chat declares zero stable rows explicitly").toMatchObject({
+							icmCache: { stablePrefixLineCount: 0, lines: [] },
+						});
+						expect(
+							blocks.some((block) => block.cacheBoundary),
+							"an empty chat has no cache marker",
+						).toBe(false);
+						turn1SystemPrompt = request.context.systemPrompt ?? "";
+						turn1ToolNames = (request.context.tools ?? []).map((tool) => tool.name);
+						const projected = currentKnowledge(request);
+						expect(projected, "the real ICM request receives canonical owner knowledge").toContain(
+							"K-ORIGINAL-PREFERENCE",
+						);
+						for (const excluded of ["K-FUTURE", "K-EXPIRED", "K-OTHER-AUDIENCE"])
+							expect(projected).not.toContain(excluded);
+						expect(turn1SystemPrompt, "mutable knowledge stays outside the cached system prompt").not.toContain(
+							"K-ORIGINAL-PREFERENCE",
+						);
+						seed(fact.key, {
+							...fact,
+							revision: 2,
+							text: "K-CORRECTED-PREFERENCE",
+							lastEvidencedAt: "2022-01-01T00:00:00.000Z",
+							citations: [
+								{
+									sessionId: "prior-owner",
+									sourceId: "prior-owner/correction",
+									quote: "K-CORRECTED-PREFERENCE",
+									at: "2022-01-01T00:00:00.000Z",
+								},
+							],
+						});
+					},
+					reply: {
+						content: [
+							{ type: "thinking", thinking: "Read the long echo fixture." },
+							{ type: "toolCall", id: "icm-turn-1-read", name: "read", arguments: { path: icmLongPath } },
+						],
+						stopReason: "toolUse",
+					},
+				},
+				{
+					name: "icm-turn-1-reply",
+					check: (request) => {
+						const projected = currentKnowledge(request);
+						expect(projected, "a committed correction is visible within the same tool loop").toContain(
+							"K-CORRECTED-PREFERENCE",
+						);
+						expect(projected).not.toContain("K-ORIGINAL-PREFERENCE");
+						expect(
+							JSON.stringify(request.context.messages),
+							"the old projection is absent from the entire request",
+						).not.toContain("K-ORIGINAL-PREFERENCE");
+					},
+					reply: {
+						content: [{ type: "text", text: splitPiReply }],
+					},
+				},
+			);
+			world.systemOne.enterPhase("icm-turn-1", ICM_INTAKE_JUDGMENTS);
+			await withDeadline(
+				trace,
+				"ICM turn 1",
+				icmRoot.session.prompt("Record the retry limit decision and read the long echo file."),
+			);
+			await icmWaitForChatIdle(world, icmAgentDir, 5, (_records, nodes) =>
+				nodes.some((node) => node.level === 2 && node.ordinal === 0),
+			);
+			const echoLeaf = icmReadContinuousNodes(world, icmStore).find(
+				(node) => node.level === 0 && node.ordinal === 2,
+			);
+			expect(
+				{
+					text: echoLeaf?.text.slice(0, 40),
+					clippedNote: echoLeaf?.text.includes("(clipped from "),
+					retentionNote: echoLeaf?.text.includes(
+						"auto-summary: zoom for clipped record; no original artifact recorded",
+					),
+					withinTarget: (echoLeaf?.size ?? Number.POSITIVE_INFINITY) <= 512,
+				},
+				"the over-512-byte read result becomes a code-built leaf: no summary request was scripted for it",
+			).toEqual({
+				text: expect.stringMatching(/^echo: \d+ bytes \(clipped from /),
+				clippedNote: true,
+				retentionNote: true,
+				withinTarget: true,
+			});
+			expect(
+				{
+					hasPromptBlock: turn1SystemPrompt.includes(CONTINUOUS_CHAT_SYSTEM_PROMPT),
+					hasPiReplyLine: turn1SystemPrompt.includes("- pi: Pi's replies"),
+					hasCurrentDateInSystemPrompt: turn1SystemPrompt.includes("Current date:"),
+					hasZoom: turn1ToolNames.includes("zoom"),
+					hasDate: turn1ToolNames.includes("date"),
+					hasLegacyMemory: turn1ToolNames.includes("memory"),
+					hasLegacyMemorySearch: turn1ToolNames.includes("memory_search"),
+				},
+				"ICM root exposes the Pi-adaptative-memory system prompt (without Current date:) and only zoom + date tools",
+			).toEqual({
+				hasPromptBlock: true,
+				hasPiReplyLine: true,
+				hasCurrentDateInSystemPrompt: false,
+				hasZoom: true,
+				hasDate: true,
+				hasLegacyMemory: false,
+				hasLegacyMemorySearch: false,
+			});
+			expect(turn1ToolNames, "ICM exposes the canonical knowledge reader").toContain("knowledge");
+
+			// I3 (<chat> view projection + root zoom & date navigation):
+			// - Root calls zoom(0, 2) (tree children 0 and 1, <=512 B echo), zoom(2, 1, 0) (raw source of clipped record 2;
+			//   30,000 B fits on 1 root page of 32,768 B; its echo is message 9, a code-built leaf near the node target, so worker-c
+			//   merges 8+1 and 9+1 and meets one transient 503 on the way), and date(3) (timestamp of Pi's reply).
+			let merge89RetriedOnWorkerC = false;
+			const merge89RequestMark = world.provider.reached.length;
+			world.provider.enqueue(
+				"worker-c",
+				{
+					name: "icm-merge-8-9-transient-503",
+					reply: {
+						stopReason: "error",
+						errorMessage: "HTTP 503 Service Unavailable: upstream overloaded",
+						content: [],
+					},
+				},
+				{
+					name: "icm-merge-8-9-accepted",
+					check: (request) => {
+						if (!JSON.stringify(request.context.messages).includes("Compaction: merge lines 8+1 and 9+1")) {
+							throw new Error("worker-c did not receive the merge task for the raw zoom call and its echo");
+						}
+						merge89RetriedOnWorkerC = true;
+					},
+					onTerminal: (_request, reply) => {
+						icmSummaryReplies.push(reply);
+					},
+					reply: {
+						content: [{ type: "text", text: "tool: zoom(2, 1) page 0; echo: zoom(2, 1) raw clipped source." }],
+					},
+				},
+				{
+					name: "icm-merge-0-8",
+					check: (request) => {
+						if (!JSON.stringify(request.context.messages).includes("Compaction: merge lines 0+4 and 4+4"))
+							throw new Error("worker-c did not receive the expanded root zoom frontier for messages 0 to 7");
+					},
+					onTerminal: (_request, reply) => {
+						icmSummaryReplies.push(reply);
+					},
+					reply: {
+						content: [
+							{ type: "text", text: "The owner recorded the retry limit and inspected the summary tree." },
+						],
+					},
+				},
+			);
+			const icmNavOutputs: Record<string, string> = {};
+			let turn2ChatView = "";
+			let turn2StateText = "";
+			// The revised live projection forces a fresh view at this turn boundary.
+			seed(fact.key, {
+				...fact,
+				revision: 3,
+				text: "K-CORRECTED-PREFERENCE, confirmed before navigation.",
+				lastEvidencedAt: "2022-06-01T00:00:00.000Z",
+				citations: [
 					{
 						sessionId: "prior-owner",
-						sourceId: "dispatch/forget",
-						quote: "Forget this preference",
-						at: "2023-01-01T00:00:00.000Z",
+						sourceId: "prior-owner/confirmation",
+						quote: "K-CORRECTED-PREFERENCE, confirmed before navigation.",
+						at: "2022-06-01T00:00:00.000Z",
 					},
 				],
-				() => {},
-			);
-			releaseSnapshot.release();
-			await withDeadline(trace, "ICM withdrawn dispatch settles", held);
-			expect(
-				world.provider.requests.slice(requestMark).filter((request) => request.model.id === "root"),
-			).toHaveLength(0);
-			const last = icmRoot.session.messages.at(-1);
-			expect(last?.role === "assistant" ? last.stopReason : undefined).toBe("error");
-			const entries = icmRoot.sessionManager.getEntries();
-			expect(
-				entries.filter((entry) => entry.type === "request_snapshot" && entry.requestId === snapshotId),
-			).toHaveLength(1);
-			expect(
-				entries.filter((entry) => entry.type === "provider_request_terminal" && entry.requestId === snapshotId),
-			).toMatchObject([{ outcome: "error" }]);
-		} finally {
-			releaseSnapshot.release();
-			icmRoot.session.agent.onProviderRequestSnapshot = originalSnapshot;
-		}
-		world.provider.enqueue("root", {
-			name: "icm-dispatch-withdrawal-control",
-			check: (request) => expect(JSON.stringify(request.context.messages)).not.toContain("K-DISPATCH-PRIVATE"),
-			reply: { content: [{ type: "text", text: "The withdrawn preference is absent." }] },
-		});
-		world.systemOne.enterPhase(
-			"icm-dispatch-withdrawal-control",
-			{ ...ICM_INTAKE_JUDGMENTS, carries_0: { kind: "noul", probability: 0.02 } },
-			{
-				expect: (request) => {
-					const state = request.state as Record<string, unknown>;
-					if ("owner_messages" in state)
-						expect(state.owner_messages).toEqual(["Use the current dispatch preference."]);
+			});
+			world.provider.enqueue(
+				"root",
+				{
+					name: "icm-turn-2-zoom-tree",
+					check: (request) => {
+						const blocks = chatBlocks(request);
+						expect(blocks[0], "normal-order summaries expose five stable rows").toMatchObject({
+							icmCache: { stablePrefixLineCount: 5 },
+						});
+						expect(
+							blocks.map((block) => block.text).join(""),
+							"text-block boundaries preserve the fifth row's newline",
+						).toContain("\n4+1|");
+						expect(
+							blocks.map((block) => block.cacheBoundary ?? false),
+							"only the complete four-row prefix is marked",
+						).toEqual([true, false]);
+						const raw = JSON.stringify(request.context.messages);
+						expect(currentKnowledge(request), "the corrected fact survives the turn boundary").toContain(
+							"K-CORRECTED-PREFERENCE",
+						);
+						knowledge.forget(
+							fact.id,
+							3,
+							[
+								{
+									sessionId: "prior-owner",
+									sourceId: "prior-owner/forget",
+									quote: "Forget that preference",
+									at: "2023-01-01T00:00:00.000Z",
+								},
+							],
+							() => {},
+						);
+						if (raw.includes("<chat>")) turn2ChatView = raw;
+						if (raw.includes("Current time: ")) turn2StateText = raw;
+					},
+					reply: {
+						content: [
+							{ type: "thinking", thinking: "Expand 0+2 in the summary tree." },
+							{ type: "toolCall", id: "icm-zoom-tree", name: "zoom", arguments: { id: 0, n: 2 } },
+						],
+						stopReason: "toolUse",
+					},
 				},
-			},
-		);
-		await withDeadline(
-			trace,
-			"ICM dispatch withdrawal control",
-			icmRoot.session.prompt("Continue with current knowledge."),
-		);
-		world.faultMatrix.witness("R10", { control: false });
+				{
+					name: "icm-turn-2-zoom-raw",
+					check: (request) => {
+						icmNavOutputs.tree = icmLatestResult(request, "zoom").text;
+						expect(currentKnowledge(request), "forgetting publishes an explicit empty current view").toContain(
+							"No applicable accepted facts.",
+						);
+						expect(currentKnowledge(request), "forgotten facts leave the next current projection").not.toContain(
+							"K-CORRECTED-PREFERENCE",
+						);
+						expect(
+							JSON.stringify(request.context.messages),
+							"the forgotten projection is absent from the entire request",
+						).not.toContain("K-CORRECTED-PREFERENCE");
+					},
+					reply: {
+						content: [
+							{ type: "thinking", thinking: "Read raw page 0 of message 2." },
+							{ type: "toolCall", id: "icm-zoom-raw", name: "zoom", arguments: { id: 2, page: 0 } },
+						],
+						stopReason: "toolUse",
+					},
+				},
+				{
+					name: "icm-turn-2-date",
+					check: (request) => {
+						icmNavOutputs.raw2 = icmLatestResult(request, "zoom").text;
+					},
+					reply: {
+						content: [
+							{ type: "thinking", thinking: "Read timestamp of message 3." },
+							{ type: "toolCall", id: "icm-date-3", name: "date", arguments: { id: 3 } },
+						],
+						stopReason: "toolUse",
+					},
+				},
+				{
+					name: "icm-turn-2-reply",
+					check: (request) => {
+						icmNavOutputs.date3 = icmLatestResult(request, "date").text;
+					},
+					reply: {
+						content: [{ type: "text", text: "Observed the summary tree, raw echo, and date." }],
+					},
+				},
+			);
+			world.systemOne.enterPhase("icm-turn-2", ICM_INTAKE_JUDGMENTS);
+			await withDeadline(
+				trace,
+				"ICM turn 2",
+				icmRoot.session.prompt("Inspect the summary tree, raw echo, and date."),
+			);
+			await icmEndForegroundQuiet(world);
+			await advanceIcmTransportBackoff(
+				world,
+				"ICM merge 8+9",
+				2000,
+				merge89RequestMark,
+				["worker-c:icm-merge-8-9-transient-503"],
+				"worker-c:icm-merge-8-9-accepted",
+			);
+			await icmWaitForChatIdle(world, icmAgentDir, 13);
+			expect(world.provider.reached.slice(merge89RequestMark)).toContain("worker-c:icm-merge-0-8");
+
+			const icmRecords = icmReadContinuousRecords(world, icmStore);
+			const snapshots = icmRoot.sessionManager.getEntries().filter((entry) => entry.type === "request_snapshot");
+			expect(
+				snapshots.some((entry) => entry.requestOnlyProjectionReplacement === true),
+				"a knowledge-only replacement keeps its exact request-only prefix custody evidence",
+			).toBe(true);
+			expect(
+				JSON.stringify(icmRecords),
+				"knowledge projections are never re-ingested into chat history",
+			).not.toContain("K-CORRECTED-PREFERENCE");
+			const icmIdxBytes = Buffer.byteLength(world.io.readFileSync(icmStore.messagesIdx));
+			expect(
+				{
+					recordCount: icmRecords.length,
+					indexBytes: icmIdxBytes,
+					kindsFirstFive: icmRecords.slice(0, 5).map((record) => record.kind),
+					echo2Clipped:
+						icmRecords[2]!.text.length <= 30_000 &&
+						icmRecords[2]!.toolClipping !== undefined &&
+						icmRecords[2]!.text.includes("HEAD-MARKER-") &&
+						icmRecords[2]!.text.includes("-TAIL-MARKER"),
+					piSplitLengths: [icmRecords[3]!.text.length, icmRecords[4]!.text.length],
+					piSplitTail: icmRecords[4]!.text.endsWith("-SPLIT-END"),
+					hasChatView:
+						turn2ChatView.includes("0+1|user: Record the retry limit decision") &&
+						turn2ChatView.includes("3+1|pi: Retry limit is seven per hour (part 1)."),
+					hasCurrentTimeState: turn2StateText.includes("Current time: "),
+					zoomTreeHasChildren:
+						icmNavOutputs.tree?.includes("0+1|user: Record the retry limit decision") &&
+						icmNavOutputs.tree?.includes("1+1|tool: read"),
+					zoomRawHeader: icmNavOutputs.raw2?.startsWith("message 2 (echo, "),
+					zoomRawHasClipBanner: icmNavOutputs.raw2?.includes("tool output clipped:"),
+					zoomRawHasMarkers:
+						icmNavOutputs.raw2?.includes("HEAD-MARKER-") && icmNavOutputs.raw2?.includes("-TAIL-MARKER"),
+					date3MatchesRecord: icmNavOutputs.date3 === icmRecords[3]!.date,
+					merge89RetriedOnWorkerC,
+				},
+				`Pi-adaptative-memory persists daily JSONL + index, clips tool output at 30k chars, splits assistant output at 30k chars, retries transient compaction errors without blacklisting the model, and serves zoom/date; raw zoom evidence: ${JSON.stringify({ length: icmNavOutputs.raw2?.length, head: icmNavOutputs.raw2?.slice(0, 1_024), recordHead: icmRecords[9]?.text.slice(0, 1_024) })}`,
+			).toEqual({
+				recordCount: 13,
+				indexBytes: 13 * CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES,
+				kindsFirstFive: ["user", "tool", "echo", "pi", "pi"],
+				echo2Clipped: true,
+				piSplitLengths: [30_000, splitPiReply.length - 30_000],
+				piSplitTail: true,
+				hasChatView: true,
+				hasCurrentTimeState: true,
+				zoomTreeHasChildren: true,
+				zoomRawHeader: true,
+				zoomRawHasClipBanner: true,
+				zoomRawHasMarkers: true,
+				date3MatchesRecord: true,
+				merge89RetriedOnWorkerC: true,
+			});
+			// Hold only after the real owner has recorded the accepted snapshot, before its physical provider handoff.
+			const dispatchFact = seed("K-DISPATCH", { text: "K-DISPATCH-PRIVATE" });
+			const snapshotSeen = createBarrier();
+			const releaseSnapshot = createBarrier();
+			const originalSnapshot = icmRoot.session.agent.onProviderRequestSnapshot;
+			let snapshotText = "";
+			let snapshotId = "";
+			const requestMark = world.provider.requests.length;
+			icmRoot.session.agent.onProviderRequestSnapshot = async (snapshot, signal) => {
+				await originalSnapshot?.(snapshot, signal);
+				snapshotId = snapshot.requestId;
+				snapshotText = JSON.stringify(snapshot.context.messages);
+				snapshotSeen.release();
+				await releaseSnapshot.promise;
+			};
+			try {
+				// This turn fails before provider dispatch; its owner-input intake is deferred to the next turn.
+				world.systemOne.enterPhase("icm-dispatch-withdrawal", {});
+				const held = icmRoot.session.prompt("Use the current dispatch preference.");
+				await withDeadline(trace, "ICM dispatch snapshot", snapshotSeen.promise);
+				expect(snapshotText).toContain("K-DISPATCH-PRIVATE");
+				knowledge.forget(
+					dispatchFact.id,
+					1,
+					[
+						{
+							sessionId: "prior-owner",
+							sourceId: "dispatch/forget",
+							quote: "Forget this preference",
+							at: "2023-01-01T00:00:00.000Z",
+						},
+					],
+					() => {},
+				);
+				releaseSnapshot.release();
+				await withDeadline(trace, "ICM withdrawn dispatch settles", held);
+				expect(
+					world.provider.requests.slice(requestMark).filter((request) => request.model.id === "root"),
+				).toHaveLength(0);
+				const last = icmRoot.session.messages.at(-1);
+				expect(last?.role === "assistant" ? last.stopReason : undefined).toBe("error");
+				const entries = icmRoot.sessionManager.getEntries();
+				expect(
+					entries.filter((entry) => entry.type === "request_snapshot" && entry.requestId === snapshotId),
+				).toHaveLength(1);
+				expect(
+					entries.filter((entry) => entry.type === "provider_request_terminal" && entry.requestId === snapshotId),
+				).toMatchObject([{ outcome: "error" }]);
+			} finally {
+				releaseSnapshot.release();
+				icmRoot.session.agent.onProviderRequestSnapshot = originalSnapshot;
+			}
+			world.provider.enqueue("root", {
+				name: "icm-dispatch-withdrawal-control",
+				check: (request) => expect(JSON.stringify(request.context.messages)).not.toContain("K-DISPATCH-PRIVATE"),
+				reply: { content: [{ type: "text", text: "The withdrawn preference is absent." }] },
+			});
+			world.systemOne.enterPhase(
+				"icm-dispatch-withdrawal-control",
+				{ ...ICM_INTAKE_JUDGMENTS, carries_0: { kind: "noul", probability: 0.02 } },
+				{
+					expect: (request) => {
+						const state = request.state as Record<string, unknown>;
+						if ("owner_messages" in state)
+							expect(state.owner_messages).toEqual(["Use the current dispatch preference."]);
+					},
+				},
+			);
+			await withDeadline(
+				trace,
+				"ICM dispatch withdrawal control",
+				icmRoot.session.prompt("Continue with current knowledge."),
+			);
+			world.faultMatrix.witness("R10", { control: false });
+			observeIcmHold();
+			if (icmOverlapHolds > 0) {
+				expect(
+					icmOverlapHolds,
+					"same-session overlap holds stay bounded by completed summary calls",
+				).toBeLessThanOrEqual(icmSummaryReplies.length);
+				expect(
+					icmSummaryReplies.length,
+					"observed overlap holds require completed physical summaries",
+				).toBeGreaterThan(0);
+				for (const reply of icmSummaryReplies) {
+					expect(reply.stopReason, "each ICM summary reached its physical terminal").toBe("stop");
+					const timestamp = new Date(reply.timestamp).toISOString();
+					const receipts = icmRoot.sessionManager.getEntries().flatMap((entry) => {
+						const report = resolveSemanticUsageEntry(entry)?.report;
+						return report?.route === "history_summary" &&
+							report.responseTimestamp === timestamp &&
+							icmRoot.sessionManager.isEntryPersisted(entry.id)
+							? [report]
+							: [];
+					});
+					expect(receipts, "the observed physical response has exactly one persisted receipt").toEqual([
+						expect.objectContaining({
+							provider: reply.provider,
+							model: reply.model,
+							usage: expect.objectContaining({
+								input: reply.usage.input,
+								output: reply.usage.output,
+								totalTokens: reply.usage.totalTokens,
+							}),
+						}),
+					]);
+				}
+				for (let i = 0; i < icmOverlapHolds; i++) {
+					const index = world.warnings.indexOf(icmHoldLine, icmWarningMark);
+					expect(index).toBeGreaterThanOrEqual(icmWarningMark);
+					world.warnings.splice(index, 1);
+				}
+			}
+		} finally {
+			observeIcmHold();
+		}
 		expect(await world.disposeSessionInBody(icmRoot.session), "the ICM root disposes cleanly").toBeUndefined();
 		await verifyTurnRetrySpacing(world, `${icmAgentDir}-r10s`);
 		await verifyFrameCacheLayout(world);
