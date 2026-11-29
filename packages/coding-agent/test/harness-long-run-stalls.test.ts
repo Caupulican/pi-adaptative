@@ -5,10 +5,12 @@ import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import { AgentSessionMessageDelivery } from "../src/core/agent-session-message-delivery.ts";
 import {
+	DEFAULT_SELF_COMPACTION_SETTINGS,
 	deriveSelfCompactionState,
 	SELF_COMPACTION_RELEASED_CUSTOM_TYPE,
 	SELF_COMPACTION_REQUEST_CUSTOM_TYPE,
 } from "../src/core/compaction/self-compaction.ts";
+import { SelfCompactionController } from "../src/core/compaction/self-compaction-controller.ts";
 import { sessionSemanticUsageOf } from "../src/core/cost/semantic-usage-delivery.ts";
 import {
 	captureGoalContextProjection,
@@ -18,13 +20,34 @@ import {
 import { GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE } from "../src/core/goals/goal-continuation-prompt.ts";
 import { createGoalState } from "../src/core/goals/goal-state.ts";
 import {
+	CONTINUOUS_CHAT_ACCOUNTING_REPAIR_TOKEN,
+	continuousChatAccountingNotice,
+} from "../src/core/memory/continuous-chat-accounting-health.ts";
+import {
 	type ContinuousChatAppendInput,
 	normalizeContinuousChatAppend,
 } from "../src/core/memory/continuous-chat-contracts.ts";
 import { ContinuousChatIngestor } from "../src/core/memory/continuous-chat-ingest.ts";
-import { ContinuousChatNodeCache } from "../src/core/memory/continuous-chat-tree.ts";
+import { ContinuousChatRecordProjection } from "../src/core/memory/continuous-chat-record-projection.ts";
+import { ContinuousChatStore } from "../src/core/memory/continuous-chat-store.ts";
+import {
+	ContinuousChatNodeCache,
+	type ContinuousChatTreeNode,
+	continuousChatNodeKey,
+	createContinuousChatLeaf,
+	createContinuousChatParent,
+} from "../src/core/memory/continuous-chat-tree.ts";
+import {
+	advanceContinuousChatView,
+	catchUpContinuousChatView,
+	continuousChatViewBytes,
+	createContinuousChatView,
+	refreshContinuousChatView,
+} from "../src/core/memory/continuous-chat-view.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { projectParentInputs } from "../src/core/parent-input-projection.ts";
+import { RuntimeSupervisor } from "../src/core/runtime-supervisor.ts";
+import { SessionCacheController, type SessionCacheControllerDeps } from "../src/core/session-cache-controller.ts";
 import type { AgentContextPlanFn, AgentMessage } from "../src/kernel/index.ts";
 import { type OwnerInputId, stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
 import { parentNoteMarker } from "../src/kernel/session/parent-input-ledger.ts";
@@ -32,6 +55,7 @@ import { SessionMutationBusyError } from "../src/kernel/session/session-append-o
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { adaptHostTransients } from "../src/kernel/transient-records.ts";
+import { handleMemoryCommand } from "../src/modes/interactive/memory-commands.ts";
 import { QueuedMessageController, type QueuedMessageHost } from "../src/modes/interactive/queued-message-controller.ts";
 
 function assistantAnswer(
@@ -419,5 +443,244 @@ describe("harness long-run stall and failure regressions", () => {
 		);
 		expect(plan2.messages.slice(0, 3)).toEqual(plan1.messages);
 		expect(plan2.messages[3]?.role).toBe("assistant");
+	});
+
+	it("matches iterative advance+refresh in catchUpContinuousChatView with and without mergeable parents", () => {
+		const nodes = new Map<string, ContinuousChatTreeNode>();
+		const leaves: ContinuousChatTreeNode[] = [];
+		for (let id = 0; id < 8; id++) {
+			const leaf = createContinuousChatLeaf(
+				{
+					schemaVersion: 1,
+					id,
+					kind: "user",
+					date: "2026-11-29T10:00:00.000Z",
+					text: `msg-${id}-${"x".repeat(40)}`,
+					textBytes: 46,
+					sourceKey: `k:${id}`,
+				},
+				`user: summary ${id}`,
+			);
+			leaves.push(leaf);
+			if (id < 2) nodes.set(continuousChatNodeKey(leaf), leaf);
+		}
+		const iterCatchUp = (initial: ReturnType<typeof createContinuousChatView>, target: number) => {
+			let next = initial;
+			while (next.totalMessages < target) next = advanceContinuousChatView(next, next.totalMessages, nodes);
+			return refreshContinuousChatView(next, nodes, "background");
+		};
+
+		// Fast path (no mergeable parents): both below and above highBytes -> batchPending transitions.
+		const tightBase = { ...createContinuousChatView("turn"), lowBytes: 120, highBytes: 220 };
+		const partialFast = catchUpContinuousChatView(tightBase, 3, nodes);
+		const partialRef = iterCatchUp(tightBase, 3);
+		expect(partialFast).toEqual(partialRef);
+		expect(continuousChatViewBytes(partialFast)).toBe(continuousChatViewBytes(partialRef));
+
+		const fullFast = catchUpContinuousChatView(partialFast, 8, nodes);
+		const fullRef = iterCatchUp(partialFast, 8);
+		expect(fullFast).toEqual(fullRef);
+		expect(fullFast.batchPending).toBe(true);
+		expect(continuousChatViewBytes(fullFast)).toBe(continuousChatViewBytes(fullRef));
+
+		// Fallback path (mergeable level-1 parent exists for leaves 0+1).
+		const parent = createContinuousChatParent(leaves[0]!, leaves[1]!, "user: merged 0+1");
+		nodes.set(continuousChatNodeKey(parent), parent);
+		const mergedFast = catchUpContinuousChatView(tightBase, 8, nodes);
+		const mergedRef = iterCatchUp(tightBase, 8);
+		expect(mergedFast).toEqual(mergedRef);
+		expect(continuousChatViewBytes(mergedFast)).toBe(continuousChatViewBytes(mergedRef));
+	});
+
+	it("deduplicates via batch lookup and indexes new records directly into projection on appendMany", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "pi-store-batch-"));
+		const store = new ContinuousChatStore({ agentDir: directory, projectKey: "0123456789abcdef" });
+		try {
+			await store.acquireRuntimeLease({ label: "test", onLost: () => {} });
+			const first = await store.appendMany([
+				{ kind: "user", date: "2026-11-29T10:00:00.000Z", text: "alpha", sourceKey: "s:0" },
+				{ kind: "pi", date: "2026-11-29T10:00:01.000Z", text: "beta", sourceKey: "s:1" },
+			]);
+			expect(first.map((r) => [r.deduplicated, r.records[0]?.id])).toEqual([
+				[false, 0],
+				[false, 1],
+			]);
+
+			// Mix an already-published sourceKey with a new sourceKey across a fresh batch lookup handle.
+			const second = await store.appendMany([
+				{ kind: "user", date: "2026-11-29T10:00:00.000Z", text: "alpha", sourceKey: "s:0" },
+				{ kind: "user", date: "2026-11-29T10:00:02.000Z", text: "gamma", sourceKey: "s:2" },
+			]);
+			expect(second.map((r) => [r.deduplicated, r.records[0]?.id])).toEqual([
+				[true, 0],
+				[false, 2],
+			]);
+			await store.releaseRuntimeLease();
+
+			const projection = new ContinuousChatRecordProjection(join(store.rootDir, "projection.sqlite"), false);
+			try {
+				expect(projection.meta().indexedThrough).toBe(3);
+			} finally {
+				projection.close();
+			}
+		} finally {
+			await store.releaseRuntimeLease().catch(() => undefined);
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("surfaces startup deadline reason when RuntimeSupervisor terminates an unready child", async () => {
+		let expired: (() => void) | undefined;
+		let finishChild!: (exit: { code: number; signal?: NodeJS.Signals }) => void;
+		const reported: string[] = [];
+		const supervisor = new RuntimeSupervisor({
+			capture: async () => "art-1",
+			retire: async () => undefined,
+			record: () => undefined,
+			watch: (_ms, cb) => {
+				expired = cb;
+				return () => undefined;
+			},
+			report: (message) => reported.push(message),
+			launch: () => ({
+				terminal: new Promise((resolve) => {
+					finishChild = resolve;
+				}),
+				onMessage: () => () => undefined,
+				send: () => undefined,
+				stop: () => finishChild({ code: 143, signal: "SIGTERM" }),
+			}),
+		});
+		const exitPromise = supervisor.run("art-0");
+		expired?.();
+		expect(await exitPromise).toBe(143);
+		expect(reported).toEqual([
+			"pi: Runtime generation did not become ready before its startup deadline. (the runtime process was terminated by SIGTERM (exit status 143) and left no message.)",
+		]);
+	});
+
+	it("sanctions the next compaction break when self_compact releases ICM turn context", async () => {
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots("/tmp"), "/tmp");
+		manager.appendMessage({ role: "user", content: "hi", timestamp: 1 });
+		const cache = new SessionCacheController({
+			getSessionManager: () => manager,
+			getSessionId: () => "sess-sc",
+			getCwd: () => "/tmp",
+			getMessages: () => [],
+			getForegroundLineage: () => "fg",
+			setMessages: () => undefined,
+			getModel: () => undefined,
+			getContextUsage: () => undefined,
+			getDecisionLedger: () => undefined,
+			advancePromptDate: () => false,
+			refreshBaseSystemPrompt: () => undefined,
+			resetSanitizerPrefixHorizon: () => undefined,
+			previewWorkerModel: () => undefined,
+			getGoalState: () => undefined,
+			getObjective: () => undefined,
+			executeObjectiveRootRoute: async () => undefined,
+			runWorkerDelegationOnce: async () => ({ status: "failed", reason: "unused" }) as never,
+			sendNextTurnCustomMessage: async () => undefined,
+			warn: () => undefined,
+		} as unknown as SessionCacheControllerDeps);
+
+		let awaitingNote = true;
+		const controller = new SelfCompactionController({
+			getSessionManager: () => manager,
+			getSettings: () => DEFAULT_SELF_COMPACTION_SETTINGS,
+			isToolActive: () => true,
+			getContextUsage: () => ({ tokens: 1000, contextWindow: 100_000, percent: 1 }),
+			getCachedTokens: () => null,
+			getHardTriggerTokens: () => 90_000,
+			getEarlyTriggerTokens: () => undefined,
+			hasCompactableHistory: () => true,
+			releasesAtTurnEnd: () => true,
+			turnReleaseFloorTokens: () => undefined,
+			compact: async () => {
+				throw new Error("ICM turn release should not run foreground compact()");
+			},
+			deliverNote: async () => {
+				awaitingNote = false;
+			},
+			askForHandoff: async () => undefined,
+			continueFromHandoff: async () => undefined,
+			isForegroundBusy: () => false,
+			waitForForegroundIdle: async () => undefined,
+			isDisposed: () => !awaitingNote,
+			isAwaitingOwner: () => false,
+			onTurnContextReleased: () => cache.onSelfCompactionTurnReleased(),
+			onHandoffSettled: () => undefined,
+			warn: () => undefined,
+		});
+
+		const outcome = controller.request("Goal and NEXT ACTION: verify custody.");
+		expect(outcome.accepted).toBe(true);
+		controller.schedule();
+		await controller.whenSettled();
+
+		expect(
+			cache.custody.classify({
+				lane: "openai/gpt-5",
+				prefixIntact: false,
+				firstDivergentKind: "user",
+				firstDivergentIndex: 1,
+			}),
+		).toMatchObject({
+			classification: "sanctioned",
+			kind: "compaction",
+		});
+	});
+
+	it("surfaces accounting hold notices and clears them through /memory history repair-accounting", async () => {
+		const diagnostic = {
+			reasonKey: "abcd1234abcd1234",
+			count: 1,
+			oldestDay: "2026-11-13",
+			sessionIds: ["01a1d4f4-c36d-7dce-8777-96081b86f5c"],
+			circuits: [],
+		};
+		const notice = continuousChatAccountingNotice(diagnostic);
+		expect(typeof notice).toBe("object");
+		if (typeof notice === "object" && !("scope" in notice)) {
+			expect(notice.reason).toBe("unresolved:abcd1234abcd1234");
+			expect(notice.text).toContain(CONTINUOUS_CHAT_ACCOUNTING_REPAIR_TOKEN);
+			expect(notice.text).toContain("2026-11-13");
+		}
+		expect(continuousChatAccountingNotice(undefined)).toBe("clear");
+
+		const shown: string[] = [];
+		const errors: string[] = [];
+		const statuses: string[] = [];
+		let repaired = false;
+		const host = {
+			getTranscriptHistoryStatus: () => ({ system: "icm" }) as never,
+			getKnowledgeCollectionStatus: () => ({}) as never,
+			memoryDriftReport: async () => [],
+			memoryAcceptDrift: async () => ({ ok: true, message: "" }),
+			memoryRestoreManaged: async () => ({ ok: true, message: "" }),
+			forgetHistorySession: async () => ({ ok: true, message: "" }),
+			repairHistoryForgetState: async () => ({ ok: true, message: "" }),
+			getContinuousChatAccountingDiagnostic: () => (repaired ? undefined : diagnostic),
+			repairHistoryAccountingState: async () => {
+				repaired = true;
+				return { ok: true, message: "Cleared 1 unresolved summary accounting hold." };
+			},
+			getMemorySystem: () => "icm" as const,
+			setMemorySystem: async () => ({ ok: true, message: "" }),
+			showStatus: (msg: string) => statuses.push(msg),
+			showError: (msg: string) => errors.push(msg),
+			showText: (msg: string) => shown.push(msg),
+		};
+
+		await handleMemoryCommand(host, "/memory history");
+		expect(shown[0]).toContain(CONTINUOUS_CHAT_ACCOUNTING_REPAIR_TOKEN);
+
+		await handleMemoryCommand(host, "/memory history repair-accounting");
+		expect(errors).toHaveLength(1);
+		expect(repaired).toBe(false);
+
+		await handleMemoryCommand(host, `/memory history repair-accounting ${CONTINUOUS_CHAT_ACCOUNTING_REPAIR_TOKEN}`);
+		expect(repaired).toBe(true);
+		expect(statuses[0]).toContain("Cleared 1");
 	});
 });

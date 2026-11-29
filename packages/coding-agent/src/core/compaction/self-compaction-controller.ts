@@ -77,6 +77,7 @@ export interface SelfCompactionControllerDeps {
 	waitForForegroundIdle(): Promise<void>;
 	isDisposed(): boolean;
 	isAwaitingOwner(): boolean;
+	onTurnContextReleased?(): void;
 	onHandoffSettled(): void;
 	warn(message: string): void;
 }
@@ -660,6 +661,7 @@ export class SelfCompactionController {
 						this.deps
 							.getSessionManager()
 							.appendCustomEntry(SELF_COMPACTION_RELEASED_CUSTOM_TYPE, { handoffId: request.id });
+						this.deps.onTurnContextReleased?.();
 						continue;
 					}
 					if (!this.deps.hasCompactableHistory()) {

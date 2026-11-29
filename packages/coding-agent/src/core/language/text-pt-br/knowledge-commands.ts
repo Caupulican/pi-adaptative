@@ -142,6 +142,15 @@ export const KNOWLEDGE_COMMANDS = {
 		historySummariesHeld: (reason: string) => `  resumos de modelo retidos: ${reason}`,
 		historyHeldJob: (hold: string, reason: string) => `  causa do primeiro job retido${hold}: ${reason}`,
 		historyHeldKind: (kind: string) => ` (retenção: ${kind})`,
+		historyAccountingHeld: (count: number, detail: string) =>
+			`  retenção contábil: ${count} ${count === 1 ? "registro de resumo não resolvido" : "registros de resumo não resolvidos"}${detail ? ` (${detail})` : ""} — /memory history repair-accounting I-accept-unmeasured-summary-cost`,
+		repairAccountingAcknowledge:
+			"Reconheça o custo não medido do resumo para liberar a retenção: /memory history repair-accounting I-accept-unmeasured-summary-cost",
+		repairAccountingNone: "Nenhuma retenção contábil de resumo precisava de reparo.",
+		repairAccountingCleared: (cleared: number, remaining: number) =>
+			`${cleared} ${cleared === 1 ? "retenção contábil de resumo liberada" : "retenções contábeis de resumo liberadas"}${remaining > 0 ? ` (${remaining} mantida(s) por um processo ativo)` : ""}. Os resumos em segundo plano podem ser retomados agora.`,
+		repairAccountingActiveOwner: (remaining: number) =>
+			`Não foi possível liberar ${remaining} ${remaining === 1 ? "retenção contábil mantida" : "retenções contábeis mantidas"} por um processo vivo ou de host desconhecido.`,
 		repairAcknowledge: "Reconheça a possível perda para reparar: /memory history repair-forget I-accept-lost-forgets",
 		repeatSessionId: "Repita o id da sessão para confirmar: /memory history forget <session> <session>",
 		system: (system: string) => `Sistema de memória: ${system}`,

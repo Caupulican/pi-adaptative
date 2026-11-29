@@ -12,14 +12,13 @@ import {
 	renderContinuousChatViewLine,
 } from "./continuous-chat-tree.ts";
 import {
-	advanceContinuousChatView,
 	type ContinuousChatViewEntry,
 	type ContinuousChatViewKind,
 	type ContinuousChatViewState,
+	catchUpContinuousChatView,
 	createContinuousChatView,
 	fitContinuousChatViewInBackground,
 	parseContinuousChatView,
-	refreshContinuousChatView,
 } from "./continuous-chat-view.ts";
 import { CONTINUOUS_CHAT_TOP_LEVEL } from "./continuous-chat-work-queue.ts";
 
@@ -69,9 +68,7 @@ function catchUpView(
 	expectedMessages: number,
 	nodes: ReadonlyMap<string, ContinuousChatTreeNode>,
 ): ContinuousChatViewState {
-	let next = view;
-	while (next.totalMessages < expectedMessages) next = advanceContinuousChatView(next, next.totalMessages, nodes);
-	return refreshContinuousChatView(next, nodes, "background");
+	return catchUpContinuousChatView(view, expectedMessages, nodes);
 }
 
 /** Whether two views have the same partition and the same lines. Revisions are ignored, since a refresh bumps them. */

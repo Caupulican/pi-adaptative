@@ -12,6 +12,11 @@ import {
 	type TranscriptHistoryStatus,
 } from "../../core/context/memory-diagnostics.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
+import {
+	CONTINUOUS_CHAT_ACCOUNTING_REPAIR_TOKEN,
+	type ContinuousChatAccountingHoldDiagnostic,
+	formatContinuousChatAccountingDetail,
+} from "../../core/memory/continuous-chat-accounting-health.ts";
 import type { KnowledgeCollectionStatus } from "../../core/memory/knowledge-collector.ts";
 import type { ManagedMemoryDriftEntry, ManagedMemoryTarget } from "../../core/memory/providers/file-store.ts";
 
@@ -26,6 +31,8 @@ export interface MemoryCommandHost {
 	memoryRestoreManaged(target: ManagedMemoryTarget): Promise<{ ok: boolean; message: string }>;
 	forgetHistorySession(sessionId: string): Promise<{ ok: boolean; message: string }>;
 	repairHistoryForgetState(): Promise<{ ok: boolean; message: string }>;
+	getContinuousChatAccountingDiagnostic?(): ContinuousChatAccountingHoldDiagnostic | undefined;
+	repairHistoryAccountingState?(): Promise<{ ok: boolean; message: string }>;
 	getMemorySystem(): MemorySystem;
 	setMemorySystem(system: MemorySystem): Promise<{ ok: boolean; message: string }>;
 	showStatus(message: string): void;
@@ -34,7 +41,7 @@ export interface MemoryCommandHost {
 }
 
 export const MEMORY_COMMAND_USAGE =
-	"/memory drift · /memory knowledge · /memory history · /memory history forget <session> <session> · /memory history repair-forget I-accept-lost-forgets · /memory accept <memory|project|user> · /memory restore <memory|project|user> · /memory system [okf|icm]";
+	"/memory drift · /memory knowledge · /memory history · /memory history forget <session> <session> · /memory history repair-forget I-accept-lost-forgets · /memory history repair-accounting I-accept-unmeasured-summary-cost · /memory accept <memory|project|user> · /memory restore <memory|project|user> · /memory system [okf|icm]";
 
 const TARGETS = new Set<ManagedMemoryTarget>(["memory", "project", "user"]);
 
@@ -56,7 +63,10 @@ function describe(entry: ManagedMemoryDriftEntry): string {
  * Past-session history recall as the operator sees it: the safe diagnostic lines plus the real failure
  * text the model-facing projection withholds (it may name a path). No history content is printed.
  */
-function describeHistory(status: TranscriptHistoryStatus): string {
+function describeHistory(
+	status: TranscriptHistoryStatus,
+	accountingHold?: ContinuousChatAccountingHoldDiagnostic,
+): string {
 	const words = interfaceText().knowledgeCommands.memory;
 	const lines = formatTranscriptMemoryLines(sanitizeTranscriptHistoryForDiagnostics(status));
 	const indexingError = status.coverage?.lastError;
@@ -101,6 +111,11 @@ function describeHistory(status: TranscriptHistoryStatus): string {
 		const hold = admission.heldKind !== undefined ? words.historyHeldKind(plainLabel(admission.heldKind)) : "";
 		lines.push(words.historyHeldJob(hold, admission.heldReason));
 	}
+	if (accountingHold) {
+		lines.push(
+			words.historyAccountingHeld(accountingHold.count, formatContinuousChatAccountingDetail(accountingHold)),
+		);
+	}
 	return lines.join("\n");
 }
 
@@ -134,7 +149,9 @@ export async function handleMemoryCommand(host: MemoryCommandHost, text: string)
 	}
 	if (action === "history") {
 		if (target === undefined) {
-			host.showText(describeHistory(host.getTranscriptHistoryStatus()));
+			host.showText(
+				describeHistory(host.getTranscriptHistoryStatus(), host.getContinuousChatAccountingDiagnostic?.()),
+			);
 			return;
 		}
 		if (target === "repair-forget") {
@@ -144,6 +161,18 @@ export async function handleMemoryCommand(host: MemoryCommandHost, text: string)
 				return;
 			}
 			const repaired = await host.repairHistoryForgetState();
+			if (repaired.ok) host.showStatus(repaired.message);
+			else host.showError(repaired.message);
+			return;
+		}
+		if (target === "repair-accounting") {
+			if (rest.length !== 1 || rest[0] !== CONTINUOUS_CHAT_ACCOUNTING_REPAIR_TOKEN) {
+				host.showError(interfaceText().knowledgeCommands.memory.repairAccountingAcknowledge);
+				return;
+			}
+			const repaired = host.repairHistoryAccountingState
+				? await host.repairHistoryAccountingState()
+				: { ok: false, message: "Memory summary accounting repair is not available in this host." };
 			if (repaired.ok) host.showStatus(repaired.message);
 			else host.showError(repaired.message);
 			return;

@@ -9,7 +9,6 @@ import type { Agent } from "../kernel/agent.ts";
 import type { CompactionResult, CompactionSettings } from "../kernel/compaction/compaction.ts";
 import { messageRevision } from "../kernel/message-revision.ts";
 import type { CustomMessage } from "../kernel/messages.ts";
-import { classifyFailure } from "../kernel/reliability/index.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentEvent, AgentMessage, AgentState, AgentTool, ThinkingLevel } from "../kernel/types.ts";
 import {
@@ -22,7 +21,7 @@ import { screenAcquisition } from "./acquisition/acquisition-boundary.ts";
 import type { ExternalCapabilityAcquisitionGate } from "./acquisition/external-capability-acquisition-gate.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
 import { readAgentIdentity } from "./agent-identity.ts";
-import { continuousChatSpendFile, resourceDir, stateFile } from "./agent-paths.ts";
+import { resourceDir, stateFile } from "./agent-paths.ts";
 import {
 	type AgentSessionAgentHookPorts,
 	installSessionRequestHooks,
@@ -34,6 +33,7 @@ import {
 	buildSessionContextCompositionReport,
 	createGoalProofWrites,
 	createSessionAutoLearnPorts,
+	createSessionContinuousChatCompactionAdapter,
 	createSessionOperatorProjection,
 	createSessionProjectRules,
 	createSessionProviderRequestContext,
@@ -189,19 +189,13 @@ import { type CurationProposals, SkillCurator } from "./learning/skill-curator.t
 import { LocalPrefixWarmController } from "./local-prefix-warm-controller.ts";
 import { LocalRuntimeController } from "./local-runtime-controller.ts";
 import { ActiveBranchProbe } from "./memory/active-branch-probe.ts";
-import {
-	ContinuousChatPrefixSource,
-	continuousChatPrefixOf,
-	createContinuousChatCompactionAdapter,
-} from "./memory/continuous-chat-compaction-adapter.ts";
+import { ContinuousChatPrefixSource, continuousChatPrefixOf } from "./memory/continuous-chat-compaction-adapter.ts";
 import {
 	type ContinuousChatWire,
 	continuousChatTurnAudit,
 	resolveContinuousChatTurnStart,
 } from "./memory/continuous-chat-projection.ts";
 import { releaseIcmSessionPayloads } from "./memory/continuous-chat-session-retention.ts";
-import { readContinuousChatSettings, validateContinuousChatSummaryModel } from "./memory/continuous-chat-settings.ts";
-import { sessionContinuousChatSpendMeter } from "./memory/continuous-chat-spend.ts";
 import { knowledgeSessionHooks } from "./memory/knowledge-announcement.ts";
 import { MemoryController, type MemoryOperatorPort } from "./memory-controller.ts";
 import {
@@ -1438,31 +1432,18 @@ export class AgentSession {
 				setPlanProjection: (projection) => this._providerRequestRuntime.setPlanProjection(projection),
 			},
 			continuousChat: {
-				compaction: createContinuousChatCompactionAdapter({
-					usage: () => this._semanticUsage,
+				compaction: createSessionContinuousChatCompactionAdapter({
+					agentDir: this._agentDir,
+					settingsManager: this.settingsManager,
+					modelRegistry: this._modelRegistry,
+					timer: config.timers.port("continuous-chat"),
+					getForegroundRecovery: () => this._foregroundRecovery,
+					accountModels: this._accountModels,
+					historyModels,
+					getUsage: () => this._semanticUsage,
 					complete: (options) => this._reflection.runIsolatedCompletion(options),
 					prefixHead: () => this._continuousChatPrefixHead(),
-					spend: sessionContinuousChatSpendMeter(
-						continuousChatSpendFile(this._agentDir),
-						() => readContinuousChatSettings(this.settingsManager).maxUsdPerDay,
-						config.timers.port("continuous-chat"),
-						this._modelRegistry,
-					),
-					summary: () =>
-						validateContinuousChatSummaryModel(readContinuousChatSettings(this.settingsManager), historyModels),
-					billing: this._modelRegistry,
-					onModelFailure: async (model, errorMessage, receipt) => {
-						const message = errorMessage ?? "";
-						const classified = classifyFailure({ message, provider: model.provider });
-						if (classified.reason === "billing_or_quota") {
-							this._foregroundRecovery.markModelExhausted(
-								`${model.provider}/${model.id}`,
-								classified.retryAfterMs,
-							);
-						} else if (classified.reason === "model_unsupported" && receipt) {
-							await this._accountModels.markRefused(receipt, message);
-						}
-					},
+					observeNotice: (kind, read) => this._harnessNotices.observe(kind, read),
 				}),
 				prefixHead: () => this._continuousChatPrefixHead(),
 				resetCompactionPrefix: () => this._continuousChatPrefix.reset(),
@@ -1679,6 +1660,7 @@ export class AgentSession {
 			waitForForegroundIdle: () => this._foregroundRecovery.waitForIdle(),
 			isDisposed: () => this._disposed,
 			isAwaitingOwner: () => getResumableHumanInputSnapshot(this.sessionManager)?.status === "pending",
+			onTurnContextReleased: () => this._cache.onSelfCompactionTurnReleased(),
 			onHandoffSettled: () => this._scheduleIdleWork(undefined, false),
 			warn: (message) => this._emit({ type: "warning", message }),
 		});

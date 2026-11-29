@@ -353,6 +353,11 @@ export interface LaneRequestPrefix {
 	readonly messages: readonly string[];
 	readonly exactMessages: readonly (string | undefined)[];
 	readonly requestOnlyMessageRange?: { readonly start: number; readonly count: number };
+	readonly toolDisclosure?: {
+		readonly mode: string;
+		readonly baseExactTools: string;
+		readonly activated: readonly string[];
+	};
 }
 
 /** Per session log and lane (api, provider, model): the last request's prefix. Process-local by design. */
@@ -368,6 +373,7 @@ export interface RequestPrefixDivergence {
 	readonly firstDivergentIndex?: number;
 	readonly firstDivergentKind?: string;
 	readonly requestOnlyProjectionReplacement?: true;
+	readonly toolSchemaDisclosureExpansion?: true;
 }
 
 function messageKind(message: unknown): string {
@@ -472,17 +478,45 @@ function requestOnlyProjectionIsOnlyChange(previous: LaneRequestPrefix, current:
 	return previousHistory.every((value, index) => value !== undefined && currentHistory[index] === value);
 }
 
+function toolSchemaDisclosureIsOnlyChange(previous: LaneRequestPrefix, current: LaneRequestPrefix): boolean {
+	if (
+		previous.exactSystem === undefined ||
+		current.exactSystem === undefined ||
+		previous.exactSystem !== current.exactSystem ||
+		previous.exactTools === undefined ||
+		current.exactTools === undefined ||
+		previous.exactTools === current.exactTools ||
+		previous.reasoning !== current.reasoning ||
+		previous.toolDisclosure?.mode !== "harness" ||
+		current.toolDisclosure?.mode !== "harness" ||
+		previous.toolDisclosure.baseExactTools !== current.toolDisclosure.baseExactTools
+	) {
+		return false;
+	}
+	const prevActivated = new Set(previous.toolDisclosure.activated);
+	const nextActivated = new Set(current.toolDisclosure.activated);
+	if (nextActivated.size <= prevActivated.size) return false;
+	for (const name of prevActivated) {
+		if (!nextActivated.has(name)) return false;
+	}
+	if (previous.exactMessages.length > current.exactMessages.length) return false;
+	return previous.exactMessages.every((value, index) => value !== undefined && current.exactMessages[index] === value);
+}
+
 export function compareRequestPrefix(
 	previous: LaneRequestPrefix | undefined,
 	current: LaneRequestPrefix,
 	messages: readonly unknown[],
 ): RequestPrefixDivergence {
 	const divergence = compareRequestPrefixStrict(previous, current, messages);
-	return divergence.prefixIntact === false &&
-		previous !== undefined &&
-		requestOnlyProjectionIsOnlyChange(previous, current)
-		? { ...divergence, requestOnlyProjectionReplacement: true }
-		: divergence;
+	if (divergence.prefixIntact !== false || previous === undefined) return divergence;
+	if (requestOnlyProjectionIsOnlyChange(previous, current)) {
+		return { ...divergence, requestOnlyProjectionReplacement: true };
+	}
+	if (divergence.firstDivergentKind === "tools" && toolSchemaDisclosureIsOnlyChange(previous, current)) {
+		return { ...divergence, toolSchemaDisclosureExpansion: true };
+	}
+	return divergence;
 }
 
 function recordRequestPrefix(
@@ -512,9 +546,18 @@ function recordRequestPrefix(
 		exactMessages.push(exactMessageFingerprint(message));
 	}
 	const current = { ...envelope, messages, exactMessages };
-	const divergence = append
+	let divergence = append
 		? compareRequestPrefixStrict(previous.prefix, current, wire, wire.length)
 		: compareRequestPrefix(previous?.prefix, current, wire);
+	if (
+		append &&
+		divergence.prefixIntact === false &&
+		divergence.firstDivergentKind === "tools" &&
+		previous &&
+		toolSchemaDisclosureIsOnlyChange(previous.prefix, current)
+	) {
+		divergence = { ...divergence, toolSchemaDisclosureExpansion: true };
+	}
 	const index = divergence.firstDivergentIndex;
 	if (
 		previous &&
@@ -600,6 +643,10 @@ export function buildRequestSnapshotInput(
 	const tools = toolsFingerprint(context.context.tools ?? []);
 	const exactSystem = exactSystemPromptFingerprint(context.context.systemPrompt);
 	const exactTools = exactToolsFingerprint(context.context.tools ?? []);
+	const baseExactTools =
+		context.toolDisclosure?.plan.mode === "harness"
+			? exactToolsFingerprint(context.toolDisclosure.plan.tools)
+			: undefined;
 	const requestOnlyMessageRange = context.requestOnlyMessageRange;
 	const prefix = recordRequestPrefix(
 		sessionManager,
@@ -612,6 +659,15 @@ export function buildRequestSnapshotInput(
 			...(exactTools !== undefined ? { exactTools } : {}),
 			reasoning: fingerprint(context.reasoning),
 			...(requestOnlyMessageRange ? { requestOnlyMessageRange } : {}),
+			...(baseExactTools !== undefined && context.toolDisclosure
+				? {
+						toolDisclosure: {
+							mode: context.toolDisclosure.plan.mode,
+							baseExactTools,
+							activated: context.toolDisclosure.activatedToolNames,
+						},
+					}
+				: {}),
 		},
 		context.context.messages,
 	);

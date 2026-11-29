@@ -161,6 +161,9 @@ export class SlashCommandController {
 				this.host.session.memoryOperator.memoryRestoreManaged(target),
 			forgetHistorySession: (sessionId: string) => this.host.session.memoryOperator.forgetHistorySession(sessionId),
 			repairHistoryForgetState: () => this.host.session.memoryOperator.repairHistoryForgetState(),
+			getContinuousChatAccountingDiagnostic: () =>
+				this.host.session.memoryOperator.getContinuousChatAccountingDiagnostic(),
+			repairHistoryAccountingState: () => this.host.session.memoryOperator.repairHistoryAccountingState(),
 			getMemorySystem: () => this.host.session.getMemorySystem(),
 			setMemorySystem: (system: MemorySystem) => this.host.session.setMemorySystem(system),
 			...this.operatorCommandOutput(),

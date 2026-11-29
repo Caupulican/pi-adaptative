@@ -118,6 +118,7 @@ function fieldsForType(type: string): readonly string[] {
 				"firstDivergentIndex",
 				"firstDivergentKind",
 				"requestOnlyProjectionReplacement",
+				"toolSchemaDisclosureExpansion",
 				"messageCount",
 			];
 		case "provider_request_terminal":
@@ -206,6 +207,9 @@ export function validateSessionLifecycleEntry(value: unknown): asserts value is 
 				record.requestOnlyProjectionReplacement !== true
 			) {
 				throw lifecycleValidationError("requestOnlyProjectionReplacement", "expected true when present");
+			}
+			if (record.toolSchemaDisclosureExpansion !== undefined && record.toolSchemaDisclosureExpansion !== true) {
+				throw lifecycleValidationError("toolSchemaDisclosureExpansion", "expected true when present");
 			}
 			break;
 		case "provider_request_terminal":

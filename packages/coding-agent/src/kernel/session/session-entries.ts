@@ -210,6 +210,8 @@ export interface RequestSnapshotEntry extends SessionEntryBase {
 	firstDivergentKind?: string;
 	/** Exact bounded proof that only the known replaceable request-only projection changed. */
 	requestOnlyProjectionReplacement?: true;
+	/** Exact bounded proof that only monotonic deferred tool-schema activation via `tool_search` expanded tools. */
+	toolSchemaDisclosureExpansion?: true;
 	/** How many provider messages the request carried. */
 	messageCount?: number;
 }

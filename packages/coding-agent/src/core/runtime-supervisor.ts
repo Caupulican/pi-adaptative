@@ -259,7 +259,12 @@ export class RuntimeSupervisor {
 			// The child ended the session on its own. A clean exit is silent; anything else may have left nothing on the terminal
 			// (a kill, a crash of the runtime itself, an exit that wrote no message), and the handoff record that holds it is
 			// removed by the next launch, so the operator is told here.
-			if (code !== 0) this.ports.report(`pi: ${describeAbnormalExit(exit)}`);
+			if (code !== 0) {
+				const summary = generation.error
+					? `${generation.error} (${describeAbnormalExit(exit)})`
+					: describeAbnormalExit(exit);
+				this.ports.report(`pi: ${summary}`);
+			}
 			this.finish?.(code);
 			return;
 		}

@@ -501,4 +501,6 @@ export const NOTICES = {
 		paneUnverified: (paneId: string, reason: string) =>
 			`O painel Herdr ${paneId} não pôde ser verificado (${reason}); o posicionamento volta para managed-workspace.`,
 	},
+	continuousChatAccountingHeld: (count: number, detail: string) =>
+		`Os resumos de memória estão pausados por uma retenção contábil não resolvida (${count} ${count === 1 ? "registro" : "registros"}${detail ? `, ${detail}` : ""}). O histórico completo continua legível. Execute /memory history repair-accounting I-accept-unmeasured-summary-cost para retomar os resumos.`,
 } satisfies InterfaceText["notices"];

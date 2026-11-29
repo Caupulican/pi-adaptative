@@ -274,6 +274,12 @@ export class SessionCacheController {
 		}
 	}
 
+	/** Sanctions the next turn's history reset after ICM `self_compact` releases the previous turn's context. */
+	onSelfCompactionTurnReleased(): void {
+		this.custody.sanction("compaction", "self-compaction released the turn context");
+		this.atColdMoment("self-compaction");
+	}
+
 	/**
 	 * A side-trip model approval: switch cost against the prefix read tokens, when prices exist.
 	 * always does. Without prices on either side there is no evidence, and the talker answers.

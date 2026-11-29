@@ -25,6 +25,7 @@ import {
 	type ContinuousChatLegacyImportMarker,
 	type ContinuousChatLegacyImportState,
 	type ContinuousChatLegacySession,
+	type ContinuousChatLegacySource,
 } from "./continuous-chat-legacy-import.ts";
 import { openLegacySessionEntries, streamLegacySessionEntries } from "./continuous-chat-legacy-source.ts";
 import type { TranscriptSummaryStore } from "./transcript-summary-store.ts";
@@ -595,4 +596,24 @@ export async function listContinuousChatLegacySessions(
 	signal?.throwIfAborted();
 	sessions.sort(compareLegacySessions);
 	return { sessions, blocked, invalid };
+}
+
+/**
+ * Builds the lazy legacy session and forget source for an ICM host generation.
+ *
+ * @deprecated Part of the one-time import of earlier continuous-chat session files; replaced by the continuous-chat store. Remove with importContinuousChatLegacyHistory once no host can hold a session file in an earlier layout.
+ */
+export function createContinuousChatLegacySource(
+	scope: ContinuousChatLegacySessionScope,
+	openSummaryStore: () => Pick<TranscriptSummaryStore, "root" | "readForgottenSessions">,
+): ContinuousChatLegacySource {
+	let forgets: Promise<(sessionId: string, signal?: AbortSignal) => Promise<boolean>> | undefined;
+	return {
+		sessions: (signal) => listContinuousChatLegacySessions(scope, signal),
+		isForgotten: async (sessionId, signal) => {
+			signal?.throwIfAborted();
+			forgets ??= createContinuousChatLegacyForgetPredicate(openSummaryStore(), undefined, signal);
+			return (await forgets)(sessionId, signal);
+		},
+	};
 }

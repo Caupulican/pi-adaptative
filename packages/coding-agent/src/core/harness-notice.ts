@@ -51,7 +51,8 @@ export type HarnessNoticeKind =
 	| "review-backlog"
 	| "orchestration-capacity"
 	| "plan-lost"
-	| "session-cleanup-released";
+	| "session-cleanup-released"
+	| "continuous-chat-accounting";
 
 /**
  * One owner-actionable state: `reason` is its stable identity, `text` its one line in English, which the model reads and

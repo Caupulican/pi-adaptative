@@ -139,6 +139,7 @@ export class CacheLaneGuard {
 			...(snapshot.requestOnlyProjectionReplacement === true
 				? { requestOnlyProjectionReplacement: true as const }
 				: {}),
+			...(snapshot.toolSchemaDisclosureExpansion === true ? { toolSchemaDisclosureExpansion: true as const } : {}),
 			...(snapshot.firstDivergentKind !== undefined ? { firstDivergentKind: snapshot.firstDivergentKind } : {}),
 			...(snapshot.firstDivergentIndex !== undefined ? { firstDivergentIndex: snapshot.firstDivergentIndex } : {}),
 			...(snapshot.reasoning !== undefined ? { reasoning: snapshot.reasoning } : {}),
@@ -147,9 +148,11 @@ export class CacheLaneGuard {
 		if (verdict.classification === "unsanctioned") {
 			const { kind, index } = verdict;
 			harnessLog.warn("context", "an unsanctioned cache break: the request prefix changed", () => ({
+				requestId: snapshot.requestId,
 				lane,
 				kind,
 				index: index ?? null,
+				messageCount: snapshot.messageCount ?? null,
 			}));
 		}
 		this.recordDecision({

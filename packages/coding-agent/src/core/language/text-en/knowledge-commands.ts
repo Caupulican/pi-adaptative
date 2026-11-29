@@ -138,6 +138,15 @@ export const KNOWLEDGE_COMMANDS = {
 		historySummariesHeld: (reason: string) => `  model summaries held: ${reason}`,
 		historyHeldJob: (hold: string, reason: string) => `  first held job cause${hold}: ${reason}`,
 		historyHeldKind: (kind: string) => ` (hold: ${kind})`,
+		historyAccountingHeld: (count: number, detail: string) =>
+			`  accounting hold: ${count} unresolved summary ${count === 1 ? "record" : "records"}${detail ? ` (${detail})` : ""} — /memory history repair-accounting I-accept-unmeasured-summary-cost`,
+		repairAccountingAcknowledge:
+			"Acknowledge unmeasured summary spend to clear the hold: /memory history repair-accounting I-accept-unmeasured-summary-cost",
+		repairAccountingNone: "No unresolved summary accounting holds needed repair.",
+		repairAccountingCleared: (cleared: number, remaining: number) =>
+			`Cleared ${cleared} unresolved summary accounting ${cleared === 1 ? "hold" : "holds"}${remaining > 0 ? ` (${remaining} held by an active process)` : ""}. Background summaries may resume now.`,
+		repairAccountingActiveOwner: (remaining: number) =>
+			`Could not clear ${remaining} summary accounting ${remaining === 1 ? "hold" : "holds"} owned by a live or unknown host process.`,
 		repairAcknowledge: "Acknowledge the possible loss to repair: /memory history repair-forget I-accept-lost-forgets",
 		repeatSessionId: "Repeat the session id to confirm: /memory history forget <session> <session>",
 		system: (system: string) => `Memory system: ${system}`,

@@ -1109,6 +1109,7 @@ export async function startPlannedAgentProviderRequestWithId(
 					requestId,
 					providerAccountKey: requestAuth.providerAccountKey,
 					reasoning: requestReasoning,
+					...(materialized.toolDisclosure ? { toolDisclosure: materialized.toolDisclosure } : {}),
 					attempt: admissionAttempt,
 				},
 				signal,

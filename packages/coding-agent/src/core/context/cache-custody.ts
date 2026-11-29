@@ -37,6 +37,7 @@ export interface CustodyRequestFacts {
 	readonly lane: string;
 	readonly prefixIntact?: boolean | "unknown";
 	readonly requestOnlyProjectionReplacement?: true;
+	readonly toolSchemaDisclosureExpansion?: true;
 	readonly firstDivergentKind?: string;
 	readonly firstDivergentIndex?: number;
 	readonly reasoning?: string;
@@ -188,6 +189,13 @@ export class CacheCustody {
 				classification: "sanctioned",
 				kind: "request-only-projection",
 				reason: "the exact provider prefix differs only inside its replaceable request-only projection",
+			};
+		}
+		if (facts.toolSchemaDisclosureExpansion === true && !reasoningChanged) {
+			return {
+				classification: "sanctioned",
+				kind: "tool-schema-disclosure",
+				reason: "deferred tool schemas were activated via tool_search",
 			};
 		}
 		return rewritten

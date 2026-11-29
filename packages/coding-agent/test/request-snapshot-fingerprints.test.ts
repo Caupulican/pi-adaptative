@@ -240,4 +240,67 @@ describe("request prefix proof for replaceable request-only projections", () => 
 		expect(hookRead).toBe(false);
 		expect(exactProviderFingerprint(oversized)).toBeUndefined();
 	});
+
+	it("sanctions monotonic tool_search schema expansions while rejecting unproved tool or history changes", () => {
+		const custody = new CacheCustody();
+		const baseTools = [{ name: "tool_search" }, { name: "read" }];
+		const expandedTools = [...baseTools, { name: "grep" }];
+		const baseExactTools = exactProviderFingerprint(baseTools)!;
+		const previous: LaneRequestPrefix = {
+			...prefix("system", baseTools, [user("turn 1"), { role: "assistant", content: [] }], { start: 0, count: 0 }),
+			toolDisclosure: { mode: "harness", baseExactTools, activated: [] },
+		};
+		const current: LaneRequestPrefix = {
+			...prefix("system", expandedTools, [user("turn 1"), { role: "assistant", content: [] }, user("turn 2")], {
+				start: 0,
+				count: 0,
+			}),
+			toolDisclosure: { mode: "harness", baseExactTools, activated: ["grep"] },
+		};
+
+		const divergence = compareRequestPrefix(previous, current, []);
+		expect(divergence).toEqual({
+			prefixIntact: false,
+			firstDivergentIndex: -1,
+			firstDivergentKind: "tools",
+			toolSchemaDisclosureExpansion: true,
+		});
+		custody.classify({ lane: "tool-search", prefixIntact: true, reasoning: "same" });
+		expect(
+			custody.classify({
+				lane: "tool-search",
+				reasoning: "same",
+				...divergence,
+			}),
+		).toMatchObject({
+			classification: "sanctioned",
+			kind: "tool-schema-disclosure",
+		});
+
+		// Reject when base granted tools change, activated tools shrink, or prior messages mutate.
+		const changedGrant: LaneRequestPrefix = {
+			...current,
+			toolDisclosure: {
+				mode: "harness",
+				baseExactTools: exactProviderFingerprint([{ name: "other" }])!,
+				activated: ["grep"],
+			},
+		};
+		expect(compareRequestPrefix(previous, changedGrant, []).toolSchemaDisclosureExpansion).toBeUndefined();
+
+		const replacedActivation: LaneRequestPrefix = {
+			...current,
+			toolDisclosure: { mode: "harness", baseExactTools, activated: ["bash"] },
+		};
+		expect(compareRequestPrefix(current, replacedActivation, []).toolSchemaDisclosureExpansion).toBeUndefined();
+
+		const mutatedHistory: LaneRequestPrefix = {
+			...prefix("system", expandedTools, [user("rewritten"), { role: "assistant", content: [] }], {
+				start: 0,
+				count: 0,
+			}),
+			toolDisclosure: { mode: "harness", baseExactTools, activated: ["grep"] },
+		};
+		expect(compareRequestPrefix(previous, mutatedHistory, []).toolSchemaDisclosureExpansion).toBeUndefined();
+	});
 });

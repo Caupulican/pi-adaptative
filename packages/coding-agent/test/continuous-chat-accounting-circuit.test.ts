@@ -649,4 +649,49 @@ describe("continuous chat response accounting circuit", () => {
 		expect(state.archivedMeasuredUsd).toBe(0.1);
 		expect(h.pendingTimers()).toBe(0);
 	});
+
+	it("inspects unresolved holds safely and clears acknowledged dead/unknown holds while sparing live owners", async () => {
+		const h = setup();
+		const run = h.start();
+		h.settle(0, missing);
+		await expect(run).rejects.toThrow("without reporting measured usage");
+
+		const inspector = new ContinuousChatSpendMeter(h.spendFile, () => 10, h.timers, undefined, undefined, h.journal);
+		const inspected = inspector.inspectUnresolved();
+		expect(inspected).toHaveLength(1);
+		expect(inspected[0]).toMatchObject({
+			status: "unknown",
+			reason: "unknown_usage",
+			sessionId: "session-a",
+			sessionDay: "1970-01-01",
+			ownerActionable: true,
+		});
+		expect("sessionFile" in inspected[0]!).toBe(false);
+
+		const repaired = inspector.acknowledgeUnresolved();
+		expect(repaired.cleared).toBe(1);
+		expect(repaired.remaining).toBe(0);
+		expect(repaired.tokens).toHaveLength(1);
+		expect(inspector.inspectUnresolved()).toEqual([]);
+		expect(inspector.hold(true)).toBeUndefined();
+
+		// Live active owner remains fenced even when acknowledgeUnresolved is invoked.
+		const aliveMeter = new ContinuousChatSpendMeter(
+			h.spendFile,
+			() => 10,
+			h.timers,
+			{
+				own: () => ({ pid: 4242, startTime: "100", hostname: "host-a", machineId: "m-a" }),
+				judge: () => "alive",
+			},
+			undefined,
+			h.journal,
+		);
+		aliveMeter.claim("b".repeat(64), h.identity());
+		expect(aliveMeter.inspectUnresolved()).toEqual([]);
+		const liveRepair = aliveMeter.acknowledgeUnresolved();
+		expect(liveRepair.cleared).toBe(0);
+		expect(liveRepair.remaining).toBe(0);
+		expect(JSON.parse(readFileSync(h.spendFile, "utf8")).circuits["b".repeat(64)]?.status).toBe("reserved");
+	});
 });

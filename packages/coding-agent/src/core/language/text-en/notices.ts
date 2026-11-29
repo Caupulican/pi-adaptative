@@ -589,4 +589,6 @@ export const NOTICES = {
 		paneUnverified: (paneId: string, reason: string) =>
 			`Herdr pane ${paneId} could not be verified (${reason}); placement falls back to managed-workspace.`,
 	},
+	continuousChatAccountingHeld: (count: number, detail: string) =>
+		`Memory summaries are paused by an unresolved accounting hold (${count} ${count === 1 ? "record" : "records"}${detail ? `, ${detail}` : ""}). Full history stays readable. Run /memory history repair-accounting I-accept-unmeasured-summary-cost to resume summaries.`,
 };

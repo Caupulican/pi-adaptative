@@ -262,6 +262,60 @@ export function advanceContinuousChatView(
 	return refreshContinuousChatView(state, nodes, "arrival");
 }
 
+function hasMergeableParent(
+	current: ContinuousChatViewState,
+	expectedMessages: number,
+	nodes: ReadonlyMap<string, ContinuousChatTreeNode>,
+): boolean {
+	for (let index = 0; index + 1 < current.entries.length; index++) {
+		const coordinate = continuousChatParentCoordinate(current.entries[index]!, current.entries[index + 1]!);
+		if (coordinate && nodes.has(continuousChatNodeKey(coordinate))) return true;
+	}
+	for (let id = current.totalMessages; id < expectedMessages; id++) {
+		if (nodes.has(continuousChatNodeKey({ level: 1, ordinal: Math.floor(id / 2) }))) return true;
+	}
+	return false;
+}
+
+/**
+ * Advances a view from `current.totalMessages` to `expectedMessages`, then runs a background refresh. When no pair in
+ * `current` or `[current.totalMessages, expectedMessages)` has a mergeable parent in `nodes`, the fast path produces
+ * the exact same partition, sizes, revision, and `batchPending` flag in O(V + K) instead of O(K * (V + K)).
+ */
+export function catchUpContinuousChatView(
+	current: ContinuousChatViewState,
+	expectedMessages: number,
+	nodes: ReadonlyMap<string, ContinuousChatTreeNode>,
+): ContinuousChatViewState {
+	if (current.totalMessages < expectedMessages && !hasMergeableParent(current, expectedMessages, nodes)) {
+		validateCompletePartition(current);
+		const entries: ContinuousChatViewEntry[] = [];
+		let bytes = 0;
+		for (const coordinate of current.entries) {
+			const entry = entryForCoordinate(coordinate, nodes);
+			entries.push(entry);
+			bytes += entry.size;
+		}
+		for (let id = current.totalMessages; id < expectedMessages; id++) {
+			const entry = entryForCoordinate({ level: 0, ordinal: id }, nodes);
+			entries.push(entry);
+			bytes += entry.size;
+		}
+		const state: ContinuousChatViewState = {
+			...current,
+			revision: current.revision + (expectedMessages - current.totalMessages) + 1,
+			totalMessages: expectedMessages,
+			batchPending: current.batchPending || bytes > current.highBytes ? bytes > current.lowBytes : false,
+			entries,
+		};
+		liveViewBytes.set(state, bytes);
+		return state;
+	}
+	let next = current;
+	while (next.totalMessages < expectedMessages) next = advanceContinuousChatView(next, next.totalMessages, nodes);
+	return refreshContinuousChatView(next, nodes, "background");
+}
+
 /** One rendered line, measured as the view's entries are: the line and its newline. */
 interface RenderedLine extends ContinuousChatNodeCoordinate {
 	text: string;

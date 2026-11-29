@@ -57,13 +57,13 @@ import type { ExtensionRunner } from "./extensions/index.ts";
 import type { MemoryProvider } from "./extensions/types.ts";
 import type { GoalState } from "./goals/goal-state.ts";
 import type { ActiveBranchView } from "./memory/active-branch-probe.ts";
+import {
+	type ContinuousChatAccountingHoldDiagnostic,
+	repairContinuousChatAccountingHold,
+} from "./memory/continuous-chat-accounting-health.ts";
 import type { ContinuousChatCompactionAdapterPort } from "./memory/continuous-chat-compaction-adapter.ts";
 import { ContinuousChatHost, type ContinuousChatHostPorts } from "./memory/continuous-chat-host.ts";
-import type { ContinuousChatLegacySource } from "./memory/continuous-chat-legacy-import.ts";
-import {
-	createContinuousChatLegacyForgetPredicate,
-	listContinuousChatLegacySessions,
-} from "./memory/continuous-chat-migration.ts";
+import { createContinuousChatLegacySource } from "./memory/continuous-chat-migration.ts";
 import {
 	CONTINUOUS_CHAT_LANE_IMAGE_MAX_BYTES,
 	CONTINUOUS_CHAT_LANE_PAGE_BYTES,
@@ -557,6 +557,8 @@ export type MemoryOperatorPort = Pick<
 	| "memoryRestoreManaged"
 	| "repairHistoryForgetState"
 	| "forgetHistorySession"
+	| "getContinuousChatAccountingDiagnostic"
+	| "repairHistoryAccountingState"
 >;
 
 export class MemoryController {
@@ -688,6 +690,7 @@ export class MemoryController {
 	 */
 	private _reviewLiveChatSummary(compaction: ContinuousChatCompactionAdapterPort): void {
 		if (this._activeMemorySystem !== "icm" || this._continuousChat === undefined) return;
+		compaction.checkAccountingHealth?.();
 		const refusal = this._summaryRefusal(compaction);
 		if (refusal !== undefined) {
 			this._reportSummaryRefusal(refusal);
@@ -771,20 +774,35 @@ export class MemoryController {
 
 	/** Repair an unknown permanent forget state on the operator's explicit, loss-acknowledging command. */
 	async repairHistoryForgetState(): Promise<{ ok: boolean; message: string }> {
-		if (!this._hierarchy) {
+		if (!this._hierarchy)
 			return { ok: false, message: "The summary hierarchy is not available in this session; nothing was repaired." };
-		}
 		return this._hierarchy.repairForgetState();
+	}
+
+	/** Read-only inspection of any owner-actionable unresolved continuous-chat summary accounting hold. */
+	getContinuousChatAccountingDiagnostic(): ContinuousChatAccountingHoldDiagnostic | undefined {
+		return this.deps.continuousChat?.compaction.inspectAccountingHold?.();
+	}
+
+	/** Clear owner-acknowledged unresolved summary accounting holds and wake live summary dispatch. */
+	repairHistoryAccountingState(): Promise<{ ok: boolean; message: string }> {
+		const compaction = this.deps.continuousChat?.compaction;
+		return repairContinuousChatAccountingHold({
+			acknowledge: compaction?.acknowledgeAccountingHold?.bind(compaction),
+			resumeRuntime: async () => {
+				this._continuousChat?.runtime.holdMayHaveLifted();
+				if (this._continuousChat) await this._continuousChat.runtime.retryFailedWork();
+			},
+		});
 	}
 
 	/** Forget one session's derived history summaries; the canonical session is untouched. */
 	async forgetHistorySession(sessionId: string): Promise<{ ok: boolean; message: string }> {
-		if (!this._hierarchy) {
+		if (!this._hierarchy)
 			return {
 				ok: false,
 				message: "The summary hierarchy is not available in this session; nothing was forgotten.",
 			};
-		}
 		const outcome = await this._hierarchy.forgetSession(sessionId);
 		return outcome.status === "forgotten"
 			? {
@@ -2704,7 +2722,10 @@ export class MemoryController {
 				projectKey: this._projectId(),
 				sessionId: this.deps.getSessionId(),
 				sessionFile: this.deps.getSessionFile?.(),
-				legacy: this._continuousChatLegacySource(),
+				legacy: createContinuousChatLegacySource(
+					{ cwd: this.deps.getCwd(), agentDir: this.deps.getAgentDir() },
+					() => new TranscriptSummaryStore({ agentDir: this.deps.getAgentDir(), projectId: this._projectId() }),
+				),
 				subscribeEntriesPersisted: subscribe,
 				warn: (message, hold) => {
 					if (hold?.reasons.includes("configuration")) this._reportSummaryRefusal(message);
@@ -2772,27 +2793,6 @@ export class MemoryController {
 		this._transitioning = false;
 		this.deps.refreshToolRegistry();
 		await host.start();
-	}
-
-	/**
-	 * The earlier sessions of this project for the ICM import, with their forget evidence. The forget state is read on the
-	 * first session that needs it, so an import that already completed never reads it; an unknown state rejects here.
-	 */
-	private _continuousChatLegacySource(): ContinuousChatLegacySource {
-		let forgets: Promise<(sessionId: string, signal?: AbortSignal) => Promise<boolean>> | undefined;
-		return {
-			sessions: (signal) =>
-				listContinuousChatLegacySessions({ cwd: this.deps.getCwd(), agentDir: this.deps.getAgentDir() }, signal),
-			isForgotten: async (sessionId, signal) => {
-				signal?.throwIfAborted();
-				forgets ??= createContinuousChatLegacyForgetPredicate(
-					new TranscriptSummaryStore({ agentDir: this.deps.getAgentDir(), projectId: this._projectId() }),
-					undefined,
-					signal,
-				);
-				return (await forgets)(sessionId, signal);
-			},
-		};
 	}
 
 	/** Stops the project chat of a replaced or shut-down generation; its queued records finish first. */

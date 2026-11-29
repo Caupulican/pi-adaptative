@@ -10,6 +10,7 @@ import type {
 	TextContent,
 	ToolArgumentValidationTelemetryEvent,
 	ToolResultMessage,
+	ToolSchemaDisclosureDecision,
 	Usage,
 } from "@caupulican/pi-ai";
 import type { ExecutionContext, ExecutionPathAuthority } from "./execution-context.ts";
@@ -598,6 +599,8 @@ export interface ProviderRequestSnapshotContext extends ProviderRequestAdmission
 	providerAccountKey?: string;
 	/** Request-local reasoning value that will be sent to transport. */
 	reasoning: SimpleStreamOptions["reasoning"];
+	/** Tool-schema disclosure decision applied to this request, if deferred tools were evaluated. */
+	readonly toolDisclosure?: ToolSchemaDisclosureDecision;
 	/** Zero-based admission generation for the accepted plan. */
 	attempt: number;
 }

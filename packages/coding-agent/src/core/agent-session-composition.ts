@@ -8,12 +8,13 @@ import { basename } from "node:path";
 import { type Api, type Message, type Model, planToolSchemaDisclosure } from "@caupulican/pi-ai";
 import type { Agent } from "../kernel/agent.ts";
 import { projectToolsForProvider } from "../kernel/provider-tool-projection.ts";
+import { classifyFailure } from "../kernel/reliability/classifier.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { ExternalCapabilityAcquisitionGate } from "./acquisition/external-capability-acquisition-gate.ts";
 import type { AdaptiveCapabilityController } from "./adaptive/adaptive-capability-controller.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
-import { orchestrationEventStoreDir } from "./agent-paths.ts";
+import { continuousChatSpendFile, orchestrationEventStoreDir } from "./agent-paths.ts";
 import type { AgentSession } from "./agent-session.ts";
 import type { AgentSessionConfig, AgentSessionEvent } from "./agent-session-contracts.ts";
 import type { CapabilityEnvelope, WorkerClaim } from "./autonomy/contracts.ts";
@@ -33,6 +34,7 @@ import { CONTEXT_VISIBILITY_LONG_CHARS, CONTEXT_VISIBILITY_SHORT_CHARS } from ".
 import type { MemoryPromptInclusionReport } from "./context/memory-diagnostics.ts";
 import type { ContextGcResult } from "./context-gc.ts";
 import type { ContextPipeline } from "./context-pipeline.ts";
+import type { SessionSemanticUsageDelivery } from "./cost/semantic-usage-delivery.ts";
 import type { SpawnedUsageTotals } from "./cost/usage-records.ts";
 import type { SemanticDecisionEngine } from "./decision/engine.ts";
 import { noulProbability } from "./decision/noul.ts";
@@ -63,13 +65,24 @@ import {
 	currentWorkerEvidenceIds,
 	recordAcceptedWorkerRequirementEvidence,
 } from "./goals/worker-requirement-evidence.ts";
+import type { HarnessNoticeKind, HarnessNoticeObservation } from "./harness-notice.ts";
 import { getResumableHumanInputSnapshot } from "./human-input.ts";
 import type { AutoLearnApplyPorts } from "./learning/auto-learn-proposals.ts";
 import { activeAutoLearnSkillContext } from "./learning/auto-learn-skill-evidence.ts";
 import { ObservationStore, observationKey } from "./learning/observation-store.ts";
 import { type LessonCandidate, type LessonJudge, routeLesson } from "./learning/structural-backlog.ts";
+import { continuousChatAccountingNotice } from "./memory/continuous-chat-accounting-health.ts";
+import {
+	type ContinuousChatCompactionAdapterPort,
+	type ContinuousChatPrefixSnapshot,
+	createContinuousChatCompactionAdapter,
+} from "./memory/continuous-chat-compaction-adapter.ts";
 import { type ContinuousChatRequestSource, splitContinuousChatRequest } from "./memory/continuous-chat-projection.ts";
+import { readContinuousChatSettings, validateContinuousChatSummaryModel } from "./memory/continuous-chat-settings.ts";
+import { sessionContinuousChatSpendMeter } from "./memory/continuous-chat-spend.ts";
 import type { MemoryController } from "./memory-controller.ts";
+import type { ModelRegistry } from "./model-registry.ts";
+import type { AccountModelCatalog } from "./model-router/account-models.ts";
 import type { ModelRouterController } from "./model-router-controller.ts";
 import { assertCurrentGoalObjective } from "./objective-execution/current-objective-execution.ts";
 import { createRepoGitDelivery } from "./objective-execution/delivery-proof.ts";
@@ -116,6 +129,7 @@ import { sameLaneVerificationDirective } from "./system-one/control-directive.ts
 import type { SystemOneController } from "./system-one/controller.ts";
 import type { SystemOneWorkerControl } from "./system-one/worker-control.ts";
 import { captureSessionTaskDirectoryContext } from "./tasks/task-directory-context.ts";
+import type { TimerPort } from "./util/timer-port.ts";
 
 export interface SessionOperatorProjectionWiringDeps {
 	readonly sessionManager: SessionManager;
@@ -1059,4 +1073,45 @@ export function sessionHostLaneDeps(
 		runModelHold: config.workerRunModelHold,
 		watchCommandBase: config.watchCommandBase,
 	};
+}
+
+/** Builds the ICM summary compaction adapter with shared spend tracking, self-monitoring notices, and failure feedback. */
+export function createSessionContinuousChatCompactionAdapter(deps: {
+	readonly agentDir: string;
+	readonly settingsManager: SettingsManager;
+	readonly modelRegistry: ModelRegistry;
+	readonly timer: TimerPort;
+	getForegroundRecovery(): ForegroundRecoveryController;
+	readonly accountModels: AccountModelCatalog;
+	readonly historyModels: Parameters<typeof validateContinuousChatSummaryModel>[1];
+	getUsage(): SessionSemanticUsageDelivery;
+	complete: Parameters<typeof createContinuousChatCompactionAdapter>[0]["complete"];
+	prefixHead(): ContinuousChatPrefixSnapshot;
+	observeNotice(kind: HarnessNoticeKind, read: () => HarnessNoticeObservation | undefined): void;
+}): ContinuousChatCompactionAdapterPort {
+	return createContinuousChatCompactionAdapter({
+		usage: deps.getUsage,
+		complete: deps.complete,
+		prefixHead: deps.prefixHead,
+		spend: sessionContinuousChatSpendMeter(
+			continuousChatSpendFile(deps.agentDir),
+			() => readContinuousChatSettings(deps.settingsManager).maxUsdPerDay,
+			deps.timer,
+			deps.modelRegistry,
+		),
+		summary: () =>
+			validateContinuousChatSummaryModel(readContinuousChatSettings(deps.settingsManager), deps.historyModels),
+		billing: deps.modelRegistry,
+		onModelFailure: async (model, errorMessage, receipt) => {
+			const message = errorMessage ?? "";
+			const classified = classifyFailure({ message, provider: model.provider });
+			if (classified.reason === "billing_or_quota") {
+				deps.getForegroundRecovery().markModelExhausted(`${model.provider}/${model.id}`, classified.retryAfterMs);
+			} else if (classified.reason === "model_unsupported" && receipt) {
+				await deps.accountModels.markRefused(receipt, message);
+			}
+		},
+		onAccountingHoldObserved: (hold) =>
+			deps.observeNotice("continuous-chat-accounting", () => continuousChatAccountingNotice(hold)),
+	});
 }

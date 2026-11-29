@@ -33,6 +33,10 @@ import {
 	providerAdmissionRefusalOf,
 } from "../provider-admission/refusal.ts";
 import type { TimerPort } from "../util/timer-port.ts";
+import {
+	buildContinuousChatAccountingDiagnostic,
+	type ContinuousChatAccountingHoldDiagnostic,
+} from "./continuous-chat-accounting-health.ts";
 import type {
 	ContinuousChatCompactionConversation,
 	ContinuousChatCompactionPort,
@@ -43,7 +47,12 @@ import { ContinuousChatAccountingHold } from "./continuous-chat-compaction.ts";
 import { renderContinuousChatViewBlocks } from "./continuous-chat-projection.ts";
 import { CONTINUOUS_CHAT_SYSTEM_PROMPT } from "./continuous-chat-prompt.ts";
 import type { ContinuousChatSummaryModelResolution } from "./continuous-chat-settings.ts";
-import { ContinuousChatAccountingClaimWriteError, type ContinuousChatSpendMeter } from "./continuous-chat-spend.ts";
+import {
+	ContinuousChatAccountingClaimWriteError,
+	type ContinuousChatAccountingRepairResult,
+	ContinuousChatAccountingUnresolved,
+	type ContinuousChatSpendMeter,
+} from "./continuous-chat-spend.ts";
 import type { ContinuousChatNodeCoordinate } from "./continuous-chat-tree.ts";
 
 /** The model a request ran on, as far as a provider's prompt cache tells models apart. */
@@ -111,6 +120,12 @@ export class ContinuousChatPrefixSource {
 export interface ContinuousChatCompactionAdapterPort extends ContinuousChatCompactionPort {
 	/** Throws one actionable Error when the configured summary model cannot run the chat's compactions. */
 	validate(): void;
+	/** Read-only inspection of any owner-actionable unresolved accounting hold. */
+	inspectAccountingHold?(): ContinuousChatAccountingHoldDiagnostic | undefined;
+	/** Inspects accounting health, logging and publishing any transition into or out of an owner-actionable hold. */
+	checkAccountingHealth?(): ContinuousChatAccountingHoldDiagnostic | undefined;
+	/** Operator-acknowledged clearing of unrecoverable spend holds. */
+	acknowledgeAccountingHold?(): ContinuousChatAccountingRepairResult;
 }
 
 export interface ContinuousChatCompactionAdapterDeps {
@@ -135,6 +150,8 @@ export interface ContinuousChatCompactionAdapterDeps {
 		errorMessage: string | undefined,
 		account?: ProviderResponseAccount,
 	): void | Promise<void>;
+	/** Called when owner-actionable unresolved accounting holds appear, change, or clear. */
+	onAccountingHoldObserved?(diagnostic: ContinuousChatAccountingHoldDiagnostic | undefined): void;
 }
 
 export class ContinuousChatCompactionAdapter implements ContinuousChatCompactionAdapterPort {
@@ -158,6 +175,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 	private settlementAlarmScheduled = false;
 	/** Epoch milliseconds before which the provider refused this lane; claims wait for it. */
 	private providerHoldUntil = 0;
+	private lastObservedAccountingHoldKey: string | undefined;
 
 	constructor(deps: ContinuousChatCompactionAdapterDeps) {
 		this.deps = deps;
@@ -263,6 +281,40 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		this.summaryModel();
 	}
 
+	inspectAccountingHold(): ContinuousChatAccountingHoldDiagnostic | undefined {
+		try {
+			return buildContinuousChatAccountingDiagnostic(this.deps.spend.inspectUnresolved());
+		} catch {
+			return undefined;
+		}
+	}
+
+	checkAccountingHealth(): ContinuousChatAccountingHoldDiagnostic | undefined {
+		const diagnostic = this.inspectAccountingHold();
+		if (diagnostic !== undefined) {
+			if (this.lastObservedAccountingHoldKey !== diagnostic.reasonKey) {
+				this.lastObservedAccountingHoldKey = diagnostic.reasonKey;
+				harnessLog.warn("memory", "memory summary accounting hold is unresolved", () => ({
+					count: diagnostic.count,
+					oldestDay: diagnostic.oldestDay ?? null,
+					sessions: diagnostic.sessionIds.map((id) => id.slice(0, 8)),
+					tokens: diagnostic.circuits.map((circuit) => circuit.token.slice(0, 8)),
+				}));
+				this.deps.onAccountingHoldObserved?.(diagnostic);
+			}
+		} else if (this.lastObservedAccountingHoldKey !== undefined) {
+			this.lastObservedAccountingHoldKey = undefined;
+			this.deps.onAccountingHoldObserved?.(undefined);
+		}
+		return diagnostic;
+	}
+
+	acknowledgeAccountingHold(): ContinuousChatAccountingRepairResult {
+		const result = this.deps.spend.acknowledgeUnresolved();
+		this.checkAccountingHealth();
+		return result;
+	}
+
 	dispatchHold(): ContinuousChatDispatchHold | undefined {
 		const meter = this.deps.spend;
 		const summary = this.deps.summary();
@@ -272,7 +324,8 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		let spend: string | undefined;
 		try {
 			spend = meter.hold(this.metered(summary.model));
-		} catch {
+		} catch (error) {
+			if (error instanceof ContinuousChatAccountingUnresolved) this.checkAccountingHealth();
 			return {
 				message: "Memory summaries wait for accounting storage.",
 				reasons: ["accounting"],
@@ -283,7 +336,10 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		const accountingWaitMs = this.accountingHold(
 			this.accountingKey(summary.model, this.deps.usage().captureOrigin().sessionId),
 		);
-		if (spend === undefined && providerWaitMs <= 0 && accountingWaitMs <= 0) return undefined;
+		if (spend === undefined && providerWaitMs <= 0 && accountingWaitMs <= 0) {
+			if (this.lastObservedAccountingHoldKey !== undefined) this.checkAccountingHealth();
+			return undefined;
+		}
 		// The hold lifts when its earliest reason may have: the next UTC day for the limit, the reset for the provider.
 		const wakes: number[] = [];
 		const reasons: ContinuousChatDispatchHold["reasons"][number][] = [];

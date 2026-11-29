@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
+import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	isProcessOwnerRecord,
 	judgeOwner,
@@ -26,6 +27,24 @@ import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
 /** What the chat's background summaries may spend per day on metered (API) models when the setting is unset. */
 export const DEFAULT_CONTINUOUS_CHAT_COMPACTION_MAX_USD_PER_DAY = 10;
 export const CONTINUOUS_CHAT_ACCOUNTING_COOLDOWN_MS = DEFAULT_RETRY_POLICY.maxDelayMs;
+
+export type ContinuousChatUnresolvedReason = "unknown_usage" | "abandoned_claim" | "pending_ack";
+
+export interface ContinuousChatUnresolvedCircuit {
+	readonly key: string;
+	readonly status: Circuit["status"];
+	readonly token: string;
+	readonly sessionId?: string;
+	readonly sessionDay?: string;
+	readonly reason: ContinuousChatUnresolvedReason;
+	readonly ownerActionable: boolean;
+}
+
+export interface ContinuousChatAccountingRepairResult {
+	readonly cleared: number;
+	readonly remaining: number;
+	readonly tokens: readonly string[];
+}
 const MAX_CIRCUITS = 256;
 const MAX_STATE_BYTES = 256 * 1024;
 const KEY_PATTERN = /^[a-f0-9]{64}$/;
@@ -484,17 +503,97 @@ export class ContinuousChatSpendMeter {
 			Object.entries(state.circuits).some(
 				([key, circuit]) =>
 					includes(key, circuit) &&
-					(circuit.status === "unknown" ||
-						(circuit.status === "reserved" &&
-							(!circuit.identity || this.owners.judge(circuit.owner) !== "alive")) ||
-						(circuit.status === "flight" &&
-							(!circuit.identity ||
-								this.owners.judge(circuit.owner) !== "alive" ||
-								unreadable.get(key) === circuit.token)) ||
-						((circuit.status === "held" || circuit.status === "settled") && circuit.pendingAck !== undefined)),
+					(this.unresolvedReason(circuit) !== undefined ||
+						(circuit.status === "flight" && unreadable.get(key) === circuit.token)),
 			),
 		);
 		if (unresolved) throw new ContinuousChatAccountingUnresolved();
+	}
+
+	private unresolvedReason(circuit: Circuit): ContinuousChatUnresolvedReason | undefined {
+		if (circuit.status === "unknown") return "unknown_usage";
+		if (circuit.status === "reserved" || circuit.status === "flight") {
+			return !circuit.identity || this.owners.judge(circuit.owner) !== "alive" ? "abandoned_claim" : undefined;
+		}
+		return (circuit.status === "held" || circuit.status === "settled") && circuit.pendingAck !== undefined
+			? "pending_ack"
+			: undefined;
+	}
+
+	/**
+	 * Inspect all unresolved accounting circuits that are currently holding summary admission.
+	 * Safe read-only diagnostic helper: never weakens locks or reveals raw session file paths.
+	 */
+	inspectUnresolved(): ContinuousChatUnresolvedCircuit[] {
+		return this.locked((state) => {
+			const results: ContinuousChatUnresolvedCircuit[] = [];
+			for (const [key, circuit] of Object.entries(state.circuits)) {
+				const reason = this.unresolvedReason(circuit);
+				if (reason === undefined) continue;
+				const identity =
+					circuit.status === "held" || circuit.status === "settled"
+						? circuit.pendingAck?.identity
+						: circuit.identity;
+				const dayCandidate = identity?.headerTimestamp.slice(0, 10);
+				const sessionDay = dayCandidate && isUtcDay(dayCandidate) ? dayCandidate : undefined;
+				const ownerActionable =
+					circuit.status === "unknown" ||
+					((circuit.status === "reserved" || circuit.status === "flight") &&
+						(!circuit.identity || this.owners.judge(circuit.owner) === "dead"));
+				results.push({
+					key,
+					status: circuit.status,
+					token: circuit.token,
+					...(identity ? { sessionId: identity.sessionId } : {}),
+					...(sessionDay ? { sessionDay } : {}),
+					reason,
+					ownerActionable,
+				});
+			}
+			return results;
+		});
+	}
+
+	/**
+	 * Explicitly clear owner-acknowledged unresolved circuits after attempting receipt reconciliation first.
+	 * Live or foreign/unknown-owner claims are left fenced so active processes are never disturbed.
+	 */
+	acknowledgeUnresolved(): ContinuousChatAccountingRepairResult {
+		try {
+			this.reconcile();
+		} catch (error) {
+			if (!(error instanceof ContinuousChatAccountingUnresolved)) throw error;
+		}
+		return this.locked((state) => {
+			let cleared = 0;
+			let remaining = 0;
+			const tokens: string[] = [];
+			for (const [key, circuit] of Object.entries(state.circuits)) {
+				const reason = this.unresolvedReason(circuit);
+				if (reason === undefined) continue;
+				const clearable =
+					circuit.status === "unknown" ||
+					((circuit.status === "reserved" || circuit.status === "flight") &&
+						(!circuit.identity || this.owners.judge(circuit.owner) === "dead")) ||
+					((circuit.status === "held" || circuit.status === "settled") && circuit.pendingAck !== undefined);
+				if (!clearable) {
+					remaining++;
+					continue;
+				}
+				state.circuits[key] = { status: "settled", token: circuit.token };
+				tokens.push(circuit.token);
+				cleared++;
+			}
+			if (cleared > 0) {
+				this.save(state);
+				harnessLog.warn("memory", "operator acknowledged unresolved summary accounting hold", {
+					cleared,
+					remaining,
+					tokens: tokens.map((token) => token.slice(0, 8)),
+				});
+			}
+			return { cleared, remaining, tokens };
+		});
 	}
 	/**
 	 * Daily spend hold on a summary whose spend is `metered` (`countsAgainstDollars` of its model; a caller that names no
@@ -523,15 +622,7 @@ export class ContinuousChatSpendMeter {
 	}
 	/** Recheck shared account rules under the same lock as each admission transition; the daily limit holds metered spend. */
 	private assertAccountAdmission(state: SpendState, validatedDay: string, metered: boolean): void {
-		if (
-			Object.values(state.circuits).some(
-				(item) =>
-					item.status === "unknown" ||
-					(item.status === "reserved" && (!item.identity || this.owners.judge(item.owner) !== "alive")) ||
-					(item.status === "flight" && (!item.identity || this.owners.judge(item.owner) !== "alive")) ||
-					((item.status === "held" || item.status === "settled") && item.pendingAck),
-			)
-		)
+		if (Object.values(state.circuits).some((item) => this.unresolvedReason(item) !== undefined))
 			throw new ContinuousChatAccountingUnresolved();
 		const limit = this.maxUsdPerDay();
 		if (metered && limit > 0 && state.day === validatedDay && state.usd >= limit)

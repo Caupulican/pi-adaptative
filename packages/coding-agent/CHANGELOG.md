@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+### Fixed
+
+- Speed up continuous-chat catch-up and startup session recovery by skipping redundant compaction checks when no nodes can merge, reusing index and segment file handles across bulk appends, and updating the local projection index directly on commit.
+- Include supervisor startup and verification timeout reasons alongside signal details when the runtime process exits before reporting ready.
+- Surface unresolved continuous-chat summary accounting holds via automatic harness notices and diagnostics, and add `/memory history repair-accounting I-accept-unmeasured-summary-cost` to clear stale unrecoverable holds and resume background summaries live.
+- Sanction cache-custody transitions when `self_compact` releases an ICM turn context or `tool_search` monotonically activates deferred tool schemas.
+
 ## [0.105.3] - 2026-11-29
 
 ### Fixed

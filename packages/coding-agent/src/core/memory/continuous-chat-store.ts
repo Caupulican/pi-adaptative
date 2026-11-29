@@ -39,6 +39,7 @@ import {
 	CONTINUOUS_CHAT_MAX_MESSAGES,
 	CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES,
 	CONTINUOUS_CHAT_NODE_INDEX_ENTRY_BYTES,
+	type ContinuousChatBatchLookup,
 	ContinuousChatCorruptError,
 	type ContinuousChatKeyEntry,
 	type ContinuousChatMessageLocation,
@@ -51,13 +52,13 @@ import {
 	encodeMessageIndexEntry,
 	encodeNodeIndexEntry,
 	ensureDurableDirectory,
-	findKeysIds,
 	insertKeysEntries,
 	keysHasRoom,
 	readJsonFile,
 	readKeysHeader,
 	readRecordAt,
 	rebuildKeysIndex,
+	withContinuousChatBatchLookup,
 	writeDurableAtomic,
 	writeNodeIndexAtomic,
 	writeRecordAt,
@@ -301,18 +302,6 @@ async function loadRoot(filePath: string, context?: MemoryReadContext): Promise<
 	const root = parseContinuousChatRoot(parsed);
 	if (root === undefined) throw new ContinuousChatCorruptError(filePath, "Invalid continuous-chat root");
 	return root;
-}
-
-function serializeRoot(root: ContinuousChatRoot): string {
-	return `${JSON.stringify(root)}\n`;
-}
-
-function recordLine(record: ContinuousChatRecord): string {
-	return `${JSON.stringify(record)}\n`;
-}
-
-function treeNodeLine(node: ContinuousChatTreeNode): string {
-	return `${JSON.stringify(node)}\n`;
 }
 
 /**
@@ -889,7 +878,11 @@ export class ContinuousChatStore {
 
 	/** The published record stored under `sourceKey`. Global across days. */
 	async findBySourceKey(sourceKey: string): Promise<ContinuousChatRecord | undefined> {
-		return this.findPublished(sourceKey, (await loadRoot(this.rootFile)).nextId);
+		const published = (await loadRoot(this.rootFile)).nextId;
+		await this.readProjection();
+		return withContinuousChatBatchLookup(this.keysIndexFile, this.messageIndexFile, this.mainDir, (lookup) =>
+			this.findPublished(sourceKey, published, lookup),
+		);
 	}
 
 	async readNode(
@@ -1417,7 +1410,7 @@ export class ContinuousChatStore {
 			const meta = this.projection!.meta();
 			root = { ...root, projectionId: meta.identity, projectionRevision: meta.revision };
 		}
-		await writeDurableAtomic(this.rootFile, serializeRoot(root));
+		await writeDurableAtomic(this.rootFile, `${JSON.stringify(root)}\n`);
 		this.indexedRevision = root.revision;
 		return root;
 	}
@@ -1428,42 +1421,46 @@ export class ContinuousChatStore {
 		const planned = new Map<string, ContinuousChatRecord>();
 		const created: ContinuousChatRecord[] = [];
 		const outcomes: Array<{ records: ContinuousChatRecord[]; deduplicated: boolean }> = [];
-		for (const units of inputs) {
-			const records: ContinuousChatRecord[] = [];
-			let fresh = 0;
-			for (const unit of units) {
-				const existing = planned.get(unit.sourceKey) ?? (await this.findPublished(unit.sourceKey, published));
-				if (existing !== undefined) {
-					records.push(existing);
-					continue;
+		await withContinuousChatBatchLookup(this.keysIndexFile, this.messageIndexFile, this.mainDir, async (lookup) => {
+			for (const units of inputs) {
+				const records: ContinuousChatRecord[] = [];
+				let fresh = 0;
+				for (const unit of units) {
+					const existing =
+						planned.get(unit.sourceKey) ?? (await this.findPublished(unit.sourceKey, published, lookup));
+					if (existing !== undefined) {
+						records.push(existing);
+						continue;
+					}
+					const id = published + created.length;
+					if (id >= CONTINUOUS_CHAT_MAX_MESSAGES) throw new RangeError("Continuous-chat log is full.");
+					const record: ContinuousChatRecord = {
+						schemaVersion: CONTINUOUS_CHAT_SCHEMA_VERSION,
+						id,
+						kind: unit.kind,
+						date: unit.date,
+						text: unit.text,
+						textBytes: unit.textBytes,
+						sourceKey: unit.sourceKey,
+					};
+					if (unit.source !== undefined) record.source = unit.source;
+					if (unit.toolClipping !== undefined) record.toolClipping = unit.toolClipping;
+					if (unit.toolOutput !== undefined) record.toolOutput = unit.toolOutput;
+					if (unit.images !== undefined) record.images = await persistImages(this.imagesDir, unit.images);
+					planned.set(unit.sourceKey, record);
+					created.push(record);
+					records.push(record);
+					fresh++;
 				}
-				const id = published + created.length;
-				if (id >= CONTINUOUS_CHAT_MAX_MESSAGES) throw new RangeError("Continuous-chat log is full.");
-				const record: ContinuousChatRecord = {
-					schemaVersion: CONTINUOUS_CHAT_SCHEMA_VERSION,
-					id,
-					kind: unit.kind,
-					date: unit.date,
-					text: unit.text,
-					textBytes: unit.textBytes,
-					sourceKey: unit.sourceKey,
-				};
-				if (unit.source !== undefined) record.source = unit.source;
-				if (unit.toolClipping !== undefined) record.toolClipping = unit.toolClipping;
-				if (unit.toolOutput !== undefined) record.toolOutput = unit.toolOutput;
-				if (unit.images !== undefined) record.images = await persistImages(this.imagesDir, unit.images);
-				planned.set(unit.sourceKey, record);
-				created.push(record);
-				records.push(record);
-				fresh++;
+				outcomes.push({ records, deduplicated: fresh === 0 });
 			}
-			outcomes.push({ records, deduplicated: fresh === 0 });
-		}
+		});
 		if (created.length === 0) return outcomes.map((outcome) => ({ revision: state.root.revision, ...outcome }));
 		const root = await this.commitRecordsLocked(created, state.root);
-		for (let id = state.root.nextId; id < root.nextId; id++) {
+		if (this.projectionWritable && this.projection?.meta().indexedThrough === state.root.nextId)
+			this.projection.index(created);
+		for (let id = state.root.nextId; id < root.nextId; id++)
 			this.nodeCache.rememberAbsent(continuousChatNodeKey({ level: 0, ordinal: id }));
-		}
 		const views = await settleContinuousChatViews(this.viewPort(), state.views, [true, true], root.nextId);
 		this.settled = { revision: root.revision, views };
 		this.requireScheduler().arrival(root.nextId);
@@ -1487,7 +1484,7 @@ export class ContinuousChatStore {
 		const locations: ContinuousChatMessageLocation[] = [];
 		let newest: SegmentEnd | undefined;
 		for (const group of groupByStorageDay(created, root.lastSegment)) {
-			const lines = group.records.map((record) => recordLine(record));
+			const lines = group.records.map((record) => `${JSON.stringify(record)}\n`);
 			const base = await appendDurably(join(this.mainDir, `${group.day}${SEGMENT_SUFFIX}`), lines.join(""));
 			let offset = base;
 			for (const [index, record] of group.records.entries()) {
@@ -1535,7 +1532,7 @@ export class ContinuousChatStore {
 		} else {
 			await this.assertNodeCanPublish(validated, state.root.nextId);
 			const day = continuousChatDay(validated.date);
-			const line = treeNodeLine(validated);
+			const line = `${JSON.stringify(validated)}\n`;
 			const offset = await appendDurably(join(this.treeDir, `${day}${SEGMENT_SUFFIX}`), line);
 			await this.writeNodeLocation(validated, {
 				dayNo: continuousChatDayNumber(day),
@@ -1742,28 +1739,31 @@ export class ContinuousChatStore {
 		assertMemoryReadActive(context);
 		return projection?.project(record) ?? record;
 	}
+	private decodeRecord(filePath: string, id: number, text: string, offset: number): ContinuousChatRecord {
+		const record = decodeLine(filePath, { text, offset, length: 0 }, "continuous-chat", parseContinuousChatRecord);
+		if (record.id !== id)
+			throw new ContinuousChatCorruptError(filePath, `Indexed message ${id} holds record ${record.id}`);
+		return record;
+	}
+
 	private async rawRecordAt(id: number, context?: MemoryReadContext): Promise<ContinuousChatRecord> {
 		const location = await this.readMessageLocation(id, context);
 		const filePath = segmentPath(this.mainDir, location.dayNo);
 		const line = await readLineAt(filePath, location.offset, location.length, context);
-		const record = decodeLine(filePath, line, "continuous-chat", parseContinuousChatRecord);
-		if (record.id !== id) {
-			throw new ContinuousChatCorruptError(filePath, `Indexed message ${id} holds record ${record.id}`);
-		}
-		return record;
+		return this.decodeRecord(filePath, id, line.text, line.offset);
 	}
 
-	/**
-	 * The published record stored under `sourceKey`. Digest hits are verified against the record's own sourceKey, and an
-	 * id at or above `published` is not yet visible to readers.
-	 */
-	private async findPublished(sourceKey: string, published: number): Promise<ContinuousChatRecord | undefined> {
-		const header = await readKeysHeader(this.keysIndexFile);
-		if (header === undefined) return undefined;
-		const ids = await findKeysIds(this.keysIndexFile, header, continuousChatSourceKeyDigest(sourceKey));
-		for (const id of ids) {
+	private async findPublished(
+		sourceKey: string,
+		published: number,
+		lookup: ContinuousChatBatchLookup,
+	): Promise<ContinuousChatRecord | undefined> {
+		for (const id of await lookup.findKeyIds(continuousChatSourceKeyDigest(sourceKey))) {
 			if (id >= published) continue;
-			const record = await this.recordAt(id);
+			const loc = await lookup.readLocation(id);
+			const filePath = segmentPath(this.mainDir, loc.dayNo);
+			const raw = this.decodeRecord(filePath, id, await lookup.readSegmentLine(loc), loc.offset);
+			const record = this.projection?.project(raw) ?? raw;
 			if (record.sourceKey === sourceKey) return record;
 		}
 		return undefined;
