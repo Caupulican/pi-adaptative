@@ -2,6 +2,7 @@ import { countHistoryWork, inheritHistoryWork } from "@caupulican/pi-ai/history-
 import type { AgentContextPlanFn, AgentMessage } from "../kernel/index.ts";
 import { messageHistoryVersion } from "../kernel/message-revision.ts";
 import { createCustomMessage } from "../kernel/messages.ts";
+import { ownerInputIdOf } from "../kernel/owner-input-stamp.ts";
 import { VersionedMessageFilter } from "../kernel/prefix-fold.ts";
 import { isContextPlanDispatchCurrent } from "../kernel/provider-request-planner.ts";
 import {
@@ -38,7 +39,7 @@ export function projectParentInputs(
 		| "getActiveParentInputWake"
 		| "getSkippedParentInputIds"
 		| "getMessageEntryId"
-	>,
+	> & { getEntry?: SessionManager["getEntry"] },
 	getSubmissionEpoch: () => number | undefined,
 ): AgentContextPlanFn {
 	let hidden: ReadonlySet<string> = new Set();
@@ -124,29 +125,44 @@ export function projectParentInputs(
 		// A saved assistant exchange can end the detached window. Reopen the same manifest for the request only.
 		const tail = wake && projected.findLast((row) => row.role !== "bashExecution" || !row.excludeFromContext);
 		const resumeWake = wake && tail?.role === "assistant";
-		const requestMessages = selection
-			? [
-					...projected,
-					createCustomMessage(
-						"parent-note-selection",
-						// Held notes may wait days for the owner: the saved time lets the model weigh their age.
-						`${parentNoteMarker(selection.selectionId)}\nHeld since ${new Date(Math.min(...selection.messages.map((message) => message.timestamp))).toISOString()}; check current state before acting on any of them.`,
-						false,
-						undefined,
-						new Date(selection.messages[0]!.timestamp).toISOString(),
-					),
-					...selection.messages,
-				]
-			: resumeWake
-				? [
-						...projected,
-						{
-							role: "user" as const,
-							content: wake.content,
-							timestamp: tail.timestamp,
-						},
-					]
-				: projected;
+		let requestMessages: AgentMessage[];
+		if (selection) {
+			const noteMessages: AgentMessage[] = [
+				createCustomMessage(
+					"parent-note-selection",
+					// Held notes may wait days for the owner: the saved time lets the model weigh their age.
+					`${parentNoteMarker(selection.selectionId)}\nHeld since ${new Date(Math.min(...selection.messages.map((message) => message.timestamp))).toISOString()}; check current state before acting on any of them.`,
+					false,
+					undefined,
+					new Date(selection.messages[0]!.timestamp).toISOString(),
+				),
+				...selection.messages,
+			];
+			let insertAt = projected.findIndex((message) => {
+				if (message.role !== "user") return false;
+				const source = request.sourceMessage?.(message) ?? message;
+				if (ownerInputIdOf(source) === selection.ownerInputId) return true;
+				const entryId = manager.getMessageEntryId(source);
+				const entry = entryId ? manager.getEntry?.(entryId) : undefined;
+				return entry?.type === "message" && entry.ownerInputId === selection.ownerInputId;
+			});
+			if (insertAt < 0) insertAt = projected.findLastIndex((message) => message.role === "compactionSummary");
+			requestMessages =
+				insertAt >= 0
+					? [...projected.slice(0, insertAt + 1), ...noteMessages, ...projected.slice(insertAt + 1)]
+					: [...projected, ...noteMessages];
+		} else if (resumeWake) {
+			requestMessages = [
+				...projected,
+				{
+					role: "user" as const,
+					content: wake.content,
+					timestamp: tail.timestamp,
+				},
+			];
+		} else {
+			requestMessages = projected;
+		}
 		inheritHistoryWork(projected, requestMessages);
 		return {
 			...plan,

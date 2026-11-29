@@ -42,7 +42,7 @@ export interface ProviderRequestRuntimeControllerDeps {
 		| "getActiveParentInputWake"
 		| "getSkippedParentInputIds"
 		| "getMessageEntryId"
-	>;
+	> & { getEntry?: SessionManager["getEntry"] };
 	getSubmissionEpoch(): number | undefined;
 	admitGoalRequest(reportSignal?: AbortSignal, reportCallId?: string): number | undefined;
 	ordinaryWork?: Pick<OrdinaryWorkController, "enrollCurrentOwner" | "reportingRevision">;

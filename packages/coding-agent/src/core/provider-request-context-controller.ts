@@ -37,6 +37,7 @@ import {
 	captureGoalContextProjection,
 	injectCompactGoalContext,
 	type RoutedGoalContext,
+	stripHistoricalGoalContinuationPayloads,
 } from "./goals/compact-goal-context.ts";
 import type { GoalState } from "./goals/goal-state.ts";
 import {
@@ -597,7 +598,11 @@ export class ProviderRequestContextController {
 					]
 				: []),
 		];
-		const durableMessages = injectCompactGoalContext(extensionPlan.messages, undefined);
+		const durableMessages = stripHistoricalGoalContinuationPayloads(
+			extensionPlan.messages,
+			this.deps.getGoalState?.(),
+			goalContextProjection,
+		).filtered;
 		inheritHistoryWork(messages, durableMessages);
 		// `sentPrefixCount` indexes `messages` as received above; `durableMessages` is the same
 		// conversation after transformBase/extension hooks/goal-context stripping may have reshaped

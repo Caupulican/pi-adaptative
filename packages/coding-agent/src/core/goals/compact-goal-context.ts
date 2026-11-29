@@ -1,6 +1,7 @@
 import type { TextContent } from "@caupulican/pi-ai";
 import { createCustomMessage } from "../../kernel/messages.ts";
 import { PrefixFirstMatchByFirstItem } from "../../kernel/prefix-fold.ts";
+import { TRANSIENT_RECORD_SUPERSEDING_NOTE } from "../../kernel/transient-records.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { getUnprovenGoalRequirementIds } from "./goal-acceptance.ts";
 import { GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE } from "./goal-continuation-prompt.ts";
@@ -70,6 +71,15 @@ function isGoalContinuationPayload(message: AgentMessage): boolean {
 }
 
 const continuationPayloads = new PrefixFirstMatchByFirstItem<AgentMessage>(isGoalContinuationPayload);
+
+function isMatchingRoutedGoalTrigger(message: AgentMessage, routed: RoutedGoalContext): boolean {
+	if (message.role !== "custom" || message.customType !== GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE) return false;
+	if (typeof message.content !== "string") return false;
+	return (
+		(message.content === routed.content && message.timestamp === routed.timestamp) ||
+		message.content === `${routed.content}${TRANSIENT_RECORD_SUPERSEDING_NOTE}`
+	);
+}
 
 /** Capture continuation-only facts before historical goal payloads are removed for context GC. */
 export function captureGoalContextProjection(
@@ -154,6 +164,35 @@ export function formatCompactGoalContext(
 }
 
 /**
+ * Strip historical goal continuation payloads while preserving the current turn's active routed
+ * trigger so pre-GC planning (`frozenBelow`, GC, enforcement) and transient reconciliation never
+ * strip and re-append the live trigger on every request of a goal turn.
+ */
+export function stripHistoricalGoalContinuationPayloads(
+	messages: AgentMessage[],
+	state: GoalState | undefined,
+	projection: GoalContextProjection = captureGoalContextProjection(messages),
+): { filtered: AgentMessage[]; active: boolean; routedContext?: RoutedGoalContext; hasMatchingTrigger: boolean } {
+	const active = state !== undefined && isGoalExecutionActive(state.status);
+	const routedContext =
+		active && projection.routedContext?.goalId === state.goalId ? projection.routedContext : undefined;
+	const first = continuationPayloads.find(messages);
+	const keepTriggerIndex =
+		routedContext && first >= 0
+			? messages.findLastIndex((message) => isMatchingRoutedGoalTrigger(message, routedContext))
+			: -1;
+	const hasMatchingTrigger = keepTriggerIndex >= 0;
+	let filtered = messages;
+	if (first >= 0) {
+		const kept = messages.filter(
+			(message, index) => index === keepTriggerIndex || !isGoalContinuationPayload(message),
+		);
+		if (kept.length !== messages.length) filtered = kept;
+	}
+	return { filtered, active, routedContext, hasMatchingTrigger };
+}
+
+/**
  * Strip every historical goal continuation payload and offer one current compact projection as a
  * host transient. The request planner records the projection durably when it changes and leaves
  * earlier records where they were; context GC packs the superseded ones.
@@ -163,10 +202,12 @@ export function injectCompactGoalContext(
 	state: GoalState | undefined,
 	projection: GoalContextProjection = captureGoalContextProjection(messages),
 ): AgentMessage[] {
-	const first = continuationPayloads.find(messages);
-	const filtered = first < 0 ? messages : messages.filter((message) => !isGoalContinuationPayload(message));
-	if (!state || !isGoalExecutionActive(state.status)) return filtered;
-	const routedContext = projection.routedContext;
+	const { filtered, active, routedContext, hasMatchingTrigger } = stripHistoricalGoalContinuationPayloads(
+		messages,
+		state,
+		projection,
+	);
+	if (!active || !state) return filtered;
 	return [
 		...filtered,
 		createCustomMessage(
@@ -176,18 +217,15 @@ export function injectCompactGoalContext(
 			{ goalId: state.goalId, revision: state.revision ?? 0 },
 			new Date().toISOString(),
 		),
-		...(routedContext?.goalId === state.goalId
+		...(routedContext && !hasMatchingTrigger
 			? [
-					{
-						role: "custom" as const,
-						customType: GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
-						// Array content passes through the native transient adapter without writing another
-						// durable trigger. The execution lease supplies it again after same-turn compaction.
-						content: [{ type: "text" as const, text: routedContext.content }],
-						display: false,
-						details: { goalId: routedContext.goalId },
-						timestamp: routedContext.timestamp,
-					},
+					createCustomMessage(
+						GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
+						routedContext.content,
+						false,
+						{ goalId: routedContext.goalId },
+						new Date(routedContext.timestamp).toISOString(),
+					),
 				]
 			: []),
 	];

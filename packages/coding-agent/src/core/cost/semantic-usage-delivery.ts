@@ -3,6 +3,7 @@ import { basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Usage } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { SessionMutationBusyError } from "../../kernel/session/session-append-order.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
 import { addUsage } from "../../kernel/usage.ts";
@@ -445,6 +446,7 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 	private retryDelayMs = RETRY_MIN_MS;
 	private failedThisPass = false;
 	private reconcileQueued = false;
+	private mutationIdleWaiting = false;
 	private unsubscribePersisted: (() => void) | undefined;
 	private isDisposed = false;
 	/** Set when a discard routes this owner's warnings: its handoff then waits for the runtime's file decision (finishDiscard). */
@@ -1226,12 +1228,15 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			}
 			entryId = existing.entryId;
 		} else {
-			if (this.fenceCause !== undefined) {
+			if (this.fenceCause !== undefined)
 				return { kind: "pending", reason: "ledger_uncertain", cause: this.fenceCause };
-			}
 			try {
 				entryId = this.ledger.append(report);
 			} catch (error) {
+				if (error instanceof SessionMutationBusyError && !this.ledger.persistenceUncertain()) {
+					this.scheduleMutationIdleReconcile();
+					return { kind: "pending", reason: "ledger_unverified", cause: causeOf(error) };
+				}
 				// The kernel fences the manager on the first failed write: nothing more is appended to this file.
 				this.noteLedgerFence(report.reportId);
 				return { kind: "pending", reason: "ledger_uncertain", cause: causeOf(error) };
@@ -1336,10 +1341,7 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		if (slot === undefined || (!entry.retained && !this.unresolved.has(reportId))) return;
 		this.staleCopies.set(reportId, entry.payload);
 		this.clearUnresolved(reportId);
-		if (this.removeReady) {
-			if (entry.payload.summaryAccounting !== undefined) this.confirmCanonicalCopy(slot, reportId, entry.payload);
-			else this.removeCopy(slot, reportId, entry.payload);
-		}
+		if (this.removeReady) this.retireCopy(slot, reportId, entry.payload);
 	}
 
 	private clearUnresolved(reportId: string): void {
@@ -1350,28 +1352,16 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		if (changed) this.notifySpending();
 	}
 
-	private removeCopy(slot: JournalSlot, reportId: string, payload: TypeSafeUsageReceipt): void {
+	private retireCopy(slot: JournalSlot, reportId: string, payload: TypeSafeUsageReceipt): void {
+		const change: JournalChange =
+			payload.summaryAccounting !== undefined
+				? confirmCanonicalSummaryChange(reportId, payload)
+				: (current) =>
+						current === undefined
+							? undefined
+							: withoutRecord(current, reportId, payload, new Date().toISOString());
 		try {
-			this.writeJournal(
-				"remove",
-				slot,
-				(current) =>
-					current === undefined ? undefined : withoutRecord(current, reportId, payload, new Date().toISOString()),
-				undefined,
-			);
-			this.staleCopies.delete(reportId);
-		} catch (error) {
-			const failure = this.failJournal("remove", error);
-			this.warnOnce(
-				"remove",
-				`The session's usage journal could not be updated (${failure.cause}); its records are retried.`,
-			);
-		}
-	}
-
-	private confirmCanonicalCopy(slot: JournalSlot, reportId: string, payload: TypeSafeUsageReceipt): void {
-		try {
-			this.writeJournal("remove", slot, confirmCanonicalSummaryChange(reportId, payload), undefined);
+			this.writeJournal("remove", slot, change, undefined);
 			this.staleCopies.delete(reportId);
 		} catch (error) {
 			const failure = this.failJournal("remove", error);
@@ -1388,8 +1378,7 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		for (const [reportId, payload] of [...this.staleCopies]) {
 			if (attempted && !this.removeReady) break;
 			attempted = true;
-			if (payload.summaryAccounting !== undefined) this.confirmCanonicalCopy(slot, reportId, payload);
-			else this.removeCopy(slot, reportId, payload);
+			this.retireCopy(slot, reportId, payload);
 		}
 	}
 
@@ -1601,7 +1590,7 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 			}
 			this.staleCopies.set(id, receipt);
 			this.clearUnresolved(id);
-			if (this.removeReady) this.removeCopy(slot, id, receipt);
+			if (this.removeReady) this.retireCopy(slot, id, receipt);
 		}
 	}
 
@@ -1726,15 +1715,26 @@ class SemanticUsageDelivery implements SessionSemanticUsageDelivery, LeaseOwner 
 		}
 	}
 
+	private scheduleMutationIdleReconcile(): void {
+		if (!this.ledger.whenMutationIdle) this.scheduleRetry();
+		else if (!this.mutationIdleWaiting && !this.isDisposed) {
+			this.mutationIdleWaiting = true;
+			const finish = (ok: boolean): void => {
+				this.mutationIdleWaiting = false;
+				if (!ok) this.scheduleRetry();
+				else if (!this.isDisposed) this.scheduleReconcile();
+			};
+			void this.ledger.whenMutationIdle().then(
+				() => finish(true),
+				() => finish(false),
+			);
+		}
+	}
+
 	/** Event-driven wake-up after a persisted batch. While a backoff retry is armed, storage is failing: the timer resumes the work. */
 	private scheduleReconcile(): void {
-		if (
-			this.reconcileQueued ||
-			this.isDisposed ||
-			(this.held.size === 0 && this.unresolved.size === 0 && this.staleCopies.size === 0) ||
-			this.retryTimer !== undefined
-		)
-			return;
+		if (this.reconcileQueued || this.isDisposed || this.retryTimer !== undefined) return;
+		if (this.held.size === 0 && this.unresolved.size === 0 && this.staleCopies.size === 0) return;
 		this.reconcileQueued = true;
 		queueMicrotask(() => {
 			this.reconcileQueued = false;

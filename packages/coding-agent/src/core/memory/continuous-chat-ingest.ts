@@ -320,9 +320,11 @@ export class ContinuousChatIngestor {
 	}
 
 	private async pass(): Promise<void> {
-		for (let task = this.queue[0]; task !== undefined; task = this.queue[0]) {
+		while (this.queue.length > 0) {
 			try {
-				await this.perform(task);
+				const consumed = await this.ingestNextBatch();
+				this.failure = undefined;
+				this.queue.splice(0, consumed);
 			} catch (error) {
 				const failure = error instanceof Error ? error : new Error(String(error));
 				// Each retry of the same failure is silent: only a new cause is reported.
@@ -332,13 +334,7 @@ export class ContinuousChatIngestor {
 				this.failure = failure;
 				return;
 			}
-			this.failure = undefined;
-			this.queue.shift();
 		}
-	}
-
-	private async perform(task: IngestTask): Promise<void> {
-		return this.logEntry(task.sessionId, task.entryId);
 	}
 
 	private async entryParts(
@@ -360,29 +356,82 @@ export class ContinuousChatIngestor {
 		];
 	}
 
-	private async logEntry(sessionId: string, entryId: string): Promise<void> {
-		const entry = this.deps.readEntry(entryId);
-		if (entry === undefined) throw new Error(`Persisted session entry ${entryId} is not readable.`);
+	private async ingestNextBatch(): Promise<number> {
 		const source = this.deps.getParentInputConsumptionSource();
-		for (const piece of await this.entryParts(entry, source)) {
-			const result = await this.deps.appender.append({
-				kind: piece.kind,
-				date: piece.date ?? entry.timestamp,
-				text: piece.text,
-				...(piece.images ? { images: piece.images } : {}),
-				...(piece.toolOutput ? { toolOutput: piece.toolOutput } : {}),
-				sourceKey: piece.sourceKey ?? `${sessionId}:${entryId}:${piece.part}`,
-				source: { sessionId, entryId: piece.sourceEntryId ?? entryId },
-			});
-			// Replayed appends cannot establish provenance for an arrival already present in the chat.
-			if (result.deduplicated || piece.sourceEntryId !== undefined) continue;
-			if ((entry.type === "message" && piece.kind !== "work") || this.liveWorkerReport(entry)) {
-				for (const record of result.records) {
-					if (record.source?.sessionId !== sessionId || record.source.entryId !== entryId) continue;
-					const { id } = record;
-					this.liveArrivals[id % MAX_TRACKED_ARRIVALS] = { id, sessionId, entryId };
+		const pending: Array<{
+			input: ContinuousChatAppendInput;
+			sessionId: string;
+			entryId: string;
+			trackArrival: boolean;
+		}> = [];
+		let tasksProcessed = 0;
+		for (const task of this.queue) {
+			let entry: SessionEntry | undefined;
+			let parts: ContinuousChatMessagePart[];
+			try {
+				entry = this.deps.readEntry(task.entryId);
+				if (entry === undefined) throw new Error(`Persisted session entry ${task.entryId} is not readable.`);
+				parts = await this.entryParts(entry, source);
+			} catch (error) {
+				if (tasksProcessed > 0) break;
+				throw error;
+			}
+			if (tasksProcessed > 0 && pending.length + parts.length > CONTINUOUS_CHAT_MAX_BULK_INPUTS) break;
+			const workerReport = this.liveWorkerReport(entry) !== undefined;
+			for (const piece of parts) {
+				pending.push({
+					input: {
+						kind: piece.kind,
+						date: piece.date ?? entry.timestamp,
+						text: piece.text,
+						...(piece.images ? { images: piece.images } : {}),
+						...(piece.toolOutput ? { toolOutput: piece.toolOutput } : {}),
+						sourceKey: piece.sourceKey ?? `${task.sessionId}:${task.entryId}:${piece.part}`,
+						source: { sessionId: task.sessionId, entryId: piece.sourceEntryId ?? task.entryId },
+					},
+					sessionId: task.sessionId,
+					entryId: task.entryId,
+					trackArrival:
+						piece.sourceEntryId === undefined &&
+						((entry.type === "message" && piece.kind !== "work") || workerReport),
+				});
+			}
+			tasksProcessed++;
+			if (pending.length >= CONTINUOUS_CHAT_MAX_BULK_INPUTS) break;
+		}
+		if (pending.length === 1) {
+			const item = pending[0]!;
+			this.recordLiveArrivals(item, await this.deps.appender.append(item.input));
+		} else {
+			for (let offset = 0; offset < pending.length; offset += CONTINUOUS_CHAT_MAX_BULK_INPUTS) {
+				const chunk = pending.slice(offset, offset + CONTINUOUS_CHAT_MAX_BULK_INPUTS);
+				const results = await this.deps.appender.appendMany(chunk.map((item) => item.input));
+				for (let index = 0; index < chunk.length; index++) {
+					const result = results[index];
+					if (result) this.recordLiveArrivals(chunk[index]!, result);
 				}
 			}
+		}
+		return tasksProcessed;
+	}
+
+	private recordLiveArrivals(
+		item: { sessionId: string; entryId: string; trackArrival: boolean },
+		result: {
+			deduplicated: boolean;
+			records: Array<{ id: number; source?: { sessionId: string; entryId: string } }>;
+		},
+	): void {
+		// Replayed appends cannot establish provenance for an arrival already present in the chat.
+		if (result.deduplicated || !item.trackArrival) return;
+		for (const record of result.records) {
+			if (record.source?.sessionId !== item.sessionId || record.source.entryId !== item.entryId) continue;
+			const { id } = record;
+			this.liveArrivals[id % MAX_TRACKED_ARRIVALS] = {
+				id,
+				sessionId: item.sessionId,
+				entryId: item.entryId,
+			};
 		}
 	}
 

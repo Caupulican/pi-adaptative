@@ -872,8 +872,9 @@ export class ForegroundRecoveryController {
 		messages: AgentMessage | AgentMessage[],
 		submissionLease?: ForegroundSubmissionLease,
 		signal?: AbortSignal,
+		onDispatched?: () => void,
 	): Promise<void> {
-		await this.runAgentExecution("prompt", messages, submissionLease, signal);
+		await this.runAgentExecution("prompt", messages, submissionLease, signal, undefined, onDispatched);
 	}
 
 	/** Continue from the already canonical agent history without replaying the original user message. */
@@ -990,17 +991,15 @@ export class ForegroundRecoveryController {
 		submissionLease?: ForegroundSubmissionLease,
 		signal?: AbortSignal,
 		beforeContinue?: () => boolean,
+		onDispatched?: () => void,
 	): Promise<void> {
 		let lease = submissionLease;
-		let releaseLease = false;
-		if (lease) {
-			if (!this.ownsSubmission(lease)) {
-				throw new AgentBusyError("Foreground submission authority is no longer active.");
-			}
-		} else {
+		const releaseLease = !lease;
+		if (lease && !this.ownsSubmission(lease))
+			throw new AgentBusyError("Foreground submission authority is no longer active.");
+		if (!lease) {
 			lease = this.tryAcquireSubmission();
 			if (!lease) throw new AgentBusyError("Agent is already processing.");
-			releaseLease = true;
 		}
 		if (this.activeRuns > 0) {
 			if (releaseLease && lease) this.releaseSubmission(lease);
@@ -1053,6 +1052,7 @@ export class ForegroundRecoveryController {
 			this.toolManifests.beginRoot(lease?.epoch, this.turnOrigin.origin(), Date.now());
 			if (mode !== "continue") {
 				if (!messages) throw new Error("Foreground prompt execution requires messages.");
+				onDispatched?.();
 				// prompt([]) creates fresh loop limits and recovery state over the committed transcript.
 				// continue() would inherit the previous prompt's provider-turn and failure budgets.
 				await this.deps.agent.prompt(mode === "committed" ? [] : messages);
@@ -1166,7 +1166,6 @@ export class ForegroundRecoveryController {
 					},
 					holdUndeliveredQueue,
 					() => this.atRuntimeMutationBoundary(lease, true, (begin) => this.deps.afterRun(begin, signal)),
-					// On failure, recheck input after afterRun before releasing the foreground.
 					() => {
 						if (primary) holdUndeliveredQueue();
 					},

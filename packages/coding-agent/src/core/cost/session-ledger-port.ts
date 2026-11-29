@@ -52,6 +52,8 @@ export interface SemanticUsageLedgerPort {
 	onPersisted(listener: (semanticUsageChanged: boolean) => void): () => void;
 	/** Whether a failed session write left the file's state unknown: the manager refuses appends until the file is reopened. */
 	persistenceUncertain(): boolean;
+	/** Resolves when any in-flight asynchronous session mutation drains so transient busy appends can retry immediately. */
+	whenMutationIdle?(): Promise<void>;
 }
 
 /** The JSON form of a report or of a stored row: the one comparison every identity check goes through. */
@@ -134,5 +136,6 @@ export function createSessionManagerLedgerPort(manager: SessionManager): Semanti
 				),
 			),
 		persistenceUncertain: () => manager.isPersistenceStateUncertain(),
+		whenMutationIdle: () => manager.whenMutationIdle(),
 	};
 }

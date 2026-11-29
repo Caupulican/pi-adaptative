@@ -1,0 +1,423 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
+import { describe, expect, it, vi } from "vitest";
+import { AgentSessionMessageDelivery } from "../src/core/agent-session-message-delivery.ts";
+import {
+	deriveSelfCompactionState,
+	SELF_COMPACTION_RELEASED_CUSTOM_TYPE,
+	SELF_COMPACTION_REQUEST_CUSTOM_TYPE,
+} from "../src/core/compaction/self-compaction.ts";
+import { sessionSemanticUsageOf } from "../src/core/cost/semantic-usage-delivery.ts";
+import {
+	captureGoalContextProjection,
+	injectCompactGoalContext,
+	stripHistoricalGoalContinuationPayloads,
+} from "../src/core/goals/compact-goal-context.ts";
+import { GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE } from "../src/core/goals/goal-continuation-prompt.ts";
+import { createGoalState } from "../src/core/goals/goal-state.ts";
+import {
+	type ContinuousChatAppendInput,
+	normalizeContinuousChatAppend,
+} from "../src/core/memory/continuous-chat-contracts.ts";
+import { ContinuousChatIngestor } from "../src/core/memory/continuous-chat-ingest.ts";
+import { ContinuousChatNodeCache } from "../src/core/memory/continuous-chat-tree.ts";
+import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
+import { projectParentInputs } from "../src/core/parent-input-projection.ts";
+import type { AgentContextPlanFn, AgentMessage } from "../src/kernel/index.ts";
+import { type OwnerInputId, stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
+import { parentNoteMarker } from "../src/kernel/session/parent-input-ledger.ts";
+import { SessionMutationBusyError } from "../src/kernel/session/session-append-order.ts";
+import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { adaptHostTransients } from "../src/kernel/transient-records.ts";
+import { QueuedMessageController, type QueuedMessageHost } from "../src/modes/interactive/queued-message-controller.ts";
+
+function assistantAnswer(
+	text: string,
+	timestamp: number,
+	stopReason: AssistantMessage["stopReason"] = "stop",
+): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "openai-responses",
+		provider: "openai",
+		model: "gpt-5",
+		usage: createEmptyUsage(),
+		stopReason,
+		timestamp,
+	};
+}
+
+describe("harness long-run stall and failure regressions", () => {
+	it("caches absent ICM tree nodes and clears negative lookups only when node arrives or cache resets", () => {
+		const cache = new ContinuousChatNodeCache(4, 3);
+		cache.rememberAbsent("0:0");
+		expect(cache.isAbsent("0:0")).toBe(true);
+		expect(cache.isAbsent("0:99")).toBe(false);
+
+		cache.rememberAbsent("0:1");
+		cache.rememberAbsent("0:2");
+		cache.rememberAbsent("0:3");
+		expect(cache.isAbsent("0:1")).toBe(false);
+		expect(cache.isAbsent("0:0")).toBe(true);
+
+		cache.remember("0:0", {
+			schemaVersion: 1,
+			level: 0,
+			ordinal: 0,
+			text: "user: hello",
+			size: 11,
+			date: "2026-11-29T00:00:00.000Z",
+		});
+		expect(cache.isAbsent("0:0")).toBe(false);
+		expect(cache.get("0:0")?.text).toBe("user: hello");
+
+		cache.clear();
+		expect(cache.get("0:0")).toBeUndefined();
+		expect(cache.isAbsent("0:2")).toBe(false);
+
+		const staleGeneration = cache.generation;
+		cache.clear();
+		cache.rememberAbsent("0:5", staleGeneration);
+		expect(cache.isAbsent("0:5")).toBe(false);
+	});
+
+	it("batches queued entries in ContinuousChatIngestor via appendMany", async () => {
+		const entry1: SessionEntry = {
+			type: "message",
+			id: "e1",
+			parentId: null,
+			timestamp: "2026-11-29T00:00:01.000Z",
+			message: { role: "user", content: "one", timestamp: 1 },
+		};
+		const entry2: SessionEntry = {
+			type: "message",
+			id: "e2",
+			parentId: "e1",
+			timestamp: "2026-11-29T00:00:02.000Z",
+			message: { role: "user", content: "two", timestamp: 2 },
+		};
+		const entries = new Map<string, SessionEntry>([
+			[entry1.id, entry1],
+			[entry2.id, entry2],
+		]);
+		const append = vi.fn(async () => {
+			throw new Error("single append should not run for a multi-entry queue burst");
+		});
+		let nextId = 0;
+		const appendMany = vi.fn(async (inputs: readonly ContinuousChatAppendInput[]) =>
+			inputs.map((input) => ({
+				revision: 1,
+				deduplicated: false,
+				records: normalizeContinuousChatAppend(input).map((unit) => ({
+					id: nextId++,
+					schemaVersion: 1 as const,
+					kind: unit.kind,
+					date: unit.date,
+					text: unit.text,
+					textBytes: unit.textBytes,
+					sourceKey: unit.sourceKey,
+					source: unit.source,
+				})),
+			})),
+		);
+		const ingestor = new ContinuousChatIngestor({
+			readEntry: (id) => entries.get(id),
+			getParentInputConsumptionSource: () => ({
+				sessionId: "s1",
+				readEntries: async () => new Map(),
+				findAncestors: async () => [],
+				isAncestor: async () => false,
+			}),
+			appender: { append, appendMany },
+			warn: () => {},
+		});
+
+		ingestor.ingestEntries("s1", [entry1.id, entry2.id]);
+		await ingestor.flush();
+
+		expect(append).not.toHaveBeenCalled();
+		expect(appendMany).toHaveBeenCalledTimes(1);
+		expect(appendMany.mock.calls[0]?.[0]).toHaveLength(2);
+	});
+
+	it("restores queued messages to the editor if Send Now aborts before agent.prompt() runs", async () => {
+		let editorText = "";
+		let shownStatus = "";
+		const host = {
+			session: {
+				isCompacting: false,
+				takeQueuedMessages: () => ({
+					steering: [{ text: "keep me", pasted: [] }],
+					followUp: [],
+				}),
+				abort: vi.fn(async () => {}),
+				waitForForegroundIdle: vi.fn(async () => {}),
+				prompt: vi.fn(async () => {
+					// Resolves without invoking onDispatched, simulating SubmissionPreflightAborted / isClosing.
+				}),
+				getSteeringMessages: () => [],
+				getFollowUpMessages: () => [],
+				getQueuedExtensionCommands: () => [],
+			},
+			ui: { requestRender: vi.fn() },
+			editor: {
+				getText: () => editorText,
+				getExpandedText: () => editorText,
+				getPastedRanges: () => [],
+				setText: (next: string) => {
+					editorText = next;
+				},
+			},
+			chatContainer: { clear: vi.fn(), addChild: vi.fn() },
+			pendingMessagesContainer: { clear: vi.fn(), addChild: vi.fn() },
+			activityLane: undefined,
+			extensionRunner: undefined,
+			clipboardQueue: { pending: [] },
+			clipboardImageStore: undefined,
+			pendingBashComponents: [],
+			compactionQueuedMessages: [],
+			showStatus: (message: string) => {
+				shownStatus = message;
+			},
+			showError: vi.fn(),
+			refreshAutonomyFooterStatus: vi.fn(),
+			getAppKeyDisplay: () => "alt+x",
+		} as unknown as QueuedMessageHost;
+
+		const controller = new QueuedMessageController(host);
+		await controller.sendQueuedMessagesNow();
+
+		expect(editorText).toContain("keep me");
+		expect(shownStatus.length).toBeGreaterThan(0);
+	});
+
+	it("refuses to steer triggerTurn custom messages when no live consumer is running and abandons stale compacted handoffs on assistant reply", async () => {
+		const steer = vi.fn();
+		const runAgentPrompt = vi.fn(async () => {
+			throw new Error("foreground busy");
+		});
+		const delivery = new AgentSessionMessageDelivery({
+			runtimeAdmission: () =>
+				({
+					run: async (_kind: string, _label: string, fn: (lease: unknown) => Promise<void>) => fn({}),
+				}) as never,
+			foregroundRecovery: () =>
+				({
+					tryAcquireSubmission: () => undefined,
+					releaseSubmission: () => {},
+					hasLiveConsumer: false,
+					ownsSubmission: () => false,
+					runAgentPrompt,
+				}) as never,
+			foregroundLifecycle: () => ({ appendCustomMessage: vi.fn() }) as never,
+			queueSessionMutation: async (fn) => fn(),
+			backgroundToolTasks: () => ({ list: () => [] }) as never,
+			agent: () => ({ steer, followUp: vi.fn(), appendMessage: vi.fn() }) as never,
+			pendingNextTurnMessages: () => [],
+			getSessionWorkState: () =>
+				({
+					phase: "system_one_evaluating",
+					busy: true,
+					foregroundBusy: true,
+					label: "System One evaluating",
+				}) as never,
+			sendCustomMessage: vi.fn(async () => {}),
+			emit: vi.fn(),
+			promptWithRuntimeLease: vi.fn(async () => {}),
+		});
+
+		await expect(
+			delivery.deliverCustomMessageWithLease(
+				{ customType: "self_compaction_handoff", content: "resume", display: true },
+				{ triggerTurn: true },
+			),
+		).rejects.toThrow("foreground busy");
+		expect(steer).not.toHaveBeenCalled();
+		expect(runAgentPrompt).toHaveBeenCalledTimes(1);
+
+		const reqEntry: SessionEntry = {
+			type: "custom",
+			id: "r1",
+			parentId: null,
+			timestamp: "2026-11-28T05:23:44.000Z",
+			customType: SELF_COMPACTION_REQUEST_CUSTOM_TYPE,
+			data: {
+				id: "h1",
+				note: "handoff note",
+				requestedAt: "2026-11-28T05:23:44.000Z",
+				level: "notice",
+				tokens: 1000,
+			},
+		};
+		const relEntry: SessionEntry = {
+			type: "custom",
+			id: "r2",
+			parentId: "r1",
+			timestamp: "2026-11-28T05:23:44.500Z",
+			customType: SELF_COMPACTION_RELEASED_CUSTOM_TYPE,
+			data: { handoffId: "h1" },
+		};
+		const userEntry: SessionEntry = {
+			type: "message",
+			id: "u1",
+			parentId: "r2",
+			timestamp: "2026-11-28T10:29:30.000Z",
+			message: { role: "user", content: "status?", timestamp: 1 },
+		};
+		const assistantEntry: SessionEntry = {
+			type: "message",
+			id: "a1",
+			parentId: "u1",
+			timestamp: "2026-11-28T10:42:23.000Z",
+			message: assistantAnswer("done", 2),
+		};
+		expect(deriveSelfCompactionState([reqEntry, relEntry]).status).toBe("compacted");
+		expect(deriveSelfCompactionState([reqEntry, relEntry, userEntry]).status).toBe("compacted");
+		expect(deriveSelfCompactionState([reqEntry, relEntry, userEntry, assistantEntry]).status).toBe("abandoned");
+	});
+
+	it("does not latch a permanent ledger fence on transient SessionMutationBusyError", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "pi-usage-busy-"));
+		try {
+			const agentDir = join(directory, "agent");
+			const sessionDir = join(directory, "sessions");
+			const manager = SessionManager.create(directory, ownerSessionStorageRoots(agentDir), sessionDir);
+			manager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+			manager.flushBufferedEntries();
+
+			const origAppend = manager.appendCustomEntry.bind(manager);
+			let busyOnce = true;
+			vi.spyOn(manager, "appendCustomEntry").mockImplementation((customType, data) => {
+				if (busyOnce) {
+					busyOnce = false;
+					throw new SessionMutationBusyError();
+				}
+				return origAppend(customType, data);
+			});
+
+			const delivery = sessionSemanticUsageOf(manager);
+			const usage = {
+				input: 10,
+				output: 5,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 15,
+				cost: { input: 0.0001, output: 0.0001, cacheRead: 0, cacheWrite: 0, total: 0.0002 },
+			};
+			const lease = delivery.begin("knowledge_collection");
+			const first = lease.record({
+				receiptId: "r-busy-1",
+				provider: "typesafe",
+				model: "jev-1.13.0",
+				attempt: 1,
+				route: "knowledge_collection",
+				usage,
+				costStatus: "catalog_priced",
+				priceKnown: true,
+			});
+			lease.release();
+			expect(first.kind).toBe("durably_pending");
+			expect("cause" in first ? first.cause : "").toContain("Session");
+
+			// Wait for whenMutationIdle() microtask reconcile to persist the retried report.
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			const lease2 = delivery.begin("knowledge_collection");
+			const second = lease2.record({
+				receiptId: "r-busy-2",
+				provider: "typesafe",
+				model: "jev-1.13.0",
+				attempt: 1,
+				route: "knowledge_collection",
+				usage,
+				costStatus: "catalog_priced",
+				priceKnown: true,
+			});
+			lease2.release();
+			expect(second.kind).toBe("physically_recorded");
+			expect(delivery.snapshot().retained).toBe(0);
+			delivery.dispose();
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves prefix stability for goal_continuation_trigger and parent-note-selection across tool-loop turns", async () => {
+		const goal = createGoalState({ goalId: "g1", userGoal: "Finish task", now: "2026-11-29T00:00:00.000Z" });
+		const triggerTimestamp = 1000;
+		const routed = {
+			goalId: "g1",
+			content: "Autonomous continuation directive",
+			timestamp: triggerTimestamp,
+		};
+		const liveTrigger: AgentMessage = {
+			role: "custom",
+			customType: GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
+			content: routed.content,
+			display: false,
+			timestamp: triggerTimestamp,
+		};
+		const request1History = [liveTrigger];
+		const projection1 = captureGoalContextProjection(request1History, routed);
+		const preGc1 = stripHistoricalGoalContinuationPayloads(request1History, goal, projection1).filtered;
+		expect(preGc1).toBe(request1History);
+		const out1 = injectCompactGoalContext(preGc1, goal, projection1);
+		const adapted1 = adaptHostTransients(out1.slice(preGc1.length));
+		expect(adapted1.passThrough).toHaveLength(0);
+		expect(out1[0]).toBe(liveTrigger);
+
+		const request2History = [...request1History, assistantAnswer("step 1", 1010)];
+		const projection2 = captureGoalContextProjection(request2History, routed);
+		const preGc2 = stripHistoricalGoalContinuationPayloads(request2History, goal, projection2).filtered;
+		expect(preGc2).toBe(request2History);
+		const out2 = injectCompactGoalContext(preGc2, goal, projection2);
+		const adapted2 = adaptHostTransients(out2.slice(preGc2.length));
+		expect(adapted2.passThrough).toHaveLength(0);
+		expect(out2[0]).toBe(liveTrigger);
+
+		const ownerMessage: AgentMessage = { role: "user", content: "please check the note", timestamp: 2000 };
+		stampOwnerInput(ownerMessage, "owner-in-1" as OwnerInputId);
+		const noteMessage: AgentMessage = {
+			role: "custom",
+			customType: "parent-note",
+			content: "note body",
+			display: false,
+			timestamp: 1500,
+		};
+		const selection = {
+			ownerInputId: "owner-in-1",
+			inputs: [{ entryId: "n1", deliveryId: "d1", payloadDigest: "dig" }],
+			messages: [noteMessage],
+			selectionId: "sel-1",
+			isCurrent: () => true,
+		};
+		const basePlan: AgentContextPlanFn = async (request) => ({ messages: request.messages });
+		const wrapped = projectParentInputs(
+			basePlan,
+			{
+				captureParentNotes: () => selection,
+				getPendingParentInputs: () => [],
+				getActiveParentInputWake: () => undefined,
+				getSkippedParentInputIds: () => new Set(),
+				getMessageEntryId: () => undefined,
+			},
+			() => 1,
+		);
+		const plan1 = await wrapped({ messages: [ownerMessage], attempt: 0, sentPrefixCount: 0 });
+		const plan2 = await wrapped({
+			messages: [ownerMessage, assistantAnswer("checking", 2100)],
+			attempt: 0,
+			sentPrefixCount: 1,
+		});
+		expect(plan1.messages[0]).toBe(ownerMessage);
+		expect(plan1.messages[1]?.role).toBe("custom");
+		expect(String(plan1.messages[1]?.role === "custom" ? plan1.messages[1].content : "")).toContain(
+			parentNoteMarker("sel-1"),
+		);
+		expect(plan2.messages.slice(0, 3)).toEqual(plan1.messages);
+		expect(plan2.messages[3]?.role).toBe("assistant");
+	});
+});

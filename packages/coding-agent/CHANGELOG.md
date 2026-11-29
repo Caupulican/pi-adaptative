@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### Fixed
+
+- Continuous chat caches missing history lookups and batches queued conversation entries into fewer storage writes during busy runs.
+- Using Send Now restores queued messages and images back to the editor if the turn is cancelled or interrupted before reaching the model.
+- Extension and system notices that start a new turn run directly when no live turn is active instead of waiting in the steering queue, and a pending self-compaction handoff clears automatically once a normal reply arrives.
+- Usage accounting waits for in-flight session writes to finish and retries instead of halting usage updates for the rest of the session.
+- Active goal continuations and held follow-up notes keep their position in the conversation instead of shifting on every tool call, preserving prompt cache reuse across multi-step turns.
+
 ## [0.105.2] - 2026-11-27
 
 ## [0.105.1] - 2026-11-25

@@ -35,6 +35,7 @@ type SupervisedSession = Pick<
 	| "getDecisionLedger"
 	| "sendCustomMessage"
 	| "abort"
+	| "waitForForegroundIdle"
 	| "selfCompactionHandoff"
 	| "getGoalStateSnapshot"
 	| "saveGoalStateSnapshot"
@@ -175,8 +176,9 @@ export class BotTurnSupervision implements SessionTurnObserver {
 	private async steer(directive: string, delivery: "queue" | "now"): Promise<void> {
 		const message = { customType: BOT_SUPERVISION_STEER_CUSTOM_TYPE, content: directive, display: true };
 		if (delivery === "now" && this.session.isStreaming) {
-			// Interrupt, then open the next turn on the directive, as a worker is interrupted and resumed on it.
+			// Interrupt, wait for the aborted turn's lease to release, then open the next turn on the directive.
 			await this.session.abort(interfaceText().botTeam.botTurnAbortReasons.systemOneRedirected);
+			await this.session.waitForForegroundIdle();
 			await this.session.sendCustomMessage(message, { triggerTurn: true });
 			return;
 		}

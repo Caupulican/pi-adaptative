@@ -126,6 +126,7 @@ export class QueuedMessageController {
 		const { text, pasted } = joinOwnerWords(entries, "\n\n");
 		const images = entries.flatMap((entry) => entry.images ?? []);
 		this.host.activityLane?.announce(interfaceText().queue.interrupting(entries.length), "neutral");
+		let dispatched = false;
 		try {
 			await this.host.session.abort("send now", { ordinaryWork: "transfer" });
 			// The aborted prompt still holds the foreground lease until its tail finishes; a root prompt
@@ -135,21 +136,37 @@ export class QueuedMessageController {
 				images: images.length ? images : undefined,
 				pasted,
 				processSlashCommands: false,
+				withdrawUndispatchedEcho: true,
+				onDispatched: () => {
+					dispatched = true;
+				},
 			});
+			if (!dispatched) {
+				this.restoreEntriesToEditor(entries);
+				this.host.showStatus(interfaceText().queue.restored(entries.length));
+			}
 		} catch (error) {
-			// Failed submission returns the complete input through the same clipboard owner as take-back.
-			const back = joinOwnerWords(
-				[...this.restoreInputImages(entries), this.editorWords()].filter((part) => part.text.trim()),
-				"\n\n",
-			);
-			this.host.editor.setText(back.text, back.pasted);
 			const detail = error instanceof Error ? error.message : String(error);
-			this.host.showError(interfaceText().queue.sendNowFailed(detail, images.length > 0));
+			if (!dispatched) {
+				// Failed pre-dispatch returns the complete input through the same clipboard owner as take-back.
+				this.restoreEntriesToEditor(entries);
+				this.host.showError(interfaceText().queue.sendNowFailed(detail, images.length > 0));
+			} else {
+				this.host.showError(detail);
+			}
 		} finally {
 			this.host.refreshAutonomyFooterStatus();
 		}
 		this.updatePendingMessagesDisplay();
 		this.host.ui.requestRender();
+	}
+
+	private restoreEntriesToEditor(entries: readonly UserInputSubmission[]): void {
+		const back = joinOwnerWords(
+			[...this.restoreInputImages(entries), this.editorWords()].filter((part) => part.text.trim()),
+			"\n\n",
+		);
+		this.host.editor.setText(back.text, back.pasted);
 	}
 
 	updatePendingMessagesDisplay(): void {

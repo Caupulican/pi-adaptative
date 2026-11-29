@@ -1900,12 +1900,16 @@ export class AgentSession {
 			getAgentDir: () => this._agentDir,
 			getReflectionSignal: () => this._reflectionAbort.signal,
 			getBaseSystemPrompt: () => this._baseSystemPrompt,
-			runAgentPrompt: (messages, signal) =>
-				this._foregroundRecovery.runAgentPrompt(messages, this._promptSubmission.foregroundPromptLease, signal),
+			runAgentPrompt: (messages, signal, onDispatched) =>
+				this._foregroundRecovery.runAgentPrompt(
+					messages,
+					this._promptSubmission.foregroundPromptLease,
+					signal,
+					onDispatched,
+				),
 			runAgentContinuation: (signal) =>
 				this._foregroundRecovery.runAgentContinuation(this._promptSubmission.foregroundPromptLease, signal),
-			buildSystemPromptForToolNames: (toolNames) =>
-				this._systemPromptBuilder.buildSystemPromptForToolNames(toolNames),
+			buildSystemPromptForToolNames: (tools) => this._systemPromptBuilder.buildSystemPromptForToolNames(tools),
 			noteRoutedToolOmissions: (withheld) => this._runtimeBuilder.noteRoutedCapabilityOmissions(withheld),
 			refreshCurrentModelFromRegistry: () => this._refreshCurrentModelFromRegistry(),
 			runIsolatedCompletion: (opts) => this.runIsolatedCompletion(opts),

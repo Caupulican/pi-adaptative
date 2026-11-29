@@ -389,6 +389,10 @@ export interface PromptOptions {
 	 * with the reason); a hidden internal turn carries no input and reports none.
 	 */
 	preflightResult?: (success: boolean, ended?: OwnerInputEnd) => void;
+	/** Called once the submission has cleared preflight/preparation and is handing off to `agent.prompt()`. */
+	onDispatched?: () => void;
+	/** Withdraw an early-painted unpersisted user echo when submission unwinds before dispatch (Send Now). */
+	withdrawUndispatchedEcho?: boolean;
 	/** Permit idle goal continuation after this prompt settles. Defaults to true. */
 	autoContinueGoal?: boolean;
 	/** Hidden internal turn persisted as a typed context marker. */

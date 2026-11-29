@@ -1042,9 +1042,8 @@ export class SessionManager {
 		const sessionId = this.sessionId;
 		const fileEntries = this.fileEntries;
 		const identity = options.identity ?? captureSessionAppendIdentity(sessionId, sessionFile, entries);
-		if (entries.length !== encodedEntries.length) {
+		if (entries.length !== encodedEntries.length)
 			throw new Error("Session persistence encoding count does not match the entry batch.");
-		}
 		if (this.persistenceStateUncertain) {
 			throw new Error(
 				"Session persistence state is uncertain after a failed write; reopen the session file or start a new session before appending.",
@@ -1513,6 +1512,10 @@ export class SessionManager {
 
 	settleBackgroundAppends(): Promise<void> {
 		this.#backgroundAppends = false;
+		return this.#appendOrder.whenIdle();
+	}
+
+	whenMutationIdle(): Promise<void> {
 		return this.#appendOrder.whenIdle();
 	}
 

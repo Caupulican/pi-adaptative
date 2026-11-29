@@ -21,7 +21,10 @@ import {
 	recordLiveWorkerHandoff,
 	recordLiveWorkerReport,
 } from "../src/core/delegation/worker-handoff-provenance.ts";
-import { normalizeContinuousChatAppend } from "../src/core/memory/continuous-chat-contracts.ts";
+import {
+	type ContinuousChatAppendInput,
+	normalizeContinuousChatAppend,
+} from "../src/core/memory/continuous-chat-contracts.ts";
 import {
 	CONTINUOUS_CHAT_WORK_REPORT_CUSTOM_TYPE,
 	ContinuousChatIngestor,
@@ -793,13 +796,13 @@ it("requires a live session message for every intervening project record", async
 			findAncestors: async () => [],
 			isAncestor: async () => false,
 		}),
-		appender: {
-			append: async (input) => ({
+		appender: (() => {
+			const append = async (input: ContinuousChatAppendInput) => ({
 				revision: 1,
 				deduplicated: false,
 				records: normalizeContinuousChatAppend(input).map((unit) => ({
 					id: nextId++,
-					schemaVersion: 1,
+					schemaVersion: 1 as const,
 					kind: unit.kind,
 					date: unit.date,
 					text: unit.text,
@@ -807,9 +810,12 @@ it("requires a live session message for every intervening project record", async
 					sourceKey: unit.sourceKey,
 					source: unit.source,
 				})),
-			}),
-			appendMany: async () => [],
-		},
+			});
+			return {
+				append,
+				appendMany: async (inputs: readonly ContinuousChatAppendInput[]) => Promise.all(inputs.map(append)),
+			};
+		})(),
 		warn: () => {},
 	});
 	ingestor.ingestEntries("owner", [entry.id, report.id, fabricated.id]);

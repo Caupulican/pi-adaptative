@@ -83,6 +83,7 @@ import type {
 } from "./continuous-chat-scheduler.ts";
 import { openContinuousChatScheduler } from "./continuous-chat-scheduler-store.ts";
 import {
+	ContinuousChatNodeCache,
 	type ContinuousChatNodeCoordinate,
 	type ContinuousChatTreeNode,
 	continuousChatNodeFirstMessage,
@@ -387,7 +388,7 @@ export class ContinuousChatStore {
 	readonly keysIndexFile: string;
 	readonly nodeIndexDir: string;
 	readonly leaseFile: string;
-	private readonly nodeCache = new Map<string, ContinuousChatTreeNode>();
+	private readonly nodeCache = new ContinuousChatNodeCache(CONTINUOUS_CHAT_NODE_CACHE_ENTRIES);
 	private scheduler: ContinuousChatScheduler | undefined;
 	private projection: ContinuousChatRecordProjection | undefined;
 	private projectionWritable = false;
@@ -1036,6 +1037,7 @@ export class ContinuousChatStore {
 				this.settled = undefined;
 				this.rendered = undefined;
 				this.renderedBirth = undefined;
+				this.nodeCache.clear();
 				throw error;
 			}
 		});
@@ -1457,10 +1459,11 @@ export class ContinuousChatStore {
 			}
 			outcomes.push({ records, deduplicated: fresh === 0 });
 		}
-		if (created.length === 0) {
-			return outcomes.map((outcome) => ({ revision: state.root.revision, ...outcome }));
-		}
+		if (created.length === 0) return outcomes.map((outcome) => ({ revision: state.root.revision, ...outcome }));
 		const root = await this.commitRecordsLocked(created, state.root);
+		for (let id = state.root.nextId; id < root.nextId; id++) {
+			this.nodeCache.rememberAbsent(continuousChatNodeKey({ level: 0, ordinal: id }));
+		}
 		const views = await settleContinuousChatViews(this.viewPort(), state.views, [true, true], root.nextId);
 		this.settled = { revision: root.revision, views };
 		this.requireScheduler().arrival(root.nextId);
@@ -1539,7 +1542,7 @@ export class ContinuousChatStore {
 				offset,
 				length: Buffer.byteLength(line, "utf8") - 1,
 			});
-			this.rememberNode(key, validated);
+			this.nodeCache.remember(key, validated);
 			// A node changes the tree, so the revision moves too: readers that cache by revision re-read the views.
 			const root = await this.writeRootLocked({ ...state.root, revision: state.root.revision + 1 });
 			const [turn, causal] = state.views;
@@ -1577,13 +1580,11 @@ export class ContinuousChatStore {
 	/** A node covers only published messages, and both its children must already be in the tree. */
 	private async assertNodeCanPublish(node: ContinuousChatTreeNode, published: number): Promise<void> {
 		const coveredUntil = continuousChatNodeFirstMessage(node) + continuousChatNodeMessageCount(node.level);
-		if (!Number.isSafeInteger(coveredUntil) || coveredUntil > published) {
+		if (!Number.isSafeInteger(coveredUntil) || coveredUntil > published)
 			throw new TypeError("Continuous-chat tree node covers messages that are not logged.");
-		}
 		for (const child of node.children ?? []) {
-			if ((await this.nodeAt(child)) === undefined) {
+			if ((await this.nodeAt(child)) === undefined)
 				throw new TypeError("Continuous-chat parent cannot publish before both children.");
-			}
 		}
 	}
 
@@ -1594,20 +1595,26 @@ export class ContinuousChatStore {
 	): Promise<ContinuousChatTreeNode | undefined> {
 		await this.readProjection(context);
 		const key = continuousChatNodeKey(coordinate);
-		const cached = context === undefined ? this.nodeCache.get(key) : undefined;
-		if (cached !== undefined) {
-			if (!this.isProjectionCurrent(cached, cached.projectionRevision ?? 0)) {
+		const generation = this.nodeCache.generation;
+		const cacheAbsent = context === undefined && this.lease !== undefined;
+		if (context === undefined) {
+			if (cacheAbsent && this.nodeCache.isAbsent(key)) return undefined;
+			const cached = this.nodeCache.get(key);
+			if (cached !== undefined) {
+				if (this.isProjectionCurrent(cached, cached.projectionRevision ?? 0)) return cached;
 				this.nodeCache.delete(key);
+				if (cacheAbsent) this.nodeCache.rememberAbsent(key, generation);
 				return undefined;
 			}
-			this.nodeCache.delete(key);
-			this.nodeCache.set(key, cached);
-			return cached;
 		}
 		const node = await this.readNodeFromDisk(coordinate, context);
-		if (node !== undefined && !this.isProjectionCurrent(node, node.projectionRevision ?? 0)) return undefined;
-		if (node !== undefined) this.rememberNode(key, node);
-		return node;
+		const current =
+			node !== undefined && this.isProjectionCurrent(node, node.projectionRevision ?? 0) ? node : undefined;
+		if (context === undefined) {
+			if (current !== undefined) this.nodeCache.remember(key, current, generation);
+			else if (cacheAbsent) this.nodeCache.rememberAbsent(key, generation);
+		}
+		return current;
 	}
 
 	private async readNodeFromDisk(
@@ -1648,13 +1655,6 @@ export class ContinuousChatStore {
 
 	private nodeIndexFile(level: number): string {
 		return join(this.nodeIndexDir, `${level}.idx`);
-	}
-
-	private rememberNode(key: string, node: ContinuousChatTreeNode): void {
-		this.nodeCache.set(key, node);
-		if (this.nodeCache.size <= CONTINUOUS_CHAT_NODE_CACHE_ENTRIES) return;
-		const oldest = this.nodeCache.keys().next();
-		if (!oldest.done) this.nodeCache.delete(oldest.value);
 	}
 
 	/** Expose only recent projected role tags, never text, paths, tool arguments, or owner identifiers. */

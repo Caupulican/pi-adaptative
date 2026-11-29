@@ -201,7 +201,7 @@ export interface ModelRouterControllerDeps extends RoutedSessionAppendPort {
 	getBaseSystemPrompt(): string;
 	/** The session-owned foreground drive loop; the routed path delegates every turn here. The
 	 * submission's cancellation signal rides along so the drive loop can read it before the run. */
-	runAgentPrompt(messages: AgentMessage | AgentMessage[], signal?: AbortSignal): Promise<void>;
+	runAgentPrompt(msgs: AgentMessage | AgentMessage[], signal?: AbortSignal, onDispatched?: () => void): Promise<void>;
 	/** Continue from canonical history after a committed cheap-route escalation. */
 	runAgentContinuation(signal?: AbortSignal): Promise<void>;
 	/** Rebuilds the system prompt for a filtered tool surface (routed-model capability shedding). */
@@ -1449,10 +1449,11 @@ export class ModelRouterController {
 		persistDecision = true,
 		continueFromCanonicalHistory = false,
 		signal?: AbortSignal,
+		onDispatched?: () => void,
 	): Promise<void> {
 		if (!routedModel) {
 			if (continueFromCanonicalHistory) await this.deps.runAgentContinuation(signal);
-			else await this.deps.runAgentPrompt(messages, signal);
+			else await this.deps.runAgentPrompt(messages, signal, onDispatched);
 			return;
 		}
 		if (!isModelInRouterPool(this.deps.getCandidatePool(), routedModel)) {
@@ -1472,6 +1473,7 @@ export class ModelRouterController {
 				persistDecision,
 				continueFromCanonicalHistory,
 				signal,
+				onDispatched,
 			);
 		}
 
@@ -1612,7 +1614,7 @@ export class ModelRouterController {
 				}
 			}
 			if (continueFromCanonicalHistory) await this.deps.runAgentContinuation(signal);
-			else await this.deps.runAgentPrompt(messages, signal);
+			else await this.deps.runAgentPrompt(messages, signal, onDispatched);
 			// A provider hook can report a persistence failure as a turn result. It still cannot
 			// authorize escalation or replay of messages whose write outcome remains unresolved.
 			if (bufferRoutedTurn && this._modelRouterSessionBuffer?.uncertain)

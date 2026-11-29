@@ -363,6 +363,9 @@ export function applySelfCompactionEntry(state: SelfCompactionState, entry: Sess
 			) {
 				return { ...state, status: "delivered" };
 			}
+			if (entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "error") {
+				return { ...state, status: "abandoned" };
+			}
 			return state;
 		case "delivered":
 			if (entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "error") {

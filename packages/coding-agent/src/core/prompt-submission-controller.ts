@@ -577,9 +577,10 @@ export class PromptSubmissionController {
 	private releaseEarlyDisplayedUserMessage(
 		message: AgentMessage | undefined,
 		queuedOwnerInput: PendingInputHandle | undefined,
+		withdrawEcho?: boolean,
 	): void {
 		if (message === undefined || !this.deps.earlyDisplayedUserMessages.delete(message)) return;
-		if (queuedOwnerInput !== undefined) this.deps.emit({ type: "user_message_withdrawn", message });
+		if (queuedOwnerInput !== undefined || withdrawEcho) this.deps.emit({ type: "user_message_withdrawn", message });
 	}
 
 	/**
@@ -1237,7 +1238,7 @@ export class PromptSubmissionController {
 			// The turn never reached the foreground run, so the authoritative message_start that would
 			// normally consume this entry (see _handleAgentEvent) never fires — un-register it here
 			// instead of leaking the reference.
-			this.releaseEarlyDisplayedUserMessage(userMessage, lifecycle.queued);
+			this.releaseEarlyDisplayedUserMessage(userMessage, lifecycle.queued, options?.withdrawUndispatchedEcho);
 			// The routing/prep phase (routing_start above) failed before ever reaching the turn — end
 			// it here, or the UI's "working" indicator for it spins forever with nothing behind it.
 			if (routingStarted) this.deps.emit({ type: "routing_end" });
@@ -1263,7 +1264,7 @@ export class PromptSubmissionController {
 			releaseSubmissionSignal?.();
 			// Same unwind as the preflight-failure path above: the turn never reached the run, so the
 			// authoritative message_start that would normally consume this entry never fires.
-			this.releaseEarlyDisplayedUserMessage(userMessage, lifecycle.queued);
+			this.releaseEarlyDisplayedUserMessage(userMessage, lifecycle.queued, options?.withdrawUndispatchedEcho);
 			return;
 		}
 
@@ -1360,6 +1361,7 @@ export class PromptSubmissionController {
 					true,
 					false,
 					submissionSignal,
+					options?.onDispatched,
 				);
 				const presentation = this.deps.goals.getCompletionPresentationSignal();
 				const postflightSignal =
@@ -1455,7 +1457,8 @@ export class PromptSubmissionController {
 						if (userMessage) this.deps.earlyDisplayedUserMessages.delete(userMessage);
 					},
 					() => {
-						if (lifecycle.queued && userMessage) this.retractUnpersistedOwnedEcho(userMessage);
+						if ((lifecycle.queued || options?.withdrawUndispatchedEcho) && userMessage)
+							this.retractUnpersistedOwnedEcho(userMessage);
 					},
 				],
 				"Prompt submission release failed.",

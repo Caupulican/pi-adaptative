@@ -203,3 +203,65 @@ export const CONTINUOUS_CHAT_NOT_MERGED = "not merged yet";
 export function renderContinuousChatPendingLine(coordinate: ContinuousChatNodeCoordinate, reason: string): string {
 	return `${continuousChatNodeLabel(coordinate)}|(${reason}: zoom it)`;
 }
+
+/** Bounded LRU cache for tree nodes and negative lookups of unbuilt node coordinates. */
+export class ContinuousChatNodeCache {
+	private readonly nodes = new Map<string, ContinuousChatTreeNode>();
+	private readonly absent = new Set<string>();
+	private readonly maxNodes: number;
+	private readonly maxAbsent: number;
+	private currentGeneration = 0;
+
+	constructor(maxNodes: number, maxAbsent = maxNodes * 8) {
+		this.maxNodes = maxNodes;
+		this.maxAbsent = maxAbsent;
+	}
+
+	get generation(): number {
+		return this.currentGeneration;
+	}
+
+	clear(): void {
+		this.currentGeneration++;
+		this.nodes.clear();
+		this.absent.clear();
+	}
+
+	isAbsent(key: string): boolean {
+		if (!this.absent.has(key)) return false;
+		this.absent.delete(key);
+		this.absent.add(key);
+		return true;
+	}
+
+	get(key: string): ContinuousChatTreeNode | undefined {
+		const cached = this.nodes.get(key);
+		if (cached === undefined) return undefined;
+		this.nodes.delete(key);
+		this.nodes.set(key, cached);
+		return cached;
+	}
+
+	delete(key: string): void {
+		this.nodes.delete(key);
+	}
+
+	remember(key: string, node: ContinuousChatTreeNode, generation = this.currentGeneration): void {
+		if (generation !== this.currentGeneration) return;
+		this.absent.delete(key);
+		this.nodes.delete(key);
+		this.nodes.set(key, node);
+		if (this.nodes.size <= this.maxNodes) return;
+		const oldest = this.nodes.keys().next();
+		if (!oldest.done) this.nodes.delete(oldest.value);
+	}
+
+	rememberAbsent(key: string, generation = this.currentGeneration): void {
+		if (generation !== this.currentGeneration || this.nodes.has(key)) return;
+		this.absent.delete(key);
+		this.absent.add(key);
+		if (this.absent.size <= this.maxAbsent) return;
+		const oldest = this.absent.values().next();
+		if (!oldest.done) this.absent.delete(oldest.value);
+	}
+}

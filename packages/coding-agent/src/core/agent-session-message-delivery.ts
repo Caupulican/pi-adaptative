@@ -100,7 +100,8 @@ export class AgentSessionMessageDelivery {
 		if (options?.deliverAs === "nextTurn") {
 			this.ports.pendingNextTurnMessages().push(appMessage);
 		} else if (options?.triggerTurn) {
-			if (this.shouldQueueForForeground(submissionLease)) this.queueCustomMessage(appMessage, options.deliverAs);
+			if (this.shouldQueueTurnForLiveConsumer(submissionLease))
+				this.queueCustomMessage(appMessage, options.deliverAs);
 			else await this.ports.foregroundRecovery().runAgentPrompt(appMessage, submissionLease);
 		} else {
 			const deliverAs = options?.deliverAs;
@@ -127,6 +128,11 @@ export class AgentSessionMessageDelivery {
 				}
 			});
 		}
+	}
+
+	private shouldQueueTurnForLiveConsumer(submissionLease?: ForegroundSubmissionLease): boolean {
+		const foreground = this.ports.foregroundRecovery();
+		return foreground.hasLiveConsumer && !foreground.ownsSubmission(submissionLease);
 	}
 
 	private shouldQueueForForeground(submissionLease?: ForegroundSubmissionLease): boolean {
