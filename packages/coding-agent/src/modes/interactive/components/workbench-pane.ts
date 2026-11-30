@@ -2,6 +2,43 @@ import { fitToWidth, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 
+import type { ViewportSelectionBounds } from "./viewport-selection.ts";
+
+/** Pointer targets in a rendered workbench frame. */
+export type WorkbenchHit =
+	| "conversation"
+	| "conversationHeader"
+	| "divider"
+	| "split"
+	| "columnSplit"
+	| "graph"
+	| "graphTitle"
+	| "graphSplit"
+	| "inspectorTitle"
+	| "executionTitle"
+	| "upper"
+	| "other";
+
+/** One-cell left gutter; rows that already fit skip the grapheme scan (the width lookup is cached per string). */
+export function gutter(line: string, inner: number): string {
+	return line ? ` ${visibleWidth(line) <= inner ? line : truncateToWidth(line, inner, "")}` : "";
+}
+
+/** Where a vertical rule meets the divider: the glyph is composed into the rule run, never typed. */
+export interface WorkbenchDividerJunction {
+	readonly column: number;
+	readonly glyph: "┴" | "┬" | "┼";
+}
+
+/** Where the pane rule above ends (┴) and the graph rule below starts (┬); both at one column is ┼. */
+export function dividerJunctions(above: number, below: number): WorkbenchDividerJunction[] {
+	if (above >= 0 && above === below) return [{ column: above, glyph: "┼" }];
+	return [
+		...(above >= 0 ? [{ column: above, glyph: "┴" as const }] : []),
+		...(below >= 0 ? [{ column: below, glyph: "┬" as const }] : []),
+	];
+}
+
 const FULL_RESET = "\x1b[0m";
 const BG_RESET = "\x1b[49m";
 
@@ -146,6 +183,11 @@ export class WorkbenchPane {
 		this.pinnedCount = 0;
 		this.viewport = 0;
 		this.titleActions = [];
+	}
+
+	selectionBoundsAt(column: number, row: number): ViewportSelectionBounds | undefined {
+		if (this.rowAt(column, row) === undefined) return undefined;
+		return { pane: this, left: this.x, right: this.x + this.width, top: this.y, bottom: this.y + this.height - 1 };
 	}
 
 	containsTitle(column: number, row: number): boolean {

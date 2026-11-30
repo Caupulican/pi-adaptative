@@ -1,5 +1,7 @@
 import {
 	type Component,
+	isKeyRelease,
+	isKeyRepeat,
 	isMouseSequence,
 	parseMouseSequence,
 	truncateToWidth,
@@ -9,7 +11,11 @@ import type { LaneRecord } from "../../core/autonomy/lane-tracker.ts";
 import { backgroundToolInvocationObservations } from "../../core/background-tool-task-controller.ts";
 import type { TaskExecutionMetrics } from "../../core/cost/cost-summary.ts";
 import type { LeaderRow } from "../../core/delegation/leader-view.ts";
-import type { ActiveChatTarget, PersistentBotView } from "../../core/delegation/persistent-bot-team-store.ts";
+import {
+	type ActiveChatTarget,
+	type PersistentBotView,
+	sameActiveChatTarget,
+} from "../../core/delegation/persistent-bot-team-store.ts";
 import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ForegroundRouteSnapshot } from "../../core/model-router-controller.ts";
@@ -39,7 +45,12 @@ import {
 import { type DecisionGraphModel, workerRouteText } from "./components/decision-graph-model.ts";
 import { SYSTEM_ONE_TONE } from "./components/decision-graph-render.ts";
 import { fullConversationText } from "./components/question-conversation.ts";
-import type { WorkbenchComponent, WorkbenchGeometry, WorkbenchSection } from "./components/workbench.ts";
+import type {
+	ViewportSelectionBounds,
+	ViewportSelectionFrame,
+	ViewportSelectionPoint,
+} from "./components/viewport-selection.ts";
+import type { WorkbenchComponent, WorkbenchGeometry, WorkbenchHit, WorkbenchSection } from "./components/workbench.ts";
 import {
 	createExecutionPreview,
 	createSystemOneEvaluationPreview,
@@ -51,6 +62,14 @@ import {
 	type RowRole,
 } from "./components/workbench-tool-preview.ts";
 import { WorkspaceObservation } from "./workbench-workspace.ts";
+
+type ResizeAxis = "rows" | "split" | "columns" | "graph";
+const resizeHandles: Partial<Record<WorkbenchHit, ResizeAxis>> = {
+	divider: "rows",
+	split: "split",
+	columnSplit: "columns",
+	graphSplit: "graph",
+};
 
 type ExecutionRowTarget = { readonly id: string; readonly role: RowRole } | undefined;
 
@@ -157,18 +176,23 @@ export class WorkbenchController {
 	private staleEvidence = false;
 	private selecting = false;
 	/** Left button went down inside the conversation; a drag from here selects, a plain click does not. */
-	private pressPoint?: { row: number; column: number };
+	private pressPoint?: ViewportSelectionPoint & ViewportSelectionFrame & { screenRow: number; screenColumn: number };
+	private viewportPress?: ViewportSelectionPoint & ViewportSelectionFrame & { bounds?: ViewportSelectionBounds };
+	private selectingViewport = false;
+	private pendingClick?: () => void;
 	/** Left button went down on a resize handle; a drag resizes, a still click on the divider toggles collapse. */
 	private geometryDrag?: {
-		kind: "rows" | "split" | "columns" | "graph";
+		kind: ResizeAxis;
 		startRow: number;
 		startColumn: number;
 		moved: boolean;
+		pointerMoved: boolean;
 		origin: WorkbenchGeometry;
 	};
 	private snapshot?: AgentsOverlaySnapshot;
 	private workTitle?: string;
 	private disposed = false;
+	private copyRequestId = 0;
 	private readonly workspace: WorkspaceObservation;
 	private lastObservationNote?: string;
 	private observationReady?: Promise<void>;
@@ -209,7 +233,8 @@ export class WorkbenchController {
 		this.view.conversation.reset();
 		this.view.setExecution(undefined);
 		this.view.setInspector([]);
-		this.geometryDrag = undefined;
+		this.cancelPointerGesture();
+		this.view.viewportSelection.clear();
 		this.publishHeadline();
 		if (!this.disposed)
 			for (const record of this.ports.semanticEvaluations?.() ?? []) this.recordSystemOneEvaluation(record);
@@ -520,64 +545,209 @@ export class WorkbenchController {
 		if (this.snapshot) this.refresh(this.snapshot);
 	}
 
-	handleInput(data: string): { consume: true } | undefined {
-		if (this.disposed || !this.ports.isInteractive()) {
-			this.selecting = false;
-			this.pressPoint = undefined;
-			return undefined;
+	cancelPointerGesture(): void {
+		this.selecting = this.selectingViewport = false;
+		this.pressPoint = this.viewportPress = undefined;
+		this.geometryDrag = undefined;
+		this.pendingClick = undefined;
+	}
+
+	private clearSelections(): void {
+		this.view.viewportSelection.clear();
+		this.view.conversation.clearSelection();
+	}
+
+	private paneClick(column: number, row: number, graph: boolean): (() => void) | undefined {
+		if (!graph) {
+			const index = this.view.executionRowAt(column, row);
+			const pressed = index === undefined ? undefined : this.executionRows[index];
+			if (!pressed || pressed.role === "body") return undefined;
+			return () => {
+				const indexNow = this.view.executionRowAt(column, row);
+				if (indexNow === undefined) return;
+				const target = this.executionRows[indexNow];
+				if (target?.id === pressed.id && target.role === pressed.role) this.toggleExecutionRow(indexNow);
+			};
 		}
+		const target = this.view.chatTargetAt(column, row);
+		if (target !== undefined) {
+			return () => {
+				const current = this.view.chatTargetAt(column, row);
+				if (!current || !sameActiveChatTarget(current, target)) return;
+				this.ports.onSelectChatTarget?.(target);
+				this.ports.requestRender();
+			};
+		}
+		const stage = this.view.graphStageAt(column, row);
+		if (stage === undefined) return undefined;
+		return () => {
+			if (this.view.graphStageAt(column, row) === stage)
+				this.changeGeometry(() => this.view.toggleGraphStage(stage));
+		};
+	}
+
+	private headerOrTitleClick(hit: WorkbenchHit, column: number, row: number): (() => void) | undefined {
+		const action =
+			hit === "conversationHeader" ? this.view.headerAction(column) : this.view.paneTitleAction(column, row);
+		switch (action) {
+			case "latest":
+				return () => this.view.conversation.latest();
+			case "switchChat":
+				return this.ports.onSwitchChat;
+			case "layout":
+				return () => this.changeGeometry(() => this.view.toggleLayout());
+			case "showLeftPane":
+				return () => this.changeGeometry(() => this.view.showLeftPane());
+			case "graphCycle":
+				return () => this.changeGeometry(() => this.view.cycleGraphView());
+			case "followCurrent":
+				return () => this.changeGeometry(() => this.view.followCurrentGraph());
+			case "hideLeftPane":
+				return () => this.changeGeometry(() => this.view.hideLeftPane());
+			case "toggleLeftPaneMode":
+				return () => this.changeGeometry(() => this.view.toggleLeftPaneMode());
+			case "hideInspector":
+			case "showInspector":
+				return () => this.changeGeometry(() => this.view.toggleInspector());
+			case "maximize":
+				return () => this.changeGeometry(() => this.view.toggleExecutionMaximized());
+		}
+		if (hit === "inspectorTitle" && !this.view.inspectorHasTitleActions())
+			return () => this.changeGeometry(() => this.view.toggleInspector());
+		if (hit === "executionTitle" && !this.view.executionHasTitleActions())
+			return () => this.changeGeometry(() => this.view.toggleExecutionMaximized());
+		return undefined;
+	}
+
+	private pressLeft(hit: WorkbenchHit, column: number, row: number): void {
+		this.cancelPointerGesture();
+		if (hit === "conversation") {
+			this.pressPoint = {
+				screenRow: row,
+				screenColumn: column,
+				...this.view.toConversationPoint(column, row),
+				...this.view.conversation.selectionFrame(),
+			};
+			return;
+		}
+		if (hit === "upper" || hit === "graph") {
+			const bounds = this.view.paneBoundsAt(column, row);
+			const selection = this.view.viewportSelection;
+			this.viewportPress = {
+				column,
+				row,
+				frameLines: [...selection.displayedLines(this.view.frameLines, bounds)],
+				frameWidth: this.view.frameWidth,
+				bounds,
+			};
+			if (!selection.isFrozen()) this.pendingClick = this.paneClick(column, row, hit === "graph");
+			return;
+		}
+		if (
+			hit === "conversationHeader" ||
+			hit === "graphTitle" ||
+			hit === "inspectorTitle" ||
+			hit === "executionTitle"
+		) {
+			this.viewportPress = { column, row, frameLines: [], frameWidth: 0 };
+			this.pendingClick = this.headerOrTitleClick(hit, column, row);
+			return;
+		}
+		this.clearSelections();
+		const kind = resizeHandles[hit];
+		if (kind) {
+			this.geometryDrag = {
+				kind,
+				startRow: row,
+				startColumn: column,
+				moved: false,
+				pointerMoved: false,
+				origin: this.view.geometry(),
+			};
+		}
+	}
+
+	handleInput(data: string): { consume: true } | undefined {
+		if (this.disposed) return undefined;
+		const mouseSequence = isMouseSequence(data);
+		if (!mouseSequence && isKeyRelease(data)) return undefined;
+		const keyRepeat = !mouseSequence && isKeyRepeat(data);
 		const keys = this.ports.keybindings;
 		const conversation = this.view.conversation;
 		// Mouse ownership is a session choice, not a pane action: it works before the first frame too.
-		if (keys.matches(data, "app.mouse.toggle")) {
+		if (!keyRepeat && keys.matches(data, "app.mouse.toggle")) {
 			this.toggleMouse();
 			this.ports.requestPresentationRender();
 			return { consume: true };
 		}
+		if (!this.ports.isInteractive()) {
+			this.cancelPointerGesture();
+			return mouseSequence ? { consume: true } : undefined;
+		}
 		// Sidebar visibility is a preference even while a tall input takes the whole viewport.
-		if (keys.matches(data, "app.graph.toggle")) {
+		if (!keyRepeat && keys.matches(data, "app.graph.toggle")) {
 			this.changeGeometry(() => this.view.toggleLeftPane());
 			this.ports.requestPresentationRender();
 			return { consume: true };
 		}
 		if (this.view.conversationHeight === 0) {
-			this.selecting = false;
-			this.pressPoint = undefined;
-			this.geometryDrag = undefined;
-			return isMouseSequence(data) ? { consume: true } : undefined;
+			this.cancelPointerGesture();
+			this.clearSelections();
+			return mouseSequence ? { consume: true } : undefined;
 		}
 		if (keys.matches(data, "app.conversation.pageUp"))
 			conversation.scroll(-Math.max(1, this.view.conversationHeight - 1));
 		else if (keys.matches(data, "app.conversation.pageDown"))
 			conversation.scroll(Math.max(1, this.view.conversationHeight - 1));
-		else if (keys.matches(data, "app.conversation.latest")) conversation.latest();
+		else if (!keyRepeat && keys.matches(data, "app.conversation.latest")) conversation.latest();
 		else if (keys.matches(data, "app.conversation.copy")) void this.copy(true);
-		else if (keys.matches(data, "app.execution.toggle")) this.changeGeometry(() => this.view.toggleUpper());
+		else if (!keyRepeat && keys.matches(data, "app.execution.toggle"))
+			this.changeGeometry(() => this.view.toggleUpper());
 		else if (keys.matches(data, "app.workbench.grow")) this.changeGeometry(() => this.view.growUpper());
 		else if (keys.matches(data, "app.workbench.shrink")) this.changeGeometry(() => this.view.shrinkUpper());
-		else if (keys.matches(data, "app.execution.pageUp")) this.view.pageExecution(-1);
-		else if (keys.matches(data, "app.execution.pageDown")) this.view.pageExecution(1);
-		else if (keys.matches(data, "app.inspector.toggle")) this.changeGeometry(() => this.view.toggleInspector());
-		else if (keys.matches(data, "app.workbench.layout")) this.changeGeometry(() => this.view.toggleLayout());
+		else if (keys.matches(data, "app.execution.pageUp") || keys.matches(data, "app.execution.pageDown")) {
+			this.cancelPointerGesture();
+			this.view.viewportSelection.clear();
+			if (this.view.pageExecution(keys.matches(data, "app.execution.pageUp") ? -1 : 1)) {
+				this.view.viewportSelection.markPendingPaint();
+			}
+		} else if (!keyRepeat && keys.matches(data, "app.inspector.toggle"))
+			this.changeGeometry(() => this.view.toggleInspector());
+		else if (!keyRepeat && keys.matches(data, "app.workbench.layout"))
+			this.changeGeometry(() => this.view.toggleLayout());
 		else if (keys.matches(data, "app.graph.narrow") || keys.matches(data, "app.graph.widen")) {
 			if (this.view.stepLeftPaneWidth(keys.matches(data, "app.graph.narrow") ? -1 : 1)) {
 				this.ports.geometry?.save(this.view.geometry());
 			}
-		} else if (keys.matches(data, "app.graph.view")) this.changeGeometry(() => this.view.cycleGraphView());
-		else if (keys.matches(data, "app.graph.follow")) this.changeGeometry(() => this.view.followCurrentGraph());
-		else if (keys.matches(data, "app.execution.maximize"))
+		} else if (!keyRepeat && keys.matches(data, "app.graph.view"))
+			this.changeGeometry(() => this.view.cycleGraphView());
+		else if (!keyRepeat && keys.matches(data, "app.graph.follow"))
+			this.changeGeometry(() => this.view.followCurrentGraph());
+		else if (!keyRepeat && keys.matches(data, "app.execution.maximize"))
 			this.changeGeometry(() => this.view.toggleExecutionMaximized());
 		else {
 			const mouse = parseMouseSequence(data);
 			if (!mouse) return undefined;
 			const { button, action, column, row } = mouse;
 			const hit = this.view.hitTest(column, row);
-			if (action === "scroll") {
+			if (action === "down" && button === "left") {
+				this.pressLeft(hit, column, row);
+			} else if (action === "scroll") {
+				this.cancelPointerGesture();
+				this.view.viewportSelection.clear();
 				const delta = button === "wheelUp" ? -3 : 3;
 				if (hit === "conversation") conversation.scroll(delta);
-				else if (hit === "graph") this.view.scrollGraph(column, row, delta);
-				else this.view.scrollUpper(column, row, delta);
+				else {
+					const scrolled =
+						hit === "graph"
+							? this.view.scrollGraph(column, row, delta)
+							: this.view.scrollUpper(column, row, delta);
+					if (scrolled) this.view.viewportSelection.markPendingPaint();
+				}
 			} else if (this.geometryDrag && (action === "drag" || action === "up") && button === "left") {
+				if (row !== this.geometryDrag.startRow || column !== this.geometryDrag.startColumn) {
+					this.geometryDrag.pointerMoved = true;
+				}
 				const axisMoved =
 					this.geometryDrag.kind === "rows"
 						? row !== this.geometryDrag.startRow
@@ -607,105 +777,54 @@ export class WorkbenchController {
 					} else this.view.resizeInspectorFromPointer(column);
 				}
 				if (action === "up") {
-					if (!this.geometryDrag.moved && this.geometryDrag.kind === "rows") {
+					if (!this.geometryDrag.pointerMoved && this.geometryDrag.kind === "rows") {
 						this.changeGeometry(() => this.view.toggleUpper());
 					} else if (this.geometryDrag.moved) {
 						this.ports.geometry?.save(this.view.geometry());
 					}
 					this.geometryDrag = undefined;
 				}
-			} else if (action === "down" && button === "left" && hit === "conversationHeader") {
-				const headerAction = this.view.headerAction(column);
-				if (headerAction === "latest") conversation.latest();
-				else if (headerAction === "layout") this.changeGeometry(() => this.view.toggleLayout());
-				else if (headerAction === "showLeftPane") this.changeGeometry(() => this.view.showLeftPane());
-				else if (headerAction === "switchChat") this.ports.onSwitchChat?.();
-			} else if (action === "down" && button === "left" && hit === "divider") {
-				this.geometryDrag = {
-					kind: "rows",
-					startRow: row,
-					startColumn: column,
-					moved: false,
-					origin: this.view.geometry(),
-				};
-			} else if (action === "down" && button === "left" && hit === "split") {
-				this.geometryDrag = {
-					kind: "split",
-					startRow: row,
-					startColumn: column,
-					moved: false,
-					origin: this.view.geometry(),
-				};
-			} else if (action === "down" && button === "left" && hit === "columnSplit") {
-				this.geometryDrag = {
-					kind: "columns",
-					startRow: row,
-					startColumn: column,
-					moved: false,
-					origin: this.view.geometry(),
-				};
-			} else if (action === "down" && button === "left" && hit === "graphSplit") {
-				this.geometryDrag = {
-					kind: "graph",
-					startRow: row,
-					startColumn: column,
-					moved: false,
-					origin: this.view.geometry(),
-				};
-			} else if (action === "down" && button === "left" && hit === "graphTitle") {
-				const titleAction = this.view.paneTitleAction(column, row);
-				if (titleAction === "graphCycle") this.changeGeometry(() => this.view.cycleGraphView());
-				else if (titleAction === "followCurrent") this.changeGeometry(() => this.view.followCurrentGraph());
-				else if (titleAction === "hideLeftPane") this.changeGeometry(() => this.view.hideLeftPane());
-				else if (titleAction === "toggleLeftPaneMode") this.changeGeometry(() => this.view.toggleLeftPaneMode());
-				else if (titleAction === "switchChat") this.ports.onSwitchChat?.();
-			} else if (action === "down" && button === "left" && hit === "graph") {
-				// A chat row on the Chats & Teams roster resumes that conversation.
-				const chatTarget = this.view.chatTargetAt(column, row);
-				if (chatTarget !== undefined) {
-					this.ports.onSelectChatTarget?.(chatTarget);
-					this.ports.requestRender();
-					return { consume: true };
-				}
-				// A stage row opens its detail; the detail lives in the List view, so the view may switch.
-				const stage = this.view.graphStageAt(column, row);
-				if (stage) this.changeGeometry(() => this.view.toggleGraphStage(stage));
-			} else if (action === "down" && button === "left" && (hit === "inspectorTitle" || hit === "executionTitle")) {
-				const titleAction = this.view.paneTitleAction(column, row);
-				if (titleAction === "hideInspector" || titleAction === "showInspector") {
-					this.changeGeometry(() => this.view.toggleInspector());
-				} else if (titleAction === "maximize") {
-					this.changeGeometry(() => this.view.toggleExecutionMaximized());
-				} else if (titleAction === "layout") {
-					this.changeGeometry(() => this.view.toggleLayout());
-				} else if (titleAction === undefined) {
-					if (hit === "inspectorTitle" && !this.view.inspectorHasTitleActions()) {
-						this.changeGeometry(() => this.view.toggleInspector());
-					} else if (hit === "executionTitle" && !this.view.executionHasTitleActions()) {
-						this.changeGeometry(() => this.view.toggleExecutionMaximized());
+			} else if (this.viewportPress && button === "left" && (action === "drag" || action === "up")) {
+				const origin = this.viewportPress;
+				const selection = this.view.viewportSelection;
+				const moved = origin.column !== column || origin.row !== row;
+				if (moved && !this.selectingViewport) {
+					this.pendingClick = undefined;
+					if (origin.bounds) {
+						conversation.clearSelection();
+						selection.select(origin, true, origin.frameLines, origin.frameWidth, origin.bounds);
+						this.selectingViewport = true;
 					}
 				}
-			} else if (action === "down" && button === "left" && hit === "upper") {
-				const executionRow = this.view.executionRowAt(column, row);
-				if (executionRow !== undefined) this.toggleExecutionRow(executionRow);
+				if (this.selectingViewport) selection.select({ column, row }, false, origin.frameLines, origin.frameWidth);
+				if (action === "up") {
+					if (this.selectingViewport) void this.copy(false);
+					else {
+						this.clearSelections();
+						if (!moved) this.pendingClick?.();
+					}
+					this.cancelPointerGesture();
+				}
 			} else if (action === "down" && button === "right") {
 				// The terminal cannot paste while the workbench owns the mouse, so the workbench does.
 				void this.ports.paste?.();
-			} else if (action === "down" && button === "left" && hit === "conversation") {
-				// A click only focuses the pane; the selection (and its frozen view) starts on drag.
-				this.pressPoint = { row: row - this.view.conversationTop, column: column - this.view.conversationLeft };
-				this.selecting = false;
-			} else if (this.pressPoint && (action === "drag" || action === "up")) {
-				const point = this.view.toConversationPoint(column, row);
-				const moved = point.row !== this.pressPoint.row || point.column !== this.pressPoint.column;
-				if (!this.selecting && action === "drag" && moved) {
-					conversation.select(this.pressPoint, true);
+			} else if (this.pressPoint && button === "left" && (action === "drag" || action === "up")) {
+				const origin = this.pressPoint;
+				const moved = row !== origin.screenRow || column !== origin.screenColumn;
+				const point = {
+					row: origin.row + (row - origin.screenRow),
+					column: origin.column + (column - origin.screenColumn),
+				};
+				if (!this.selecting && moved) {
+					this.view.viewportSelection.clear();
+					conversation.select(origin, true, origin);
 					this.selecting = true;
 				}
 				if (this.selecting) conversation.select(point, false);
 				if (action === "up") {
 					// Copy on release, as the terminal would have: the selection is the operator's intent.
 					if (this.selecting) void this.copy(false);
+					else this.clearSelections();
 					this.selecting = false;
 					this.pressPoint = undefined;
 				}
@@ -718,6 +837,7 @@ export class WorkbenchController {
 
 	/** Every operator change to the work area is applied to the view and persisted in one step. */
 	private changeGeometry(mutate: () => void): void {
+		this.view.viewportSelection.clear();
 		mutate();
 		if (this.snapshot) this.publishSections(this.snapshot);
 		this.ports.geometry?.save(this.view.geometry());
@@ -725,6 +845,7 @@ export class WorkbenchController {
 
 	/** Hand the mouse to the workbench or back to the terminal; the status line names the terminal as owner. */
 	toggleMouse(): void {
+		this.cancelPointerGesture();
 		const mouse = this.ports.mouse;
 		if (!mouse) {
 			this.ports.notice(interfaceText().panes.executionPane.mouseUnavailable, true);
@@ -737,9 +858,14 @@ export class WorkbenchController {
 		this.ports.notice(enabled ? pane.mouseWorkbench : pane.mouseTerminal);
 	}
 
+	selectionText(): string | undefined {
+		return this.view.conversation.selectionText() ?? this.view.viewportSelection.selectionText();
+	}
+
 	async copy(all: boolean): Promise<void> {
+		const requestId = ++this.copyRequestId;
 		try {
-			const text = all ? fullConversationText(this.ports.messages()) : this.view.conversation.selectionText();
+			const text = all ? fullConversationText(this.ports.messages()) : this.selectionText();
 			if (!text) {
 				this.ports.notice(
 					all
@@ -749,14 +875,15 @@ export class WorkbenchController {
 				return;
 			}
 			await this.ports.copy(text);
-			if (!this.disposed)
+			if (!this.disposed && requestId === this.copyRequestId)
 				this.ports.notice(
 					all
 						? interfaceText().panes.executionPane.copyConversation
 						: interfaceText().panes.executionPane.copySelection,
 				);
 		} catch (error) {
-			if (!this.disposed) this.ports.notice(error instanceof Error ? error.message : String(error), true);
+			if (!this.disposed && requestId === this.copyRequestId)
+				this.ports.notice(error instanceof Error ? error.message : String(error), true);
 		}
 	}
 }

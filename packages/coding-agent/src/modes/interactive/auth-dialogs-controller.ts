@@ -121,16 +121,17 @@ export class AuthDialogsController {
 		this.activeOAuthSelectorCancel = undefined;
 		cancelSelector?.();
 		const dialog = this.activeLoginDialog;
-		if (!dialog || !this.clearActiveDialog(dialog)) return;
-		dialog.cancel();
+		if (!dialog || !this.clearActiveDialog(dialog, "cancel")) return;
 		this.ui.overlayHost.swap(this.ui.getEditor());
 	}
 
-	private clearActiveDialog(dialog: LoginDialogComponent): boolean {
+	private clearActiveDialog(dialog: LoginDialogComponent, outcome: "close" | "cancel"): boolean {
 		if (this.activeLoginDialog !== dialog) return false;
 		this.activeLoginDialog = undefined;
 		this.activeLoginDialogOnUnmount = undefined;
 		this.suppressActiveLoginDialogUnmount = false;
+		if (outcome === "cancel") dialog.cancel();
+		else dialog.close();
 		return true;
 	}
 
@@ -141,15 +142,14 @@ export class AuthDialogsController {
 				this.suppressActiveLoginDialogUnmount = false;
 				return;
 			}
-			if (!this.clearActiveDialog(dialog)) return;
-			dialog.cancel();
+			this.clearActiveDialog(dialog, "cancel");
 		};
 		this.activeLoginDialogOnUnmount = onUnmount;
 		this.ui.overlayHost.swap(dialog, { onUnmount });
 	}
 
 	private restoreEditorFromDialog(dialog: LoginDialogComponent): boolean {
-		if (!this.clearActiveDialog(dialog)) return false;
+		if (!this.clearActiveDialog(dialog, "close")) return false;
 		this.ui.overlayHost.swap(this.ui.getEditor());
 		return true;
 	}
@@ -666,8 +666,8 @@ export class AuthDialogsController {
 				selector.dispose();
 				if (restoreDialog) {
 					this.remountLoginDialog(dialog);
-				} else if (this.clearActiveDialog(dialog)) {
-					dialog.cancel();
+				} else {
+					this.clearActiveDialog(dialog, "cancel");
 				}
 				resolve(value);
 			};

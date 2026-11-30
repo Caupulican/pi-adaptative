@@ -1,29 +1,35 @@
-import { execFileSync, execSync } from "child_process";
 import { platform } from "os";
 import { spawnProcess, waitForChildProcessWithTermination } from "./child-process.ts";
 import { isWaylandSession } from "./clipboard-image.ts";
 import { clipboard } from "./clipboard-native.ts";
 import { isWslEnvironment } from "./platform.ts";
 
-type NativeClipboardExecOptions = {
-	input: string;
-	timeout: number;
-	stdio: ["pipe", "ignore", "ignore"];
-};
-
-function copyToX11Clipboard(options: NativeClipboardExecOptions): void {
-	try {
-		execSync("xclip -selection clipboard", options);
-	} catch {
-		execSync("xsel --clipboard --input", options);
+async function runClipboardCommand(
+	command: string,
+	args: string[],
+	input: string,
+	timeoutMs: number,
+	detached: boolean,
+	signal: AbortSignal,
+): Promise<void> {
+	const proc = spawnProcess(command, args, { detached, stdio: ["pipe", "ignore", "ignore"] });
+	const completion = waitForChildProcessWithTermination(proc, { timeoutMs, killGraceMs: 1_000, signal });
+	proc.stdin?.on("error", () => {
+		// A helper may close stdin early. Its exit status determines copy success.
+	});
+	proc.stdin?.end(input);
+	const terminal = await completion;
+	if (terminal.reason !== "exited" || terminal.code !== 0) {
+		throw new Error(`${command} failed (${terminal.reason}, code ${terminal.code ?? "unknown"})`);
 	}
 }
 
 const MAX_OSC52_ENCODED_LENGTH = 100_000;
 const MAX_CLIPBOARD_TEXT_BYTES = 10 * 1024 * 1024;
+const POWERSHELL_READ_ARGS = ["-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"];
 
 function isRemoteSession(env: NodeJS.ProcessEnv = process.env): boolean {
-	return Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.MOSH_CONNECTION);
+	return Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY || env.MOSH_CONNECTION);
 }
 
 function emitOsc52(text: string): boolean {
@@ -35,103 +41,141 @@ function emitOsc52(text: string): boolean {
 	return true;
 }
 
-export async function copyToClipboard(text: string): Promise<void> {
-	let copied = false;
+const COPY_TIMEOUT_MS = 5000;
+let copyGeneration = 0;
+let activeCopyAbort: AbortController | undefined;
+let pendingLocalWrite: Promise<void> | undefined;
 
-	const p = platform();
-
-	// Prefer direct clipboard writes. Emitting OSC 52 first can make terminals
-	// write the same native clipboard concurrently with the addon, and very large
-	// OSC 52 payloads can desynchronize terminal rendering.
-	//
-	// On Linux, skip the native addon. The underlying `clipboard-rs` crate is
-	// X11-only and does not retain selection ownership after `set_text`
-	// resolves, so on Wayland-only compositors (Hyprland, Niri, ...) and even
-	// some X11 sessions the call resolves successfully without populating the
-	// clipboard. The platform tools below (wl-copy, xclip, xsel) properly
-	// daemonize and keep ownership.
+async function copyToX11Clipboard(text: string, timeoutMs: number, signal: AbortSignal): Promise<void> {
 	try {
-		if (clipboard && p !== "linux") {
-			await clipboard.setText(text);
-			copied = true;
-		}
-	} catch {
-		// Fall through to platform-specific clipboard tools.
+		await runClipboardCommand("xclip", ["-selection", "clipboard"], text, timeoutMs, false, signal);
+	} catch (error) {
+		if (signal.aborted) throw error;
+		await runClipboardCommand("xsel", ["--clipboard", "--input"], text, timeoutMs, false, signal);
 	}
+}
 
-	const remote = isRemoteSession();
-	if (copied && !remote) {
-		return;
-	}
-
-	const options: NativeClipboardExecOptions = { input: text, timeout: 5000, stdio: ["pipe", "ignore", "ignore"] };
-
-	if (!copied) {
+async function writeLocalClipboard(text: string, signal: AbortSignal): Promise<void> {
+	const p = platform();
+	// The Linux addon cannot retain X11 selection ownership after setText resolves.
+	if (clipboard && p !== "linux") {
 		try {
-			if (p === "darwin") {
-				execSync("pbcopy", options);
-				copied = true;
-			} else if (p === "win32") {
-				execSync("clip", options);
-				copied = true;
-			} else {
-				// Linux. Try Termux, Wayland, or X11 clipboard tools.
-				if (process.env.TERMUX_VERSION) {
-					try {
-						execSync("termux-clipboard-set", options);
-						copied = true;
-					} catch {
-						// Fall back to Wayland or X11 tools.
-					}
-				}
-
-				if (!copied) {
-					const hasWaylandDisplay = Boolean(process.env.WAYLAND_DISPLAY);
-					const hasX11Display = Boolean(process.env.DISPLAY);
-					const isWayland = isWaylandSession();
-					if (isWayland && hasWaylandDisplay) {
-						try {
-							const proc = spawnProcess("wl-copy", [], {
-								detached: process.platform !== "win32",
-								stdio: ["pipe", "ignore", "ignore"],
-							});
-							const terminalPromise = waitForChildProcessWithTermination(proc, {
-								timeoutMs: options.timeout,
-								killGraceMs: 1_000,
-							});
-							proc.stdin?.on("error", () => {
-								// The terminal result below decides whether the copy succeeded.
-							});
-							proc.stdin?.end(text);
-							const terminal = await terminalPromise;
-							if (terminal.reason !== "exited" || terminal.code !== 0) {
-								throw new Error(`wl-copy failed with code ${terminal.code ?? "unknown"}`);
-							}
-							copied = true;
-						} catch {
-							if (hasX11Display) {
-								copyToX11Clipboard(options);
-								copied = true;
-							}
-						}
-					} else if (hasX11Display) {
-						copyToX11Clipboard(options);
-						copied = true;
-					}
-				}
-			}
+			await clipboard.setText(text);
+			return;
 		} catch {
-			// Fall through to OSC 52 fallback.
+			if (signal.aborted) return;
 		}
 	}
+	const run = (command: string, args: string[] = [], detached = false) =>
+		runClipboardCommand(command, args, text, COPY_TIMEOUT_MS, detached, signal);
+	if (p === "darwin") return run("pbcopy");
+	if (p === "win32") return run("clip");
 
-	if (remote || !copied) {
-		const osc52Copied = emitOsc52(text);
-		copied = copied || osc52Copied;
+	if (process.env.TERMUX_VERSION) {
+		try {
+			await run("termux-clipboard-set");
+			return;
+		} catch {
+			if (signal.aborted) return;
+		}
 	}
+	if (isWslEnvironment()) {
+		try {
+			await run("powershell.exe", [
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				"[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $text = [Console]::In.ReadToEnd(); if ($text.Length -gt 0) { Set-Clipboard -Value $text } else { Set-Clipboard -Value $null }",
+			]);
+			return;
+		} catch {
+			if (signal.aborted) return;
+		}
+		if (/^[\x00-\x7f]*$/.test(text)) {
+			try {
+				await run("clip.exe");
+				return;
+			} catch {
+				if (signal.aborted) return;
+			}
+		}
+	}
+	if (process.env.WAYLAND_DISPLAY && isWaylandSession()) {
+		try {
+			await run("wl-copy", [], process.platform !== "win32");
+			return;
+		} catch {
+			if (signal.aborted) return;
+		}
+	}
+	if (process.env.DISPLAY) return copyToX11Clipboard(text, COPY_TIMEOUT_MS, signal);
+	throw new Error("No local clipboard helper available");
+}
 
-	if (!copied) {
-		throw new Error("Failed to copy to clipboard");
+export async function copyToClipboard(text: string): Promise<void> {
+	const remote = isRemoteSession();
+	const generation = ++copyGeneration;
+	activeCopyAbort?.abort();
+	const controller = new AbortController();
+	activeCopyAbort = controller;
+	const isStale = () => generation !== copyGeneration;
+	try {
+		if (!remote) {
+			// An aborted helper may still be exiting, and native writes cannot be cancelled.
+			if (pendingLocalWrite) {
+				try {
+					await pendingLocalWrite;
+				} catch {
+					// The previous caller handles its own failure.
+				}
+				if (isStale()) return;
+			}
+			const write = writeLocalClipboard(text, controller.signal);
+			pendingLocalWrite = write;
+			try {
+				await write;
+				return;
+			} catch {
+				if (isStale()) return;
+			} finally {
+				if (pendingLocalWrite === write) pendingLocalWrite = undefined;
+			}
+		}
+		if (!emitOsc52(text)) throw new Error("Failed to copy to clipboard");
+	} finally {
+		if (!isStale()) activeCopyAbort = undefined;
+	}
+}
+
+async function readClipboardCommand(command: string, args: string[], timeoutMs = 3000): Promise<string | null> {
+	try {
+		const controller = new AbortController();
+		const proc = spawnProcess(command, args, { detached: false, stdio: ["ignore", "pipe", "ignore"] });
+		const stdout = proc.stdout;
+		const chunks: Buffer[] = [];
+		let totalBytes = 0;
+		const completion = waitForChildProcessWithTermination(proc, {
+			timeoutMs,
+			killGraceMs: 500,
+			signal: controller.signal,
+		});
+		if (!stdout) controller.abort();
+		stdout?.on("error", () => controller.abort());
+		stdout?.on("data", (chunk: Buffer) => {
+			totalBytes += chunk.length;
+			if (totalBytes > MAX_CLIPBOARD_TEXT_BYTES) {
+				stdout.destroy();
+				controller.abort();
+				return;
+			}
+			chunks.push(chunk);
+		});
+		const terminal = await completion;
+		if (controller.signal.aborted || !stdout?.readableEnded || terminal.reason !== "exited" || terminal.code !== 0)
+			return null;
+		return totalBytes ? Buffer.concat(chunks, totalBytes).toString("utf8") : null;
+	} catch {
+		return null;
 	}
 }
 
@@ -146,38 +190,24 @@ export async function readClipboardText(): Promise<string | null> {
 		} catch {}
 	}
 
-	const read = (command: string, args: string[]): string | null => {
-		try {
-			const output = execFileSync(command, args, {
-				encoding: "utf8",
-				maxBuffer: MAX_CLIPBOARD_TEXT_BYTES,
-				stdio: ["ignore", "pipe", "ignore"],
-				timeout: 3000,
-			});
-			return output.length > 0 ? output : null;
-		} catch {
-			return null;
-		}
-	};
-
-	if (p === "darwin") return read("pbpaste", []);
+	if (p === "darwin") return readClipboardCommand("pbpaste", []);
 	if (p === "win32") {
-		return read("powershell", ["-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"]);
+		return readClipboardCommand("powershell", POWERSHELL_READ_ARGS);
 	}
 	if (process.env.TERMUX_VERSION) {
-		const termux = read("termux-clipboard-get", []);
+		const termux = await readClipboardCommand("termux-clipboard-get", []);
 		if (termux) return termux;
 	}
 	if (isWslEnvironment()) {
-		const windows = read("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"]);
+		const windows = await readClipboardCommand("powershell.exe", POWERSHELL_READ_ARGS);
 		if (windows) return windows.replace(/\r\n/g, "\n");
 	}
 	if (isWaylandSession()) {
-		const wayland = read("wl-paste", ["--no-newline", "--type", "text"]);
+		const wayland = await readClipboardCommand("wl-paste", ["--no-newline", "--type", "text"]);
 		if (wayland) return wayland;
 	}
 	return (
-		read("xclip", ["-selection", "clipboard", "-target", "UTF8_STRING", "-o"]) ??
-		read("xsel", ["--clipboard", "--output"])
+		(await readClipboardCommand("xclip", ["-selection", "clipboard", "-target", "UTF8_STRING", "-o"])) ??
+		readClipboardCommand("xsel", ["--clipboard", "--output"])
 	);
 }

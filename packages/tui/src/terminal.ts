@@ -92,6 +92,7 @@ export interface Terminal {
 	 * only a terminal that owns a full-screen viewport has a mouse to give.
 	 */
 	setMouseTracking?(enabled: boolean): void;
+	setMouseSuspended?(suspended: boolean): void;
 
 	// Cursor positioning (relative to current position)
 	moveBy(lines: number): void; // Move cursor up (negative) or down (positive) by N lines
@@ -172,6 +173,10 @@ export class ProcessTerminal implements Terminal {
 	constructor(options: { workbench?: boolean; mouse?: boolean } = {}) {
 		if (options.workbench)
 			this.viewportMode = new TerminalViewportMode((data) => this.write(data), { mouse: options.mouse });
+	}
+
+	setMouseSuspended(suspended: boolean): void {
+		this.viewportMode?.setMouseSuspended(suspended);
 	}
 
 	setMouseTracking(enabled: boolean): void {

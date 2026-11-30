@@ -439,7 +439,7 @@ export class SlashCommandController {
 				return activeOverlay instanceof TreeSelectorComponent
 					? activeOverlay.getSelectedCopyText()
 					: activeOverlay === this.host.editor
-						? this.host.layout.workbench?.view.conversation.selectionText()
+						? this.host.layout.workbench?.selectionText()
 						: undefined;
 			},
 		});

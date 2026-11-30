@@ -13,6 +13,10 @@ export interface TerminalMouseEvent {
 	readonly rawButton: number;
 }
 
+function decodeMouseButton(code: number): MouseButton {
+	return code === 0 ? "left" : code === 1 ? "middle" : code === 2 ? "right" : "none";
+}
+
 const SGR_MOUSE_REGEX = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/;
 
 /**
@@ -31,37 +35,20 @@ export function parseMouseSequence(data: string): TerminalMouseEvent | undefined
 	if (!match) return undefined;
 
 	const rawButton = Number(match[1]);
+	const baseButton = rawButton & ~28;
 	const column = Number(match[2]) - 1;
 	const row = Number(match[3]) - 1;
 	const isRelease = match[4] === "m";
 
-	if (rawButton === 64) {
+	if (baseButton === 64) {
 		return { action: "scroll", button: "wheelUp", column, row, rawButton };
 	}
-	if (rawButton === 65) {
+	if (baseButton === 65) {
 		return { action: "scroll", button: "wheelDown", column, row, rawButton };
 	}
-	if (isRelease) {
-		return {
-			action: "up",
-			button: rawButton === 0 ? "left" : rawButton === 1 ? "middle" : rawButton === 2 ? "right" : "none",
-			column,
-			row,
-			rawButton,
-		};
+	if (isRelease) return { action: "up", button: decodeMouseButton(baseButton & 3), column, row, rawButton };
+	if ((baseButton & 32) !== 0) {
+		return { action: "drag", button: decodeMouseButton(baseButton & 3), column, row, rawButton };
 	}
-	if (rawButton === 32) {
-		return { action: "drag", button: "left", column, row, rawButton };
-	}
-	if (rawButton === 0) {
-		return { action: "down", button: "left", column, row, rawButton };
-	}
-	if (rawButton === 1) {
-		return { action: "down", button: "middle", column, row, rawButton };
-	}
-	if (rawButton === 2) {
-		return { action: "down", button: "right", column, row, rawButton };
-	}
-
-	return { action: "down", button: "none", column, row, rawButton };
+	return { action: "down", button: decodeMouseButton(baseButton), column, row, rawButton };
 }

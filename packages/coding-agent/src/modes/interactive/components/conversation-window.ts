@@ -4,16 +4,14 @@ import {
 	type Component,
 	Container,
 	isImageLine,
-	sliceByColumn,
-	styleColumnRange,
 	type TerminalRows,
-	truncateToWidth,
 } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import { stripAnsi } from "../../../utils/ansi.ts";
 import { getActionTranscriptEpoch } from "../action-transcript-epoch.ts";
 import { ActionTranscriptComponent } from "./action-transcript.ts";
 import { BashExecutionComponent } from "./bash-execution.ts";
+
+import { ViewportSelection, type ViewportSelectionFrame, type ViewportSelectionPoint } from "./viewport-selection.ts";
 
 /** OSC 133 prompt-zone marks emitted by the inline transcript components. */
 const PROMPT_ZONE_MARK = /\x1b\]133;[^\x07\x1b]*(?:\x07|\x1b\\)/g;
@@ -36,10 +34,7 @@ interface Anchor {
 	component: Component;
 	row: number;
 }
-export interface ConversationPoint {
-	row: number;
-	column: number;
-}
+export type ConversationPoint = ViewportSelectionPoint;
 interface CachedRows {
 	width: number;
 	revision: number;
@@ -182,9 +177,7 @@ export class ConversationWindow {
 	private visible: string[] = [];
 	private readonly visibleRoots = new Set<Component>();
 	private anchorRoot?: Component;
-	private frozen?: string[];
-	private frozenWidth = 1;
-	private selection?: { start: ConversationPoint; end: ConversationPoint };
+	private readonly selection = new ViewportSelection();
 	private tail = true;
 	private bytes = 0;
 	private cachedRows = 0;
@@ -262,16 +255,14 @@ export class ConversationWindow {
 		this.anchor = undefined;
 		this.anchorRoot = undefined;
 		this.visibleRoots.clear();
-		this.frozen = undefined;
-		this.selection = undefined;
+		this.clearSelection();
 	}
 
 	latest(): void {
 		this.frame = undefined;
 		this.history?.follow();
 		this.tail = true;
-		this.frozen = undefined;
-		this.selection = undefined;
+		this.clearSelection();
 	}
 
 	readEarlier(): void {
@@ -338,8 +329,7 @@ export class ConversationWindow {
 			this.currentContainer = snapshot.container;
 			this.visibleRoots.clear();
 			this.anchorRoot = undefined;
-			this.frozen = undefined;
-			this.selection = undefined;
+			this.clearSelection();
 			const saved = this.scrollStates.get(snapshot.container);
 			if (saved) {
 				this.tail = saved.tail;
@@ -376,7 +366,10 @@ export class ConversationWindow {
 		this.width = Math.max(1, width);
 		this.height = Math.max(0, height);
 		const snapshot = this.getSnapshot();
-		if (this.frozen) return this.highlight(this.frozen.slice(0, this.height));
+		if (this.selection.frame) {
+			this.visible = this.selection.frame.slice(0, this.height);
+			return this.selection.highlight(this.visible, this.width, this.selectionStyle());
+		}
 		const previous = this.frame;
 		if (
 			previous?.snapshot === snapshot &&
@@ -455,8 +448,7 @@ export class ConversationWindow {
 		const entries = snapshot.entries;
 		const indexMap = snapshot.indexMap;
 		this.tail = false;
-		this.selection = undefined;
-		this.frozen = undefined;
+		this.clearSelection();
 		let index = this.anchor ? (indexMap.get(this.anchor.component) ?? 0) : 0;
 		index = Math.max(0, index);
 		let row = (this.anchor?.row ?? 0) + delta;
@@ -487,43 +479,24 @@ export class ConversationWindow {
 		if (newerResidual && !this.history?.move(1, newerResidual)) this.tail = true;
 	}
 
-	select(point: ConversationPoint, start: boolean): void {
+	selectionFrame(): ViewportSelectionFrame {
+		return { frameLines: this.visible.slice(), frameWidth: this.width };
+	}
+
+	select(point: ConversationPoint, start: boolean, frame?: ViewportSelectionFrame): void {
 		if (start) {
 			this.frame = undefined;
 			this.history?.cancel();
 			this.tail = false;
-			this.frozen = [...this.visible];
-			this.frozenWidth = this.width;
-			this.selection = { start: point, end: point };
-		} else if (this.selection) this.selection.end = point;
+		}
+		this.selection.select(point, start, frame?.frameLines ?? this.visible, frame?.frameWidth ?? this.width);
 	}
 
-	private selectedRange(row: number): [number, number] | undefined {
-		if (!this.selection) return undefined;
-		let { start, end } = this.selection;
-		if (start.row > end.row || (start.row === end.row && start.column > end.column)) [start, end] = [end, start];
-		if (row < start.row || row > end.row) return undefined;
-		return [row === start.row ? start.column : 0, row === end.row ? end.column : this.frozenWidth];
+	clearSelection(): void {
+		this.selection.clear();
 	}
 
 	selectionText(): string | undefined {
-		if (!this.selection || !this.frozen) return undefined;
-		const lines: string[] = [];
-		for (let row = 0; row < this.frozen.length; row++) {
-			const range = this.selectedRange(row);
-			if (range) lines.push(stripAnsi(sliceByColumn(this.frozen[row]!, range[0], range[1] - range[0])).trimEnd());
-		}
-		return lines.join("\n") || undefined;
-	}
-
-	private highlight(lines: string[]): string[] {
-		return lines.map((line, row) => {
-			const range = this.selectedRange(row);
-			const start = range ? Math.min(this.width, range[0]) : 0;
-			const end = range ? Math.min(this.width, range[1]) : 0;
-			if (end <= start) return truncateToWidth(line, this.width, "");
-			// The row keeps its own colors, code surface and weight; only the selected cells gain the wash.
-			return styleColumnRange(line, start, end, this.selectionStyle(), this.width);
-		});
+		return this.selection.selectionText();
 	}
 }

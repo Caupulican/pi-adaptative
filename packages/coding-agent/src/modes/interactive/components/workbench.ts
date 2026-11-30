@@ -21,8 +21,21 @@ import {
 import { type DecisionGraphModel, graphHasContent } from "./decision-graph-model.ts";
 import { DecisionGraphPane } from "./decision-graph-pane.ts";
 import { FlowAnimator } from "./flow-animator.ts";
-import { fitRow, labelRow, surfaceRow, WorkbenchPane, type WorkbenchPaneTitleButton } from "./workbench-pane.ts";
+import { ViewportSelection, type ViewportSelectionBounds } from "./viewport-selection.ts";
+import {
+	dividerJunctions,
+	fitRow,
+	gutter,
+	labelRow,
+	surfaceRow,
+	type WorkbenchDividerJunction,
+	type WorkbenchHit,
+	WorkbenchPane,
+	type WorkbenchPaneTitleButton,
+} from "./workbench-pane.ts";
 import { lastUserShell } from "./workbench-shell-lookup.ts";
+
+export type { WorkbenchDividerJunction, WorkbenchHit } from "./workbench-pane.ts";
 
 /** The title strip names the work; run state lives in the status band. */
 export interface WorkbenchHeadline {
@@ -88,12 +101,6 @@ export interface WorkbenchOptions {
 	operatorStatus?: Component;
 }
 
-/** Where a vertical rule meets the divider: the glyph is composed into the rule run, never typed. */
-export interface WorkbenchDividerJunction {
-	readonly column: number;
-	readonly glyph: "┴" | "┬" | "┼";
-}
-
 const THINKING_METER_LEVELS = ["minimal", "low", "medium", "high", "xhigh"];
 const THINKING_METER_CELLS = THINKING_METER_LEVELS.length;
 
@@ -127,21 +134,6 @@ export const MIN_CHAT_ROSTER_WIDTH = 26;
 /** Explicit rows the operator chose, or "auto": a proportional split that follows the terminal's height. */
 export type WorkAreaRows = number | "auto";
 
-/** Everything the operator owns about the work area; persisted as-is across sessions. */
-export type WorkbenchHit =
-	| "conversation"
-	| "conversationHeader"
-	| "divider"
-	| "split"
-	| "columnSplit"
-	| "graph"
-	| "graphTitle"
-	| "graphSplit"
-	| "inspectorTitle"
-	| "executionTitle"
-	| "upper"
-	| "other";
-
 export type WorkbenchLayout = "stacked" | "columns";
 
 export interface WorkbenchGeometry {
@@ -161,11 +153,6 @@ export interface WorkbenchGeometry {
 /** The zone width a left-pane mode needs: its own minimum, the rule and a readable chat beside it. */
 function leftPaneZoneMinimum(mode: WorkbenchLeftPaneMode): number {
 	return (mode === "chats" ? MIN_CHAT_ROSTER_WIDTH : MIN_GRAPH_WIDTH) + 2 + MIN_CHAT_WIDTH;
-}
-
-/** One-cell left gutter; rows that already fit skip the grapheme scan (the width lookup is cached per string). */
-function gutter(line: string, inner: number): string {
-	return line ? ` ${visibleWidth(line) <= inner ? line : truncateToWidth(line, inner, "")}` : "";
 }
 
 export function clampUpperRows(rows: number): number {
@@ -204,6 +191,21 @@ export class WorkbenchComponent extends Container {
 		return this.frameRevision;
 	}
 	readonly conversation: ConversationWindow;
+	readonly viewportSelection = new ViewportSelection();
+	private lastFrameLines: string[] = [];
+	get frameWidth(): number {
+		return this.lastColumns;
+	}
+	get frameLines(): readonly string[] {
+		return this.lastFrameLines;
+	}
+	paneBoundsAt(column: number, row: number): ViewportSelectionBounds | undefined {
+		for (const pane of [this.executionPane, this.inspectorPane, this.graphPane, this.chatRosterPane]) {
+			const bounds = pane.selectionBoundsAt(column, row);
+			if (bounds) return bounds;
+		}
+		return undefined;
+	}
 	private readonly options: WorkbenchOptions;
 	private operatorStatus?: Component;
 	private sections: WorkbenchSection[] = [];
@@ -348,7 +350,7 @@ export class WorkbenchComponent extends Container {
 	}
 	/** The Execution content row under a pointer, or undefined outside the pane's content. */
 	executionRowAt(column: number, row: number): number | undefined {
-		return this.executionPane.rowAt(column, row);
+		return this.displayedShell ? undefined : this.executionPane.rowAt(column, row);
 	}
 	scrollUpper(column: number, row: number, delta: number): boolean {
 		return this.inspectorPane.scrollAt(column, row, delta) || this.executionPane.scrollAt(column, row, delta);
@@ -729,17 +731,6 @@ export class WorkbenchComponent extends Container {
 			return ` ${heading}${" ".repeat(inner - headingWidth - total)}${parts.join("  ")} `;
 		}
 		return truncateToWidth(` ${heading}`, columns, "");
-	}
-
-	/** Where the pane rule above ends (┴) and the graph rule below starts (┬); both at one column is ┼. */
-	private dividerJunctions(): WorkbenchDividerJunction[] {
-		const above = this.paneRuleColumn;
-		const below = this.graphRuleColumn;
-		if (above >= 0 && above === below) return [{ column: above, glyph: "┼" }];
-		return [
-			...(above >= 0 ? [{ column: above, glyph: "┴" as const }] : []),
-			...(below >= 0 ? [{ column: below, glyph: "┬" as const }] : []),
-		];
 	}
 
 	/** What a collapsed work area holds: its section titles, and Execution only when it has evidence. Empty when it holds nothing. */
@@ -1234,6 +1225,13 @@ export class WorkbenchComponent extends Container {
 	}
 
 	override render(width: number): string[] {
+		const columns = Math.max(1, width);
+		this.lastFrameLines = this.renderFrame(columns);
+		this.viewportSelection.reconcile((column, row) => this.paneBoundsAt(column, row));
+		return this.viewportSelection.highlight(this.lastFrameLines, columns, getSelectionStyle());
+	}
+
+	private renderFrame(columns: number): string[] {
 		// Publish composition changes; mounted children retain their focus/lifecycle owners.
 		this.frameRevision++;
 		this.inspectorPane.hide();
@@ -1252,7 +1250,6 @@ export class WorkbenchComponent extends Container {
 		this.frameChatRosterComposed = false;
 		this.frameExecutionLines.clear();
 		this.headerButtons = [];
-		const columns = Math.max(1, width);
 		this.lastColumns = columns;
 		const inner = Math.max(1, columns - 2);
 		const total = Math.max(1, this.options.viewportRows());
@@ -1321,7 +1318,7 @@ export class WorkbenchComponent extends Container {
 		return [
 			...head,
 			...upper,
-			this.divider(columns, upper.length > 0, this.dividerJunctions()),
+			this.divider(columns, upper.length > 0, dividerJunctions(this.paneRuleColumn, this.graphRuleColumn)),
 			...zone,
 			...dockRows,
 		];

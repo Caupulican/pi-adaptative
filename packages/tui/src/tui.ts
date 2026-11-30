@@ -442,8 +442,19 @@ export class TUI extends Container {
 		this.clearOnShrink = enabled;
 	}
 
+	private mouseSuspendedPredicate?: () => boolean;
+	setMouseSuspendedPredicate(predicate?: () => boolean): void {
+		this.mouseSuspendedPredicate = predicate;
+		this.syncMouseSuspension();
+	}
+
+	syncMouseSuspension(): void {
+		this.terminal.setMouseSuspended?.(Boolean(this.mouseSuspendedPredicate?.()));
+	}
+
 	setFocus(component: Component | null): void {
 		this.setFocusInternal({ component, overlayFocusRestore: "clear" });
+		this.syncMouseSuspension();
 	}
 
 	private setFocusInternal({
@@ -562,6 +573,7 @@ export class TUI extends Container {
 		this.clearOverlayFocusRestoreFor(entry);
 		this.retargetOverlayPreFocus(entry);
 		this.overlayStack.splice(index, 1);
+		this.syncMouseSuspension();
 		if (this.focusedComponent === entry.component) {
 			const topVisible = this.getTopmostVisibleOverlay();
 			this.setFocus(topVisible?.component ?? entry.preFocus);
@@ -599,6 +611,7 @@ export class TUI extends Container {
 			focusOrder: ++this.focusOrderCounter,
 		};
 		this.overlayStack.push(entry);
+		this.syncMouseSuspension();
 		// Only focus if overlay is actually visible
 		if (!options?.nonCapturing && this.isOverlayVisible(entry)) {
 			this.setFocus(component);
@@ -612,6 +625,7 @@ export class TUI extends Container {
 			setHidden: (hidden: boolean) => {
 				if (entry.hidden === hidden) return;
 				entry.hidden = hidden;
+				this.syncMouseSuspension();
 				// Update focus when hiding/showing
 				if (hidden) {
 					this.clearOverlayFocusRestoreFor(entry);
@@ -860,6 +874,10 @@ export class TUI extends Container {
 
 		this.terminal.showCursor();
 		this.terminal.stop();
+	}
+
+	getFocusedComponent(): Component | null {
+		return this.focusedComponent;
 	}
 
 	/** Paste into the focused component when it accepts clipboard text. */
@@ -1388,6 +1406,7 @@ export class TUI extends Container {
 
 	private doRender(): void {
 		if (this.stopped || this.terminal.inputOnly) return;
+		this.syncMouseSuspension();
 		const fullRedrawClearMode = this.pendingFullRedrawClearMode;
 		this.pendingFullRedrawClearMode = undefined;
 		const width = this.terminal.columns;

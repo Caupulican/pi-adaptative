@@ -9,6 +9,7 @@
 export class TerminalViewportMode {
 	private active = false;
 	private mouseWanted: boolean;
+	private mouseSuspended = false;
 	private mouseActive = false;
 	private readonly write: (data: string) => void;
 
@@ -25,7 +26,7 @@ export class TerminalViewportMode {
 		if (this.active) return;
 		this.active = true;
 		this.write("\x1b[?1049h\x1b[H");
-		if (this.mouseWanted) this.enableMouse();
+		this.syncMouse();
 	}
 
 	leave(): void {
@@ -38,8 +39,17 @@ export class TerminalViewportMode {
 	/** Remember the operator's choice; apply it now when the screen is live, else on the next enter. */
 	setMouseTracking(enabled: boolean): void {
 		this.mouseWanted = enabled;
+		this.syncMouse();
+	}
+
+	setMouseSuspended(suspended: boolean): void {
+		this.mouseSuspended = suspended;
+		this.syncMouse();
+	}
+
+	private syncMouse(): void {
 		if (!this.active) return;
-		if (enabled) this.enableMouse();
+		if (this.mouseWanted && !this.mouseSuspended) this.enableMouse();
 		else this.disableMouse();
 	}
 

@@ -140,6 +140,8 @@ export class InteractiveLayout {
 	/** Questions asked in the current objective; survives a session rebind so the graph's YOU node keeps its counts. */
 	private readonly humanInputTally: HumanInputTally = { asked: 0, answered: 0 };
 	private workbenchController: WorkbenchController | undefined;
+	private disposed = false;
+	private pasteRequestId = 0;
 	private workbenchInputCleanup: (() => void) | undefined;
 	/** Unsubscribes every session listener the layout holds; set when the layout mounts or rebinds. */
 	private disposeOperatorProjection: (() => void) | undefined;
@@ -501,6 +503,7 @@ export class InteractiveLayout {
 
 	/** Releases the session listeners, the input listener and the workbench. */
 	dispose(): void {
+		this.disposed = true;
 		this.disposeOperatorProjection?.();
 		this.graphProjection.reset();
 		this.statusProjection?.reset();
@@ -508,6 +511,8 @@ export class InteractiveLayout {
 		this.workbenchInputCleanup?.();
 		this.workbenchInputCleanup = undefined;
 		this.workbenchController?.dispose();
+		this.port.ui.setMouseSuspendedPredicate?.(undefined);
+		this.port.ui.terminal.setMouseSuspended?.(false);
 	}
 
 	mount(): void {
@@ -590,9 +595,15 @@ export class InteractiveLayout {
 			dockBelow: [port.widgetContainerBelow],
 			viewportRows: () => port.ui.terminal.rows,
 		});
+		const isInteractive = () => !port.ui.hasOverlay() && port.editorContainer.children[0] === port.getEditor();
+		port.ui.setMouseSuspendedPredicate?.(() => {
+			const suspended = !isInteractive();
+			if (suspended) this.workbenchController?.cancelPointerGesture();
+			return suspended;
+		});
 		this.workbenchController = new WorkbenchController(view, {
 			keybindings: port.keybindings,
-			isInteractive: () => !port.ui.hasOverlay() && port.editorContainer.children[0] === port.getEditor(),
+			isInteractive,
 			requestRender: () => port.ui.requestRender(),
 			requestPresentationRender: () => port.ui.requestPresentationRender(),
 			messages: function* (): IterableIterator<AgentMessage> {
@@ -672,18 +683,24 @@ export class InteractiveLayout {
 			}),
 			clock: (running) => port.activityLane?.setExternalClock("decision-graph", running),
 			paste: async () => {
+				const canReadFocus = typeof port.ui.getFocusedComponent === "function";
+				const targetFocus = canReadFocus ? port.ui.getFocusedComponent() : undefined;
+				const targetEditor = port.getEditor();
+				const pasteId = ++this.pasteRequestId;
 				const text = await readClipboardText();
+				if (this.disposed || pasteId !== this.pasteRequestId || !isInteractive()) return;
+				if (canReadFocus && port.ui.getFocusedComponent() !== targetFocus) return;
 				if (!text) {
 					port.activityLane?.announce(interfaceText().interactive.clipboardEmpty, "neutral");
 					return;
 				}
 				if (typeof port.ui.pasteText === "function" && port.ui.pasteText(text)) return;
-				const editor = port.getEditor();
-				if (!editor.insertTextAtCursor) {
+				if (port.getEditor() !== targetEditor) return;
+				if (!targetEditor.insertTextAtCursor) {
 					port.activityLane?.announce(interfaceText().interactive.editorCannotPaste, "failure");
 					return;
 				}
-				editor.insertTextAtCursor(text);
+				targetEditor.insertTextAtCursor(text);
 				port.ui.requestRender();
 			},
 		});

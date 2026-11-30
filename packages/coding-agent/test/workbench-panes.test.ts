@@ -1,10 +1,14 @@
 import { stripVTControlCharacters } from "node:util";
-import { Container, Text } from "@caupulican/pi-tui";
-import { beforeAll, expect, it } from "vitest";
+import { Container, Text, type TUI, visibleWidth } from "@caupulican/pi-tui";
+import { beforeAll, expect, it, type MockInstance, vi } from "vitest";
+import type { PersistentTeamRecord } from "../src/core/delegation/persistent-bot-team-store.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { setInterfaceLanguage } from "../src/core/language/interface-text.ts";
+import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.ts";
 import type { DecisionGraphModel } from "../src/modes/interactive/components/decision-graph-model.ts";
+import { ViewportSelection } from "../src/modes/interactive/components/viewport-selection.ts";
 import { WorkbenchComponent, type WorkbenchGeometry } from "../src/modes/interactive/components/workbench.ts";
+import { createExecutionPreview } from "../src/modes/interactive/components/workbench-tool-preview.ts";
 import { WorkbenchController } from "../src/modes/interactive/workbench-controller.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 
@@ -13,11 +17,16 @@ beforeAll(() => {
 	initTheme("dark");
 });
 
-function setup(viewportRows = () => 24) {
+function setup(
+	viewportRows = () => 24,
+	ports: Partial<ConstructorParameters<typeof WorkbenchController>[1]> = {},
+	teams: readonly PersistentTeamRecord[] = [],
+) {
 	const editor = new Container();
 	editor.addChild(new Text("Editor", 0, 0));
+	const conversation = new Container();
 	const view = new WorkbenchComponent({
-		conversation: new Container(),
+		conversation,
 		editor,
 		dock: [],
 		brand: "Pi",
@@ -28,7 +37,7 @@ function setup(viewportRows = () => 24) {
 			rootRunning: false,
 			bots: [],
 			lanes: [],
-			teams: [],
+			teams,
 		}),
 	});
 	const saved: WorkbenchGeometry[] = [];
@@ -41,8 +50,37 @@ function setup(viewportRows = () => 24) {
 		copy: async () => {},
 		notice: () => {},
 		geometry: { save: (state) => saved.push(state) },
+		...ports,
 	});
-	return { view, controller, saved };
+	return { view, controller, saved, conversation };
+}
+
+const model: DecisionGraphModel = {
+	objectiveId: "test",
+	you: { present: false, waiting: false, asked: 0, answered: 0 },
+	decider: { owner: "root", evaluating: undefined, evaluations: 0, doing: "", rootOwned: true },
+	stages: [{ stage: "build", totalMs: 250, passMs: 0, passes: 1, current: false, loop: 1, events: [] }],
+	loop: 0,
+	plan: [{ title: "Inspect the source", status: "active" }],
+	checks: [],
+	peerFindings: [],
+	participants: [],
+	routing: [],
+	evidence: { actions: 0, fileEffects: 0, failures: 0 },
+	goal: { present: false, branch: "pending" },
+	unresolvedDoubtCount: 0,
+	hasRunningClock: false,
+	turnRunning: false,
+	flow: [],
+	stageLogEmpty: false,
+	nowMs: 0,
+};
+
+function textCell(view: WorkbenchComponent, word: string, width: number) {
+	const rows = view.render(width).map(stripVTControlCharacters);
+	const row = rows.findIndex((line) => line.includes(word));
+	expect(row).toBeGreaterThanOrEqual(0);
+	return { column: visibleWidth(rows[row]!.split(word)[0]!), row };
 }
 
 function mouse(button: number, column: number, row: number, end = "M"): string {
@@ -78,26 +116,6 @@ it("resizes and hides the sidebar with the keyboard when the terminal owns the m
 it.each(["chats", "graph"] as const)("the %s chevron hides the whole sidebar", (mode) => {
 	const { view, controller, saved } = setup();
 	if (mode === "graph") {
-		const model: DecisionGraphModel = {
-			objectiveId: "test",
-			you: { present: false, waiting: false, asked: 0, answered: 0 },
-			decider: { owner: "root", evaluating: undefined, evaluations: 0, doing: "", rootOwned: true },
-			stages: [],
-			loop: 0,
-			plan: [{ title: "Inspect the source", status: "active" }],
-			checks: [],
-			peerFindings: [],
-			participants: [],
-			routing: [],
-			evidence: { actions: 0, fileEffects: 0, failures: 0 },
-			goal: { present: false, branch: "pending" },
-			unresolvedDoubtCount: 0,
-			hasRunningClock: false,
-			turnRunning: false,
-			flow: [],
-			stageLogEmpty: true,
-			nowMs: 0,
-		};
 		view.setDecisionGraph((visible) => (visible ? model : undefined));
 		view.toggleLeftPaneMode();
 	}
@@ -107,6 +125,15 @@ it.each(["chats", "graph"] as const)("the %s chevron hides the whole sidebar", (
 	expect(view.hitTest(view.resolvedGraphWidth(140), row)).toBe("graphSplit");
 	expect(view.paneTitleAction(1, row)).toBe("hideLeftPane");
 	controller.handleInput(mouse(0, 1, row));
+	expect(saved).toHaveLength(0);
+	controller.handleInput(mouse(32, 3, row));
+	controller.handleInput(mouse(0, 1, row, "m"));
+	expect(saved).toHaveLength(0);
+	controller.handleInput(mouse(0, 1, row));
+	controller.handleInput(mouse(0, 2, row, "m"));
+	expect(saved).toHaveLength(0);
+	controller.handleInput(mouse(0, 1, row));
+	controller.handleInput(mouse(0, 1, row, "m"));
 	view.render(140);
 	expect(view.resolvedGraphWidth(140)).toBe(0);
 	expect(saved.at(-1)?.leftPane).toBe("hidden");
@@ -196,4 +223,305 @@ it("samples the graph only when it can fit inside the actual conversation column
 	view.resizeConversation(0.7);
 	view.render(180);
 	expect(visibility).toEqual([false, true]);
+});
+
+it.each([true, false])("toggles mouse ownership once per Kitty key press (interactive: %s)", (interactive) => {
+	const set = vi.fn();
+	const { controller } = setup(undefined, { isInteractive: () => interactive, mouse: { enabled: () => true, set } });
+	expect(controller.handleInput("\x1b[109;3:1u")).toEqual({ consume: true });
+	controller.handleInput("\x1b[109;3:2u");
+	expect(controller.handleInput("\x1b[109;3:3u")).toBeUndefined();
+	expect(set).toHaveBeenCalledExactlyOnceWith(false);
+	expect(controller.handleInput(mouse(0, 1, 2))).toEqual({ consume: true });
+	expect(controller.handleInput(mouse(0, 1, 2, "m"))).toEqual({ consume: true });
+	expect(controller.handleInput("q")).toBeUndefined();
+});
+
+it("copies drags inside each pane and invokes content actions only on a plain release", () => {
+	const copy = vi.fn(async (_text: string) => {});
+	const chat = vi.fn();
+	const { view, controller } = setup(() => 48, { copy, onSelectChatTarget: chat });
+	view.setMouseMode(true);
+	view.setInspector([{ id: "plan", body: ["Inspector text"] }]);
+	const preview = createExecutionPreview({ name: "Execution text", state: "done", body: ["Entry detail"] });
+	controller.record(preview, { toolCallId: "entry", isError: false, details: undefined });
+	const execution = vi.spyOn(controller, "toggleExecutionRow");
+	const stage = vi.spyOn(view, "toggleGraphStage");
+
+	const gesture = (word: string, onClick?: MockInstance) => {
+		const { row, column } = textCell(view, word, 150);
+		const end = column + visibleWidth(word);
+		controller.handleInput(mouse(0, column, row));
+		controller.handleInput(mouse(32, end, row));
+		controller.handleInput(mouse(0, end, row, "m"));
+		expect(copy).toHaveBeenLastCalledWith(word);
+		expect(view.viewportSelection.selectionText()).toBe(word);
+		controller.handleInput(mouse(0, column, row));
+		if (onClick) expect(onClick).not.toHaveBeenCalled();
+		controller.handleInput(mouse(0, column, row, "m"));
+		expect(view.viewportSelection.selectionText()).toBeUndefined();
+		if (onClick) {
+			expect(onClick).not.toHaveBeenCalled();
+			view.render(150);
+			controller.handleInput(mouse(0, column, row));
+			view.render(150);
+			controller.handleInput(mouse(0, column, row, "m"));
+			expect(onClick).toHaveBeenCalledTimes(1);
+		}
+	};
+	gesture("Inspector text");
+	expect(view.render(150).join("\n")).toContain("Entry detail");
+	gesture("Execution text", execution);
+	expect(view.render(150).join("\n")).not.toContain("Entry detail");
+	gesture("Brain", chat);
+	expect(chat).toHaveBeenCalledWith({ kind: "root" });
+
+	view.setDecisionGraph(() => model);
+	view.applyGeometry({ ...view.geometry(), graphView: "list" });
+	view.toggleLeftPaneMode();
+	gesture("build", stage);
+	expect(stage).toHaveBeenCalledWith("build");
+});
+
+it("keeps repeated drags on displayed text and thaws a changed row before accepting clicks", () => {
+	const copy = vi.fn(async (_text: string) => {});
+	const { view, controller } = setup(() => 32, { copy });
+	const toggle = vi.spyOn(controller, "toggleExecutionRow");
+	const source = new Text("before", 0, 0);
+	view.setExecution(source);
+	const rows = view.render(120).map(stripVTControlCharacters);
+	const row = rows.findIndex((line) => line.includes("before"));
+	expect(row).toBeGreaterThanOrEqual(0);
+	const column = visibleWidth(rows[row]!.split("before")[0]!);
+	const drag = () => {
+		controller.handleInput(mouse(0, column, row));
+		controller.handleInput(mouse(32, column + 6, row));
+		controller.handleInput(mouse(0, column + 6, row, "m"));
+	};
+	drag();
+	source.setText("second");
+	expect(stripVTControlCharacters(view.render(120)[row]!)).toContain("before");
+	drag();
+	expect(copy).toHaveBeenLastCalledWith("before");
+	controller.handleInput(mouse(0, column, row));
+	controller.handleInput(mouse(0, column, row, "m"));
+	expect(toggle).not.toHaveBeenCalled();
+	expect(stripVTControlCharacters(view.render(120)[row]!)).toContain("second");
+	drag();
+	expect(copy).toHaveBeenLastCalledWith("second");
+	controller.handleInput("\x1b[5;5~");
+	expect(view.viewportSelection.selectionText()).toBeUndefined();
+});
+
+it.each(["during click", "while frozen"])("protects an Execution entry replaced %s", (when) => {
+	const { view, controller } = setup(() => 40, { previewLimit: () => 1 });
+	const record = (body: string) =>
+		controller.record(createExecutionPreview({ name: "build", state: "done", body: [body] }), {
+			toolCallId: body,
+			isError: false,
+			details: undefined,
+		});
+	record("First result");
+	const before = view.render(120).map(stripVTControlCharacters);
+	const row = before.findIndex((line) => line.includes("build"));
+	expect(row).toBeGreaterThanOrEqual(0);
+	const column = visibleWidth(before[row]!.split("build")[0]!);
+	controller.handleInput(mouse(0, column, row));
+	if (when === "while frozen") {
+		controller.handleInput(mouse(32, column + 5, row));
+		controller.handleInput(mouse(0, column + 5, row, "m"));
+		expect(controller.selectionText()).toBe("build");
+	}
+	record("Second result");
+	expect(stripVTControlCharacters(view.render(120)[row]!)).toContain("build");
+	if (when === "while frozen") {
+		controller.handleInput(mouse(0, column, row));
+		controller.handleInput(mouse(0, column, row, "m"));
+		controller.handleInput(mouse(0, column, row));
+	}
+	controller.handleInput(mouse(0, column, row, "m"));
+	expect(view.render(120).join("\n")).toContain("Second result");
+	controller.handleInput(mouse(0, column, row));
+	controller.handleInput(mouse(0, column, row, "m"));
+	expect(view.render(120).join("\n")).not.toContain("Second result");
+});
+
+it("keeps the work area open after horizontal motion along the divider", () => {
+	const { view, controller, saved } = setup();
+	view.setExecution(new Text("Command output", 0, 0));
+	view.render(140);
+	const row = view.dividerRow;
+	expect(view.hitTest(10, row)).toBe("divider");
+	controller.handleInput(mouse(0, 10, row));
+	controller.handleInput(mouse(32, 15, row));
+	controller.handleInput(mouse(0, 10, row, "m"));
+	expect(view.isCollapsed).toBe(false);
+	expect(saved).toHaveLength(0);
+});
+
+it("preserves selected internal spaces and drops padding at the pane edge", () => {
+	const selection = new ViewportSelection();
+	const lines = ["|a  b   |"];
+	const bounds = { left: 1, right: 8, top: 0, bottom: 0 };
+	const copy = (from: number, to: number) => {
+		selection.select({ row: 0, column: from }, true, lines, 9, bounds);
+		selection.select({ row: 0, column: to }, false, lines, 9);
+		return selection.selectionText();
+	};
+	expect(copy(1, 4)).toBe("a  ");
+	expect(copy(2, 4)).toBe("  ");
+	expect(copy(4, 9)).toBe("b");
+});
+
+it("keeps a shell preview from folding the hidden tool at the same cell", () => {
+	const { view, controller, conversation } = setup(() => 40);
+	controller.record(createExecutionPreview({ name: "build", state: "done", body: ["Tool detail"] }), {
+		toolCallId: "tool",
+		isError: false,
+		details: undefined,
+	});
+	const { column, row } = textCell(view, "build", 120);
+	expect(view.executionRowAt(column, row)).toBeDefined();
+	const shell = new BashExecutionComponent("echo shell", { requestRender: vi.fn() } as unknown as TUI);
+	shell.setComplete(0, false);
+	conversation.addChild(shell);
+	expect(stripVTControlCharacters(view.render(120)[row]!)).toContain("$ echo shell");
+	expect(view.executionRowAt(column, row)).toBeUndefined();
+	controller.handleInput(mouse(0, column, row));
+	controller.handleInput(mouse(0, column, row, "m"));
+	view.dismissUserShell();
+	expect(view.render(120).join("\n")).toContain("Tool detail");
+});
+
+it.each(["Execution", "Conversation"])("copies the %s frame from button-down even if content changes", (pane) => {
+	const copy = vi.fn(async (_text: string) => {});
+	const { view, controller, conversation } = setup(() => 40, { copy });
+	const source = new Text("before", 0, 0);
+	if (pane === "Execution") view.setExecution(source);
+	else conversation.addChild(source);
+	const { column, row } = textCell(view, "before", 120);
+	controller.handleInput(mouse(0, column, row));
+	source.setText("second");
+	expect(stripVTControlCharacters(view.render(120)[row]!)).toContain("second");
+	controller.handleInput(mouse(32, column + 2, row));
+	controller.handleInput(mouse(0, column + 6, row, "m"));
+	expect(copy).toHaveBeenCalledExactlyOnceWith("before");
+});
+
+it("keeps the original Conversation columns when the sidebar closes during a press", () => {
+	const copy = vi.fn(async (_text: string) => {});
+	const { view, controller, conversation } = setup(() => 40, { copy });
+	conversation.addChild(new Text("before", 0, 0));
+	const { column, row } = textCell(view, "before", 150);
+	controller.handleInput(mouse(0, column, row));
+	view.hideLeftPane();
+	expect(textCell(view, "before", 150).column).toBeLessThan(column);
+	controller.handleInput(mouse(0, column + 3, row, "m"));
+	expect(copy).toHaveBeenCalledExactlyOnceWith("bef");
+});
+
+it.each(["Execution", "Conversation"])("copies a %s selection reported only by down and up", (pane) => {
+	const copy = vi.fn(async (_text: string) => {});
+	const { view, controller, conversation } = setup(() => 40, { copy });
+	const toggle = vi.spyOn(controller, "toggleExecutionRow");
+	if (pane === "Execution") {
+		controller.record(createExecutionPreview({ name: "sample", state: "done", body: ["Detail"] }), {
+			toolCallId: "sample",
+			isError: false,
+			details: undefined,
+		});
+	} else conversation.addChild(new Text("sample", 0, 0));
+	const { column, row } = textCell(view, "sample", 120);
+	controller.handleInput(mouse(0, column, row));
+	controller.handleInput(mouse(0, column + 6, row, "m"));
+	expect(copy).toHaveBeenCalledExactlyOnceWith("sample");
+	expect(toggle).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("cancels a roster gesture on wheel input (dragging: %s)", (dragging) => {
+	const copy = vi.fn(async (_text: string) => {});
+	const chat = vi.fn();
+	const { view, controller } = setup(() => 40, { copy, onSelectChatTarget: chat });
+	const { column, row } = textCell(view, "Brain", 150);
+	controller.handleInput(mouse(0, column, row));
+	if (dragging) controller.handleInput(mouse(32, column + 2, row));
+	controller.handleInput(mouse(65, column, row));
+	controller.handleInput(mouse(32, column + 4, row));
+	controller.handleInput(mouse(0, column, row, "m"));
+	expect(chat).not.toHaveBeenCalled();
+	expect(copy).not.toHaveBeenCalled();
+	const fresh = textCell(view, "Brain", 150);
+	controller.handleInput(mouse(0, fresh.column, fresh.row));
+	controller.handleInput(mouse(0, fresh.column + 5, fresh.row, "m"));
+	expect(copy).toHaveBeenCalledExactlyOnceWith("Brain");
+});
+
+it("waits for the scrolled chat roster to paint before accepting a fresh click", () => {
+	const teams = Array.from({ length: 24 }, (_, i) => ({
+		teamId: String(i),
+		name: `Team ${i}`,
+		memberAgentIds: [],
+		createdAt: "",
+		updatedAt: "",
+	}));
+	const chat = vi.fn();
+	const { view, controller } = setup(() => 24, { onSelectChatTarget: chat }, teams);
+	const { column, row } = textCell(view, "Brain", 150);
+	const click = () => {
+		controller.handleInput(mouse(0, column, row));
+		controller.handleInput(mouse(0, column, row, "m"));
+	};
+	controller.handleInput(mouse(65, column, row));
+	const scrolledTarget = view.chatTargetAt(column, row);
+	expect(scrolledTarget?.kind).toBe("team");
+	click();
+	expect(chat).not.toHaveBeenCalled();
+	view.render(150);
+	click();
+	expect(chat).toHaveBeenCalledExactlyOnceWith(scrolledTarget);
+});
+
+it.each(["wheel", "page"])("blocks Execution row clicks until a %s scroll is painted", (method) => {
+	const { view, controller } = setup(() => 32);
+	for (let i = 0; i < 20; i++) {
+		const name = `task-${i}`;
+		controller.record(createExecutionPreview({ name, state: "done", body: ["detail"] }), {
+			toolCallId: name,
+			isError: false,
+			details: undefined,
+		});
+	}
+	const toggle = vi.spyOn(controller, "toggleExecutionRow");
+	const { row, column } = textCell(view, "task-", 150);
+	const before = view.executionRowAt(column, row);
+	controller.handleInput(method === "wheel" ? mouse(64, column, row) : "\x1b[5;5~");
+	expect(view.executionRowAt(column, row)).not.toBe(before);
+	const click = (r: number) => {
+		controller.handleInput(mouse(0, column, r));
+		controller.handleInput(mouse(0, column, r, "m"));
+	};
+	for (let r = 0; r < view.frameLines.length; r++) {
+		if (view.executionRowAt(column, r) !== undefined) click(r);
+	}
+	expect(toggle).not.toHaveBeenCalled();
+	click(textCell(view, "task-", 150).row);
+	expect(toggle).toHaveBeenCalledTimes(1);
+});
+
+it.each(["success", "failure"])("ignores a superseded clipboard %s notice", async (outcome) => {
+	const older = Promise.withResolvers<void>();
+	const copy = vi.fn().mockReturnValueOnce(older.promise).mockResolvedValueOnce(undefined);
+	const notice = vi.fn();
+	const { controller } = setup(undefined, {
+		messages: () => [{ role: "user", content: "hello", timestamp: 0 }],
+		copy,
+		notice,
+	});
+	const pending = controller.copy(true);
+	await controller.copy(true);
+	expect(notice).toHaveBeenCalledExactlyOnceWith("Copied full conversation");
+	if (outcome === "success") older.resolve();
+	else older.reject(new Error("older failure"));
+	await pending;
+	expect(notice).toHaveBeenCalledTimes(1);
 });

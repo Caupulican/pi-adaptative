@@ -2,10 +2,13 @@
 
 ### Changed
 
+- Drag to select and copy text within any workbench pane. Dialogs and overlays temporarily release the mouse, and `Alt+M` can change the capture preference while they are open.
+- Press `c` to copy the primary OAuth login URL, including on the device-code screen. While entering a code, use the configured copy shortcut (default `Alt+C`).
 - Split `check:harness-journeys` across four fork-isolated test files so the standalone journey’s System One modes can run in parallel with each other and the remaining journeys.
 
 ### Fixed
 
+- Copy text and URLs to the Windows host clipboard from WSL, with Linux clipboard tools and OSC 52 as fallbacks.
 - Skip semantic supervision for live workers and bots when System One is off, preventing a false “Worker supervision degraded” warning once an attempt is old enough to assess. Repeated broad validation still triggers intervention, and an enabled System One with a missing steering plane still emits a warning.
 
 ## [0.105.6] - 2026-11-30

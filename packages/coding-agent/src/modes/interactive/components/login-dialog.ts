@@ -1,11 +1,27 @@
 import { getOAuthProviders, type OAuthDeviceCodeInfo } from "@caupulican/pi-ai/oauth";
-import { Container, type Focusable, getKeybindings, Input, Spacer, Text, type TUI } from "@caupulican/pi-tui";
+import {
+	Container,
+	type Focusable,
+	getKeybindings,
+	hyperlink,
+	Input,
+	isKeyRelease,
+	isMouseSequence,
+	matchesKey,
+	Spacer,
+	Text,
+	type TUI,
+} from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import { keyHint } from "../../../presentation/keybinding-hints.ts";
+import { formatKeyText, keyHint } from "../../../presentation/keybinding-hints.ts";
 import { theme } from "../../../presentation/theme-model.ts";
-import { readClipboardText } from "../../../utils/clipboard.ts";
+import { copyToClipboard, readClipboardText } from "../../../utils/clipboard.ts";
 import { openBrowser } from "../../../utils/open-browser.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
+
+function isPromptSafeKeyId(key: string): boolean {
+	return /(?:^|\+)(?:ctrl|alt|super)\+/i.test(key) || /^f(?:[1-9]|1[0-2])$/i.test(key);
+}
 
 /**
  * Login dialog component - replaces editor during OAuth login flow
@@ -20,6 +36,10 @@ export class LoginDialogComponent extends Container implements Focusable {
 	private inputRejecter?: (error: Error) => void;
 	private onComplete: (success: boolean, message?: string) => void;
 	private completed = false;
+	private copyRequestId = 0;
+	private primaryUrl?: string;
+	private primaryHintText?: Text;
+	private copyStatusText?: Text;
 
 	// Focusable implementation - propagate to input for IME cursor positioning
 	private _focused = false;
@@ -63,6 +83,7 @@ export class LoginDialogComponent extends Container implements Focusable {
 				this.inputResolver(this.input.getValue());
 				this.inputResolver = undefined;
 				this.inputRejecter = undefined;
+				this.updatePrimaryHint(true);
 			}
 		};
 		this.input.onEscape = () => {
@@ -79,36 +100,46 @@ export class LoginDialogComponent extends Container implements Focusable {
 
 	private waitForInput(): Promise<string> {
 		if (this.completed) return Promise.reject(new Error("Login cancelled"));
-		if (this.inputRejecter) {
-			const rejectPrevious = this.inputRejecter;
-			this.inputResolver = undefined;
-			this.inputRejecter = undefined;
-			rejectPrevious(new Error("Login input superseded"));
-		}
+		this.rejectInput("Login input superseded");
 		return new Promise((resolve, reject) => {
 			this.inputResolver = resolve;
 			this.inputRejecter = reject;
+			this.updatePrimaryHint();
 		});
+	}
+
+	private rejectInput(reason: string): void {
+		this.inputRejecter?.(new Error(reason));
+		this.inputResolver = undefined;
+		this.inputRejecter = undefined;
+	}
+
+	close(): void {
+		this.completed = true;
+		this.rejectInput("Login dialog closed");
 	}
 
 	cancel(): void {
 		if (this.completed) return;
 		this.completed = true;
 		this.abortController.abort();
-		if (this.inputRejecter) {
-			this.inputRejecter(new Error("Login cancelled"));
-			this.inputResolver = undefined;
-			this.inputRejecter = undefined;
-		}
+		this.rejectInput("Login cancelled");
 		this.onComplete(false, "Login cancelled");
+	}
+
+	private resetContent(): void {
+		this.primaryUrl = undefined;
+		this.primaryHintText = undefined;
+		this.copyStatusText = undefined;
+		this.contentContainer.clear();
+		this.contentContainer.addChild(new Spacer(1));
 	}
 
 	/**
 	 * Called by onAuth callback - show URL and optional instructions
 	 */
 	showAuth(url: string, instructions?: string, manualUrl?: string): void {
-		this.contentContainer.clear();
-		this.contentContainer.addChild(new Spacer(1));
+		this.resetContent();
 		this.showAddress(url);
 
 		if (instructions) {
@@ -116,7 +147,7 @@ export class LoginDialogComponent extends Container implements Focusable {
 			this.contentContainer.addChild(new Text(theme.fg("warning", instructions), 1, 0));
 		}
 
-		if (manualUrl) this.showAddress(manualUrl);
+		if (manualUrl) this.showAddress(manualUrl, false);
 		openBrowser(url);
 		this.tui.requestRender();
 	}
@@ -125,8 +156,7 @@ export class LoginDialogComponent extends Container implements Focusable {
 	 * Called by onDeviceCode callback - show URL and user code.
 	 */
 	showDeviceCode(info: OAuthDeviceCodeInfo): void {
-		this.contentContainer.clear();
-		this.contentContainer.addChild(new Spacer(1));
+		this.resetContent();
 		this.showAddress(info.verificationUri);
 		this.contentContainer.addChild(new Spacer(1));
 		this.contentContainer.addChild(
@@ -137,14 +167,34 @@ export class LoginDialogComponent extends Container implements Focusable {
 		this.tui.requestRender();
 	}
 
-	/** The address as a link, and under it how to open it: the same two lines for a login page and a device code. */
-	private showAddress(url: string): void {
+	private clickHint(url: string): string {
 		const words = interfaceText().dialogs.login;
-		const clickHint = process.platform === "darwin" ? words.openClickMac : words.openClickOther;
-		const linkedUrl = `\x1b]8;;${url}\x07${url}\x1b]8;;\x07`;
-		const hyperlink = `\x1b]8;;${url}\x07${clickHint}\x1b]8;;\x07`;
-		this.contentContainer.addChild(new Text(theme.fg("accent", linkedUrl), 1, 0));
-		this.contentContainer.addChild(new Text(theme.fg("dim", hyperlink), 1, 0));
+		return hyperlink(process.platform === "darwin" ? words.openClickMac : words.openClickOther, url);
+	}
+
+	private updatePrimaryHint(render = false): void {
+		if (!this.primaryUrl || !this.primaryHintText || this.completed) return;
+		const copyKey = this.inputResolver
+			? getKeybindings().getKeys("app.conversation.copy").find(isPromptSafeKeyId)
+			: "c";
+		const click = this.clickHint(this.primaryUrl);
+		const hint = copyKey ? `${click} · ${interfaceText().dialogs.login.toCopyUrl(formatKeyText(copyKey))}` : click;
+		this.primaryHintText.setText(theme.fg("dim", hint));
+		if (render) this.tui.requestRender();
+	}
+
+	private showAddress(url: string, primary = true): void {
+		this.contentContainer.addChild(new Text(theme.fg("accent", hyperlink(url, url)), 1, 0));
+		if (!primary) {
+			this.contentContainer.addChild(new Text(theme.fg("dim", this.clickHint(url)), 1, 0));
+			return;
+		}
+		this.primaryUrl = url;
+		this.primaryHintText = new Text("", 1, 0);
+		this.contentContainer.addChild(this.primaryHintText);
+		this.copyStatusText = new Text("", 1, 0);
+		this.contentContainer.addChild(this.copyStatusText);
+		this.updatePrimaryHint();
 	}
 
 	/** Allow callback-based providers to request a paste alongside browser sign-in. */
@@ -173,17 +223,16 @@ export class LoginDialogComponent extends Container implements Focusable {
 		);
 
 		this.input.setValue("");
+		const result = this.waitForInput();
 		this.tui.requestRender();
-
-		return this.waitForInput();
+		return result;
 	}
 
 	/**
 	 * Show informational text without prompting for input.
 	 */
 	showInfo(lines: string[]): void {
-		this.contentContainer.clear();
-		this.contentContainer.addChild(new Spacer(1));
+		this.resetContent();
 		for (const line of lines) {
 			this.contentContainer.addChild(new Text(line, 1, 0));
 		}
@@ -219,7 +268,17 @@ export class LoginDialogComponent extends Container implements Focusable {
 	}
 
 	handleInput(data: string): void {
+		if (this.completed || isMouseSequence(data) || isKeyRelease(data)) return;
 		const kb = getKeybindings();
+		if (this.primaryUrl) {
+			const copy = this.inputResolver
+				? kb.getKeys("app.conversation.copy").some((key) => isPromptSafeKeyId(key) && matchesKey(data, key))
+				: kb.matches(data, "app.conversation.copy") || matchesKey(data, "c") || matchesKey(data, "shift+c");
+			if (copy) {
+				void this.copyLoginUrl();
+				return;
+			}
+		}
 
 		if (kb.matches(data, "tui.select.cancel")) {
 			this.cancel();
@@ -235,9 +294,33 @@ export class LoginDialogComponent extends Container implements Focusable {
 		this.input.handleInput(data);
 	}
 
+	private async copyLoginUrl(): Promise<void> {
+		const url = this.primaryUrl;
+		const status = this.copyStatusText;
+		if (!url || !status) return;
+		const requestId = ++this.copyRequestId;
+		const words = interfaceText().dialogs.login;
+		let message: string;
+		try {
+			await copyToClipboard(url);
+			message = theme.fg("success", words.urlCopied);
+		} catch (error) {
+			message = theme.fg("error", words.urlCopyFailed(error instanceof Error ? error.message : String(error)));
+		}
+		if (
+			this.completed ||
+			requestId !== this.copyRequestId ||
+			this.primaryUrl !== url ||
+			this.copyStatusText !== status
+		)
+			return;
+		status.setText(message);
+		this.tui.requestRender();
+	}
+
 	private async pasteClipboard(): Promise<void> {
 		const text = await readClipboardText();
-		if (!text) return;
+		if (!text || this.completed) return;
 		this.input.pasteText(text);
 		this.tui.requestRender();
 	}

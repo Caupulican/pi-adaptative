@@ -10,6 +10,9 @@ export const DIALOGS = {
 		/** The line under the link that says how to open it. */
 		openClickMac: "Cmd+click to open",
 		openClickOther: "Ctrl+click to open",
+		toCopyUrl: (keys: string) => `${keys} to copy URL`,
+		urlCopied: "Copied login URL to clipboard.",
+		urlCopyFailed: (detail: string) => `Failed to copy login URL: ${detail}`,
 		enterCode: (code: string) => `Enter code: ${code}`,
 		examplePlaceholder: (placeholder: string) => `e.g., ${placeholder}`,
 		toCancel: "to cancel",
