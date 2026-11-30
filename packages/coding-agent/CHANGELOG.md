@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Update pinned Bun version for standalone binaries from `1.4.2` to `1.4.5` (SQLite `3.54.1`, TLS/DNS/HTTP security fixes, and idle CPU improvements).
+
 ### Fixed
 
 - Compiled Windows binaries now finalize prepared `bun:sqlite` statements and close SQLite file handles immediately on disposal. Continuous-chat queue migration and atomic file promotion retry transient Windows `EBUSY`, `EPERM`, and `EACCES` errors.
