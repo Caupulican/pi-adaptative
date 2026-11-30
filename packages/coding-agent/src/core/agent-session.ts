@@ -901,7 +901,7 @@ export class AgentSession {
 		this._workerSupervision = createSessionWorkerSupervision({
 			sessionManager: config.sessionManager,
 			cwd: config.cwd,
-			getSteeringPlane: () => this._semanticPlane.steeringPlane,
+			systemOne: this._semanticPlane,
 			systemOneWorkerControl: this.systemOneWorkerControl,
 			emit: (event) => this._emit(event),
 			getOperatorProjection: () => this._operatorProjection,

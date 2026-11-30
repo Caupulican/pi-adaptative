@@ -1,7 +1,127 @@
-import { expect, it } from "vitest";
-import type { LiveWorkerAttempt } from "../src/core/supervision/types.ts";
-import { WorkerSemanticSupervisor } from "../src/core/supervision/worker-semantic-supervisor.ts";
-import { isValidationChurn } from "../src/core/supervision/worker-supervision-coordinator.ts";
+import { expect, it, vi } from "vitest";
+import { createSupervision } from "../src/core/agent-session-composition.ts";
+import { OperatorEventController } from "../src/core/operator-projection/operator-event-controller.ts";
+import { OperatorProjectionController } from "../src/core/operator-projection/operator-projection-controller.ts";
+import {
+	type SteeringPlane,
+	WORKER_SUPERVISION_DECISION_IDS,
+	WorkerSemanticSupervisor,
+} from "../src/core/supervision/worker-semantic-supervisor.ts";
+import {
+	isValidationChurn,
+	VALIDATION_CHURN_DIRECTIVE,
+	type WorkerProgressObservation,
+	WorkerSupervisionCoordinator,
+} from "../src/core/supervision/worker-supervision-coordinator.ts";
+
+const attempt: WorkerProgressObservation = {
+	agentId: "worker",
+	attemptId: "attempt",
+	taskId: "task",
+	objectiveId: "objective",
+	role: "implementer",
+	mission: "Repair the command handling",
+	elapsedMs: 4000,
+	toolCalls: 5,
+};
+
+function supervisionWithoutPlane(enabled: boolean) {
+	const emit = vi.fn();
+	const steerWorker = vi.fn();
+	const eventBridge = new OperatorEventController({
+		projectionController: new OperatorProjectionController({
+			objectiveId: attempt.objectiveId,
+			title: attempt.mission,
+			hasGoal: true,
+		}),
+	});
+	const coordinator = createSupervision({
+		systemOne: { enabled, steeringPlane: undefined },
+		sessionManager: { getSessionId: () => "session" },
+		cwd: ".",
+		control: { steerWorker, cancelWorker: vi.fn() },
+		emit,
+		getOperatorProjection: () => ({ eventBridge }),
+		getDecisionLedger: () => undefined,
+		isAttemptLive: () => true,
+	});
+	return { coordinator, emit, steerWorker };
+}
+
+it("skips semantic supervision when System One is off and still steers repeated broad validation", async () => {
+	const { coordinator, emit, steerWorker } = supervisionWithoutPlane(false);
+	expect(await coordinator.observe(attempt)).toBeUndefined();
+	expect(emit).not.toHaveBeenCalled();
+
+	const check = { name: "bash", args: { command: "npm run check" } };
+	const verdict = await coordinator.observe({ ...attempt, toolCalls: 6, recentToolCalls: [check, check, check] });
+	expect(verdict?.action).toBe("steer_once");
+	expect(steerWorker).toHaveBeenCalledWith(attempt.agentId, VALIDATION_CHURN_DIRECTIVE, "queue");
+	expect(emit).toHaveBeenCalledExactlyOnceWith({ type: "warning", message: verdict?.summaryEvent });
+});
+
+it("warns when System One is enabled without a worker supervision steering plane", async () => {
+	const { coordinator, emit } = supervisionWithoutPlane(true);
+	expect(await coordinator.observe(attempt)).toBeUndefined();
+	expect(emit).toHaveBeenCalledExactlyOnceWith({
+		type: "warning",
+		message: "Worker supervision degraded: System One steering plane is not bound for worker supervision",
+	});
+});
+
+it("steers a new validation burst after healthy work closes the disabled-mode steering episode", async () => {
+	const { coordinator, steerWorker } = supervisionWithoutPlane(false);
+	const check = { name: "bash", args: { command: "npm run check" } };
+	const churn = { ...attempt, recentToolCalls: [check, check, check], isRepeating: true };
+	expect((await coordinator.observe({ ...churn, toolCalls: 3 }))?.action).toBe("steer_once");
+
+	const recentToolCalls = ["read", "edit", "write"].map((name) => ({ name, args: { path: "example.ts" } }));
+	expect(await coordinator.observe({ ...attempt, toolCalls: 6, recentToolCalls })).toBeUndefined();
+	expect((await coordinator.observe({ ...churn, toolCalls: 9 }))?.action).toBe("steer_once");
+	expect(steerWorker).toHaveBeenCalledTimes(2);
+});
+
+it.each(["resolves", "rejects"] as const)("drops an assessment that %s after System One turns off", async (settles) => {
+	let enabled = true;
+	const pending = Promise.withResolvers<Awaited<ReturnType<SteeringPlane["requireCertificate"]>>>();
+	const requireCertificate = vi.fn(() => pending.promise);
+	const control = { steerWorker: vi.fn(), cancelWorker: vi.fn() };
+	const recordAction = vi.fn();
+	const onSupervisionError = vi.fn();
+	const onIntervention = vi.fn();
+	const coordinator = new WorkerSupervisionCoordinator({
+		supervisor: new WorkerSemanticSupervisor({ steering: { requireCertificate } }),
+		isSemanticEnabled: () => enabled,
+		control,
+		recordAction,
+		onSupervisionError,
+		onIntervention,
+	});
+
+	const observation = coordinator.observe(attempt);
+	expect(requireCertificate).toHaveBeenCalledTimes(1);
+	enabled = false;
+	if (settles === "resolves") {
+		// Low meaningful progress alone calls for a steer.
+		const answers = Object.fromEntries(WORKER_SUPERVISION_DECISION_IDS.map((id) => [id, 0.05]));
+		pending.resolve({ certificate_id: "late-assessment", answers });
+	} else {
+		pending.reject(new Error("Assessment failed after System One was disabled"));
+	}
+
+	expect(await observation).toBeUndefined();
+	if (settles === "resolves") {
+		expect(recordAction).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ action: "steer_once", outcome: "stale", certificateId: "late-assessment" }),
+		);
+	} else {
+		expect(recordAction).not.toHaveBeenCalled();
+	}
+	expect(control.steerWorker).not.toHaveBeenCalled();
+	expect(control.cancelWorker).not.toHaveBeenCalled();
+	expect(onIntervention).not.toHaveBeenCalled();
+	expect(onSupervisionError).not.toHaveBeenCalled();
+});
 
 it("requires repeated whole-project commands for deterministic churn", () => {
 	const churn = (...commands: string[]) =>
@@ -19,15 +139,6 @@ it("requires repeated whole-project commands for deterministic churn", () => {
 
 it("treats a new stall after recovery as a fresh steering episode", async () => {
 	const supervisor = new WorkerSemanticSupervisor({ debounceMs: 0 });
-	const attempt: LiveWorkerAttempt = {
-		attemptId: "attempt",
-		taskId: "task",
-		objectiveId: "objective",
-		role: "implementer",
-		mission: "Repair the command handling",
-		elapsedMs: 4000,
-		toolCalls: 5,
-	};
 	supervisor.noteSteering(attempt.attemptId, attempt.toolCalls);
 	expect((await supervisor.observe({ ...attempt, toolCalls: 6, isStalled: true }))?.action).toBe("continue");
 	expect(supervisor.getPriorSteeringCount(attempt.attemptId)).toBe(1);

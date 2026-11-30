@@ -4,6 +4,10 @@
 
 - Split `check:harness-journeys` across four fork-isolated test files so the standalone journey’s System One modes can run in parallel with each other and the remaining journeys.
 
+### Fixed
+
+- Skip semantic supervision for live workers and bots when System One is off, preventing a false “Worker supervision degraded” warning once an attempt is old enough to assess. Repeated broad validation still triggers intervention, and an enabled System One with a missing steering plane still emits a warning.
+
 ## [0.105.6] - 2026-11-30
 
 ### Added

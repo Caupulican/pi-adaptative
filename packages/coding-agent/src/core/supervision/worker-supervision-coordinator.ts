@@ -32,6 +32,8 @@ export interface WorkerControlPort {
 export interface WorkerSupervisionCoordinatorDeps {
 	supervisor: WorkerSemanticSupervisor;
 	control: WorkerControlPort;
+	/** Whether to assess this observation with System One. */
+	isSemanticEnabled?(): boolean;
 	/** Bounded operator-visible notice for an intervention. Routine continuation stays silent. */
 	onIntervention?(signal: WorkerSupervisionSignal): void;
 	/** A failed assessment, reported as a diagnostic rather than failing the observed worker. */
@@ -236,21 +238,39 @@ export class WorkerSupervisionCoordinator {
 	): Promise<WorkerSupervisionSignal | undefined> {
 		// The deterministic churn check needs no semantic judgment and runs first. It applies to the role
 		// whose job is building: re-running validation is a verifier's or explorer's work, not churn.
-		if (observation.role === "implementer" && isValidationChurn(observation)) {
+		const validationChurn = observation.role === "implementer" && isValidationChurn(observation);
+		if (validationChurn) {
 			const steered = this.deps.supervisor.getPriorSteeringCount(observation.attemptId) > 0;
 			if (!steered || this.deps.supervisor.steerGraceElapsed(observation.attemptId, observation.toolCalls))
 				return this.steerValidationChurn(observation.agentId, observation, signal);
 		}
 		let verdict: WorkerSupervisionSignal | undefined;
 		try {
+			if (this.deps.isSemanticEnabled?.() === false) {
+				if (
+					!validationChurn &&
+					!observation.isStalled &&
+					!observation.isRepeating &&
+					this.deps.supervisor.getPriorSteeringCount(observation.attemptId) > 0 &&
+					this.deps.supervisor.steerGraceElapsed(observation.attemptId, observation.toolCalls)
+				) {
+					this.deps.supervisor.clearSteeringEpisode(observation.attemptId);
+				}
+				return undefined;
+			}
 			verdict = await this.deps.supervisor.observe(observation, signal);
 		} catch (error) {
+			if (this.deps.isSemanticEnabled?.() === false) return undefined;
 			// Supervision is advisory. A failed assessment must never fail the worker it observes;
 			// the worker keeps running and no intervention is applied on unknown state.
 			this.reportError(observation.attemptId, error);
 			return undefined;
 		}
 		if (!verdict) return undefined;
+		if (this.deps.isSemanticEnabled?.() === false) {
+			this.recordAction(verdict, observation, "stale");
+			return undefined;
+		}
 		return this.applyAndRecord(verdict, observation, STALL_DIRECTIVE, signal);
 	}
 

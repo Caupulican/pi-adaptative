@@ -30,6 +30,7 @@ type SupervisedSession = Pick<
 	| "sessionId"
 	| "messages"
 	| "isStreaming"
+	| "systemOneEnabled"
 	| "steeringPlane"
 	| "operatorProjection"
 	| "getDecisionLedger"
@@ -83,7 +84,14 @@ export class BotTurnSupervision implements SessionTurnObserver {
 		this.coordinator = createSupervision({
 			sessionManager: { getSessionId: () => session.sessionId },
 			cwd: options.cwd,
-			getSteeringPlane: () => session.steeringPlane,
+			systemOne: {
+				get enabled() {
+					return session.systemOneEnabled;
+				},
+				get steeringPlane() {
+					return session.steeringPlane;
+				},
+			},
 			control: {
 				steerWorker: (_agentId, directive, delivery) => this.steer(directive, delivery ?? "queue"),
 				cancelWorker: (_agentId) =>

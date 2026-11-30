@@ -157,6 +157,11 @@ export class WorkerSemanticSupervisor {
 		return this.steeringInterventions.get(attemptId) ?? 0;
 	}
 
+	clearSteeringEpisode(attemptId: string): void {
+		this.steeringInterventions.delete(attemptId);
+		this.steeredAtToolCalls.delete(attemptId);
+	}
+
 	/**
 	 * Commit one successfully accepted steer for anti-oscillation across semantic and deterministic
 	 * supervision. `toolCalls` is the attempt's executed tool-call count at the control boundary, the
@@ -427,8 +432,7 @@ export class WorkerSemanticSupervisor {
 					!attempt.isRepeating &&
 					answers.meaningful_progress.band !== "ambiguous"
 				) {
-					this.steeringInterventions.delete(attempt.attemptId);
-					this.steeredAtToolCalls.delete(attempt.attemptId);
+					this.clearSteeringEpisode(attempt.attemptId);
 				}
 			}
 

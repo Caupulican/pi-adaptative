@@ -217,7 +217,11 @@ export function createSessionOperatorProjection(deps: SessionOperatorProjectionW
 export interface SupervisionWiringDeps {
 	readonly sessionManager: Pick<SessionManager, "getSessionId">;
 	readonly cwd: string;
-	getSteeringPlane(): SystemOneSteeringPlane | undefined;
+	/** System One availability and steering plane; semantic supervision is skipped when System One is off. */
+	readonly systemOne: {
+		readonly enabled: boolean;
+		readonly steeringPlane: SystemOneSteeringPlane | undefined;
+	};
 	/** The levers over the observed loop: a worker's lane, or a bot session's own turn. */
 	readonly control: WorkerControlPort;
 	emit(event: AgentSessionEvent): void;
@@ -263,7 +267,7 @@ export function createSupervision(deps: SupervisionWiringDeps): WorkerSupervisio
 			// First-class SteeringPlane checkpoint. The compaction retention adapter is not this bridge.
 			steering: {
 				requireCertificate: async (checkpoint, payload, context) => {
-					const plane = deps.getSteeringPlane();
+					const plane = deps.systemOne.steeringPlane;
 					if (!plane) {
 						throw new Error("System One steering plane is not bound for worker supervision");
 					}
@@ -280,6 +284,7 @@ export function createSupervision(deps: SupervisionWiringDeps): WorkerSupervisio
 			},
 		}),
 		control: deps.control,
+		isSemanticEnabled: () => deps.systemOne.enabled,
 		onIntervention: (signal) => {
 			if (!signal.summaryEvent) return;
 			// A request to the root (verifier, specialist, capability, external block) is work flowing, not a
