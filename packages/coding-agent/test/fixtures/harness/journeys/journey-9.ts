@@ -3,6 +3,7 @@ import { ORIGINAL_TIMEOUTS, TIMEOUTS_PATH } from "./journey-5-plan-verify-reject
 import { runJourney9BudgetPhase } from "./journey-9-budget.ts";
 import { runJourney9FixAndOwnerPhase } from "./journey-9-fix-and-owner.ts";
 import { runJourney9HostCheckPhase } from "./journey-9-host-check.ts";
+import { runJourney9InfraDegradedPhase } from "./journey-9-infra-degraded.ts";
 import { runJourney9ModelReferencePhase } from "./journey-9-model-reference.ts";
 import { runJourney9OwnWordsPhase } from "./journey-9-own-words.ts";
 import { runJourney9RerunAndModelMovePhase } from "./journey-9-rerun-and-model-move.ts";
@@ -27,6 +28,9 @@ export async function runJourney9(): Promise<void> {
 		{
 			name: "journey-9",
 			journey: 9,
+			warningAllowances: [
+				/^Worker worker-\d+ provider request failed \(server_error\); retrying in \d+s \(attempt [23]\/3\)\.$/,
+			],
 			files: { [LIMITS_PATH]: ORIGINAL_LIMITS, [TIMEOUTS_PATH]: ORIGINAL_TIMEOUTS },
 			repository: { committed: { "src/limits.ts": ORIGINAL_LIMITS, "src/timeouts.ts": ORIGINAL_TIMEOUTS } },
 		},
@@ -39,6 +43,7 @@ export async function runJourney9(): Promise<void> {
 			await runJourney9WorktreeRerunPhase(world);
 			await runJourney9ModelReferencePhase(world);
 			await runJourney9RouterFitnessPhase(world);
+			await runJourney9InfraDegradedPhase(world);
 		},
 	);
 }

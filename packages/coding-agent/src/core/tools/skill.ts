@@ -452,11 +452,15 @@ export function createSkillVaultToolDefinition(
 					}
 					const isCurrentlyExcluded = vault.isExcluded(result.name);
 					const exclusionNote = isCurrentlyExcluded ? " Note: skill remains excluded in this session." : "";
+					const warningNote =
+						result.warnings && result.warnings.length > 0
+							? `\nWarnings:\n${result.warnings.map((warning) => `- ${warning}`).join("\n")}`
+							: "";
 					return {
 						content: [
 							{
 								type: "text" as const,
-								text: `skill repaired: ${result.name} (version ${result.version}) on disk at ${result.filePath}.${exclusionNote}`,
+								text: `skill repaired: ${result.name} (version ${result.version}) on disk at ${result.filePath}.${exclusionNote}${warningNote}`,
 							},
 						],
 						details: { action: "repair" as const, result },

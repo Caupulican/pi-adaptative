@@ -17,6 +17,7 @@ import { isContextOverflow } from "@caupulican/pi-ai/overflow";
 import type { AssistantMessage } from "@caupulican/pi-ai/types";
 import type { AgentMessage } from "../types.ts";
 import { type ClassifiedError, classifyFailure } from "./classifier.ts";
+import { recordActiveRunInfraRetryWait } from "./infra-degradation.ts";
 import { computeRetryDelayMs, RetryDelayExceededError, type RetryPolicy, sleepAbortable } from "./retry.ts";
 
 /** The slice of an Agent the retry driver reads and mutates: just the live transcript. */
@@ -214,11 +215,13 @@ export class RetryController {
 		this._abortController = abortController;
 
 		let end: RetryBackoffEnd;
+		const backoffStartedAt = Date.now();
 		try {
 			this.startAttempt(maxAttempts, delayMs, message.errorMessage || "Unknown error");
 			end = await this.backoff(delayMs, abortController.signal);
 		} finally {
 			this._abortController = undefined;
+			recordActiveRunInfraRetryWait(Math.max(0, Date.now() - backoffStartedAt));
 		}
 		if (end === "aborted") {
 			// Aborted mid-backoff: report the cancellation and reset so the next turn starts clean.

@@ -1,7 +1,11 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentRunawayStopInfo } from "../../kernel/index.ts";
-import { classifyFailure } from "../../kernel/reliability/index.ts";
+import {
+	classifyFailure,
+	createEmptyPassRunawayTracker,
+	formatRunawayGoalReason,
+} from "../../kernel/reliability/index.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import type {
@@ -45,6 +49,7 @@ import {
 	GoalBudgetExhaustedError,
 	getContinuationTurnOutcome,
 	isGoalProviderFailure,
+	MIN_VIABLE_GOAL_TURN_OUTPUT_TOKENS,
 	ObjectiveRootTurnErroredError,
 	ObjectiveRootTurnInterruptedError,
 	submittedGoalTurn,
@@ -130,6 +135,8 @@ export interface GoalSessionControllerDeps {
 	describeAutoContinue?(snapshot: GoalRuntimeSnapshot): GoalAutoContinueState;
 	/** The reason automatic continuation is stopped that stays true across requests, for the model's goal context. */
 	getAutoContinueHold?(): GoalAutoContinueHold | undefined;
+	/** Route cross-continuation consecutive empty replies through the session's runaway-recovery guard. */
+	onEmptyContinuationRunaway?(info: import("../../kernel/loop-config.ts").AgentRunawayStopInfo): void;
 }
 
 /** `objective_primary` without the named binding must not fall through to the legacy loop. */
@@ -142,19 +149,6 @@ export class ObjectivePrimaryBindingError extends Error {
 		this.missingBinding = missingBinding;
 	}
 }
-
-/**
- * Smallest remaining goal budget worth handing to the provider as one more request's OUTPUT cap.
- * `admitProviderRequest` returns the goal's remaining TOTAL budget (input+output, cache-weighted) as
- * that cap — correct only because it also narrows further downstream against the model's real output
- * limit. When remaining drops below this floor (e.g. 200k budget, 199.4k used → 600 remaining), handing
- * 600 to the provider as maxTokens produces a request that pays the FULL input cost of the turn only to
- * get cut off mid-generation (`stopReason: "length"`) — a doomed, wasted turn. Below the floor, stop
- * the goal cleanly BEFORE sending instead of gambling on a truncated one. Above it, the remaining-total
- * value is a generous (imprecise but safe) protective ceiling — a modest final-turn overrun is
- * acceptable; a truncated turn is not.
- */
-const MIN_VIABLE_GOAL_TURN_OUTPUT_TOKENS = 1_000;
 
 interface QueuedOwnerChatGoal {
 	text: string;
@@ -176,7 +170,7 @@ export class GoalSessionController {
 	private startAuthority: ExplicitGoalStartAuthority | undefined;
 	/** Root turns the primary loop submitted; a cycle that dispatched a worker or waited submits none. */
 	private primaryRootTurns = 0;
-	private lastPrimaryTurnOutcome?: GoalContinuationTurnOutcome["outcome"];
+	private lastPrimaryTurn?: { outcome?: GoalContinuationTurnOutcome["outcome"]; endedEmpty?: boolean };
 	private completedRootGoal?: GoalState;
 	private executorsBoundTo?: ObjectiveExecutionController;
 	private readonly queuedOwnerChatGoals = new WeakMap<AgentMessage, QueuedOwnerChatGoal>();
@@ -205,6 +199,7 @@ export class GoalSessionController {
 			notifyContinuationEvaluated: async (snapshot) => {
 				await this.evaluateShadowRoute(snapshot.continuation.action);
 			},
+			onEmptyContinuationRunaway: (info) => this.deps.onEmptyContinuationRunaway?.(info),
 		});
 	}
 
@@ -941,12 +936,7 @@ export class GoalSessionController {
 		// repeat count varies between stops of the same loop (a later stop trips at a different
 		// threshold) and would turn one loop into "distinct" signatures; it stays in the runaway_stop
 		// record and the warning (agent-session-guards.ts), not in the identity.
-		const reason =
-			info.reason === "provider_turn_limit"
-				? `provider_turn_limit: reached the explicit ${info.repeats}-request provider-turn limit`
-				: info.reason === "stagnant_tool_cycle"
-					? `stagnant_tool_cycle: repeated tool-call signature ${info.signature} with identical results`
-					: `runaway_tool_loop: repeated tool-call signature ${info.signature} without progress`;
+		const reason = formatRunawayGoalReason(info);
 		// One automatic resume per guard signature. A second identical stop means the recovery cue
 		// did not change the model's behavior; resuming again bought a runaway text loop live. The
 		// goal stays blocked with the reason until the owner prompts, which resumes system blocks.
@@ -1017,8 +1007,8 @@ export class GoalSessionController {
 				if (this.executionLease) this.executionLease.foreground = turn;
 				this.primaryRootTurns++;
 			},
-			(outcome, completed) => {
-				this.lastPrimaryTurnOutcome = outcome;
+			(outcome, completed, endedEmpty) => {
+				this.lastPrimaryTurn = { outcome, endedEmpty };
 				this.completedRootGoal = completed;
 			},
 		);
@@ -1165,7 +1155,8 @@ export class GoalSessionController {
 			const terminal = await controller.runCycles(objectiveId, 1, signal);
 			if (terminal) signal?.throwIfAborted();
 			const submitted = this.primaryRootTurns > before;
-			const turnOutcome = this.lastPrimaryTurnOutcome ?? "completed";
+			const turnOutcome = this.lastPrimaryTurn?.outcome ?? "completed";
+			const endedEmpty = this.lastPrimaryTurn?.endedEmpty === true;
 			if (submitted) {
 				this.recordContinuationPass(submittedGoalTurn(beforeGoal, turnOutcome));
 			}
@@ -1177,6 +1168,7 @@ export class GoalSessionController {
 				snapshot: snapshot(),
 				...(continuationRestartScheduled ? { continuationRestartScheduled: true } : {}),
 				...(submitted ? { turnOutcome } : {}),
+				...(submitted && endedEmpty ? { endedEmpty: true } : {}),
 			};
 		} catch (error) {
 			// A pass whose run was not admitted (the foreground lease, which the auto-continuation owner waits for, or the host's
@@ -1194,7 +1186,7 @@ export class GoalSessionController {
 				return { submitted: true, snapshot: snapshot(), turnOutcome: "errored", turnError: error.message };
 			}
 			if (this.primaryRootTurns > before) {
-				this.recordContinuationPass(submittedGoalTurn(beforeGoal, this.lastPrimaryTurnOutcome ?? "errored"));
+				this.recordContinuationPass(submittedGoalTurn(beforeGoal, this.lastPrimaryTurn?.outcome ?? "errored"));
 			}
 			this.recordContinuationFailure(error, beforeGoal.goalId);
 			throw error;
@@ -1224,6 +1216,7 @@ export class GoalSessionController {
 				: undefined;
 		let turnsSubmitted = 0;
 		let idleCycles = 0;
+		const emptyPasses = createEmptyPassRunawayTracker(this.deps.onEmptyContinuationRunaway);
 		const stop = (stopReason: GoalContinuationLoopResult["stopReason"]): GoalContinuationLoopResult => ({
 			turnsSubmitted,
 			stopReason,
@@ -1248,6 +1241,10 @@ export class GoalSessionController {
 			const after = this.getState();
 			if (!after || !isGoalExecutionActive(after.status)) {
 				return stop(after?.status === "budget_limited" ? "goal_budget_exhausted" : "continuation_not_allowed");
+			}
+			if (once.submitted && emptyPasses.record(once.endedEmpty === true)) {
+				const recovered = this.getState();
+				if (!recovered || !isGoalExecutionActive(recovered.status)) return stop("continuation_not_allowed");
 			}
 			const route = controller.getLastRoute();
 			if (

@@ -10,6 +10,7 @@
 		"packages/coding-agent/test/request-snapshot-fingerprints.test.ts",
 		"packages/coding-agent/test/session-background-append.test.ts",
 		"packages/coding-agent/test/session-shutdown.test.ts",
+		"packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts",
 		"packages/coding-agent/test/skill-header-discovery.test.ts",
 		"packages/coding-agent/test/state-store-retention.test.ts"
 	]

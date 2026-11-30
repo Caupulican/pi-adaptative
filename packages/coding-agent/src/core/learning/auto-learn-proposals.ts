@@ -602,7 +602,12 @@ export async function applyAutoLearnProposals(
 		});
 		report.push(
 			repaired.ok
-				? { ...base, outcome: "applied", reasonCode: "skill_repaired" }
+				? {
+						...base,
+						outcome: "applied",
+						reasonCode: "skill_repaired",
+						...(repaired.warnings && repaired.warnings.length > 0 ? { detail: repaired.warnings.join(" ") } : {}),
+					}
 				: { ...base, outcome: "failed", reasonCode: repaired.reason, detail: repaired.message },
 		);
 	}

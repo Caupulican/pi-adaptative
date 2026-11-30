@@ -16,6 +16,7 @@ import { runJourney1ProactivityPhase } from "./journey-1-proactivity.ts";
 import { runJourney1ProofAndReturnBriefPhase } from "./journey-1-proof-and-return-brief.ts";
 import { runJourney1RoutinesPhase } from "./journey-1-routines.ts";
 import { verifySessionReplacementTerminalIdentity } from "./journey-1-session-replacement.ts";
+import { runJourney1SkillHygieneAndEmptyTurnsPhase } from "./journey-1-skill-hygiene-and-empty-turns.ts";
 import { runSummaryAccountingJourney } from "./journey-1-summary-accounting.ts";
 import { runSummaryRecoveryJourney } from "./journey-1-summary-recovery.ts";
 import { runJourney1TastePhase } from "./journey-1-taste.ts";
@@ -127,6 +128,8 @@ export async function runJourney1(): Promise<void> {
 				// An owner that disposes with paid usage still unconfirmed keeps it in its journal. The pending form is for a file that exists
 				// with unconfirmed reports; the evidence form is only for a never-replied session whose file was never written.
 				/^Usage handoff: \d+ usage report\(s\) pending in the session journal, 0 not retained, 0 confirmed row\(s\) with a journal copy left, 0 unmatched journal\(s\); none is charged to another session\.$/,
+				// Consecutive empty-reply guard warnings from the root goal recovery and subsequent block witness.
+				/^Bounded guard ended this run: the model produced 2 consecutive empty replies without visible text or tool calls\. The (?:active goal remains scheduled; the next pass must use a different approach|same guard already fired once for this signature, so the goal is now blocked; prompt to resume it)\.$/,
 			],
 			files: {
 				[LIMITS_PATH]: "export const MAX_RETRIES = 3;\n",
@@ -163,6 +166,7 @@ export async function runJourney1(): Promise<void> {
 			await runJourney1WorkerToolStreamsPhase(world);
 			await runJourney1ProofAndReturnBriefPhase(world);
 			await runJourney1HostShutdownPhase(world);
+			await runJourney1SkillHygieneAndEmptyTurnsPhase(world);
 			await verifySessionReplacementTerminalIdentity(world);
 		},
 		JOURNEY_1_BUDGET_MS,

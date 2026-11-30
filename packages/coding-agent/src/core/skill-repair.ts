@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { type Stats, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import { withSkillDefinitionLock } from "./skill-mutation.ts";
 import {
@@ -29,6 +30,72 @@ export interface SkillRepairSuccess {
 	name: string;
 	filePath: string;
 	version: string;
+	warnings?: readonly string[];
+}
+
+export const ADVISORY_MAX_SKILL_LINES = 150;
+export const FRONT_LOADED_TRIGGER_CHARS = 240;
+
+const SESSION_UUID_GLOBAL_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const PLACEHOLDER_UUIDS = new Set(["00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff"]);
+const SESSION_IDENTIFIER_RE =
+	/\bsession[_-]?id\s*[:=]\s*["']?[A-Za-z0-9_-]{8,}|(?<![A-Za-z0-9_])\/sessions\/[A-Za-z0-9_-]{8,}/i;
+const TEMP_DIR_LEAK_RE =
+	/(?:\/(?:private\/)?(?:tmp|var\/tmp|var\/folders\/[^\s"'`)]+)|[a-z]:\/(?:users\/[^/\s]+\/appdata\/local\/temp|windows\/temp))\/pi-[^\s"'`)]+/i;
+
+function hasSessionUuidLeak(text: string): boolean {
+	for (const match of text.matchAll(SESSION_UUID_GLOBAL_RE)) {
+		if (!PLACEHOLDER_UUIDS.has(match[0].toLowerCase())) return true;
+	}
+	return false;
+}
+
+function findHygieneLeakError(
+	section: "description" | "body",
+	text: string,
+	normalizedSystemTmp: string,
+): string | undefined {
+	if (hasSessionUuidLeak(text) || SESSION_IDENTIFIER_RE.test(text)) {
+		return `Repaired skill (${section}) must not embed session UUIDs or session identifiers.`;
+	}
+	const normalized = text.replaceAll("\\", "/").toLowerCase();
+	const hasSystemTempLeak = normalizedSystemTmp.length > 0 && normalized.includes(`${normalizedSystemTmp}/pi-`);
+	if (hasSystemTempLeak || TEMP_DIR_LEAK_RE.test(normalized)) {
+		return `Repaired skill (${section}) must not embed ephemeral OS temp-directory paths.`;
+	}
+	return undefined;
+}
+
+export interface SkillHygieneAudit {
+	error?: string;
+	warnings: readonly string[];
+}
+
+export function auditSkillHygiene(description: string, body: string): SkillHygieneAudit {
+	const normalizedSystemTmp = tmpdir().replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+	const error =
+		findHygieneLeakError("description", description, normalizedSystemTmp) ??
+		findHygieneLeakError("body", body, normalizedSystemTmp);
+	if (error) {
+		return {
+			error,
+			warnings: [],
+		};
+	}
+
+	const warnings: string[] = [];
+	if (description.length > FRONT_LOADED_TRIGGER_CHARS) {
+		warnings.push(
+			`Description is ${description.length} chars; front-load trigger cues within the first ${FRONT_LOADED_TRIGGER_CHARS} chars used during discovery.`,
+		);
+	}
+	const lineCount = body.trim().length === 0 ? 0 : body.trim().split(/\r?\n/).length;
+	if (lineCount > ADVISORY_MAX_SKILL_LINES) {
+		warnings.push(
+			`Skill body is ${lineCount} lines (advisory target <= ${ADVISORY_MAX_SKILL_LINES} lines); consider keeping procedures concise or moving details to references.`,
+		);
+	}
+	return { warnings };
 }
 
 export type SkillRepairResult =
@@ -178,6 +245,15 @@ function repairSkillFileLocked(
 		};
 	}
 
+	const hygiene = auditSkillHygiene(description, trimmedBody);
+	if (hygiene.error) {
+		return {
+			ok: false,
+			reason: "invalid_body",
+			message: hygiene.error,
+		};
+	}
+
 	const frontmatterObj: Record<string, unknown> = {
 		...parsed.frontmatter,
 		name: input.name,
@@ -212,7 +288,13 @@ function repairSkillFileLocked(
 		writeFileAtomicSync(filePath, newContent);
 		const newStat = statSync(filePath);
 		const newDigest = computeSkillDigest(newContent);
-		return { ok: true, name: input.name, filePath, version: `${newStat.mtimeMs}:${newDigest}` };
+		return {
+			ok: true,
+			name: input.name,
+			filePath,
+			version: `${newStat.mtimeMs}:${newDigest}`,
+			...(hygiene.warnings.length > 0 ? { warnings: hygiene.warnings } : {}),
+		};
 	} catch (error) {
 		return {
 			ok: false,

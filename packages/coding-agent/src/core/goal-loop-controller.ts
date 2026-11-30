@@ -13,6 +13,8 @@
  * a different recovery approach even when a model omits a voluntary `no_progress` call.
  */
 
+import type { AgentRunawayStopInfo } from "../kernel/loop-config.ts";
+import { createEmptyPassRunawayTracker } from "../kernel/reliability/index.ts";
 import type {
 	GoalContinuationLoopOptions,
 	GoalContinuationLoopResult,
@@ -84,6 +86,10 @@ export interface GoalLoopControllerDeps {
 	markGoalBudgetLimited(reason: string): void;
 	/** Optional callback when a continuation decision is evaluated (used for shadow route evaluation). */
 	notifyContinuationEvaluated?(snapshot: GoalRuntimeSnapshot): Promise<void> | void;
+	/** Whether the latest finished run ended on an assistant turn with neither text nor tool calls. */
+	endedOnEmptyReply?(): boolean;
+	/** Route consecutive empty continuation replies through the session's runaway-recovery guard. */
+	onEmptyContinuationRunaway?(info: AgentRunawayStopInfo): void;
 }
 
 export class GoalLoopController {
@@ -117,6 +123,7 @@ export class GoalLoopController {
 			prompt,
 			turnOutcome: turnOutcome.outcome,
 			...(turnOutcome.errorMessage ? { turnError: turnOutcome.errorMessage } : {}),
+			...(turnOutcome.endedEmpty ? { endedEmpty: true } : {}),
 		};
 	}
 
@@ -125,6 +132,7 @@ export class GoalLoopController {
 			throw new Error("Goal continuation maxTurns must be a non-negative safe integer; 0 means unbounded.");
 		}
 		let turnsSubmitted = 0;
+		const emptyPasses = createEmptyPassRunawayTracker(this.deps.onEmptyContinuationRunaway);
 		const hasExplicitTurnLimit = options.maxTurns > 0;
 		const now = options.now ?? Date.now;
 		const maxWallClockMs =
@@ -219,6 +227,19 @@ export class GoalLoopController {
 			}
 			if (result.turnOutcome === "interrupted") {
 				return { turnsSubmitted, stopReason: "turn_interrupted", finalSnapshot: afterSnapshot };
+			}
+			if (result.submitted) {
+				const endedEmpty = this.deps.endedOnEmptyReply ? this.deps.endedOnEmptyReply() : result.endedEmpty === true;
+				if (emptyPasses.record(endedEmpty)) {
+					afterSnapshot = snapshot();
+					if (afterSnapshot.continuation.action !== "continue") {
+						return {
+							turnsSubmitted,
+							stopReason: nonContinueStopReason(afterSnapshot),
+							finalSnapshot: afterSnapshot,
+						};
+					}
+				}
 			}
 			if (hasReachedWallClockBudget()) {
 				return { turnsSubmitted, stopReason: "wall_clock_budget_reached", finalSnapshot: afterSnapshot };

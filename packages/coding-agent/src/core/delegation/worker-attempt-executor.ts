@@ -13,7 +13,6 @@ import type { AgentMessage, ThinkingLevel } from "../../kernel/types.ts";
 import { addUsage, createEmptyUsage } from "../../kernel/usage.ts";
 import { workerControlOf } from "../../kernel/worker-control-stamp.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
-import { BoundedCompletionFailureError } from "../autonomy/bounded-completion.ts";
 import type { WorkerCommandReceipt, WorkerHostVerdict, WorkerRequest } from "../autonomy/contracts.ts";
 import type { LaneToolSurface } from "../autonomy/lane-tool-surface.ts";
 import { type LastSentRequest, sessionLaneSummarizerRequest } from "../compaction-support.ts";
@@ -21,7 +20,7 @@ import { frozenPrefixLength } from "../context/prefix-stability.ts";
 import type { WorkerMemoryBroker } from "../memory/worker-memory-tools.ts";
 import { type ModelCapabilityProfile, resolveWorkerOutputTokenCeiling } from "../model-capability.ts";
 import { attemptUsageFromGatewayUsage, EMPTY_ATTEMPT_USAGE } from "../orchestration/attempt-usage.ts";
-import { CapabilityGatewayDeniedError, type ProviderBudgetReservation } from "../orchestration/capability-gateway.ts";
+import type { ProviderBudgetReservation } from "../orchestration/capability-gateway.ts";
 import type { ArtifactContract, AttemptUsageSnapshot, ExecutionGrant } from "../orchestration/contracts.ts";
 import type { StartedDelegationAttempt } from "../orchestration/delegation-ledger.ts";
 import type { TaskWatchPort } from "../routines/task-watch-tool.ts";
@@ -71,10 +70,15 @@ import {
 	type WorkerReportContext,
 	worthAFollowUpTurn,
 } from "./worker-report.ts";
-import { runWorker, type WorkerCompletion, type WorkerRunnerOptions, type WorkerRunOutcome } from "./worker-runner.ts";
+import {
+	runWorker,
+	type WorkerCompletion,
+	type WorkerRunnerOptions,
+	type WorkerRunOutcome,
+	workerCompletionCallbackFailure,
+} from "./worker-runner.ts";
 import { buildWorkerSystemPrompt } from "./worker-system-prompt.ts";
 import { captureWorkerTerminalOutputArtifact } from "./worker-terminal-output-artifact.ts";
-import { WorkerTreeBudgetExceededError } from "./worker-tree-budget-coordinator.ts";
 import { WorkerUsageAccounting } from "./worker-usage-accounting.ts";
 
 export interface RecoveredWorkerTerminalCompletion {
@@ -199,6 +203,10 @@ export interface WorkerAttemptExecutorOptions {
 	warn(message: string): void;
 	/** The `worker-provider-retry` port a transiently failed provider request backs off on; default: system timers. */
 	providerRetryTimers?: TimerPort;
+	/** Observer invoked when a worker wall-clock stop is attributed to provider infra degradation. */
+	onInfraDegraded?: WorkerRunnerOptions["onInfraDegraded"];
+	/** Optional millisecond clock for deterministic infra-degradation attribution. */
+	infraClock?: () => number;
 	/** The worker-accounting port; receipt retries outlive cancellation. */
 	accountingTimers?: TimerPort;
 	/** The worker-settlement port; bounds the required physical completion join. */
@@ -244,21 +252,6 @@ export interface WorkerAttemptExecutorOptions {
 		readonly path?: string;
 		readonly cwd: string;
 	}): void;
-}
-
-function workerCompletionCallbackFailure(error: unknown): Error {
-	if (
-		error instanceof WorkerCompletionProtocolError ||
-		error instanceof BoundedCompletionFailureError ||
-		error instanceof WorkerConversationOwnershipError ||
-		error instanceof CapabilityGatewayDeniedError ||
-		error instanceof WorkerTreeBudgetExceededError
-	) {
-		return error;
-	}
-	return new WorkerCompletionProtocolError(
-		"Worker completion callback failed before its authority and durable transcript were verified.",
-	);
 }
 
 /**
@@ -843,6 +836,8 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 					processCapable: options.processCapable,
 					systemOneCapable: options.toolSurface.allowedTools.includes(SYSTEM_ONE_TOOL_NAME),
 					reportTool: reportHandshake,
+					...(options.onInfraDegraded ? { onInfraDegraded: options.onInfraDegraded } : {}),
+					...(options.infraClock ? { nowMs: options.infraClock } : {}),
 					...(options.verificationSubjectTaskId
 						? { verificationSubjectTaskId: options.verificationSubjectTaskId }
 						: {}),

@@ -1,7 +1,9 @@
 import { isAbsolute, relative } from "node:path";
 import { VERIFICATION_HANDOFF_REQUIRED_ERROR } from "../../kernel/index.ts";
+import { type InfraDegradationSnapshot, RunInfraDegradationTracker } from "../../kernel/reliability/index.ts";
+import { withRunInfraDegradationTracker } from "../../kernel/reliability/node.ts";
 import type { WorkerControlBody } from "../../kernel/worker-control-stamp.ts";
-import { runBoundedCompletion } from "../autonomy/bounded-completion.ts";
+import { BoundedCompletionFailureError, runBoundedCompletion } from "../autonomy/bounded-completion.ts";
 import type {
 	EvidenceBundle,
 	EvidenceRef,
@@ -17,6 +19,7 @@ import {
 	projectEvidenceFindings,
 } from "../autonomy/evidence-finding-projection.ts";
 import type { LaneTerminalStatus } from "../autonomy/lane-tracker.ts";
+import { CapabilityGatewayDeniedError } from "../orchestration/capability-gateway.ts";
 import type { WorkerBudgetRefusalContract, WorkerRole } from "../orchestration/contracts.ts";
 import { isVerdictReasonCodeList, REASON_CODE_LIST_CORRECTION } from "../orchestration/verification-verdict.ts";
 import {
@@ -43,8 +46,27 @@ import {
 	normalizeWorkerClaimForHost,
 	validateWorkerClaim,
 } from "./worker-claim.ts";
+import { WorkerConversationOwnershipError } from "./worker-conversation-revision.ts";
+import { WorkerCompletionProtocolError } from "./worker-provider-turn-protocol.ts";
 import type { SubmittedWorkerReport } from "./worker-report.ts";
 import { WorkerRunCostRefusal } from "./worker-run-cost-refusal.ts";
+import { WorkerTreeBudgetExceededError } from "./worker-tree-budget-coordinator.ts";
+
+/** Normalize errors thrown inside worker completion callbacks before bounded-completion wrapping. */
+export function workerCompletionCallbackFailure(error: unknown): Error {
+	if (
+		error instanceof WorkerCompletionProtocolError ||
+		error instanceof BoundedCompletionFailureError ||
+		error instanceof WorkerConversationOwnershipError ||
+		error instanceof CapabilityGatewayDeniedError ||
+		error instanceof WorkerTreeBudgetExceededError
+	) {
+		return error;
+	}
+	return new WorkerCompletionProtocolError(
+		"Worker completion callback failed before its authority and durable transcript were verified.",
+	);
+}
 
 export {
 	buildVerifierSystemPrompt,
@@ -117,6 +139,8 @@ export interface WorkerRunnerOptions {
 	interruptedByParent?: () => { reason: string | undefined } | undefined;
 	signal?: AbortSignal;
 	now?: () => string;
+	/** Monotonic or test clock in milliseconds for infra-degradation window accounting; defaults to `Date.now`. */
+	nowMs?: () => number;
 	/** Enables the WRITE lane: only honored when the request envelope grants "filesystem.write". The
 	 * runner applies the worker's structured actions through the envelope path scope; refusals
 	 * and failures become blockers, never silent drops. */
@@ -132,6 +156,8 @@ export interface WorkerRunnerOptions {
 	cwd?: string;
 	/** Turns the worker into a read-only semantic verifier for this exact durable task. */
 	verificationSubjectTaskId?: string;
+	/** Optional observer invoked when a wall-clock timeout is attributed to provider infra degradation. */
+	onInfraDegraded?: (snapshot: InfraDegradationSnapshot & { readonly reasonCode: string }) => void;
 }
 
 export interface WorkerRunOutcome {
@@ -494,35 +520,39 @@ export async function runWorker(options: WorkerRunnerOptions): Promise<WorkerRun
 	});
 	// The bounded envelope keeps only a refusal's code and text, so the typed refusal is taken here, before it is flattened.
 	const captured: { refusal?: WorkerBudgetRefusalContract } = {};
-	const bounded = await runBoundedCompletion({
-		maxWallClockMs: options.maxWallClockMs,
-		signal: options.signal,
-		execute: (signal) =>
-			options
-				.complete({
-					systemPrompt: options.verificationSubjectTaskId
-						? buildVerifierSystemPrompt(
-								options.verificationSubjectTaskId,
-								options.systemOneCapable === true,
-								options.reportTool === true,
-							)
-						: buildWorkerSystemPrompt({
-								write: writeCapable,
-								process: options.processCapable === true,
-								systemOne: options.systemOneCapable === true,
-								report: options.reportTool === true,
-							}),
-					userPrompt: promptParts.prompt,
-					userPromptBody: promptParts.body,
-					signal,
-				})
-				.catch((error: unknown) => {
-					if (error instanceof WorkerRunCostRefusal) {
-						captured.refusal = { treeKey: error.treeKey, reasonCode: error.reasonCode };
-					}
-					throw error;
-				}),
-	});
+	const clockMs = options.nowMs ?? Date.now;
+	const infraTracker = new RunInfraDegradationTracker(clockMs(), clockMs);
+	const bounded = await withRunInfraDegradationTracker(infraTracker, () =>
+		runBoundedCompletion({
+			maxWallClockMs: options.maxWallClockMs,
+			signal: options.signal,
+			execute: (signal) =>
+				options
+					.complete({
+						systemPrompt: options.verificationSubjectTaskId
+							? buildVerifierSystemPrompt(
+									options.verificationSubjectTaskId,
+									options.systemOneCapable === true,
+									options.reportTool === true,
+								)
+							: buildWorkerSystemPrompt({
+									write: writeCapable,
+									process: options.processCapable === true,
+									systemOne: options.systemOneCapable === true,
+									report: options.reportTool === true,
+								}),
+						userPrompt: promptParts.prompt,
+						userPromptBody: promptParts.body,
+						signal,
+					})
+					.catch((error: unknown) => {
+						if (error instanceof WorkerRunCostRefusal) {
+							captured.refusal = { treeKey: error.treeKey, reasonCode: error.reasonCode };
+						}
+						throw error;
+					}),
+		}),
+	);
 	const costUsd = bounded.completion?.costUsd ?? 0;
 	const liveChangedFilesReport = collectBoundedWorkerClaimChangedFiles(options.sealChangedFiles?.() ?? []);
 	const liveChangedFiles = liveChangedFilesReport.values;
@@ -534,6 +564,12 @@ export async function runWorker(options: WorkerRunnerOptions): Promise<WorkerRun
 		: [];
 
 	if (bounded.failure) {
+		const infraSnapshot = infraTracker.snapshot();
+		const infraDegraded = bounded.failure.reasonCode === "wall_clock_exceeded" && infraSnapshot.degraded;
+		const effectiveReasonCode = infraDegraded ? "infra_degraded" : bounded.failure.reasonCode;
+		if (infraDegraded) {
+			options.onInfraDegraded?.({ ...infraSnapshot, reasonCode: effectiveReasonCode });
+		}
 		// A budget stop is named by its exact code, as the lane projection reads it. An unpriced model is refused by a cost
 		// bound too, with the same status, but it never ran and spent nothing: it is a failure, not a paused budget.
 		const isBudgetExhausted = BUDGET_EXHAUSTED_REASON_CODES.has(bounded.failure.reasonCode);
@@ -556,12 +592,14 @@ export async function runWorker(options: WorkerRunnerOptions): Promise<WorkerRun
 			? `Worker paused at budget limit (${bounded.failure.reasonCode})${
 					bounded.failure.detail ? `: ${bounded.failure.detail}` : "."
 				}`
-			: `Worker did not complete: ${bounded.failure.reasonCode}${
+			: `Worker did not complete: ${effectiveReasonCode}${
 					bounded.failure.detail ? ` — ${bounded.failure.detail}` : ""
 				}${
-					bounded.failure.reasonCode === "wall_clock_exceeded"
-						? " (the cap is workerDelegation.maxWallClockMs; raise it or narrow the task)"
-						: ""
+					infraDegraded
+						? ` (provider retries/stalls consumed ${Math.round(infraSnapshot.lostMs)}ms)`
+						: bounded.failure.reasonCode === "wall_clock_exceeded"
+							? " (the cap is workerDelegation.maxWallClockMs; raise it or narrow the task)"
+							: ""
 				}`;
 		const failureEvidence = bounded.completion?.text?.trim()
 			? buildWorkerEvidenceBundle({
@@ -581,7 +619,7 @@ export async function runWorker(options: WorkerRunnerOptions): Promise<WorkerRun
 				...(failureEvidence ? { evidence: failureEvidence } : {}),
 			},
 			laneStatus: failureLaneStatus,
-			reasonCode: bounded.failure.reasonCode,
+			reasonCode: effectiveReasonCode,
 			...(bounded.failure.detail ? { reasonDetail: bounded.failure.detail } : {}),
 			...(budgetRefusal ? { budgetRefusal } : {}),
 			costUsd,

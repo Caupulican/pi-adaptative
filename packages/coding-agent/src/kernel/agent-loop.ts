@@ -12,7 +12,6 @@ import {
 	type ToolArgumentValidationTelemetryEvent,
 	validateToolArguments,
 } from "@caupulican/pi-ai/validation";
-import { isAssistantCommentary } from "./assistant-answer.ts";
 import {
 	type ClosingReport,
 	closingRequestContext,
@@ -37,6 +36,7 @@ import {
 	startPlannedAgentProviderRequest,
 	startPlannedAgentProviderRequestWithId,
 } from "./provider-request-planner.ts";
+import { type EmptyTurnTracker, endedOnEmptyReply, nextEmptyTurnStop } from "./reliability/empty-turn-guard.ts";
 import { hasRecalledHistoryMarker, RECALLED_HISTORY_DETAIL_KEY } from "./session/message-retention.ts";
 import {
 	canHandOffToolCalls,
@@ -148,6 +148,7 @@ export interface AgentLoopContinuationState {
 	stagnantResultWindow?: string[];
 	toolResultProgress?: ToolResultProgressTracker;
 	toolFailureRecoveryGate: ToolFailureRecoveryGate;
+	emptyTurnTracker?: EmptyTurnTracker;
 	/**
 	 * Shared holder for the two provider-request prefix high-water marks (see
 	 * {@link ProviderRequestPrefixState} and `provider-request-planner.ts` - do not collapse the two
@@ -634,6 +635,7 @@ async function runLoop(
 			newMessages.push(message);
 
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
+				continuationState.emptyTurnTracker?.reset();
 				await emit({ type: "turn_end", message, toolResults: [] });
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
@@ -713,7 +715,9 @@ async function runLoop(
 			}
 			// A verification THIS run failed must end in a readable handoff, not a silent terminal
 			// batch; obligations inherited from earlier runs stay listed and block goal completion only.
-			const verificationBlocksCompletion = !batchHandoff && verificationObligations.getIdsOpenedThisRun().length > 0;
+			const emptyStop = nextEmptyTurnStop(continuationState, message);
+			const verificationBlocksCompletion =
+				!emptyStop && !batchHandoff && verificationObligations.getIdsOpenedThisRun().length > 0;
 			if (verificationBlocksCompletion && !signal?.aborted) hasMoreToolCalls = true;
 
 			await emit({ type: "turn_end", message, toolResults });
@@ -742,6 +746,11 @@ async function runLoop(
 				break run;
 			}
 			if (batchHandoff === "resume_after_idle") break run;
+			if (emptyStop) {
+				config.onRunawayStop?.(emptyStop);
+				await emit({ type: "agent_end", messages: newMessages });
+				return;
+			}
 
 			// One call failing identically N times ends the run, whatever else rode in its batches:
 			// keyed on the ledger's own count, not on batch or result-text repetition.
@@ -890,17 +899,6 @@ async function runLoop(
 	}
 
 	await emit({ type: "agent_end", messages: newMessages });
-}
-
-/** Whether the run's last message is an assistant reply that carries no visible text and no tool call. */
-function endedOnEmptyReply(messages: readonly AgentMessage[]): boolean {
-	const last = messages.at(-1);
-	if (last?.role !== "assistant") return false;
-	return !last.content.some(
-		(block) =>
-			block.type === "toolCall" ||
-			(block.type === "text" && !isAssistantCommentary(block) && block.text.trim().length > 0),
-	);
 }
 
 /**

@@ -1137,6 +1137,9 @@ function buildReadToolDefinition(
 						.filter((item) => item.type === "text")
 						.map((item) => item.text)
 						.join("\n"),
+					{
+						firstLine: result.details?.sourceLines?.first,
+					},
 				);
 				boundedIo.publish(
 					boundedPath,
@@ -1144,9 +1147,27 @@ function buildReadToolDefinition(
 					bounded.text,
 					bounded.truncated ? "partial" : "window",
 				);
+				if (bounded.truncated) {
+					const {
+						nextOffset: _staleNextOffset,
+						sourceLines: existingSourceLines,
+						...restDetails
+					} = result.details ?? {};
+					return {
+						...result,
+						details: {
+							...restDetails,
+							truncated: true as const,
+							...(bounded.nextOffset !== undefined ? { nextOffset: bounded.nextOffset } : {}),
+							...(existingSourceLines && bounded.outputLines !== undefined
+								? { sourceLines: { first: existingSourceLines.first, count: bounded.outputLines } }
+								: {}),
+						},
+						content: [{ type: "text" as const, text: bounded.text }],
+					};
+				}
 				return {
 					...result,
-					...(bounded.truncated ? { details: { ...result.details, truncated: true as const } } : {}),
 					content: [{ type: "text" as const, text: bounded.text }],
 				};
 			}

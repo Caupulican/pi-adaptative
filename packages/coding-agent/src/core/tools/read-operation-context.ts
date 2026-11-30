@@ -19,16 +19,96 @@ export const LOCAL_READ_DEADLINE_MS = 15_000;
 export const LOCAL_READ_CHUNK_BYTES = 64 * 1024;
 export const LOCAL_READ_RESULT_BYTES = 8 * 1024;
 
+export interface BoundReadResultOptions {
+	readonly firstLine?: number;
+}
+
+export interface BoundReadResult {
+	readonly text: string;
+	readonly truncated: boolean;
+	readonly nextOffset?: number;
+	readonly outputLines?: number;
+}
+
+const READ_CONTINUATION_HINT_RESERVE_BYTES = 96;
+
+function countNewlines(text: string): number {
+	let count = 0;
+	for (let index = 0; index < text.length; index++) {
+		if (text.charCodeAt(index) === 10) count++;
+	}
+	return count;
+}
+
+function buildPartialReadNotice(
+	firstLine: number | undefined,
+	completeNewlines: number,
+): {
+	notice: string;
+	nextOffset?: number;
+	outputLines?: number;
+} {
+	if (firstLine === undefined || !Number.isSafeInteger(firstLine) || firstLine <= 0) {
+		return { notice: "\n[Partial result: evidence text limit reached]" };
+	}
+	if (completeNewlines > 0) {
+		const nextOffset = firstLine + completeNewlines;
+		return {
+			notice: `\n[Partial result: evidence text limit reached. Use offset=${nextOffset} to continue.]`,
+			nextOffset,
+			outputLines: completeNewlines,
+		};
+	}
+	return {
+		notice: `\n[Partial result: evidence text limit reached (line ${firstLine} exceeded byte limit; use column/limit or narrow range).]`,
+		outputLines: 1,
+	};
+}
+
 /** Bound the exact model-visible evidence before its receipt is issued. */
-export function boundReadResult(text: string): { text: string; truncated: boolean } {
+export function boundReadResult(text: string, options?: BoundReadResultOptions): BoundReadResult {
 	const bytes = Buffer.from(text, "utf8");
 	if (bytes.length <= LOCAL_READ_RESULT_BYTES) return { text, truncated: false };
-	const notice = "\n[Partial result: evidence text limit reached]";
-	const prefix = new TextDecoder("utf-8", { fatal: true }).decode(
-		bytes.subarray(0, LOCAL_READ_RESULT_BYTES - Buffer.byteLength(notice)),
+	const decoder = () => new TextDecoder("utf-8", { fatal: true });
+	const firstLine =
+		options?.firstLine !== undefined && Number.isSafeInteger(options.firstLine) && options.firstLine > 0
+			? options.firstLine
+			: undefined;
+
+	const initialSample = decoder().decode(
+		bytes.subarray(0, Math.max(0, LOCAL_READ_RESULT_BYTES - READ_CONTINUATION_HINT_RESERVE_BYTES)),
 		{ stream: true },
 	);
-	return { text: prefix + notice, truncated: true };
+	let current = buildPartialReadNotice(firstLine, firstLine !== undefined ? countNewlines(initialSample) : 0);
+	let prefix = decoder().decode(
+		bytes.subarray(0, Math.max(0, LOCAL_READ_RESULT_BYTES - Buffer.byteLength(current.notice))),
+		{ stream: true },
+	);
+
+	if (firstLine !== undefined) {
+		const exact = buildPartialReadNotice(firstLine, countNewlines(prefix));
+		if (exact.notice !== current.notice) {
+			if (Buffer.byteLength(prefix) + Buffer.byteLength(exact.notice) <= LOCAL_READ_RESULT_BYTES) {
+				current = exact;
+			} else {
+				const shrunkPrefix = decoder().decode(
+					bytes.subarray(0, Math.max(0, LOCAL_READ_RESULT_BYTES - Buffer.byteLength(exact.notice))),
+					{ stream: true },
+				);
+				const shrunk = buildPartialReadNotice(firstLine, countNewlines(shrunkPrefix));
+				prefix = shrunkPrefix;
+				current =
+					Buffer.byteLength(prefix) + Buffer.byteLength(shrunk.notice) <= LOCAL_READ_RESULT_BYTES ? shrunk : exact;
+			}
+		}
+	}
+
+	return {
+		text: prefix + current.notice,
+		truncated: true,
+		...(current.nextOffset !== undefined ? { nextOffset: current.nextOffset } : {}),
+		...(current.outputLines !== undefined ? { outputLines: current.outputLines } : {}),
+	};
 }
 
 export interface ReadSourceReceipt {

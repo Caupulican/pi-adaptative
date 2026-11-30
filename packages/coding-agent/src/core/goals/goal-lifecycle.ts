@@ -82,6 +82,7 @@ export function resolveGoalEvidenceCommitState(
 const AUTO_RESUMABLE_SYSTEM_STOP_REASON_PREFIXES = [
 	"stagnant_tool_cycle:",
 	"runaway_tool_loop:",
+	"consecutive_empty_replies:",
 	"provider_turn_limit:",
 	"overloaded:",
 	"rate_limit:",
@@ -191,7 +192,11 @@ export function stopPersistedGoalFromSystem(
 
 /** A runaway signature resumes once and never once the consumed set is full; a provider failure once per streak. */
 function isAutomaticRecoveryAllowed(current: GoalState, prefix: string): boolean {
-	if (prefix === "runaway_tool_loop:" || prefix === "stagnant_tool_cycle:") {
+	if (
+		prefix === "runaway_tool_loop:" ||
+		prefix === "stagnant_tool_cycle:" ||
+		prefix === "consecutive_empty_replies:"
+	) {
 		const consumed = current.consumedRunawaySignatures ?? [];
 		if (consumed.includes(current.blockedReason ?? "")) return false;
 		return consumed.length < MAX_CONSUMED_RUNAWAY_SIGNATURES;

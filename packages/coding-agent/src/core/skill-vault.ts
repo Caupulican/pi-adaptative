@@ -20,6 +20,7 @@ import {
 	type SkillExclusionRecord,
 } from "./session-skill-policy.ts";
 import {
+	DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS,
 	EMPTY_SKILL_PROMPT_SECTIONS,
 	MAX_DISCOVERED_SKILL_HEADERS,
 	SkillDiscovery,
@@ -489,7 +490,7 @@ export class SkillVaultController {
 	): Promise<{ readonly changed: boolean; readonly headers: readonly SkillPromptSection[] }> {
 		this.syncExclusions();
 		const before = this.captureRequestContext(false).headers;
-		const limit = Math.min(options.limit ?? MAX_DISCOVERED_SKILL_HEADERS, MAX_DISCOVERED_SKILL_HEADERS);
+		const limit = Math.min(options.limit ?? DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS, MAX_DISCOVERED_SKILL_HEADERS);
 		await this.discovery.discoverTopK(rawQuery, { ...options, limit });
 		const after = this.captureRequestContext(false).headers;
 		return { changed: after !== before, headers: after };

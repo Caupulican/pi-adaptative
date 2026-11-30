@@ -19,6 +19,34 @@ const MAX_SEARCH_DESCRIPTION_CHARS = 240;
 const MAX_SKILL_SEARCH_QUERY_CHARS = 500;
 const MAX_SEMANTIC_SKILL_CANDIDATES = 200;
 export const MAX_DISCOVERED_SKILL_HEADERS = 8;
+export const DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS = 3;
+export const NEAR_DUPLICATE_SKILL_OVERLAP = 0.7;
+
+function skillOverlapTokens(skill: Pick<Skill, "name" | "description">): Set<string> {
+	const result = new Set<string>();
+	for (const token of searchTerms(`${skill.name} ${skill.description}`)) {
+		if (token.length >= 2 || /[^\u0000-\u007f]/.test(token)) {
+			result.add(token);
+		}
+	}
+	return result;
+}
+
+/** Jaccard token overlap over a skill's name and description for near-duplicate suppression. */
+export function skillTokenOverlap(
+	left: Pick<Skill, "name" | "description">,
+	right: Pick<Skill, "name" | "description">,
+): number {
+	const leftTokens = skillOverlapTokens(left);
+	const rightTokens = skillOverlapTokens(right);
+	if (leftTokens.size === 0 || rightTokens.size === 0) return 0;
+	let intersection = 0;
+	for (const token of leftTokens) {
+		if (rightTokens.has(token)) intersection++;
+	}
+	const union = leftTokens.size + rightTokens.size - intersection;
+	return union === 0 ? 0 : intersection / union;
+}
 /** Rank bonus for a text match whose skill declares paths matching the session's recent file work. */
 const PATH_MATCH_SCORE = 10;
 const COMMON_QUERY_WORDS = new Set(
@@ -439,11 +467,15 @@ export class SkillDiscovery {
 		const explicitFormat = demandedFormatSkill(normalizedQuery);
 		let eligible = this.deps.getEligibleSkills();
 		const picked = new Map<string, SkillHeader>();
+		const pickedSkills: Skill[] = [];
 		const collect = (skill: Skill, ranking: NonNullable<SkillSearchResult["ranking"]>): void => {
 			if (picked.has(skill.name) || picked.size >= limit) return;
 			const remembered = this.remember(skill, ranking);
 			const header = remembered.candidates[0];
-			if (header) picked.set(skill.name, header);
+			if (header) {
+				picked.set(skill.name, header);
+				pickedSkills.push(skill);
+			}
 		};
 		const exact = eligible.find((skill) => skill.name.toLowerCase() === normalizedQuery);
 		if (exact) collect(exact, "exact");
@@ -459,7 +491,21 @@ export class SkillDiscovery {
 			}
 			for (const entry of prepared.ranked) {
 				if (entry.score <= 0 || picked.size >= limit) break;
-				collect(entry.entry.skill, "lexical");
+				const candidateSkill = entry.entry.skill;
+				const duplicateSelected = [...this.selected.values()].some(
+					(existing) =>
+						existing.skill.name !== candidateSkill.name &&
+						skillTokenOverlap(existing.skill, candidateSkill) >= NEAR_DUPLICATE_SKILL_OVERLAP,
+				);
+				if (
+					duplicateSelected ||
+					pickedSkills.some(
+						(existing) => skillTokenOverlap(existing, candidateSkill) >= NEAR_DUPLICATE_SKILL_OVERLAP,
+					)
+				) {
+					continue;
+				}
+				collect(candidateSkill, "lexical");
 			}
 			if (picked.size === 0 && prepared.ranked.length > 0) {
 				const source = this.semanticSource();

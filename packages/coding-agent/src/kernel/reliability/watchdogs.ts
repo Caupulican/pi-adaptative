@@ -5,6 +5,8 @@
  * so long tasks that produce output are never killed (autonomy constraint).
  */
 
+import { recordActiveRunInfraStall } from "./infra-degradation.ts";
+
 export interface SilenceWatchdog {
 	/** Report activity (output chunk / stream event); resets the countdown.
 	 *  Pass silenceMs to also change the bound for this and subsequent countdowns. */
@@ -294,6 +296,7 @@ export function withStreamIdleWatchdog(
 		// not depend on that to report the stall itself.
 		const stall = (phase: StallPhase, elapsedMs: number) => {
 			if (callerAborted || terminalPushed) return;
+			recordActiveRunInfraStall(elapsedMs);
 			const stallError = new StreamStallError(phase, elapsedMs);
 			const message: AssistantMessage = {
 				...latest,

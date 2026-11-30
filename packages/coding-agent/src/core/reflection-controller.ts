@@ -1572,7 +1572,7 @@ export class ReflectionController {
 				// This remains independent from an owner-provided turn budget: it stops only repeated
 				// identical tool calls, so legitimate long-running work can continue until completion.
 				maxStallTurns: agent.maxStallTurns,
-				onRunawayStop: usesForegroundModel ? agent.onRunawayStop : undefined,
+				onRunawayStop: undefined,
 				toolExecution: "sequential",
 				toolArgumentTeachEnabled: agent.toolArgumentTeachEnabled,
 				onToolArgumentValidation: usesForegroundModel ? agent.onToolArgumentValidation : undefined,

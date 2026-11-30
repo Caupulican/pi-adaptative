@@ -71,9 +71,12 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/provider-tool-projection.ts` | (no header comment) |
 | `kernel/proxy.ts` | Proxy stream function for apps that route LLM calls through a server. |
 | `kernel/reliability/classifier.ts` | Pure provider-failure classifier. |
+| `kernel/reliability/empty-turn-guard.ts` | Detects consecutive empty or reasoning-only assistant turns so thinking loops cannot spin indefinitely. |
 | `kernel/reliability/failure-reason.ts` | (no header comment) |
 | `kernel/reliability/host-identity.ts` | Which machine a recorded pid belongs to. |
 | `kernel/reliability/index.ts` | (no header comment) |
+| `kernel/reliability/infra-degradation-node.ts` | Node-only AsyncLocalStorage binding for {@link RunInfraDegradationTracker} across bounded runs. |
+| `kernel/reliability/infra-degradation.ts` | Tracks per-run provider retry waits and stream stalls to distinguish infrastructure degradation from task/budget exhaustion when a wall-clock cap trips. |
 | `kernel/reliability/node.ts` | (no header comment) |
 | `kernel/reliability/owner-identity.ts` | Who owns a record, and whether that owner is still there. |
 | `kernel/reliability/process-termination-protection.ts` | (no header comment) |
@@ -170,7 +173,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/wire-record.ts` | Exact data-only wire shape. |
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 
-136 kernel modules, 78 with a header comment.
+139 kernel modules, 81 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 

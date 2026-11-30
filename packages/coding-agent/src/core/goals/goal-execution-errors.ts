@@ -5,7 +5,7 @@
  */
 
 import type { AssistantMessage } from "@caupulican/pi-ai";
-import { classifyFailure } from "../../kernel/reliability/index.ts";
+import { classifyFailure, isAssistantReplyEmpty } from "../../kernel/reliability/index.ts";
 import { MAX_SESSION_ENTRY_VISIT_COUNT, type SessionManager } from "../../kernel/session/session-manager.ts";
 import { type GoalContinuationTurnOutcome, isInterruptedAssistantStopReason } from "../agent-session-contracts.ts";
 
@@ -46,12 +46,16 @@ export function getContinuationTurnOutcome(
 ): GoalContinuationTurnOutcome {
 	const endIndex = sessionManager.getEntryCount();
 	let nextIndex = firstTurnEntryIndex;
-	let lastAssistant: Pick<AssistantMessage, "stopReason" | "errorMessage"> | undefined;
+	let lastAssistant: (Pick<AssistantMessage, "stopReason" | "errorMessage"> & { endedEmpty: boolean }) | undefined;
 	while (nextIndex < endIndex) {
 		const visitCount = Math.min(MAX_SESSION_ENTRY_VISIT_COUNT, endIndex - nextIndex);
 		nextIndex = sessionManager.visitEntries(nextIndex, visitCount, (entry) => {
 			if (entry.type === "message" && entry.message.role === "assistant") {
-				lastAssistant = { stopReason: entry.message.stopReason, errorMessage: entry.message.errorMessage };
+				lastAssistant = {
+					stopReason: entry.message.stopReason,
+					errorMessage: entry.message.errorMessage,
+					endedEmpty: isAssistantReplyEmpty(entry.message),
+				};
 			}
 		});
 	}
@@ -66,7 +70,11 @@ export function getContinuationTurnOutcome(
 			return { outcome: "errored", errorMessage: lastAssistant.errorMessage };
 		}
 	}
-	return { outcome: isInterruptedAssistantStopReason(lastAssistant.stopReason) ? "interrupted" : "completed" };
+	const outcome = isInterruptedAssistantStopReason(lastAssistant.stopReason) ? "interrupted" : "completed";
+	return {
+		outcome,
+		...(outcome === "completed" && lastAssistant.endedEmpty ? { endedEmpty: true } : {}),
+	};
 }
 
 /**
@@ -93,6 +101,19 @@ export class ObjectiveRootTurnErroredError extends Error {
 		this.name = "ObjectiveRootTurnErroredError";
 	}
 }
+
+/**
+ * Smallest remaining goal budget worth handing to the provider as one more request's OUTPUT cap.
+ * `admitProviderRequest` returns the goal's remaining TOTAL budget (input+output, cache-weighted) as
+ * that cap — correct only because it also narrows further downstream against the model's real output
+ * limit. When remaining drops below this floor (e.g. 200k budget, 199.4k used → 600 remaining), handing
+ * 600 to the provider as maxTokens produces a request that pays the FULL input cost of the turn only to
+ * get cut off mid-generation (`stopReason: "length"`) — a doomed, wasted turn. Below the floor, stop
+ * the goal cleanly BEFORE sending instead of gambling on a truncated one. Above it, the remaining-total
+ * value is a generous (imprecise but safe) protective ceiling — a modest final-turn overrun is
+ * acceptable; a truncated turn is not.
+ */
+export const MIN_VIABLE_GOAL_TURN_OUTPUT_TOKENS = 1_000;
 
 export class GoalBudgetExhaustedError extends Error {
 	constructor(message: string) {

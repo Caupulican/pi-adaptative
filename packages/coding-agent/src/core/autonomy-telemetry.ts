@@ -9,6 +9,7 @@
  */
 
 import type { SessionManager } from "../kernel/node.ts";
+import type { InfraDegradationSnapshot } from "../kernel/reliability/index.ts";
 import { getProcessMemoryMb } from "../utils/process-memory.ts";
 import type { EvidenceBundle, GateOutcome, LearningDecision, WorkerClaim } from "./autonomy/contracts.ts";
 import { getLaneRecordSnapshots } from "./autonomy/session-lane-record.ts";
@@ -21,6 +22,7 @@ import type {
 import {
 	AUTONOMY_TELEMETRY_EVENT_TYPES,
 	type AutonomyTelemetryEvent,
+	buildInfraDegradationTelemetryEvent,
 	redactTelemetryValue,
 } from "./autonomy/telemetry-events.ts";
 import {
@@ -123,6 +125,17 @@ export class AutonomyTelemetry {
 				reasonCode: outcome.reasonCode,
 			},
 		});
+	}
+
+	/** Emit a structured infrastructure degradation attribution event without user/model text. */
+	recordInfraDegradation(
+		degradation: InfraDegradationSnapshot & {
+			readonly source: string;
+			readonly reasonCode?: string;
+			readonly laneId?: string;
+		},
+	): void {
+		this.emitTelemetry(buildInfraDegradationTelemetryEvent(degradation));
 	}
 
 	/** G8: copies of the bounded gate-outcome history, oldest first, latest last. */

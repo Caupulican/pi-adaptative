@@ -1196,6 +1196,7 @@ export class AgentSession {
 			resolveCompletionRejection: (input) => this._unsettledLadder.resolveGoalCompletionOwnerDecision(input),
 			getExecutionLoopMode: () => this._executionLoopMode,
 			getObjectiveExecutionController: () => this._objectiveExecutionController,
+			onEmptyContinuationRunaway: (info) => handleRunawayStop(this._guardDeps(), info),
 		});
 		this._pendingQueue = new PendingInputQueueController({
 			reloadRuntime: (authority) => this._reloadWithAuthority(authority),

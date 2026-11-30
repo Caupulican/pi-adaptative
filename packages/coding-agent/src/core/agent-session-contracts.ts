@@ -611,6 +611,8 @@ export interface GoalContinuationOnceResult {
 	turnOutcome?: GoalContinuationTurnOutcome["outcome"];
 	/** Provider error text when `turnOutcome` is `errored`. */
 	turnError?: string;
+	/** Whether the submitted run ended on an empty or reasoning-only assistant reply. */
+	endedEmpty?: boolean;
 }
 
 /**
@@ -621,6 +623,7 @@ export interface GoalContinuationOnceResult {
 export interface GoalContinuationTurnOutcome {
 	outcome: "completed" | "interrupted" | "errored";
 	errorMessage?: string;
+	endedEmpty?: boolean;
 }
 
 /** Provider aborts and terminal errors must never drive another autonomous continuation request. */

@@ -26,11 +26,13 @@ export function isHeldGoalStopReason(reason: string | undefined): boolean {
 	);
 }
 
-/** A system stop reason produced by a bounded harness guard (runaway/stagnant tool loop). */
+/** A system stop reason produced by a bounded harness guard (runaway/stagnant tool loop or consecutive empty replies). */
 export function isRunawayStopReason(reason: string | undefined): boolean {
 	return (
 		typeof reason === "string" &&
-		(reason.startsWith("runaway_tool_loop:") || reason.startsWith("stagnant_tool_cycle:"))
+		(reason.startsWith("runaway_tool_loop:") ||
+			reason.startsWith("stagnant_tool_cycle:") ||
+			reason.startsWith("consecutive_empty_replies:"))
 	);
 }
 

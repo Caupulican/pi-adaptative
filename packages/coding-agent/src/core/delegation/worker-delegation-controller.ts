@@ -25,7 +25,11 @@ import {
 	ProtectedPathWatch,
 	protectedPathHostOptions,
 } from "../autonomy/protected-path-watch.ts";
-import { AUTONOMY_TELEMETRY_EVENT_TYPES } from "../autonomy/telemetry-events.ts";
+import {
+	AUTONOMY_TELEMETRY_EVENT_TYPES,
+	emitWorkerInfraDegradedTelemetry,
+	emitWorkerTerminalTelemetry,
+} from "../autonomy/telemetry-events.ts";
 import { listReapedProcesses } from "../autonomy/worker-run-environment.ts";
 import {
 	createWorkerToolAdapterRegistry,
@@ -2303,23 +2307,7 @@ export class WorkerDelegationController {
 				`Worker terminal snapshot projection failed for ${record.laneId}: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
-		try {
-			this.deps.emitAutonomyTelemetry({
-				type: AUTONOMY_TELEMETRY_EVENT_TYPES.workerTerminal,
-				timestamp: new Date().toISOString(),
-				payload: {
-					laneId: record.laneId,
-					laneType: record.type,
-					status: record.status,
-					reasonCode: record.reasonCode ?? null,
-					costUsd: record.costUsd ?? null,
-				},
-			});
-		} catch (error) {
-			this.safeWarn(
-				`Worker terminal telemetry observer failed for ${record.laneId}: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
+		emitWorkerTerminalTelemetry(this.deps.emitAutonomyTelemetry, (m) => this.safeWarn(m), record);
 	}
 
 	private deliverTerminalHandoff(handoff: Readonly<WorkerTerminalHandoff>): WorkerTerminalHandoffDelivery {
@@ -5647,6 +5635,13 @@ export class WorkerDelegationController {
 				: undefined,
 			warn: (message) => this.safeWarn(message),
 			providerRetryTimers: this.deps.getTimers().port("worker-provider-retry"),
+			onInfraDegraded: (s) =>
+				emitWorkerInfraDegradedTelemetry(
+					this.deps.emitAutonomyTelemetry,
+					(m) => this.safeWarn(m),
+					startedRecord.laneId,
+					s,
+				),
 			accountingTimers: this.deps.getTimers().port("worker-accounting"),
 			settlementTimers: this.deps.getTimers().port("worker-settlement"),
 			...(this.deps.observeWorkerProgress ? { observeWorkerProgress: this.deps.observeWorkerProgress } : {}),

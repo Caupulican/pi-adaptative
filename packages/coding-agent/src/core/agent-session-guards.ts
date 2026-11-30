@@ -68,7 +68,9 @@ export function handleRunawayStop(deps: SessionGuardDeps, info: AgentRunawayStop
 			"runaway-recovery",
 			info.reason === "stagnant_tool_cycle"
 				? "A bounded harness guard ended an unchanged tool-result cycle, but the durable goal remains active and must continue automatically. Reuse the latest returned state; do not call the same status/read cycle again. Execute an available state-changing or finalization action, wait once on the true dependency, or record a concrete blocker."
-				: "A bounded harness guard ended the previous agent loop, but the durable goal remains active and must continue automatically. Do not repeat the same failed operation unchanged. Inspect the recorded failure, change tool or approach, and keep working unless evidence proves a true owner/approval boundary.",
+				: info.reason === "consecutive_empty_replies"
+					? "A bounded harness guard ended consecutive empty or reasoning-only replies, but the durable goal remains active and must continue automatically. Produce visible text or invoke an actionable tool instead of ending turns silently."
+					: "A bounded harness guard ended the previous agent loop, but the durable goal remains active and must continue automatically. Do not repeat the same failed operation unchanged. Inspect the recorded failure, change tool or approach, and keep working unless evidence proves a true owner/approval boundary.",
 			info,
 		);
 	}
@@ -77,7 +79,9 @@ export function handleRunawayStop(deps: SessionGuardDeps, info: AgentRunawayStop
 			? `the configured provider-turn limit of ${info.repeats} requests was reached`
 			: info.reason === "stagnant_tool_cycle"
 				? `the same tool-call cycle returned identical results ${info.repeats} times`
-				: `the model repeated the same tool call ${info.repeats} times in a row without making progress`;
+				: info.reason === "consecutive_empty_replies"
+					? `the model produced ${info.repeats} consecutive empty replies without visible text or tool calls`
+					: `the model repeated the same tool call ${info.repeats} times in a row without making progress`;
 	const goalNote =
 		recovery === "resumed"
 			? " The active goal remains scheduled; the next pass must use a different approach."

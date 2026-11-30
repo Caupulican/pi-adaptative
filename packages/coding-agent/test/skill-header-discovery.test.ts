@@ -437,11 +437,33 @@ it("retains the accepted header across worker attempts without appending a dupli
 	}
 });
 
-it("automatically discovers up to top-8 skill headers once per user turn and sanctions the cache change", async () => {
+it("automatically discovers up to top-3 distinct skill headers once per user turn and sanctions the cache change", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-auto-skill-discovery-"));
 	try {
-		for (let index = 1; index <= 10; index++) {
-			writeSkill(root, `deploy-check-${index}`, `Verify deploy pipeline staging release checks iteration ${index}.`);
+		const distinctSkills: ReadonlyArray<readonly [string, string]> = [
+			[
+				"deploy-check-pipeline",
+				"Verify deploy release pipeline stages, provenance attestations, and artifact digests.",
+			],
+			[
+				"deploy-check-containers",
+				"Inspect deploy release container images, SBOM manifests, and registry signatures.",
+			],
+			[
+				"deploy-check-databases",
+				"Validate deploy release schema migrations, lock timeouts, and PITR backup snapshots.",
+			],
+			[
+				"deploy-check-networks",
+				"Audit deploy release ingress certificates, weighted DNS records, and readiness probes.",
+			],
+			[
+				"deploy-check-rollback",
+				"Automate deploy release traffic draining, Helm chart rollbacks, and alert silences.",
+			],
+		];
+		for (const [name, description] of distinctSkills) {
+			writeSkill(root, name, description);
 		}
 		writeSkill(root, "unrelated-skill", "Manage local calendar reminders.");
 		const inventory = loadSkillsFromDir({ dir: root, source: "user" }).skills;
@@ -455,10 +477,10 @@ it("automatically discovers up to top-8 skill headers once per user turn and san
 			applyPathAliases: (messages) => ({ messages }),
 		});
 
-		const userTurn = [{ role: "user" as const, content: "deploy pipeline staging release checks", timestamp: 100 }];
+		const userTurn = [{ role: "user" as const, content: "deploy release pipeline stages", timestamp: 100 }];
 		const plan = await planner.plan(userTurn, 0, undefined, {}, "anthropic/claude-sonnet-4-5");
 		const headers = vault.previewSkillHeaders();
-		expect(headers).toHaveLength(8);
+		expect(headers).toHaveLength(3);
 		expect(headers.every((header) => header.name.startsWith("deploy-check-"))).toBe(true);
 		expect(updates).toEqual([
 			{ reason: "turn-start automatic skill discovery", modelScope: "anthropic/claude-sonnet-4-5" },

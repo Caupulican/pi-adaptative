@@ -21,7 +21,7 @@ export function goalObjectiveRootExecutor(
 	custody: GoalExecutionCustody,
 	readGoal: () => GoalState | undefined,
 	admit: (turn: GoalForegroundTurn | undefined) => void,
-	outcome: (value?: GoalContinuationTurnOutcome["outcome"], completed?: GoalState) => void,
+	outcome: (value?: GoalContinuationTurnOutcome["outcome"], completed?: GoalState, endedEmpty?: boolean) => void,
 ): NonNullable<ObjectiveExecutionControllerDeps["rootExecutor"]> {
 	return {
 		reportsAdmission: true,
@@ -61,7 +61,11 @@ export function goalObjectiveRootExecutor(
 					throw new ObjectiveRootTurnInterruptedError();
 				}
 				const result = getContinuationTurnOutcome(manager, firstTurnEntryIndex, deps.getModel()?.provider);
-				outcome(result.outcome, result.outcome === "completed" ? turn?.completedGoal : undefined);
+				outcome(
+					result.outcome,
+					result.outcome === "completed" ? turn?.completedGoal : undefined,
+					result.endedEmpty,
+				);
 				if (result.outcome === "interrupted") throw new ObjectiveRootTurnInterruptedError();
 				if (result.outcome === "errored")
 					throw new ObjectiveRootTurnErroredError(result.errorMessage ?? "provider error");

@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Added
+
+- Default turn-start skill header discovery to top-3 unique skills (`DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS = 3` within `8` LRU slots) with cross-turn Jaccard near-duplicate suppression (`>= 0.7`) using Unicode-normalized search terms.
+- Add `auditSkillHygiene` validation to skill repairs, rejecting embedded session UUIDs, `/sessions/...` identifiers, and OS temp-directory paths while surfacing advisory >240-char trigger-cue and >150-line size warnings in `skill` tool output and AutoLearn reports.
+- Detect consecutive empty or reasoning-only assistant replies via `EmptyTurnTracker` (`consecutive_empty_replies`) and `GoalLoopController` empty-pass tracking, halting silent thinking loops cleanly with one-shot goal recovery without cross-talk from isolated worker completions.
+- Track provider retry waits and stream stalls in `RunInfraDegradationTracker` (`worker-provider-backoff.ts`, `retry-controller.ts`, `watchdogs.ts`), attributing qualifying worker wall-clock timeouts to `infra_degraded` (`provider_transient` -> fallback escalation) and emitting `autonomy.infra_degraded` telemetry.
+
+### Fixed
+
+- Align bounded `read` truncation continuation (`Use offset=<N> to continue.`) strictly with retained newlines inside the 8 KB result cap, avoiding skipped lines on filtered or single-long-line reads and keeping `details.nextOffset` and `details.sourceLines` in sync.
+
 ## [0.105.5] - 2026-11-29
 
 ## [0.105.4] - 2026-11-29

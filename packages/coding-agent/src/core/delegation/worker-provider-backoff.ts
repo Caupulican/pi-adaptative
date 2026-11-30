@@ -8,6 +8,7 @@ import {
 	classifyFailure,
 	computeRetryDelayMs,
 	type RetryPolicy,
+	recordActiveRunInfraRetryWait,
 	sleepAbortable,
 } from "../../kernel/reliability/index.ts";
 import { VERIFICATION_HANDOFF_REQUIRED_ERROR } from "../../kernel/verification-obligations.ts";
@@ -86,7 +87,14 @@ export async function runProviderCompletionWithBackoff(args: {
 				attempt,
 				delayMs,
 			});
-			await sleepAbortable(delayMs, args.signal, args.timers);
+			const now = () => args.timers?.now() ?? Date.now();
+			const waitStartedAt = now();
+			try {
+				await sleepAbortable(delayMs, args.signal, args.timers);
+			} finally {
+				const waitedMs = Math.max(0, now() - waitStartedAt);
+				if (waitedMs > 0) recordActiveRunInfraRetryWait(waitedMs);
+			}
 		}
 	}
 }

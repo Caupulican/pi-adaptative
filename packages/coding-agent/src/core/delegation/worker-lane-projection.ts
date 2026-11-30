@@ -42,6 +42,7 @@ export const WORKER_TIMEOUT_BLOCKERS = {
 	timeout: "time_exhausted",
 	wall_clock_exceeded: "time_exhausted",
 	remote_deadline: "deadline_reached",
+	infra_degraded: "provider_transient",
 } as const satisfies Readonly<Record<string, BlockerCode>>;
 
 export type WorkerTimeoutReasonCode = keyof typeof WORKER_TIMEOUT_BLOCKERS;
