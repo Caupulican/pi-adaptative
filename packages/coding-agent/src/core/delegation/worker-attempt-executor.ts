@@ -1362,7 +1362,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 																if (retained.compacted) {
 																	options.recordCompactionOutcome?.({
 																		tokensBefore: retained.compacted.tokensBefore,
-																		tokensAfter: retained.contextUsage.tokens,
+																		tokensAfter: retained.compacted.tokensAfter,
 																		outputTokens: retained.compacted.usage?.output ?? 0,
 																	});
 																}

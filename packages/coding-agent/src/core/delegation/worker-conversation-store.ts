@@ -7,6 +7,7 @@ import {
 	type CompactionPreparation,
 	type CompactionResult,
 	createDeterministicCompaction,
+	estimateCharacterTokens,
 	estimateContextTokens,
 	prepareCompaction,
 } from "../../kernel/compaction/compaction.ts";
@@ -248,8 +249,8 @@ interface WorkerConversationRetentionOutcome {
 	status: "within_limit" | "compacted_verified" | "compacted_deterministic" | "cannot_compact";
 	context: SessionContext;
 	contextUsage: ReturnType<typeof estimateContextTokens>;
-	/** For a compaction: the context it started from, and what its summarizer spent. */
-	compacted?: { tokensBefore: number; usage?: Usage };
+	/** Message-only counts for learning, separate from the full request estimate used for capacity. */
+	compacted?: { tokensBefore: number; tokensAfter: number; usage?: Usage };
 }
 
 interface WorkerConversationMetadataState {
@@ -1693,11 +1694,12 @@ export class WorkerConversation {
 			);
 		});
 		const context = this.getProviderContext();
+		const tokensBefore = estimateCharacterTokens(before.messages);
 		return {
 			status,
 			context,
 			contextUsage: estimateContextTokens(context.messages),
-			compacted: { tokensBefore: beforeUsage.tokens, ...(result.usage ? { usage: result.usage } : {}) },
+			compacted: { tokensBefore, tokensAfter: estimateCharacterTokens(context.messages), usage: result.usage },
 		};
 	}
 

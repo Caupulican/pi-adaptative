@@ -20,14 +20,13 @@ import {
 	switchCostUsd,
 	usd,
 } from "./compaction/early-compaction-economics.ts";
+import type { SelfCompactionReleaseOutcome } from "./compaction/self-compaction.ts";
 import type { CompactionCacheFacts } from "./compaction-controller.ts";
 import type { LastSentRequest } from "./compaction-support.ts";
 import type { CacheCustody } from "./context/cache-custody.ts";
 import type { CacheKnowledge } from "./context/cache-knowledge.ts";
 import { CacheLaneGuard } from "./context/cache-lane-guard.ts";
 import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
-import { negligibleAgeMs } from "./context/cache-survival.ts";
-import { CACHE_SURVIVAL_CALIBRATION } from "./context/cache-survival-calibration.ts";
 import type { WorkerResponseObservation } from "./delegation/worker-attempt-executor.ts";
 import type { WorkerDelegationRequest } from "./delegation/worker-delegation-request.ts";
 import type { ContextUsage } from "./extensions/index.ts";
@@ -201,12 +200,7 @@ export class SessionCacheController {
 	}
 
 	/** A compaction's measured effect on the session's own lane (see `CacheLaneGuard.recordCompactionOutcome`). */
-	recordCompactionOutcome(outcome: {
-		readonly model: Model<Api>;
-		tokensBefore: number;
-		tokensAfter: number;
-		outputTokens: number;
-	}): void {
+	recordCompactionOutcome(outcome: Parameters<CacheLaneGuard["recordCompactionOutcome"]>[0]): void {
 		this.guard.recordCompactionOutcome(outcome);
 	}
 
@@ -278,17 +272,19 @@ export class SessionCacheController {
 	 * Sanctions the next turn's history reset after ICM `self_compact` releases the previous turn's context,
 	 * and records the measured compaction outcome so cache-priced early-compaction gating is informed under ICM.
 	 */
-	onSelfCompactionTurnReleased(outcome?: {
-		readonly tokensBefore: number;
-		readonly tokensAfter: number;
-		readonly outputTokens: number;
-	}): void {
+	onSelfCompactionTurnReleased(outcome?: SelfCompactionReleaseOutcome): void {
 		this.custody.sanction("compaction", "self-compaction released the turn context");
 		this.atColdMoment("self-compaction");
 		const model = this.deps.getModel();
-		if (outcome && model) {
+		if (
+			outcome &&
+			model &&
+			outcome.laneKey !== undefined &&
+			outcome.laneKey === cacheLaneKey(model.api, model.provider, model.id)
+		) {
 			this.recordCompactionOutcome({
 				model,
+				basis: "icm_note",
 				tokensBefore: outcome.tokensBefore,
 				tokensAfter: outcome.tokensAfter,
 				outputTokens: outcome.outputTokens,
@@ -346,9 +342,7 @@ export class SessionCacheController {
 		const prefixTokens = this.deps.getContextUsage()?.tokens ?? 0;
 		const pricing = model ? resolveEffectiveModelPricing(model, prefixTokens) : undefined;
 		const workerModel = this.deps.previewWorkerModel() ?? model;
-		const workerPrefixTokens = this.deps
-			.getDecisionLedger()
-			?.medianWorkerPrefixTokens(Date.now() - negligibleAgeMs(CACHE_SURVIVAL_CALIBRATION.halfLifeMs));
+		const workerPrefixTokens = this.knowledge.medianWorkerPrefixTokens(Date.now());
 		const verdict = priceExecutor({
 			talkerPrefixTokens: prefixTokens,
 			briefTokens,

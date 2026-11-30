@@ -135,6 +135,7 @@ export interface CacheDecisionRow {
  * summarizer generated. What a compaction on that lane is expected to leave and to cost is learned here.
  */
 export interface CompactionOutcomeRow {
+	readonly basis?: "compactable" | "icm_note";
 	readonly sessionId: string;
 	readonly lane: string;
 	readonly observedAt: number;
@@ -348,7 +349,8 @@ export class DecisionLedgerStore {
 				observed_at INTEGER NOT NULL,
 				tokens_before INTEGER NOT NULL,
 				tokens_after INTEGER NOT NULL,
-				output_tokens INTEGER NOT NULL
+				output_tokens INTEGER NOT NULL,
+				basis TEXT NOT NULL DEFAULT 'legacy'
 			);
 			CREATE INDEX IF NOT EXISTS compaction_outcomes_lane ON compaction_outcomes (lane, observed_at);
 			CREATE TABLE IF NOT EXISTS worker_prefixes (
@@ -423,6 +425,8 @@ export class DecisionLedgerStore {
 								.all()
 								.map((column) => column.name),
 						);
+					if (!tableColumns("compaction_outcomes").has("basis"))
+						database.exec("ALTER TABLE compaction_outcomes ADD COLUMN basis TEXT NOT NULL DEFAULT 'legacy'");
 					const columns = tableColumns("cache_observations");
 					for (const column of ["lineage", "holder", "cache_policy", "measured_cache_policy"]) {
 						if (!columns.has(column)) database.exec(`ALTER TABLE cache_observations ADD COLUMN ${column} TEXT`);
@@ -925,19 +929,11 @@ export class DecisionLedgerStore {
 			);
 	}
 
-	/**
-	 * Rejects corrupted compaction outcome ratios caused by pre-F10 envelope-vs-message basis
-	 * mismatches (`tokensBefore` including the system+tools envelope while `tokensAfter` was
-	 * message-only < 200 tokens, or `tokensAfter` smaller than the generated `outputTokens` on a
-	 * large context) and pre-F9 1-turn micro-compactions (`tokensBefore < 1000 && outputTokens > tokensBefore`).
-	 */
-	private isCorruptedCompactionOutcome(row: {
-		tokensBefore: number;
-		tokensAfter: number;
-		outputTokens: number;
-	}): boolean {
+	/** Reject incompatible envelope/message counts and legacy micro-compactions that generated more than their input. */
+	private isCorruptedCompactionOutcome(row: CompactionOutcomeRow): boolean {
 		if (row.tokensBefore <= 0 || row.tokensAfter < 0 || row.outputTokens < 0) return true;
-		if (row.tokensBefore > 5_000 && row.tokensAfter < 200) return true;
+		const noteOnly = row.basis === "icm_note" && row.outputTokens > 0 && row.tokensAfter === row.outputTokens;
+		if (row.tokensBefore > 5_000 && row.tokensAfter < 200 && !noteOnly) return true;
 		if (row.tokensBefore >= 10_000 && row.outputTokens > 0 && row.tokensAfter < row.outputTokens) return true;
 		if (row.tokensBefore < 1_000 && row.outputTokens > row.tokensBefore) return true;
 		return false;
@@ -946,13 +942,14 @@ export class DecisionLedgerStore {
 	/** Records one applied compaction's measured effect (see {@link CompactionOutcomeRow}). */
 	recordCompactionOutcome(row: CompactionOutcomeRow): void {
 		if (this.isCorruptedCompactionOutcome(row)) return;
-		this.attributeSession(row.sessionId);
+		const { sessionId, lane, observedAt, tokensBefore, tokensAfter, outputTokens, basis = "compactable" } = row;
+		this.attributeSession(sessionId);
 		this.database
 			.prepare(
-				`INSERT INTO compaction_outcomes (session_id, lane, observed_at, tokens_before, tokens_after, output_tokens)
-				 VALUES (?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO compaction_outcomes (session_id, lane, observed_at, tokens_before, tokens_after, output_tokens, basis)
+				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 			)
-			.run(row.sessionId, row.lane, row.observedAt, row.tokensBefore, row.tokensAfter, row.outputTokens);
+			.run(sessionId, lane, observedAt, tokensBefore, tokensAfter, outputTokens, basis);
 	}
 
 	/**
@@ -979,13 +976,15 @@ export class DecisionLedgerStore {
 		return values.length % 2 === 1 ? values[middle] : Math.round((values[middle - 1]! + values[middle]!) / 2);
 	}
 
-	/** Every recorded compaction outcome since `sinceMs`, oldest first. */
+	/** Valid compactable and ICM-note outcomes since `sinceMs`, oldest first. Legacy measurements are excluded. */
 	compactionOutcomesSince(sinceMs: number): CompactionOutcomeRow[] {
 		const rows = this.database
 			.prepare("SELECT * FROM compaction_outcomes WHERE observed_at >= ? ORDER BY observed_at, id")
 			.all(Number.isFinite(sinceMs) ? sinceMs : Number.MIN_SAFE_INTEGER);
 		const out: CompactionOutcomeRow[] = [];
 		for (const row of rows) {
+			const basis = row.basis;
+			if (basis !== "compactable" && basis !== "icm_note") continue;
 			const sessionId = asText(row.session_id);
 			const lane = asText(row.lane);
 			const observedAt = asInteger(row.observed_at);
@@ -1001,8 +1000,8 @@ export class DecisionLedgerStore {
 				outputTokens === undefined
 			)
 				continue;
-			if (this.isCorruptedCompactionOutcome({ tokensBefore, tokensAfter, outputTokens })) continue;
-			out.push({ sessionId, lane, observedAt, tokensBefore, tokensAfter, outputTokens });
+			const outcome = { sessionId, lane, observedAt, tokensBefore, tokensAfter, outputTokens, basis } as const;
+			if (!this.isCorruptedCompactionOutcome(outcome)) out.push(outcome);
 		}
 		return out;
 	}

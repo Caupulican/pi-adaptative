@@ -9,7 +9,12 @@
 import type { TimerPort } from "../kernel/timer-port.ts";
 import type { AgentSession } from "./agent-session.ts";
 import { HELD_GOAL_STOP_PREFIXES } from "./goals/goal-state.ts";
-import { observeSessionTurns, type SessionTurnStop, stopSessionTurn } from "./session-turn-boundary.ts";
+import {
+	observeSessionTurns,
+	reportTurnBoundAbortFailure,
+	type SessionTurnStop,
+	stopSessionTurn,
+} from "./session-turn-boundary.ts";
 
 export interface SessionTurnTimeBound {
 	/** The bound now, in milliseconds; undefined or 0 when none applies. Read when a turn starts. */
@@ -55,7 +60,7 @@ export function boundSessionTurnTime(
 						reason: bound.onExceeded(limitMs),
 						goalHold: `${HELD_GOAL_STOP_PREFIXES.timeBound} the turn ran past its ${Math.ceil(limitMs / 1000)} s bound`,
 					};
-					void stopSessionTurn(session, overdue, bound.holdFailed);
+					void stopSessionTurn(session, overdue, bound.holdFailed).catch(reportTurnBoundAbortFailure);
 				}, limitMs);
 		},
 		ended: disarm,
@@ -63,7 +68,7 @@ export function boundSessionTurnTime(
 	// Subscribed after the boundary, so a run that starts a new turn has already cleared the last one's overdue mark.
 	const unsubscribeRuns = session.subscribe((event) => {
 		if (event.type === "agent_start" && overdue !== undefined)
-			void stopSessionTurn(session, overdue, bound.holdFailed);
+			void stopSessionTurn(session, overdue, bound.holdFailed).catch(reportTurnBoundAbortFailure);
 	});
 	return () => {
 		unsubscribe();

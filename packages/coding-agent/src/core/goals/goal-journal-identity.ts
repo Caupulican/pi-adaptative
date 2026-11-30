@@ -4,6 +4,7 @@ import { GOAL_STATE_CUSTOM_TYPE } from "../../kernel/session/session-entries.ts"
 import { visitSessionAncestry } from "../../kernel/session/session-tree.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { type GoalState, isGoalEvent } from "./goal-state.ts";
+import { canReopenTerminalGoal } from "./goal-status.ts";
 
 export { GOAL_STATE_CUSTOM_TYPE };
 
@@ -48,12 +49,7 @@ function recordedGoalLifecycle(
 			terminalRevision = revision;
 			terminalStatus = event.type === "cancel_goal" ? "cancelled" : "completed";
 		}
-		if (
-			event.type === "edit_goal" ||
-			event.type === "correct_completed_goal" ||
-			event.type === "reopen_unproven_completion"
-		)
-			reopenRevisions.push(revision);
+		if (canReopenTerminalGoal(event)) reopenRevisions.push(revision);
 	}
 	return {
 		...(terminalRevision === undefined ? {} : { terminalRevision, terminalStatus }),

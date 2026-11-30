@@ -385,7 +385,7 @@ export class SessionManager {
 	/** The fence value the listeners last saw, so a value that is set and cleared inside one operation announces nothing. */
 	private persistenceFenceAnnounced = false;
 	private readonly persistenceFenceListeners = new Set<() => void>();
-	private navigationRevision = 0;
+	private navigationRevision: { departedLeaf?: string | null } = {};
 	private inheritedSessionIds = new Set<string>();
 	private persistedAppendCapture: { writes: number; entryId?: string; encodedEntry?: string } | undefined;
 	private readonly entriesPersistedListeners = new Set<SessionEntriesPersistedListener>();
@@ -456,7 +456,7 @@ export class SessionManager {
 		// Judged before this manager changes any state: a rejected file leaves the manager and the file as they were.
 		assertAdoptableSessionHeader(resolvePath(sessionFile));
 		const previousNavigationRevision = this.navigationRevision;
-		this.navigationRevision++;
+		this.leaveBranch();
 		const recoveringUncertainWrite = this.persistenceStateUncertain;
 		this.persistenceStateUncertain = true;
 		let receipt: SessionEntriesPersistedEvent | undefined;
@@ -632,7 +632,7 @@ export class SessionManager {
 
 	newSession(options?: NewSessionOptions): string | undefined {
 		this.assertMutationReady();
-		this.navigationRevision++;
+		this.leaveBranch();
 		this.payloadsHaveStoredIds = true;
 		this.storageRevision = undefined;
 		if (options?.id !== undefined) {
@@ -804,15 +804,28 @@ export class SessionManager {
 		}
 	}
 
-	/** Fence work across navigation while allowing ordinary appends on its original branch. */
-	captureBranchContext(): () => void {
+	private leaveBranch(): void {
+		this.navigationRevision.departedLeaf = this.leafId;
+		this.navigationRevision = {};
+	}
+
+	/** Match the tip at departure or its descendants. A shared fork point alone identifies only that exact leaf. */
+	captureBranchReturn(sharedForkId?: string): () => boolean {
 		const { sessionId, sessionFile, navigationRevision } = this;
 		return () => {
-			if (
-				this.sessionId !== sessionId ||
-				this.sessionFile !== sessionFile ||
-				this.navigationRevision !== navigationRevision
-			)
+			if (this.sessionId !== sessionId || this.sessionFile !== sessionFile) return false;
+			if (navigationRevision === this.navigationRevision) return true;
+			const tip = navigationRevision.departedLeaf;
+			if (tip === sharedForkId) return this.leafId === tip;
+			return tip != null && this.getBranch(undefined, tip).length > 0;
+		};
+	}
+
+	/** Fence work across navigation while allowing ordinary appends on its original branch. */
+	captureBranchContext(): () => void {
+		const { sessionId, sessionFile, navigationRevision: revision } = this;
+		return () => {
+			if (this.sessionId !== sessionId || this.sessionFile !== sessionFile || this.navigationRevision !== revision)
 				throw new Error("Session branch changed before work was admitted.");
 		};
 	}
@@ -2892,41 +2905,28 @@ export class SessionManager {
 		return roots;
 	}
 
-	/**
-	 * Start a new branch from an earlier entry.
-	 * Moves the leaf pointer to the specified entry. The next appendXXX() call
-	 * will create a child of that entry, forming a new branch. Existing entries
-	 * are not modified or deleted.
-	 */
+	/** Select an existing entry as the parent of future appends, preserving existing branches. */
 	branch(branchFromId: string): void {
 		this.assertMutationReady();
 		if (!this.byId.has(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
-		this.navigationRevision++;
+		this.leaveBranch();
 		this._invalidateSessionContextCache();
 		this.leafId = branchFromId;
 		this.lifecycleActiveCache = undefined;
 	}
 
-	/**
-	 * Reset the leaf pointer to null (before any entries).
-	 * The next appendXXX() call will create a new root entry (parentId = null).
-	 * Use this when navigating to re-edit the first user message.
-	 */
+	/** Select the root so the next append has no parent. */
 	resetLeaf(): void {
 		this.assertMutationReady();
-		this.navigationRevision++;
+		this.leaveBranch();
 		this._invalidateSessionContextCache();
 		this.leafId = null;
 		this.lifecycleActiveCache = undefined;
 	}
 
-	/**
-	 * Start a new branch with a summary of the abandoned path.
-	 * Same as branch(), but also appends a branch_summary entry that captures
-	 * context from the abandoned conversation path.
-	 */
+	/** Branch from an entry or the root and append a summary of the path being left. */
 	branchWithSummary(
 		branchFromId: string | null,
 		summary: string,
@@ -2942,7 +2942,7 @@ export class SessionManager {
 		if (branchFromId !== null && !this.byId.has(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
-		this.navigationRevision++;
+		this.leaveBranch();
 		// The canonical append publishes the new leaf and advances/invalidates its caches
 		// after persistence. Moving the leaf first strands navigation on a failed write.
 		const entry: BranchSummaryEntry = {
@@ -3053,7 +3053,7 @@ export class SessionManager {
 		this.assertMutationReady();
 		// Made current on this manager, whose roots are fixed: the branch stays in them.
 		const branched = this.createBranchedSessionManager(leafId, this.roots);
-		this.navigationRevision++;
+		this.leaveBranch();
 		this._invalidateSessionContextCache();
 		this.sessionId = branched.sessionId;
 		this.sessionFile = branched.sessionFile;

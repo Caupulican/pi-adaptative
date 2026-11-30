@@ -15,9 +15,17 @@
  * not the handoff's own.
  */
 
+import { harnessLog } from "../kernel/harness-log.ts";
+import { safeErrorMessage } from "../kernel/types.ts";
 import type { AgentSession } from "./agent-session.ts";
 import { isInterruptedAssistantStopReason } from "./agent-session-contracts.ts";
 import { stopPersistedGoalFromSystem } from "./goals/goal-lifecycle.ts";
+import { isGoalExecutionActive } from "./goals/goal-status.ts";
+import { awaitSessionMutation, type SessionMutationQueueTarget } from "./session-mutation-queue.ts";
+
+export function reportTurnBoundAbortFailure(error: unknown): void {
+	harnessLog.warn("session", "turn bound abort failed", () => ({ reason: safeErrorMessage(error) }));
+}
 
 export interface SessionTurnObserver {
 	/** A turn began. */
@@ -86,22 +94,44 @@ export interface SessionTurnStop {
 }
 
 /**
- * Stops the turn at a bound: the goal it served is held first (a running goal is stopped from the system, blocked with
- * `stop.goalHold`), its self-compaction handoff ends (the saved note is released), then the run is aborted with
- * `stop.reason`, so the stop is not a pause a later run of any origin continues under a fresh budget. An aborted turn arms
- * no continuation, so the hold is what keeps the goal from being left running with nothing to continue it: the owner's
- * next words resume it. A hold that does not save is told through `holdFailed`; the turn is stopped either way.
+ * Hold the turn's goal and suppress its saved handoff before starting abort. A busy transcript can delay
+ * durable abandonment. The caller receives persistence and abort failures while each stop action settles.
  */
 export function stopSessionTurn(
-	session: Pick<AgentSession, "abort" | "selfCompactionHandoff" | "getGoalStateSnapshot" | "saveGoalStateSnapshot">,
+	session: Pick<AgentSession, "abort" | "selfCompactionHandoff" | "getGoalStateSnapshot" | "saveGoalStateSnapshot"> &
+		(Pick<AgentSession, "queueMutation"> | { readonly sessionManager?: SessionMutationQueueTarget }),
 	stop: SessionTurnStop,
 	holdFailed: (error: unknown) => void,
 ): Promise<void> {
-	try {
-		stopPersistedGoalFromSystem(session, { status: "blocked", reason: stop.goalHold });
-	} catch (error) {
-		holdFailed(error);
-	}
-	session.selfCompactionHandoff.stop(stop.reason);
-	return session.abort(stop.reason, { ordinaryWork: "hold" });
+	const report = async (error: unknown): Promise<void> => {
+		try {
+			await holdFailed(error);
+		} catch (reportError) {
+			harnessLog.warn("session", "turn stop failure reporter threw", () => ({ reason: String(reportError) }));
+		}
+	};
+	const settle = async (action: () => void | Promise<void>): Promise<void> => {
+		try {
+			await action();
+		} catch (error) {
+			await report(error);
+		}
+	};
+	const hold = settle(() => {
+		const target = session.getGoalStateSnapshot();
+		if (!target || !isGoalExecutionActive(target.status)) return;
+		const mutations = "queueMutation" in session ? session : session.sessionManager;
+		return awaitSessionMutation(mutations ?? {}, () => {
+			const latest = session.getGoalStateSnapshot();
+			if (!latest || latest.goalId !== target.goalId || latest.createdAt !== target.createdAt) return;
+			if (!isGoalExecutionActive(latest.status)) return;
+			if ((latest.lifecycleEpoch ?? 0) !== (target.lifecycleEpoch ?? 0)) return;
+			stopPersistedGoalFromSystem(session, { status: "blocked", reason: stop.goalHold });
+		});
+	});
+	const abandonment = settle(() => session.selfCompactionHandoff.stop(stop.reason, report));
+	const abort = (async () => session.abort(stop.reason, { ordinaryWork: "hold" }))();
+	return Promise.allSettled([hold, abandonment, abort]).then(([, , aborted]) => {
+		if (aborted.status === "rejected") throw aborted.reason;
+	});
 }

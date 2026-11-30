@@ -91,6 +91,10 @@ export class CacheKnowledge {
 		return this.getLedger()?.latestCacheObservation(sessionId, lane);
 	}
 
+	medianWorkerPrefixTokens(now: number): number | undefined {
+		return this.getLedger()?.medianWorkerPrefixTokens(now - negligibleAgeMs(this.settings.halfLifeMs));
+	}
+
 	/** The live lineage's requests so far and the learned median further requests. */
 	lineage(
 		sessionId: string,

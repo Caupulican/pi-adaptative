@@ -1,6 +1,7 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { AgentToolCall } from "../../kernel/types.ts";
+import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
 import type { SessionEntryIndex } from "../session-entry-index.ts";
 
 export const SELF_COMPACT_TOOL_NAME = "self_compact";
@@ -255,18 +256,64 @@ export function selfCompactionPromptSource(settings: SelfCompactionSettings, kin
 	return settings.prompts[kind] === undefined ? "built-in" : `settings (compaction.selfMonitor.prompts.${kind})`;
 }
 
+export interface SelfCompactionReleaseEvidence {
+	readonly floorTokens: number;
+	readonly tokensBefore?: number;
+	readonly laneKey?: string;
+}
+
+export interface SelfCompactionReleaseOutcome {
+	readonly tokensBefore: number;
+	readonly tokensAfter: number;
+	readonly outputTokens: number;
+	readonly laneKey?: string;
+}
+
+export function validReleaseTokenCount(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function validLaneKey(value: unknown): value is string {
+	return typeof value === "string" && value.trim().length > 0 && value.length <= 2048;
+}
+
+export function captureReleaseEvidence(
+	floorTokens: number | undefined,
+	tokensBefore: number | undefined,
+	laneKey: string | undefined,
+): SelfCompactionReleaseEvidence | undefined {
+	if (!validReleaseTokenCount(floorTokens)) return undefined;
+	return {
+		floorTokens: Math.round(floorTokens),
+		...(validReleaseTokenCount(tokensBefore) ? { tokensBefore } : {}),
+		...(validLaneKey(laneKey) ? { laneKey } : {}),
+	};
+}
+
+function isReleaseEvidence(value: unknown): value is SelfCompactionReleaseEvidence {
+	return (
+		isPlainRecord(value) &&
+		validReleaseTokenCount(value.floorTokens) &&
+		(value.tokensBefore === undefined || validReleaseTokenCount(value.tokensBefore)) &&
+		(value.laneKey === undefined || validLaneKey(value.laneKey))
+	);
+}
+
 export interface SelfCompactionRequestRecord {
 	readonly id: string;
 	readonly note: string;
 	readonly requestedAt: string;
 	readonly level: SelfCompactionLevel;
 	readonly tokens: number | null;
+	readonly releaseEvidence?: SelfCompactionReleaseEvidence;
 }
 
 export type SelfCompactionStatus = "none" | "pending" | "compacted" | "delivered" | "answered" | "abandoned";
 
 export interface SelfCompactionState {
 	readonly status: SelfCompactionStatus;
+	/** A matching abandonment record was committed for this request. */
+	readonly abandonmentRecorded?: true;
 	readonly request?: SelfCompactionRequestRecord;
 	readonly attempts: number;
 	readonly lastError?: string;
@@ -290,7 +337,8 @@ function isRequestRecord(value: unknown): value is SelfCompactionRequestRecord {
 		typeof record.requestedAt === "string" &&
 		Number.isFinite(Date.parse(record.requestedAt)) &&
 		RECORD_LEVELS.has(record.level) &&
-		(record.tokens === null || (typeof record.tokens === "number" && Number.isFinite(record.tokens)))
+		(record.tokens === null || (typeof record.tokens === "number" && Number.isFinite(record.tokens))) &&
+		(record.releaseEvidence === undefined || isReleaseEvidence(record.releaseEvidence))
 	);
 }
 
@@ -305,13 +353,28 @@ function compactionHandoffId(details: unknown): string | undefined {
 	return handoffIdOf((details as { selfCompaction?: unknown }).selfCompaction);
 }
 
-export function applySelfCompactionEntry(state: SelfCompactionState, entry: SessionEntry): SelfCompactionState {
+export function applySelfCompactionEntry(
+	state: SelfCompactionState,
+	entry: SessionEntry,
+	suppressedId?: string,
+): SelfCompactionState {
 	if (entry.type === "custom" && entry.customType === SELF_COMPACTION_REQUEST_CUSTOM_TYPE) {
 		return isRequestRecord(entry.data)
-			? { status: "pending", request: entry.data, attempts: 0, cycles: state.cycles, ownerRequested: false }
+			? {
+					status: suppressedId === entry.data.id ? "abandoned" : "pending",
+					request: entry.data,
+					attempts: 0,
+					cycles: state.cycles,
+					ownerRequested: false,
+				}
 			: state;
 	}
 	if (entry.type === "custom_message" && entry.customType === SELF_COMPACTION_OWNER_REQUEST_CUSTOM_TYPE) {
+		if (isPlainRecord(entry.details) && "supersedesHandoffId" in entry.details) {
+			if (!state.request || entry.details.supersedesHandoffId !== state.request.id) return state;
+			if (isActiveSelfCompactionStatus(state.status))
+				return { ...state, status: "abandoned", abandonmentRecorded: true, ownerRequested: true };
+		}
 		return isActiveSelfCompactionStatus(state.status) ? state : { ...state, ownerRequested: true };
 	}
 	const request = state.request;
@@ -333,7 +396,13 @@ export function applySelfCompactionEntry(state: SelfCompactionState, entry: Sess
 	if (!request) return state;
 	if (entry.type === "custom" && entry.customType === SELF_COMPACTION_ABANDONED_CUSTOM_TYPE) {
 		return handoffIdOf(entry.data) === request.id && state.status !== "answered"
-			? { ...state, status: "abandoned" }
+			? {
+					...state,
+					status: "abandoned",
+					abandonmentRecorded: true,
+					ownerRequested:
+						state.ownerRequested || (isPlainRecord(entry.data) && entry.data.ownerRequested === true),
+				}
 			: state;
 	}
 	switch (state.status) {
@@ -377,26 +446,26 @@ export function applySelfCompactionEntry(state: SelfCompactionState, entry: Sess
 	}
 }
 
-export function deriveSelfCompactionState(branch: readonly SessionEntry[]): SelfCompactionState {
+export function deriveSelfCompactionState(branch: readonly SessionEntry[], suppressedId?: string): SelfCompactionState {
 	let state = NO_REQUEST;
-	for (const entry of branch) state = applySelfCompactionEntry(state, entry);
+	for (const entry of branch) state = applySelfCompactionEntry(state, entry, suppressedId);
 	return state;
 }
 
 export class SelfCompactionStateScan {
-	private remembered: { leafId: string; state: SelfCompactionState } | undefined;
+	private remembered: { leafId: string; state: SelfCompactionState; suppressedId?: string } | undefined;
 
 	reset(): void {
 		this.remembered = undefined;
 	}
 
-	find(index: SessionEntryIndex): SelfCompactionState {
+	find(index: SessionEntryIndex, suppressedId?: string): SelfCompactionState {
 		const leafId = index.leafId;
 		if (leafId === null) {
 			this.remembered = undefined;
 			return NO_REQUEST;
 		}
-		const remembered = this.remembered;
+		const remembered = this.remembered?.suppressedId === suppressedId ? this.remembered : undefined;
 		if (remembered?.leafId === leafId) return remembered.state;
 		const appended: SessionEntry[] = [];
 		let entry = index.getEntry(leafId);
@@ -411,9 +480,9 @@ export class SelfCompactionStateScan {
 		}
 		let state = base ?? NO_REQUEST;
 		for (let position = appended.length - 1; position >= 0; position--) {
-			state = applySelfCompactionEntry(state, appended[position]!);
+			state = applySelfCompactionEntry(state, appended[position]!, suppressedId);
 		}
-		this.remembered = { leafId, state };
+		this.remembered = { leafId, state, suppressedId };
 		return state;
 	}
 }
@@ -448,8 +517,14 @@ export function batchSelfCompactCalls(assistantMessage: AssistantMessage): Agent
 
 export function batchSelfCompactionNote(assistantMessage: AssistantMessage): string | undefined {
 	for (const call of batchSelfCompactCalls(assistantMessage)) {
-		const note = (call.arguments as { note_to_self?: unknown } | undefined)?.note_to_self;
-		if (validateSelfCompactionNote(note).ok) return note as string;
+		const args = call.arguments;
+		if (!isPlainRecord(args)) continue;
+		const key = Object.hasOwn(args, "note_to_self")
+			? "note_to_self"
+			: Object.keys(args).find((candidate) => candidate.toLowerCase() === "note_to_self");
+		if (key === undefined) continue;
+		const note = validateSelfCompactionNote(args[key]);
+		if (note.ok) return note.note;
 	}
 	return undefined;
 }

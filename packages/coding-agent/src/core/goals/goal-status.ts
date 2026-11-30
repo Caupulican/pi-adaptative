@@ -1,4 +1,6 @@
 /** Goal lifecycle status, stop origins and recovery predicates. */
+import type { GoalEvent } from "./goal-state.ts";
+
 export type GoalStatus =
 	| "active"
 	| "paused"
@@ -33,6 +35,15 @@ export function isRunawayStopReason(reason: string | undefined): boolean {
 		(reason.startsWith("runaway_tool_loop:") ||
 			reason.startsWith("stagnant_tool_cycle:") ||
 			reason.startsWith("consecutive_empty_replies:"))
+	);
+}
+
+/** Events that can reopen a terminal goal without starting a new goal lifetime. */
+export function canReopenTerminalGoal(event: GoalEvent): boolean {
+	return (
+		event.type === "edit_goal" ||
+		event.type === "correct_completed_goal" ||
+		event.type === "reopen_unproven_completion"
 	);
 }
 

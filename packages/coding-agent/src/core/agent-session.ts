@@ -636,11 +636,12 @@ export class AgentSession {
 			this._requestedActiveToolNames = names;
 		},
 	});
+	readonly queueMutation = <T>(commit: () => T) => this.sessionManager.queueMutation(commit);
 	private readonly _messageDelivery = new AgentSessionMessageDelivery({
 		runtimeAdmission: () => this._runtimeAdmission,
 		foregroundRecovery: () => this._foregroundRecovery,
 		foregroundLifecycle: () => this._foregroundLifecycle,
-		queueSessionMutation: (commit) => this.sessionManager.queueMutation(commit),
+		queueSessionMutation: this.queueMutation,
 		backgroundToolTasks: () => this._backgroundToolTasks,
 		agent: () => this.agent,
 		pendingNextTurnMessages: () => this._pendingNextTurnMessages,
@@ -1659,7 +1660,7 @@ export class AgentSession {
 			getEarlyTriggerTokens: () => this._compactionSupport.getEarlyTriggerTokens(),
 			hasCompactableHistory: () => this._compaction.hasCompactableHistory(),
 			releasesAtTurnEnd: () => this._isContinuousChatRoot(),
-			turnReleaseFloorTokens: () => this._compaction.turnRequestFloorTokens(),
+			turnReleaseContext: () => this._compaction.turnRequestReleaseContext(),
 			compact: (customInstructions) => this.compact(customInstructions),
 			deliverNote: (message) => this.sendCustomMessage(message, { triggerTurn: true }),
 			askForHandoff: (message) => this.sendCustomMessage(message, { triggerTurn: true }),

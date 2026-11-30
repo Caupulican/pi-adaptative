@@ -307,9 +307,8 @@ export function switchCostUsd(
 }
 
 /**
- * A compaction's priced inputs on a lane, from its learned outcome (what a compaction leaves and
- * generates, as ratios of the prefix) and the catalog prices: the one pricing root's session lane and
- * a worker conversation's lane both decide with.
+ * Root and worker lanes price compaction using the catalog prices and learned after/output ratios.
+ * Both ratios apply to compactable tokens. The retained messages are added to the fixed request floor.
  */
 export function compactionPricingFor(input: {
 	readonly model: Parameters<typeof resolveEffectiveModelPricing>[0];
@@ -335,7 +334,7 @@ export function compactionPricingFor(input: {
 		prefixTokens: input.prefixTokens,
 		...(input.nonCompactableTokens !== undefined ? { nonCompactableTokens } : {}),
 		compactedTokens,
-		summaryOutputTokens: Math.round(input.prefixTokens * input.outcome.outputRatio),
+		summaryOutputTokens: Math.round(compactableTokens * input.outcome.outputRatio),
 		remainingRequests: input.remainingRequests,
 		summarizerSharesLane: input.summarizerSharesLane,
 		cacheReadUsdPerMillion: pre?.cacheRead,

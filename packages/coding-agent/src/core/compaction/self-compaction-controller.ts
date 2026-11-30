@@ -5,14 +5,17 @@ import { AgentBusyError } from "../../kernel/agent.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
 import { messageRevision } from "../../kernel/message-revision.ts";
+import { SessionAppendCommittedError } from "../../kernel/session/session-append-receipt.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
+import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
 import type { ContextUsage, ToolDefinition } from "../extensions/types.ts";
 import { IndependentObserverSet } from "../observer-dispatch.ts";
 import { resolveSessionEntryIndex } from "../session-entry-index.ts";
 import { awaitSessionMutation } from "../session-mutation-queue.ts";
 import {
 	batchSelfCompactionNote,
+	captureReleaseEvidence,
 	deriveSelfCompactionState,
 	isActiveSelfCompactionStatus,
 	isSelfCompactionLevelAtLeast,
@@ -33,6 +36,7 @@ import {
 	type SelfCompactionClearedCause,
 	type SelfCompactionLevel,
 	type SelfCompactionPromptKind,
+	type SelfCompactionReleaseOutcome,
 	type SelfCompactionRequestRecord,
 	type SelfCompactionSettings,
 	type SelfCompactionState,
@@ -43,6 +47,7 @@ import {
 	selfCompactionPromptSource,
 	selfCompactionTemplateValues,
 	validateSelfCompactionNote,
+	validReleaseTokenCount,
 } from "./self-compaction.ts";
 
 export interface SelfCompactionControllerDeps {
@@ -55,6 +60,7 @@ export interface SelfCompactionControllerDeps {
 	 */
 	isToolActive(name: string): boolean;
 	getContextUsage(): ContextUsage | undefined;
+	getCacheLaneKey?(): string | undefined;
 	getCachedTokens(): number | null;
 	getHardTriggerTokens(): number | undefined;
 	getEarlyTriggerTokens(): number | undefined;
@@ -69,20 +75,17 @@ export interface SelfCompactionControllerDeps {
 	 * messages (system, tools, chat view, turn state), which a release cannot free. Undefined between turns and before
 	 * the running turn's first request.
 	 */
-	turnReleaseFloorTokens(): number | undefined;
+	turnReleaseContext?(): { readonly floorTokens: number; readonly laneKey?: string } | undefined;
+	turnReleaseFloorTokens?(): number | undefined;
 	compact(customInstructions: string): Promise<unknown>;
 	deliverNote(message: { customType: string; content: string; display: boolean; details: unknown }): Promise<void>;
-	askForHandoff(message: { customType: string; content: string; display: boolean }): Promise<void>;
+	askForHandoff(message: { customType: string; content: string; display: boolean; details?: unknown }): Promise<void>;
 	continueFromHandoff(): Promise<void>;
 	isForegroundBusy(): boolean;
 	waitForForegroundIdle(): Promise<void>;
 	isDisposed(): boolean;
 	isAwaitingOwner(): boolean;
-	onTurnContextReleased?(outcome?: {
-		readonly tokensBefore: number;
-		readonly tokensAfter: number;
-		readonly outputTokens: number;
-	}): void;
+	onTurnContextReleased?(outcome?: SelfCompactionReleaseOutcome): void;
 	onHandoffSettled(): void;
 	warn(message: string): void;
 }
@@ -139,10 +142,9 @@ export interface SelfCompactionHandoff {
 	/** What `SelfCompactionView.handoff` reports as `continues` and `hosting`, and whether an idle checkpoint is scheduled now. */
 	state(): { readonly continues: boolean; readonly hosting: boolean; readonly scheduled: boolean };
 	/**
-	 * A bound stopped the turn: the active note is released (`SELF_COMPACTION_ABANDONED_CUSTOM_TYPE`, with `reason`), so no
-	 * later run of any origin continues the stopped work. The bound tells the owner why; this adds no warning.
+	 * Suppress the active handoff immediately. Settle once its abandonment is recorded or the write failure is reported.
 	 */
-	stop(reason: string): void;
+	stop(reason: string, onFailed?: (error: unknown) => void): Promise<void>;
 }
 
 export interface SelfCompactionInfo {
@@ -187,10 +189,34 @@ export function latestCachedReadTokens(messages: readonly AgentMessage[]): numbe
 	return result;
 }
 
+interface SuppressedHandoff {
+	readonly requestId: string;
+	readonly noteChars: number;
+	readonly sharedForkId?: string;
+	readonly manager: SessionManager;
+	readonly reason: string;
+	canReturn: () => boolean;
+	assertBranch: () => void;
+	pending?: Promise<boolean>;
+}
+
+function branchIsCurrent(assertBranch: () => void): boolean {
+	try {
+		assertBranch();
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 export class SelfCompactionController {
 	private readonly deps: SelfCompactionControllerDeps;
 	private readonly scan = new SelfCompactionStateScan();
+	private readonly stoppedScan = new SelfCompactionStateScan();
 	private running: Promise<void> | undefined;
+	private readonly suppressedHandoffs = new Map<string, Set<SuppressedHandoff>>();
+	private stopGeneration = 0;
+	private branchGeneration = 0;
 	/** The handoff's own run is being started or run (`hostTurn`). */
 	private hosting = false;
 	private announcedLevel: SelfCompactionLevel = "idle";
@@ -198,14 +224,19 @@ export class SelfCompactionController {
 	private readonly activityListeners = new IndependentObserverSet<() => void>();
 	readonly handoff: SelfCompactionHandoff = {
 		state: () => ({
-			continues: this.continues(this.state().status),
+			continues: this.continues(this.state()),
 			hosting: this.hosting,
 			scheduled: this.running !== undefined,
 		}),
-		stop: (reason) => {
-			const state = this.state();
-			if (state.request && isActiveSelfCompactionStatus(state.status))
-				this.release(state.request, `its turn was stopped: ${reason}`);
+		stop: async (reason, onFailed) => {
+			this.stopGeneration += 1;
+			try {
+				const { request, status } = this.readState();
+				if (!request || !isActiveSelfCompactionStatus(status)) return;
+				await this.suppressAndRelease(request, `its turn was stopped: ${reason}`);
+			} catch (error) {
+				await this.reportStopFailure(error, onFailed);
+			}
 		},
 	};
 
@@ -233,14 +264,116 @@ export class SelfCompactionController {
 		return selfCompactionLevel(usage?.tokens, this.thresholds(usage));
 	}
 
-	state(): SelfCompactionState {
+	private readState(suppressedId?: string): SelfCompactionState {
 		const manager = this.deps.getSessionManager();
 		const index = resolveSessionEntryIndex(manager);
-		return index ? this.scan.find(index) : deriveSelfCompactionState(manager.getBranch());
+		const scan = suppressedId ? this.stoppedScan : this.scan;
+		return index ? scan.find(index, suppressedId) : deriveSelfCompactionState(manager.getBranch(), suppressedId);
+	}
+
+	/** All behavioral callers, including the session coordinator, see a stop immediately. */
+	state(): SelfCompactionState {
+		const raw = this.readState();
+		const targets = raw.request && this.suppressedHandoffs.get(raw.request.id);
+		if (!targets || !raw.request) return raw;
+		const replayed = this.readState(raw.request.id);
+		if (raw.status === "abandoned" && raw.abandonmentRecorded) {
+			for (const stopped of targets) {
+				if (this.onStoppedBranch(stopped)) this.retireStop(stopped);
+			}
+		}
+		return {
+			...raw,
+			status: isActiveSelfCompactionStatus(raw.status) ? "abandoned" : raw.status,
+			ownerRequested: raw.ownerRequested || replayed.ownerRequested,
+		};
+	}
+
+	private captureCurrentBranch(manager: SessionManager): () => boolean {
+		const assertBranch = manager.captureBranchContext();
+		return () => manager === this.deps.getSessionManager() && branchIsCurrent(assertBranch);
+	}
+
+	private onStoppedBranch(stopped: SuppressedHandoff): boolean {
+		const { manager } = stopped;
+		if (manager !== this.deps.getSessionManager()) return false;
+		if (!branchIsCurrent(stopped.assertBranch)) {
+			// Renew the write fence only on the branch containing the tip at departure.
+			if (!stopped.canReturn()) return false;
+			stopped.canReturn = manager.captureBranchReturn(stopped.sharedForkId);
+			stopped.assertBranch = manager.captureBranchContext();
+			stopped.pending = undefined;
+		}
+		return true;
+	}
+
+	private async reportStopFailure(error: unknown, onFailed?: (error: unknown) => void): Promise<void> {
+		try {
+			if (onFailed) await onFailed(error);
+			else this.deps.warn(`self-compaction: could not persist handoff stop: ${String(error)}`);
+		} catch (reportError) {
+			harnessLog.warn("compaction", "handoff stop failure reporter threw", () => ({ reason: String(reportError) }));
+		}
+	}
+
+	private retireStop(stopped: SuppressedHandoff): void {
+		const targets = this.suppressedHandoffs.get(stopped.requestId);
+		if (targets?.delete(stopped) && targets.size === 0) this.suppressedHandoffs.delete(stopped.requestId);
+	}
+
+	private suppressAndRelease(request: SelfCompactionRequestRecord, reason: string): Promise<boolean> {
+		const targets = this.suppressedHandoffs.get(request.id) ?? new Set<SuppressedHandoff>();
+		for (const stopped of targets) {
+			if (this.onStoppedBranch(stopped)) return this.retryStop(stopped);
+		}
+		const manager = this.deps.getSessionManager();
+		const sharedForkId = manager.getLeafId() ?? undefined;
+		const stopped = {
+			requestId: request.id,
+			noteChars: request.note.length,
+			sharedForkId,
+			manager,
+			reason,
+			canReturn: manager.captureBranchReturn(sharedForkId),
+			assertBranch: manager.captureBranchContext(),
+		};
+		targets.add(stopped);
+		this.suppressedHandoffs.set(request.id, targets);
+		return this.retryStop(stopped);
+	}
+
+	private retryStop(stopped: SuppressedHandoff): Promise<boolean> {
+		if (stopped.pending) return stopped.pending;
+		const pending = this.release(stopped).finally(() => {
+			if (stopped.pending === pending) stopped.pending = undefined;
+		});
+		stopped.pending = pending;
+		return pending;
+	}
+
+	private retryStoppedHandoff(joinPending = false): Promise<unknown> | undefined {
+		if (!this.suppressedHandoffs.size) return;
+		const { request, status } = this.readState();
+		const targets = request && this.suppressedHandoffs.get(request.id);
+		if (!targets || !isActiveSelfCompactionStatus(status)) return;
+		const writes: Promise<unknown>[] | undefined = joinPending ? [] : undefined;
+		for (const stopped of targets) {
+			if (!this.onStoppedBranch(stopped)) continue;
+			if (stopped.pending) {
+				// The caller that started this write already reports its failure.
+				writes?.push(stopped.pending.catch(() => false));
+			} else {
+				const retry = this.retryStop(stopped).catch((error) => this.reportStopFailure(error));
+				writes?.push(retry);
+			}
+		}
+		return writes?.length ? Promise.all(writes) : undefined;
 	}
 
 	resetBranchState(): void {
 		this.scan.reset();
+		this.stoppedScan.reset();
+		this.branchGeneration += 1;
 		this.announcedLevel = "idle";
 		this.renderedGuidance = undefined;
 	}
@@ -342,6 +475,12 @@ export class SelfCompactionController {
 		);
 	}
 
+	private turnReleaseContext() {
+		if (this.deps.turnReleaseContext) return this.deps.turnReleaseContext();
+		const floorTokens = this.deps.turnReleaseFloorTokens?.();
+		return floorTokens === undefined ? undefined : { floorTokens, laneKey: this.deps.getCacheLaneKey?.() };
+	}
+
 	/**
 	 * Why a saved note could not free context now, or undefined when it can. Outside ICM a note frees context when there
 	 * is history to compact. When the turn's end releases its context, a note frees it only while a turn is running and
@@ -355,7 +494,7 @@ export class SelfCompactionController {
 				? undefined
 				: "nothing to compact yet: the recent history the host always keeps covers the whole context";
 		}
-		const floor = this.deps.turnReleaseFloorTokens();
+		const floor = this.turnReleaseContext()?.floorTokens;
 		if (floor === undefined) {
 			return "no ICM chat turn is running with a sent request; the next turn starts from the chat view, so there is no turn context to release";
 		}
@@ -417,7 +556,7 @@ export class SelfCompactionController {
 				noteChars: state.request && isActiveSelfCompactionStatus(state.status) ? state.request.note.length : null,
 				lastError: state.lastError ?? null,
 				ownerRequested: state.ownerRequested,
-				continues: this.continues(state.status),
+				continues: this.continues(state),
 				hosting: this.hosting,
 			},
 		};
@@ -463,6 +602,16 @@ export class SelfCompactionController {
 	}
 
 	async compactNow(): Promise<SelfCompactionNowOutcome> {
+		if (this.suppressedHandoffs.size) {
+			const current = this.captureCurrentBranch(this.deps.getSessionManager());
+			const requestId = this.readState().request?.id;
+			const writes = this.retryStoppedHandoff(true);
+			if (writes) {
+				await writes;
+				if (!current() || this.deps.isDisposed() || this.readState().request?.id !== requestId)
+					return { kind: "refused", reason: "The session or handoff changed while its stop was being saved." };
+			}
+		}
 		const thresholds = this.thresholds();
 		if (!thresholds) return { kind: "refused", reason: this.unavailableReason() };
 		const state = this.state();
@@ -477,10 +626,17 @@ export class SelfCompactionController {
 		}
 		const releaseRefusal = this.releaseRefusal(thresholds);
 		if (releaseRefusal !== undefined) return { kind: "refused", reason: releaseRefusal };
+		const raw = this.readState();
+		const targets = raw.request && this.suppressedHandoffs.get(raw.request.id);
+		const stopped =
+			targets && isActiveSelfCompactionStatus(raw.status)
+				? [...targets].find((target) => this.onStoppedBranch(target))
+				: undefined;
 		await this.deps.askForHandoff({
 			customType: SELF_COMPACTION_OWNER_REQUEST_CUSTOM_TYPE,
 			content: SELF_COMPACTION_OWNER_REQUEST_TEXT,
 			display: true,
+			...(stopped ? { details: { supersedesHandoffId: stopped.requestId } } : {}),
 		});
 		harnessLog.info("compaction", "the owner asked for a self-compaction", () => ({
 			tokens: this.deps.getContextUsage()?.tokens ?? null,
@@ -522,33 +678,60 @@ export class SelfCompactionController {
 		return { note: validation.note, level, state };
 	}
 
-	request(note: unknown): SelfCompactionRequestOutcome {
-		const admission = this.refusal(note);
-		if ("reason" in admission) {
-			harnessLog.warn("compaction", "a self-compaction note was refused", { reason: admission.reason });
-			return { accepted: false, reason: admission.reason };
+	async request(note: unknown, signal?: AbortSignal): Promise<SelfCompactionRequestOutcome> {
+		const stopGeneration = this.stopGeneration;
+		const preflight = this.refusal(note);
+		if ("reason" in preflight) {
+			harnessLog.warn("compaction", "a self-compaction note was refused", { reason: preflight.reason });
+			return { accepted: false, reason: preflight.reason };
 		}
-		const record: SelfCompactionRequestRecord = {
-			id: randomUUID(),
-			note: admission.note,
-			requestedAt: new Date().toISOString(),
-			level: admission.level,
-			tokens: this.deps.getContextUsage()?.tokens ?? null,
-		};
-		this.deps.getSessionManager().appendCustomEntry(SELF_COMPACTION_REQUEST_CUSTOM_TYPE, record);
-		const replaced = admission.state.status === "pending";
-		harnessLog.info("compaction", "a self-compaction note was saved", () => ({
-			level: record.level,
-			tokens: record.tokens,
-			noteChars: record.note.length,
-			replaced,
-		}));
-		return { accepted: true, record, replaced };
-	}
-
-	private batchHandsOff(assistantMessage: AssistantMessage): boolean {
-		const note = batchSelfCompactionNote(assistantMessage);
-		return note !== undefined && !("reason" in this.refusal(note));
+		const manager = this.deps.getSessionManager();
+		const usageTokens = this.deps.getContextUsage()?.tokens;
+		const tokens = validReleaseTokenCount(usageTokens) ? usageTokens : null;
+		const origin = this.deps.releasesAtTurnEnd() ? this.turnReleaseContext() : undefined;
+		const evidence = captureReleaseEvidence(origin?.floorTokens, tokens ?? undefined, origin?.laneKey);
+		try {
+			return await awaitSessionMutation<SelfCompactionRequestOutcome>(manager, () => {
+				if (
+					this.stopGeneration !== stopGeneration ||
+					signal?.aborted ||
+					this.deps.isDisposed() ||
+					manager !== this.deps.getSessionManager()
+				) {
+					return { accepted: false, reason: "The originating session or tool call is no longer active." };
+				}
+				const admission = this.refusal(note);
+				if ("reason" in admission) return { accepted: false, reason: admission.reason };
+				const record: SelfCompactionRequestRecord = {
+					id: randomUUID(),
+					note: admission.note,
+					requestedAt: new Date().toISOString(),
+					level: admission.level,
+					tokens,
+					...(evidence && this.deps.releasesAtTurnEnd() ? { releaseEvidence: evidence } : {}),
+				};
+				const superseded: SuppressedHandoff[] = [];
+				for (const targets of this.suppressedHandoffs.values()) {
+					for (const target of targets) {
+						if (this.onStoppedBranch(target)) superseded.push(target);
+					}
+				}
+				this.appendTransition(manager, record.id, "pending", () =>
+					manager.appendCustomEntry(SELF_COMPACTION_REQUEST_CUSTOM_TYPE, record),
+				);
+				for (const target of superseded) this.retireStop(target);
+				const replaced = admission.state.status === "pending";
+				harnessLog.info("compaction", "a self-compaction note was saved", () => ({
+					level: record.level,
+					tokens,
+					noteChars: record.note.length,
+					replaced,
+				}));
+				return { accepted: true, record, replaced };
+			});
+		} catch (error) {
+			return { accepted: false, reason: `Could not save the self-compaction note: ${String(error)}` };
+		}
 	}
 
 	gateToolCall(toolName: string, assistantMessage: AssistantMessage): BeforeToolCallResult | undefined {
@@ -557,9 +740,10 @@ export class SelfCompactionController {
 		if (!thresholds) return undefined;
 		const state = this.state();
 		const level = this.level();
-		const handsOff = batchSelfCompactionNote(assistantMessage) !== undefined;
+		const note = batchSelfCompactionNote(assistantMessage);
+		const handsOff = note !== undefined;
 		const terminate = handsOff ? { terminate: true } : {};
-		if (state.status !== "pending" && handsOff && this.batchHandsOff(assistantMessage)) {
+		if (state.status !== "pending" && handsOff && !("reason" in this.refusal(note))) {
 			return {
 				block: true,
 				failureCode: "self_compaction_pending",
@@ -622,75 +806,59 @@ export class SelfCompactionController {
 		);
 	}
 
-	private continues(status: SelfCompactionState["status"]): boolean {
-		return isActiveSelfCompactionStatus(status) && !this.deps.isDisposed() && !this.deps.isAwaitingOwner();
+	private continues(state: SelfCompactionState): boolean {
+		return isActiveSelfCompactionStatus(state.status) && !this.deps.isDisposed() && !this.deps.isAwaitingOwner();
 	}
 
 	schedule(): boolean {
-		if (this.running) return true;
-		if (!this.continues(this.state().status)) return false;
+		this.retryStoppedHandoff();
+		const state = this.state();
+		if (this.running) return state.status !== "abandoned";
+		if (!this.continues(state)) return false;
+		const generation = this.branchGeneration;
 		const run: Promise<void> = this.run().then((settled) => {
 			if (this.running === run) this.running = undefined;
+			if ((settled === "branch-changed" || generation !== this.branchGeneration) && this.continues(this.state())) {
+				this.schedule();
+			}
 			this.notifyActivity();
-			if (settled && !this.deps.isDisposed()) this.deps.onHandoffSettled();
+			if (settled === true && !this.deps.isDisposed()) this.deps.onHandoffSettled();
 		});
 		this.running = run;
 		this.notifyActivity();
 		return true;
 	}
 
-	private async run(): Promise<boolean> {
+	private async run(): Promise<boolean | "branch-changed"> {
 		let settled = false;
 		let continued = false;
 		try {
 			while (!this.deps.isDisposed()) {
 				if (this.deps.isForegroundBusy()) await this.deps.waitForForegroundIdle();
-				if (this.deps.isDisposed() || this.deps.isAwaitingOwner()) return settled;
 				const state = this.state();
 				const request = state.request;
-				if (!request) return settled;
+				if (!request || !this.continues(state)) return settled;
 				if (state.status === "pending") {
 					if (state.attempts >= SELF_COMPACTION_MAX_ATTEMPTS) {
-						this.abandon(
+						await this.abandon(
 							request,
 							`compaction did not succeed after ${state.attempts} attempts (${state.lastError ?? "unknown error"})`,
 						);
 						return settled;
 					}
 					if (this.deps.releasesAtTurnEnd()) {
-						// The turn's end is the release: wait until the turn holding the note has ended, then record it.
-						const tokensBefore = this.deps.getContextUsage()?.tokens;
-						await this.deps.waitForForegroundIdle();
-						if (this.deps.isDisposed() || this.deps.isAwaitingOwner()) return settled;
-						const after = this.state();
-						if (after.status !== "pending" || after.request?.id !== request.id) continue;
-						const manager = this.deps.getSessionManager();
-						await awaitSessionMutation(manager, () =>
-							manager.appendCustomEntry(SELF_COMPACTION_RELEASED_CUSTOM_TYPE, { handoffId: request.id }),
-						);
-						const floorTokens = this.deps.turnReleaseFloorTokens();
-						const noteTokens = Math.max(1, Math.ceil(request.note.length / 4));
-						const tokensAfter =
-							typeof floorTokens === "number" && Number.isFinite(floorTokens)
-								? Math.max(0, Math.round(floorTokens) + noteTokens)
-								: undefined;
-						const outcome =
-							typeof tokensBefore === "number" &&
-							Number.isFinite(tokensBefore) &&
-							tokensAfter !== undefined &&
-							tokensBefore >= tokensAfter
-								? { tokensBefore, tokensAfter, outputTokens: noteTokens }
-								: undefined;
-						this.deps.onTurnContextReleased?.(outcome);
+						if ((await this.releaseTurnContext(request)) === "branch-changed") return "branch-changed";
 						continue;
 					}
 					if (!this.deps.hasCompactableHistory()) {
-						this.abandon(request, "there is nothing left to compact");
+						await this.abandon(request, "there is nothing left to compact");
 						return settled;
 					}
+					const current = this.captureCurrentBranch(this.deps.getSessionManager());
 					try {
 						await this.deps.compact(this.summaryInstructions());
 					} catch (error) {
+						if (!current()) return "branch-changed";
 						const after = this.state();
 						harnessLog.warn("compaction", "a self-compaction attempt did not finish", () => ({
 							attempt: after.attempts,
@@ -702,8 +870,10 @@ export class SelfCompactionController {
 						);
 						return settled;
 					}
-					if (this.state().status === "pending") {
-						this.abandon(request, "a compaction finished without carrying the saved note");
+					if (!current()) return "branch-changed";
+					const after = this.state();
+					if (after.status === "pending" && after.request?.id === request.id) {
+						await this.abandon(request, "a compaction finished without carrying the saved note");
 						return settled;
 					}
 					continue;
@@ -744,6 +914,76 @@ export class SelfCompactionController {
 		return settled;
 	}
 
+	/** Reconcile only this handoff's canonical transition after a post-commit failure. */
+	private appendTransition(
+		manager: SessionManager,
+		id: string,
+		status: SelfCompactionState["status"],
+		append: () => string,
+	): SessionAppendCommittedError | undefined {
+		try {
+			append();
+		} catch (error) {
+			if (!(error instanceof SessionAppendCommittedError) || manager !== this.deps.getSessionManager()) throw error;
+			const raw = this.readState();
+			if (raw.request?.id !== id || raw.status !== status) throw error;
+			this.deps.warn(
+				`self-compaction: ${status} was committed but post-commit publication or recovery failed: ${String(error)}`,
+			);
+			return error;
+		}
+		return undefined;
+	}
+
+	private async releaseTurnContext(request: SelfCompactionRequestRecord): Promise<undefined | "branch-changed"> {
+		// The turn's end is the release: wait until the turn holding the note has ended, then record it.
+		const legacyTokens = request.releaseEvidence ? undefined : this.deps.getContextUsage()?.tokens;
+		const manager = this.deps.getSessionManager();
+		const current = this.captureCurrentBranch(manager);
+		await this.deps.waitForForegroundIdle();
+		if (!current()) return "branch-changed";
+		try {
+			await awaitSessionMutation(manager, () => {
+				const after = this.state();
+				if (after.status !== "pending" || after.request?.id !== request.id || !this.continues(after) || !current())
+					return;
+				this.appendTransition(manager, request.id, "compacted", () =>
+					manager.appendCustomEntry(SELF_COMPACTION_RELEASED_CUSTOM_TYPE, { handoffId: request.id }),
+				);
+				if (current()) {
+					try {
+						this.publishTurnRelease(request, legacyTokens ?? undefined);
+					} catch (error) {
+						this.deps.warn(`self-compaction: release was committed but its listener failed: ${String(error)}`);
+					}
+				}
+			});
+		} catch (error) {
+			if (!current()) return "branch-changed";
+			throw error;
+		}
+		return undefined;
+	}
+
+	private publishTurnRelease(request: SelfCompactionRequestRecord, legacyTokens: number | undefined): void {
+		const evidence =
+			request.releaseEvidence ??
+			captureReleaseEvidence(this.turnReleaseContext()?.floorTokens, legacyTokens, undefined);
+		const noteTokens = Math.max(1, Math.ceil(request.note.length / 4));
+		const compactableBefore =
+			evidence?.tokensBefore !== undefined ? evidence.tokensBefore - evidence.floorTokens : undefined;
+		const outcome =
+			compactableBefore !== undefined && compactableBefore > 0 && compactableBefore >= noteTokens
+				? {
+						tokensBefore: compactableBefore,
+						tokensAfter: noteTokens,
+						outputTokens: noteTokens,
+						laneKey: evidence?.laneKey,
+					}
+				: undefined;
+		this.deps.onTurnContextReleased?.(outcome);
+	}
+
 	private async hostTurn(turn: () => Promise<void>): Promise<boolean> {
 		this.hosting = true;
 		try {
@@ -758,19 +998,37 @@ export class SelfCompactionController {
 	}
 
 	/** Ends the note's handoff: the abandoned entry the state machine reads, and the log line. */
-	private release(request: SelfCompactionRequestRecord, why: string): void {
-		this.deps.getSessionManager().appendCustomEntry(SELF_COMPACTION_ABANDONED_CUSTOM_TYPE, {
-			handoffId: request.id,
-			reason: why,
+	private async release(stopped: SuppressedHandoff): Promise<boolean> {
+		const { requestId, noteChars, reason, manager, assertBranch } = stopped;
+		return awaitSessionMutation(manager, () => {
+			assertBranch();
+			const latest = this.readState();
+			if (
+				manager !== this.deps.getSessionManager() ||
+				latest.request?.id !== requestId ||
+				!isActiveSelfCompactionStatus(latest.status)
+			)
+				return false;
+			const ownerRequested = this.readState(requestId).ownerRequested;
+			const publicationError = this.appendTransition(manager, requestId, "abandoned", () =>
+				manager.appendCustomEntry(SELF_COMPACTION_ABANDONED_CUSTOM_TYPE, {
+					handoffId: requestId,
+					reason,
+					...(ownerRequested ? { ownerRequested } : {}),
+				}),
+			);
+			this.retireStop(stopped);
+			if (publicationError) throw publicationError;
+			harnessLog.warn("compaction", "a self-compaction note was released without its handoff", () => ({
+				noteChars,
+				reason: reason.slice(0, 200),
+			}));
+			return true;
 		});
-		harnessLog.warn("compaction", "a self-compaction note was released without its handoff", () => ({
-			noteChars: request.note.length,
-			reason: why.slice(0, 200),
-		}));
 	}
 
-	private abandon(request: SelfCompactionRequestRecord, why: string): void {
-		this.release(request, why);
+	private async abandon(request: SelfCompactionRequestRecord, why: string): Promise<void> {
+		if (!(await this.suppressAndRelease(request, why))) return;
 		this.deps.warn(
 			`self-compaction: the saved note (${request.note.length.toLocaleString("en-US")} chars) was released because ${why}. Tools are no longer refused; the host's own compaction still protects the context.`,
 		);
@@ -784,9 +1042,11 @@ export function createSelfCompactToolDefinition(
 		name: SELF_COMPACT_TOOL_NAME,
 		label: "Self Compact",
 		neverDefer: true,
+		executionMode: (args) =>
+			isPlainRecord(args) && Object.keys(args).length === 0 ? "parallel" : "foreground_barrier",
 		description: `Without note_to_self returns your context usage and self-compaction lines as JSON. With note_to_self (1-${SELF_COMPACTION_NOTE_MAX_CHARS.toLocaleString("en-US")} chars: goal, done work with exact paths, in-progress state, decisions, verified results, exact NEXT ACTION last) saves the note, ends this turn, compacts the context, and returns the note verbatim as the next message; then continue its NEXT ACTION.`,
 		parameters: Type.Object({ note_to_self: Type.Optional(Type.String()) }, { additionalProperties: false }),
-		async execute(_toolCallId, params: { note_to_self?: unknown }) {
+		async execute(_toolCallId, params: { note_to_self?: unknown }, signal) {
 			const controller = getController();
 			if (!controller) {
 				return {
@@ -800,7 +1060,7 @@ export function createSelfCompactToolDefinition(
 				const view = controller.view();
 				return { content: [{ type: "text" as const, text: JSON.stringify(view, null, 2) }], details: view };
 			}
-			const outcome = controller.request(params.note_to_self);
+			const outcome = await controller.request(params.note_to_self, signal);
 			if (!outcome.accepted) {
 				return {
 					content: [{ type: "text" as const, text: outcome.reason }],

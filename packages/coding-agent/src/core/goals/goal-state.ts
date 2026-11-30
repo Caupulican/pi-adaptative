@@ -2,6 +2,7 @@ import { type GoalOwnerCorrection, isGoalOwnerCorrection } from "./goal-correcti
 import { goalOwnerActivationAt, isOptionalOwnerActivation, recordOwnerActivation } from "./goal-owner-activation.ts";
 import { applyOwnerCorrection, reviseRequirement } from "./goal-owner-correction.ts";
 import {
+	canReopenTerminalGoal,
 	type GoalStatus,
 	isGoalExecutionActive,
 	isGoalStatus,
@@ -26,7 +27,7 @@ export {
 } from "./goal-status.ts";
 
 import { isDeepStrictEqual } from "node:util";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isStringArray } from "../util/value-guards.ts";
 import {
 	copyCompletionFindings,
 	type GoalCompletionEvidence,
@@ -91,6 +92,8 @@ export interface GoalState {
 	status: GoalStatus;
 	/** Monotonic state revision used by compare-and-append persistence. Legacy snapshots start at 0. */
 	revision?: number;
+	/** Counts resumes and reopens across bounded event history. Legacy snapshots start at zero. */
+	readonly lifecycleEpoch?: number;
 	/** Monotonic meaningful-progress revision used by the continuation stall gate. */
 	progressRevision?: number;
 	/** Changes when the active execution or its goal definition is replaced. */
@@ -386,10 +389,6 @@ export type GoalEvent =
 	  }
 	| { type: "cancel_goal"; now: string };
 
-function isStringArray(value: unknown): value is readonly string[] {
-	return Array.isArray(value) && value.every((item) => typeof item === "string");
-}
-
 function hasOptionalStringArray(record: Record<string, unknown>, key: string): boolean {
 	return record[key] === undefined || isStringArray(record[key]);
 }
@@ -600,6 +599,7 @@ export function isGoalState(value: unknown): value is GoalState {
 			(Array.isArray(value.ownerCorrectionEvidenceIds) && value.ownerCorrectionEvidenceIds.length <= 12)) &&
 		isGoalStatus(value.status) &&
 		hasOptionalFiniteNumber(value, "revision") &&
+		(value.lifecycleEpoch === undefined || isNonNegativeSafeInteger(value.lifecycleEpoch)) &&
 		hasOptionalFiniteNumber(value, "progressRevision") &&
 		hasOptionalFiniteNumber(value, "executionEpoch") &&
 		hasOptionalFiniteNumber(value, "tokenBudget") &&
@@ -622,10 +622,7 @@ export function isGoalState(value: unknown): value is GoalState {
 		hasOptionalFiniteNumber(value, "continuationSpendUsd") &&
 		hasOptionalFiniteNumber(value, "continuationWorkerSpendUsd") &&
 		hasOptionalBoolean(value, "acceptanceOverride") &&
-		(value.systemFailureStreak === undefined ||
-			(typeof value.systemFailureStreak === "number" &&
-				Number.isSafeInteger(value.systemFailureStreak) &&
-				value.systemFailureStreak >= 0)) &&
+		(value.systemFailureStreak === undefined || isNonNegativeSafeInteger(value.systemFailureStreak)) &&
 		isValidConsumedRunawaySignatures(value.consumedRunawaySignatures) &&
 		isValidGoalClarifications(value.clarifications) &&
 		(value.lastCompletionRejection === undefined || isGoalCompletionRejection(value.lastCompletionRejection))
@@ -740,6 +737,7 @@ export function createGoalState(
 		...(args.ownerSourceId !== undefined ? { ownerSourceId: args.ownerSourceId } : {}),
 		status: "active",
 		revision: 0,
+		lifecycleEpoch: 0,
 		progressRevision: 0,
 		tokensUsed: 0,
 		...(args.tokenBudget !== undefined ? { tokenBudget: args.tokenBudget } : {}),
@@ -789,7 +787,7 @@ export function applyGoalEvent(
 	event: GoalEvent,
 	proofLifecycle: "current" | "legacy" = "current",
 ): GoalState {
-	const newState: GoalState = {
+	let newState: GoalState = {
 		...state,
 		revision: (state.revision ?? 0) + 1,
 		requirements: state.requirements.map(cloneRequirement),
@@ -1162,15 +1160,20 @@ export function applyGoalEvent(
 		if (event.type !== "add_evidence" || event.kind === "check") compactGoalCheckEvidence(newState);
 	}
 
-	if (
+	const goalChanged =
 		state.status !== newState.status ||
 		state.userGoal !== newState.userGoal ||
-		state.tokenBudget !== newState.tokenBudget ||
+		state.tokenBudget !== newState.tokenBudget;
+	if (
+		goalChanged ||
 		event.type === "add_requirement" ||
 		(event.type === "set_requirement_check" &&
 			!isDeepStrictEqual(state.requirements.find((item) => item.id === event.id)?.check, event.check))
 	)
 		newState.executionEpoch = newState.revision;
+
+	if (event.type === "resume_goal" || (canReopenTerminalGoal(event) && goalChanged))
+		newState = { ...newState, lifecycleEpoch: (state.lifecycleEpoch ?? 0) + 1 };
 
 	// The block origin lives exactly as long as the block: one rule for every transition out of it.
 	if (newState.status === "blocked" || newState.blockedBy === undefined) return newState;

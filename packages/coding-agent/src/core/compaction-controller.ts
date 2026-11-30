@@ -76,6 +76,7 @@ import {
 	sameCacheLane,
 	sessionLaneSummarizerRequest,
 } from "./compaction-support.ts";
+import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
 import { IdlePreparationTimer } from "./context/idle-preparation-timer.ts";
 import { estimateRequestEnvelopeTokens } from "./context/prompt-headroom.ts";
 import { packSupersededHostRecords } from "./context-gc.ts";
@@ -498,7 +499,7 @@ export class CompactionController {
 		| { turn: IcmTurnHandle; startEntryId: string; leafId: string; entries: readonly SessionEntry[] }
 		| undefined;
 	/** The non-compactable tokens of the latest request admitted in an ICM turn, with that turn. */
-	private turnRequestFloor: { turn: IcmTurnHandle; tokens: number } | undefined;
+	private turnRequestFloor: { turn: IcmTurnHandle; context: { floorTokens: number; laneKey: string } } | undefined;
 	/** The running ICM turn's scope start entry, once resolved (see {@link turnScopeStartEntryId}). */
 	private turnScopeStart: { turn: IcmTurnHandle; entryId: string } | undefined;
 	private pendingEarlyCompactionPrediction?: {
@@ -734,15 +735,16 @@ export class CompactionController {
 		return entries;
 	}
 
-	/**
-	 * Under ICM, the non-compactable tokens (system, tools, chat view, turn state) of the running turn's latest admitted
-	 * request: what the turn's requests carry whatever happens to its own messages. Undefined outside ICM, between
-	 * turns, and before the running turn's first request is admitted.
-	 */
-	turnRequestFloorTokens(): number | undefined {
-		if (!this.isContinuousChatActive()) return undefined;
+	/** The lane and non-compactable prefix of the current ICM turn's latest admitted request. */
+	turnRequestReleaseContext(): { readonly floorTokens: number; readonly laneKey: string } | undefined {
 		const floor = this.turnRequestFloor;
-		return floor !== undefined && floor.turn === this.deps.getContinuousChatTurn?.() ? floor.tokens : undefined;
+		return this.isContinuousChatActive() && floor && floor.turn === this.deps.getContinuousChatTurn?.()
+			? floor.context
+			: undefined;
+	}
+
+	turnRequestFloorTokens(): number | undefined {
+		return this.turnRequestReleaseContext()?.floorTokens;
 	}
 
 	/**
@@ -1015,13 +1017,15 @@ export class CompactionController {
 		// settings: every admission below and after this one (the goal budget's, which reads the goal a delivered owner
 		// prompt resumed) sees the prompt delivered, and under ICM a compaction's scope starts at the turn's persisted start.
 		this.deps.commitPendingTurnMessages?.();
-		if (this.isContinuousChatActive()) {
-			const turn = this.deps.getContinuousChatTurn?.();
-			this.turnRequestFloor = turn === undefined ? undefined : { turn, tokens: input.nonCompactableTokens };
-		}
-		const settings = this.deps.getAdaptedSettings(input.model);
-		if (!settings.enabled) this.cancelIdlePreparation();
 		const model = input.model ?? this.deps.getModel();
+		const turn = this.isContinuousChatActive() ? this.deps.getContinuousChatTurn?.() : undefined;
+		if (turn && model) {
+			const { api, provider, id } = model;
+			const context = { floorTokens: input.nonCompactableTokens, laneKey: cacheLaneKey(api, provider, id) };
+			this.turnRequestFloor = { turn, context };
+		} else this.turnRequestFloor = undefined;
+		const settings = this.deps.getAdaptedSettings(model);
+		if (!settings.enabled) this.cancelIdlePreparation();
 		const contextWindow = model?.contextWindow ?? 0;
 		if (!model || contextWindow <= 0) return { action: "send" };
 		// Held tool results and owner messages alike reach the lane through here: a summary prepared
@@ -2793,11 +2797,11 @@ export class CompactionController {
 		const liveTokensAfter =
 			turnFloor !== undefined ? turnFloor + messageTokensAfter : this.measureLiveContextTokens();
 		const sessionModel = this.deps.getModel();
-		if (sessionModel && applied.tokensBefore > 0) {
+		if (sessionModel && messageTokensBefore > 0) {
 			this.deps.recordCompactionOutcome?.({
 				model: sessionModel,
-				tokensBefore: messageTokensBefore > 0 ? messageTokensBefore : applied.tokensBefore,
-				tokensAfter: messageTokensBefore > 0 ? messageTokensAfter : liveTokensAfter,
+				tokensBefore: messageTokensBefore,
+				tokensAfter: messageTokensAfter,
 				outputTokens: applied.usage?.output ?? 0,
 			});
 		}

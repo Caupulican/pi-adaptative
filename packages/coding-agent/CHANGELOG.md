@@ -10,6 +10,9 @@
 ### Fixed
 
 - Align bounded `read` truncation continuation (`Use offset=<N> to continue.`) strictly with retained newlines inside the 8 KB result cap, avoiding skipped lines on filtered or single-long-line reads and keeping `details.nextOffset` and `details.sourceLines` in sync.
+- Keep `self_compact` note writes in the foreground and serialize handoff admission, release, and abandonment while session writes are busy. Recovery recognizes committed writes, keeps stops bound to their originating branches, and preserves recorded owner-requested follow-ups after reopening a session.
+- Abort immediately when a turn reaches its time or spend limit or worker supervision stops it, even while session writes are queued. A lifecycle epoch keeps queued holds attached to the original goal execution across progress updates. Abort failures propagate cleanly to worker supervision and are logged on turn bounds.
+- Price worker compaction with its measured request overhead or a recent worker median, and defer early compaction while both are unknown. The `compaction_outcomes.basis` field excludes mixed legacy samples from learning. Worker and ICM measurements count only compactable tokens, and ICM learning verifies the originating lane.
 
 ## [0.105.5] - 2026-11-29
 

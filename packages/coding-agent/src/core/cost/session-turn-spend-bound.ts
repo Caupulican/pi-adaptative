@@ -25,7 +25,7 @@ import type { AgentMessage } from "../../kernel/types.ts";
 import type { AgentSession } from "../agent-session.ts";
 import { HELD_GOAL_STOP_PREFIXES } from "../goals/goal-state.ts";
 import { type InterfaceText, interfaceText } from "../language/interface-text.ts";
-import { observeSessionTurns, stopSessionTurn } from "../session-turn-boundary.ts";
+import { observeSessionTurns, reportTurnBoundAbortFailure, stopSessionTurn } from "../session-turn-boundary.ts";
 
 /** Why a model cannot run under a dollar bound, in the owner's words; undefined when it declares a price. */
 export function unpricedModelRefusal(model: Pick<Model<Api>, "provider" | "id" | "costDefaulted">): string | undefined {
@@ -139,7 +139,7 @@ export function boundSessionTurnSpend<Limit extends SpendLimit>(
 		if (!excess) return;
 		const reason = bound.onExceeded(excess.spentUsd, excess.limit);
 		const goalHold = `${HELD_GOAL_STOP_PREFIXES.spendBound} the spend this turn counts reached $${excess.spentUsd.toFixed(2)} of its $${excess.limit.usd.toFixed(2)} bound`;
-		void stopSessionTurn(session, { reason, goalHold }, bound.holdFailed);
+		void stopSessionTurn(session, { reason, goalHold }, bound.holdFailed).catch(reportTurnBoundAbortFailure);
 	};
 	const unsubscribeSpend = session.subscribe((event) => {
 		if (event.type === "message_end" && event.message.role === "assistant") {

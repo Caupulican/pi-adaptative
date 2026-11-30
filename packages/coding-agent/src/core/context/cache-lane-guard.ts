@@ -6,6 +6,7 @@
  */
 
 import type { Api, AssistantMessage, Model } from "@caupulican/pi-ai";
+import { estimateCharacterTokens } from "../../kernel/compaction/compaction.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { SessionRequestSnapshotInput } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
@@ -16,7 +17,11 @@ import {
 	priceCompaction,
 } from "../compaction/early-compaction-economics.ts";
 import type { WorkerResponseObservation } from "../delegation/worker-attempt-executor.ts";
-import type { CacheDecisionRow, DecisionLedgerStore } from "../operator-projection/decision-ledger-store.ts";
+import type {
+	CacheDecisionRow,
+	CompactionOutcomeRow,
+	DecisionLedgerStore,
+} from "../operator-projection/decision-ledger-store.ts";
 import { CacheCustody } from "./cache-custody.ts";
 import { CacheKnowledge } from "./cache-knowledge.ts";
 import {
@@ -27,6 +32,14 @@ import {
 	idleHolder,
 	messageCachePolicy,
 } from "./cache-observation-recorder.ts";
+
+const MAX_TRACKED_WORKER_CONVERSATIONS = 128;
+
+function rememberWorkerValue<T>(map: Map<string, T>, conversation: string, value: T): void {
+	map.delete(conversation);
+	map.set(conversation, value);
+	if (map.size > MAX_TRACKED_WORKER_CONVERSATIONS) map.delete(map.keys().next().value!);
+}
 
 /** The messages a reply's request carried since the previous reply (see `idleHolder`). */
 export function sincePreviousReply(messages: readonly AgentMessage[], reply: AgentMessage): readonly AgentMessage[] {
@@ -57,6 +70,7 @@ export class CacheLaneGuard {
 	readonly knowledge: CacheKnowledge;
 	private readonly observations: CacheObservationRecorder;
 	private readonly workerEarlyVerdicts = new Map<string, string>();
+	private readonly workerEnvelopeTokens = new Map<string, number>();
 
 	constructor(deps: CacheLaneGuardDeps) {
 		this.deps = deps;
@@ -186,13 +200,23 @@ export class CacheLaneGuard {
 		const conversation = `${this.deps.getSessionId()}/worker:${agentId}`;
 		const lane = cacheLaneKey(model.api, model.provider, model.id);
 		const outcome = this.knowledge.compactionOutcome(lane, now);
+		const compactableTokens = estimateCharacterTokens(messages);
+		const observedOverhead = Math.max(0, contextTokens - compactableTokens);
+		const nonCompactableTokens =
+			observedOverhead > 0
+				? observedOverhead
+				: (this.workerEnvelopeTokens.get(conversation) ?? this.knowledge.medianWorkerPrefixTokens(now));
 		let verdict: CompactionEconomicsVerdict;
 		let remainingRequests = 1;
-		if (!outcome) {
+		let pricing: ReturnType<typeof compactionPricingFor> | undefined;
+		if (!outcome || nonCompactableTokens === undefined) {
 			verdict = {
 				proceed: false,
 				reason: "insufficient_evidence",
-				detail: "no compaction on record to learn a compaction's size and cost from",
+				detail:
+					nonCompactableTokens === undefined
+						? "worker request envelope has not been measured yet"
+						: "no compaction on record to learn a compaction's size and cost from",
 			};
 		} else {
 			const previous = this.knowledge.lastResponse(conversation, lane);
@@ -201,25 +225,25 @@ export class CacheLaneGuard {
 				last === undefined ? undefined : this.knowledge.retainedAfter(lane, Math.max(0, now - last), now, previous);
 			const lineage = this.knowledge.lineage(conversation, historyLineage(messages), now);
 			remainingRequests = Math.max(1, lineage ? (lineage.remaining ?? lineage.elapsed) : 1);
-			verdict = priceCompaction({
-				...compactionPricingFor({
-					model,
-					summarizer: model,
-					summarizerSharesLane: true,
-					prefixTokens: contextTokens,
-					outcome,
-					remainingRequests,
-				}),
-				...(retained ? { retained } : {}),
+			pricing = compactionPricingFor({
+				model,
+				summarizer: model,
+				summarizerSharesLane: true,
+				prefixTokens: compactableTokens + nonCompactableTokens,
+				nonCompactableTokens,
+				outcome,
+				remainingRequests,
 			});
+			verdict = priceCompaction({ ...pricing, ...(retained ? { retained } : {}) });
 		}
-		const key = `${conversation}:${verdict.proceed ? "proceed" : verdict.reason}`;
+		const key = !verdict.proceed && verdict.reason === "insufficient_evidence" ? verdict.detail : verdict.reason;
 		if (verdict.proceed || this.workerEarlyVerdicts.get(conversation) !== key) {
-			this.workerEarlyVerdicts.set(conversation, key);
+			rememberWorkerValue(this.workerEarlyVerdicts, conversation, key);
 			this.recordDecision(
 				compactionVerdictDecision("early_compaction", verdict, now, {
 					conversation,
-					prefixTokens: contextTokens,
+					prefixTokens: pricing?.prefixTokens ?? contextTokens,
+					...(pricing ? { compactedTokens: pricing.compactedTokens } : {}),
 					remainingRequests,
 				}),
 			);
@@ -235,7 +259,8 @@ export class CacheLaneGuard {
 	): void {
 		const conversation = `${this.deps.getSessionId()}/worker:${agentId}`;
 		this.guardSurface(snapshot, conversation);
-		if (prefixTokens === undefined) return;
+		if (prefixTokens === undefined || !Number.isFinite(prefixTokens) || prefixTokens <= 0) return;
+		rememberWorkerValue(this.workerEnvelopeTokens, conversation, Math.round(prefixTokens));
 		try {
 			this.deps.getDecisionLedger()?.recordWorkerPrefix({
 				sessionId: conversation,
@@ -253,10 +278,12 @@ export class CacheLaneGuard {
 	 * compaction replaced that worker's history, so its next request's break is sanctioned, as root's is.
 	 */
 	recordCompactionOutcome(
-		outcome: { readonly model: Model<Api>; tokensBefore: number; tokensAfter: number; outputTokens: number },
+		outcome: Pick<CompactionOutcomeRow, "tokensBefore" | "tokensAfter" | "outputTokens" | "basis"> & {
+			readonly model: Model<Api>;
+		},
 		agentId?: string,
 	): void {
-		const { model, tokensBefore, tokensAfter, outputTokens } = outcome;
+		const { model, ...measurement } = outcome;
 		const sessionId =
 			agentId === undefined ? this.deps.getSessionId() : `${this.deps.getSessionId()}/worker:${agentId}`;
 		if (agentId !== undefined)
@@ -266,9 +293,7 @@ export class CacheLaneGuard {
 				sessionId,
 				lane: cacheLaneKey(model.api, model.provider, model.id),
 				observedAt: Date.now(),
-				tokensBefore,
-				tokensAfter,
-				outputTokens,
+				...measurement,
 			});
 		} catch {
 			// Telemetry only.
