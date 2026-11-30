@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Split `check:harness-journeys` across four fork-isolated test files so the standalone journey’s System One modes can run in parallel with each other and the remaining journeys.
+
 ## [0.105.6] - 2026-11-30
 
 ### Added

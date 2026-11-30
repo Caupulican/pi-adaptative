@@ -101,26 +101,26 @@ async function reportHeapAfterClose(label: string): Promise<void> {
 	}
 }
 
-/** Each journey runs completely in both modes, with fresh storage and the same native owners. */
+/** Each selected mode runs the complete journey with fresh storage and the same native owners. */
 export async function runJourney(
 	options: Omit<HarnessWorldOptions, "systemOneEnabled">,
 	body: (world: HarnessWorld) => Promise<void>,
 	budgetMs: number = JOURNEY_BUDGET_MS,
+	modes: readonly boolean[] = [true, false],
 ): Promise<void> {
 	const budgetEnd = Date.now() + budgetMs;
-	for (const systemOneEnabled of [true, false]) {
+	const budgetLabel =
+		modes.length === 1
+			? `the journey's time budget (${budgetMs}ms for System One ${modes[0] ? "on" : "off"})`
+			: `the journey's time budget (${budgetMs}ms across both modes)`;
+	for (const systemOneEnabled of modes) {
 		try {
 			await runHarnessWorld(
 				{ ...options, name: `${options.name}-system-one-${systemOneEnabled ? "on" : "off"}`, systemOneEnabled },
 				async (world) => {
 					lockfileFs.current = world.io.nodeFsExports();
 					try {
-						await withDeadline(
-							world.trace,
-							`the journey's time budget (${budgetMs}ms across both modes)`,
-							body(world),
-							Math.max(1, budgetEnd - Date.now()),
-						);
+						await withDeadline(world.trace, budgetLabel, body(world), Math.max(1, budgetEnd - Date.now()));
 					} catch (error) {
 						// Teardown can wait on the very work that failed; the cause must be visible before it does.
 						process.stderr.write(

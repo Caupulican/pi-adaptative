@@ -35,14 +35,16 @@ import { runJourney1WriteReservationsPhase } from "./journey-1-write-reservation
 import { LIMITS_PATH, runJourney } from "./shared.ts";
 
 /**
- * Journey 1 composes every long-lived owner (memory, knowledge, proactivity, routines, away runs, intake, host events,
- * shutdown), and a CI runner spends 325 s (ubuntu) to 490 s (windows) on both modes. The budget leaves headroom for the
- * slower runner and for added phases; the test's own timeout must stay above it so a stall still fails with the trace's
- * last step. The CI job's own limit (25 minutes) bounds how far it can grow.
+ * Journey 1 has 780 seconds when both modes run sequentially and 450 seconds for a single mode in its own fork.
+ * Each shard gives Vitest another 15 seconds so the journey deadline can report the last trace step first.
  */
 export const JOURNEY_1_BUDGET_MS = 780_000;
+export const JOURNEY_1_MODE_BUDGET_MS = 450_000;
 
-export async function runJourney1(): Promise<void> {
+export async function runJourney1(
+	modes: readonly boolean[] = [true, false],
+	budgetMs: number = modes.length === 1 ? JOURNEY_1_MODE_BUDGET_MS : JOURNEY_1_BUDGET_MS,
+): Promise<void> {
 	await runJourney(
 		{
 			name: "journey-1",
@@ -169,6 +171,7 @@ export async function runJourney1(): Promise<void> {
 			await runJourney1SkillHygieneAndEmptyTurnsPhase(world);
 			await verifySessionReplacementTerminalIdentity(world);
 		},
-		JOURNEY_1_BUDGET_MS,
+		budgetMs,
+		modes,
 	);
 }
