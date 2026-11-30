@@ -531,7 +531,7 @@ async function runTimeExhaustedSameThinkingSubleg(world: HarnessWorld): Promise<
 			settings: {
 				autonomy: { goalAutoContinue: false },
 				workerDelegation: {
-					maxWallClockMs: 300,
+					maxWallClockMs: 2_000,
 					outcomes: { escalation: { enabled: true, maxRungs: 2 } },
 				},
 			},
