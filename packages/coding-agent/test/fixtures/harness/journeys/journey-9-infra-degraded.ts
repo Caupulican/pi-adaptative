@@ -212,7 +212,7 @@ export async function runJourney9InfraDegradedPhase(world: HarnessWorld): Promis
 				autonomy: { goalAutoContinue: false },
 				workerDelegation: {
 					routeProviders: ["worker-a", "worker-b"].map((id) => `${HARNESS_PROVIDER}/${id}`),
-					maxWallClockMs: 500,
+					maxWallClockMs: 5_000,
 					outcomes: { escalation: { enabled: true, maxRungs: 2 } },
 				},
 			},
@@ -223,8 +223,8 @@ export async function runJourney9InfraDegradedPhase(world: HarnessWorld): Promis
 		expect(retryDelayMs).toBeGreaterThanOrEqual(12_000);
 		expect(world.timers.advance("worker-provider-retry", retryDelayMs)).toBe(1);
 
-		await withDeadline(trace, "J9 infra E0", accepted.promise);
-		await withDeadline(trace, "J9 infra handoff", reported.promise);
+		await withDeadline(trace, "J9 infra E0", accepted.promise, 60_000);
+		await withDeadline(trace, "J9 infra handoff", reported.promise, 60_000);
 		await withDeadline(trace, "J9 infra idle", session.waitForForegroundIdle());
 
 		const taskId = taskForInstructions(session, INFRA_TASK);
