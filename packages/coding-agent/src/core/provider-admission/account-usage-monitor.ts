@@ -230,7 +230,8 @@ export function describeAccountFailure(error: unknown): string {
 	) {
 		const status = error.status;
 		if (status === undefined || status < 400) return "unreadable response";
-		if (status === 401 || status === 403) return `HTTP ${status} (sign-in rejected)`;
+		if (status === 401) return "HTTP 401 (sign-in rejected)";
+		if (status === 403) return "HTTP 403 (access denied)";
 		if (status === 429) return "HTTP 429 (rate limited)";
 		return `HTTP ${status}`;
 	}

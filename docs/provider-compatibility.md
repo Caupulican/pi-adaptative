@@ -4,17 +4,26 @@ Pi packages these reviewed installed client identities:
 
 | Client | Version | SHA-256 |
 | --- | --- | --- |
-| Claude Code | 2.1.331 | `4c00839cf46beb2b38ec310105f2d538f7f9321fe46c636299b74bcab94626b1` |
-| Antigravity CLI | 1.5.18 | `7c96ad8c944c1a8d195ca34d2041a3d74d5166c96662b52183b748a3c455d52f` |
-| Grok CLI | 1.0.92 | `add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb` |
-| Command Code | 1.93.4 | `bd03a707b7e1c694288921236e3a21b7ecdf5a7ff5878a25dcd075fd3983648e` |
+| Claude Code | 2.1.332 | `a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026` |
+| Antigravity CLI | 1.5.20 | `f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48` |
+| Grok CLI | 1.0.96 | `1b4b99dd057eed06065988c046f3045bb3da27f698cc9a2e5d1f934b08f5ea1f` |
+| Command Code | 1.93.6 | `7a193eba1cae866049297ad7333cf9aebf94bbe5402f8328ca4400cf5acdd9ba` |
 
-The November 24 installed-binary review compared selected OAuth paths with the
-corresponding Pi adapters. BinaryAnalysis holds each digest and its REA or bounded-source evidence
-under the case listed below.
+The November 30 review covers Linux x86-64 executables and Command Code’s shipped
+`dist/cli.mjs` bundle. BinaryAnalysis holds each digest and its REA or source comparison
+under the corresponding case.
+
+For Claude and Antigravity, Pi sends Messages or inference requests itself. The
+installed CLI digest identifies the executable used as a reference. The comparison
+does not establish that the provider authorizes Pi to use a subscription or identify
+the cause of an account restriction.
 
 | BinaryAnalysis case | Result for Pi |
 | --- | --- |
+| `claude-code/2.1.332` | The production OAuth configuration object is byte-identical to 2.1.331. The bundle drops a local-development configuration builder. The selected exchange, refresh and SDK header functions retain their previous normalized structure. Pi constructs the Messages payload and controls request recovery separately. The comparison did not cover the complete Messages path or account billing. |
+| `antigravity/1.5.20` | All five reviewed login, configuration, scope, completion and saved-token functions match 1.5.18 after relocation normalization, including direct callees and inspected public literals and scope tables. The comparison did not cover inference, account discovery, quota reads, continuation or backend enforcement. Changing the packaged version makes a previously current Pi catalog eligible for rediscovery. |
+| `grok-cli/1.0.96` | The reviewed scope constructors and browser authorization window retain their instruction shapes. The device and refresh forms still construct the inspected public fields. The refresh classifier still distinguishes `invalid_grant` and `invalid_client`. Pi now requires a complete saved issuer/client pair for modern refresh and pins legacy device sessions to their original production issuer. The case records the limits of the native branch comparison. |
+| `command-code/1.93.6` | Thirteen compared sign-in, generate, account and usage-window functions retain their normalized source. Pi generates 105 models from the embedded schema-1 catalog. It lists Step 5 and hides Step 5 Preview. Step 5 exposes `xhigh` and `max` efforts and has a cache-read price of 0.1 per million tokens. |
 | `claude-code/2.1.331` | The refresh request, invalid-scope handling, refresh coordinator, subscription-token predicate, SDK headers and nested model OAuth check retain their normalized 2.1.329 structure. Authorization-code exchange adds one client-option spread without changing its request properties. The coordinator retains its conditional credential-store preflight and carries lock loss into the request. Once rotation completes, its token-keyed CAS still saves over metadata-only changes or adopts a sibling rotation even after lock compromise. Production endpoints, client ID and OAuth scopes are unchanged. |
 | `claude-code/2.1.328` | The inspected production endpoints, scope strings, PKCE exchange and refresh request fields still match the previous review. |
 | `antigravity/1.5.18` | Login, OAuth configuration, completion and scope selection keep the 1.5.15 normalized instruction shapes and callees; callback and scopes are unchanged. The saved token source returns early for a nil token without saving and returns a copy of the token instead of the stored pointer. Pi already rejects an empty token before storage and keeps credentials as values, so no Pi change follows. |

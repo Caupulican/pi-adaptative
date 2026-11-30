@@ -150,6 +150,11 @@ export const REVIEWED_CLAUDE_INSTALLATIONS: readonly ReviewedClaudeInstallation[
 		"4c00839cf46beb2b38ec310105f2d538f7f9321fe46c636299b74bcab94626b1",
 		ANTHROPIC_OAUTH_PROTOCOL,
 	),
+	reviewedInstallation(
+		"2.1.332",
+		"a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026",
+		ANTHROPIC_OAUTH_PROTOCOL,
+	),
 ]);
 
 export const PACKAGED_ANTHROPIC_IDENTITY: AnthropicClientIdentity = Object.freeze({ ...ANTHROPIC_CLIENT_CONFIG });

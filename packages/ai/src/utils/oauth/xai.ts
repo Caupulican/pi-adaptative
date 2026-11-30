@@ -168,15 +168,6 @@ function configuredIdentity(
 	return { issuer, clientId };
 }
 
-function oauth2Identity(): Pick<XaiOAuth2Config, "issuer" | "clientId"> {
-	return (
-		configuredIdentity("GROK_OAUTH2_ISSUER", "GROK_OAUTH2_CLIENT_ID") ?? {
-			issuer: defaultIssuer(),
-			clientId: XAI_CLIENT_ID,
-		}
-	);
-}
-
 function oauth2Config(): XaiOAuth2Config {
 	const configured = configuredIdentity("GROK_OAUTH2_ISSUER", "GROK_OAUTH2_CLIENT_ID");
 	if (!configured) {
@@ -196,10 +187,6 @@ function oauth2Config(): XaiOAuth2Config {
 		...(principalType !== undefined ? { principalType } : {}),
 		...(principalId !== undefined ? { principalId } : {}),
 	};
-}
-
-function browserIdentity(): Pick<XaiBrowserConfig, "issuer" | "clientId"> {
-	return configuredIdentity("GROK_OIDC_ISSUER", "GROK_OIDC_CLIENT_ID") ?? oauth2Identity();
 }
 
 function browserConfig(): XaiBrowserConfig {
@@ -576,8 +563,16 @@ export async function loginXai(callbacks: OAuthLoginCallbacks): Promise<OAuthCre
 	}
 }
 
-function storedAuthMethod(credentials: OAuthCredentials | undefined): "device" | "oidc" {
-	return credentials?.authMethod === "oidc" ? "oidc" : "device";
+function refreshIdentity(previous?: OAuthCredentials): Pick<XaiOAuth2Config, "issuer" | "clientId"> {
+	if (!previous) return oauth2Config();
+	// Before Pi stored the issuing identity, its only login was the production device flow.
+	if (previous.authMethod === undefined && previous.issuer === undefined && previous.clientId === undefined) {
+		return { issuer: XAI_ISSUER, clientId: XAI_CLIENT_ID };
+	}
+	const issuer = nonEmptyString(previous.issuer);
+	const clientId = nonEmptyString(previous.clientId);
+	if (!issuer || !clientId) throw new Error("Saved xAI login is missing its issuer or client ID. Sign in again.");
+	return { issuer, clientId };
 }
 
 export async function refreshXaiToken(
@@ -585,16 +580,11 @@ export async function refreshXaiToken(
 	options?: { signal?: AbortSignal; previous?: OAuthCredentials },
 ): Promise<OAuthCredentials> {
 	const previous = options?.previous;
-	const authMethod = storedAuthMethod(previous);
-	const storedIssuer = nonEmptyString(previous?.issuer);
-	const storedClientId = nonEmptyString(previous?.clientId);
+	const authMethod = previous?.authMethod === "oidc" ? "oidc" : "device";
+	const { issuer, clientId } = refreshIdentity(previous);
 	const principalType = typeof previous?.principalType === "string" ? previous.principalType : undefined;
 	const principalId = typeof previous?.principalId === "string" ? previous.principalId : undefined;
 	const audience = typeof previous?.audience === "string" ? previous.audience : undefined;
-	const fallback =
-		storedIssuer && storedClientId ? undefined : authMethod === "oidc" ? browserIdentity() : oauth2Identity();
-	const issuer = storedIssuer ?? fallback!.issuer;
-	const clientId = storedClientId ?? fallback!.clientId;
 	const discovery = authMethod === "oidc" ? await discoverXaiOidc(issuer, options?.signal) : undefined;
 	const response = await postForm(
 		discovery?.tokenEndpoint ?? oauthEndpoint(issuer, "/oauth2/token"),

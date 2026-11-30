@@ -77,9 +77,9 @@ Those instances can run concurrently. Switching `/model` in one instance only ch
 
 ### Claude Pro/Max
 
-Anthropic subscription auth is active for Claude Pro/Max accounts. Third-party harness usage draws from [extra usage](https://claude.ai/settings/usage) and is billed per token, not against Claude plan limits. The interactive warning is off unless `warnings.anthropicExtraUsage` is true.
+Pi can sign in with a Claude Pro/Max account. Requests from Pi may incur per-token extra usage charges. Check your [Claude usage settings](https://claude.ai/settings/usage) for account-specific usage and limits. Set `warnings.anthropicExtraUsage` to true to show the interactive billing reminder.
 
-Pi uses the locally verified Claude Code request identity for OAuth Messages and account usage. Signed thinking and redacted-thinking payloads replay unchanged. If signed readable thinking contains credentials that must be redacted, Pi withholds the request instead of altering the signed block.
+Pi sends OAuth Messages and account-usage requests directly. Its compatibility profile records selected behavior observed in Claude Code. A matching CLI version cannot establish account entitlement or how an individual request will be billed. Signed thinking and redacted-thinking payloads replay unchanged. If signed readable thinking contains credentials that must be redacted, Pi withholds the request instead of altering the signed block.
 
 Per-response `usage.details` retains supplied reasoning-token subtotals, cache-write TTL breakdowns, server-tool request counts, service tier and inference region. These details do not add tokens a second time. Provider-reported costs, including zero, remain authoritative across partial updates. When a nonstandard Anthropic tier has no reported cost or bundled tier price, Pi labels the dollar figure as a base-rate estimate.
 
@@ -98,7 +98,7 @@ Use `/model` to select an advertised Gemini, Claude, or GPT-OSS model under `goo
 pi --provider google-antigravity --model gemini-3.8-flash-low
 ```
 
-Pi's provider connects directly to Antigravity and does not require the `agy` executable. Model discovery refreshes with OAuth. A change to Pi's catalog format or bundled Antigravity client version also triggers a refresh, so stored model capabilities do not survive those changes unchanged.
+Pi sends inference, discovery and quota requests directly to Antigravity. It can do this without the `agy` executable. A change to Pi’s catalog format or bundled client version marks a saved catalog stale. A subsequent credential lookup can request account and model discovery. If that update fails while the saved token is valid, Pi can still return the cached credential. A matching binary digest or a listed model does not establish permission to use the subscription through Pi.
 
 Use `/usage` to see the plan, shared model-group quotas, reset times, and available AI credits. Pi reads `loadCodeAssist` and `retrieveUserQuotaSummary` with its own OAuth credential. Fraction quotas become used percentages. Amount quotas remain amounts. Disabled or exhausted buckets appear as limits. Reading usage does not activate paid credits. Session token totals already include thinking output and cached input; account quota windows are separate from those token totals.
 

@@ -544,7 +544,7 @@ export const NOTICES = {
 	widgetTruncated: "... (widget truncated)",
 	/** The billing notice under a session signed in with a subscription key. */
 	anthropicSubscriptionAuth:
-		"Anthropic subscription auth is active. Third-party harness usage draws from extra usage and is billed per token, not your Claude plan limits. Manage extra usage at https://claude.ai/settings/usage.",
+		"Anthropic subscription auth is active. Requests from Pi may incur per-token extra usage charges. Check your account usage at https://claude.ai/settings/usage.",
 	/** A session whose commands run as a worker's closed while some of them still ran: they were ended. */
 	sessionProcessesStopped: (count: number, detail: string) =>
 		`This session closed with ${count} process(es) its commands started still running; they were stopped (${detail}). Its commands leave nothing running after it closes.`,

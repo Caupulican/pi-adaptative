@@ -209,6 +209,35 @@ describe("bounded xAI OAuth transport", () => {
 		).resolves.toMatchObject({ access: "access", authMethod: "device" });
 	});
 
+	it("refreshes a legacy device session against its original issuer after the environment changes", async () => {
+		vi.stubEnv("GROK_OAUTH2_ISSUER", "https://customer.example");
+		vi.stubEnv("GROK_OAUTH2_CLIENT_ID", "customer-client");
+		const fetchMock = vi
+			.fn<typeof fetch>()
+			.mockResolvedValue(Response.json({ access_token: "access", expires_in: 3600 }));
+		vi.stubGlobal("fetch", fetchMock);
+		await expect(
+			refreshXaiToken("refresh", { previous: { access: "old", refresh: "refresh", expires: 0 } }),
+		).resolves.toMatchObject({ issuer: "https://auth.x.ai", clientId: XAI_CLIENT_ID, authMethod: "device" });
+		const [url, init] = fetchMock.mock.calls[0]!;
+		expect(url).toBe("https://auth.x.ai/oauth2/token");
+		expect(new URLSearchParams(String(init?.body)).get("client_id")).toBe(XAI_CLIENT_ID);
+	});
+
+	it.each([
+		{ authMethod: "oidc", clientId: "customer-client" },
+		{ authMethod: "device", issuer: "https://customer.example" },
+		{ authMethod: "oidc" },
+		{ issuer: "", clientId: "" },
+	])("requires a complete stored refresh identity before discovery or exchange: %j", async (identity) => {
+		const fetchMock = vi.fn();
+		vi.stubGlobal("fetch", fetchMock);
+		await expect(
+			refreshXaiToken("refresh", { previous: { access: "old", refresh: "refresh", expires: 0, ...identity } }),
+		).rejects.toThrow("missing its issuer or client ID");
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
 	it("forwards independently stored principal fields during refresh", async () => {
 		const fetchMock = vi
 			.fn<typeof fetch>()
