@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { isMissingFileError } from "../util/atomic-file.ts";
 import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import { retryTransientWin32 } from "../util/win32-transient-fs.ts";
 import {
 	ContinuousChatCorruptError,
 	ensureDurableDirectory,
@@ -39,11 +40,12 @@ async function authority(path: string, signal?: AbortSignal): Promise<"absent" |
 	}
 	signal?.throwIfAborted();
 	if (size > 4096) return "legacy";
+	const raw = await readFile(path, { encoding: "utf8", signal });
+	signal?.throwIfAborted();
 	let value: unknown;
 	try {
-		value = JSON.parse(await readFile(path, { encoding: "utf8", signal }));
+		value = JSON.parse(raw);
 	} catch {
-		signal?.throwIfAborted();
 		throw new ContinuousChatCorruptError(path, "Invalid queue authority");
 	}
 	if (isPlainRecord(value) && value.schemaVersion === 3) {
@@ -52,6 +54,15 @@ async function authority(path: string, signal?: AbortSignal): Promise<"absent" |
 		return "sqlite";
 	}
 	return "legacy";
+}
+
+function closePreservingError(store: ContinuousChatScheduler, error: unknown, label: string): never {
+	try {
+		store.close();
+	} catch (cleanup) {
+		throw new AggregateError([error, cleanup], `${label} and cleanup failed`);
+	}
+	throw error;
 }
 
 /** Called only under the chat writer lease and lock. Provisional state is never a read fallback. */
@@ -79,16 +90,14 @@ export async function openContinuousChatScheduler(
 			signal?.throwIfAborted();
 			return store;
 		} catch (error) {
-			store.close();
-			throw error;
+			closePreservingError(store, error, "Opening existing chat scheduler");
 		}
 	}
 	await ensureDurableDirectory(root);
 	signal?.throwIfAborted();
 	const provisional = join(root, "queue.migrating.sqlite");
 	for (const suffix of ["", "-wal", "-shm"]) {
-		signal?.throwIfAborted();
-		await rm(`${provisional}${suffix}`, { force: true });
+		await retryTransientWin32(() => rm(`${provisional}${suffix}`, { force: true }), { signal });
 	}
 	signal?.throwIfAborted();
 	const store = ContinuousChatScheduler.open(provisional, true);
@@ -176,20 +185,17 @@ export async function openContinuousChatScheduler(
 			}
 			store.enqueue(batch);
 		}
-		// Once promotion starts, finish the database and authority marker as one publication unit.
+		// Once rename succeeds, finish publishing the authority marker before observing cancellation.
 		signal?.throwIfAborted();
 		store.prepareMigrationMove();
 		store.close();
-		await rename(provisional, databasePath);
+		await retryTransientWin32(() => rename(provisional, databasePath), { signal });
 		await fsyncDirectory(root);
 		await writeDurableAtomic(queuePath, `${JSON.stringify({ schemaVersion: 3, storage: "sqlite" })}\n`);
 		signal?.throwIfAborted();
 		harnessLog.info("memory", "chat scheduler database published", { from: mode, messages: published });
 		return ContinuousChatScheduler.open(databasePath, false);
 	} catch (error) {
-		try {
-			store.close();
-		} catch {}
-		throw error;
+		closePreservingError(store, error, "Migrating chat scheduler");
 	}
 }

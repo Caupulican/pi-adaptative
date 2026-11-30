@@ -8,6 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { type FileHandle, lstat, mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	assertBoundedReadActive,
 	type BoundedReadOptions,
@@ -16,6 +17,7 @@ import {
 } from "../../kernel/storage/bounded-file.ts";
 import { readFileRangeInto, writeFileRangeFrom } from "../../kernel/storage/positioned-file.ts";
 import { isMissingFileError } from "../util/atomic-file.ts";
+import { retryTransientWin32 } from "../util/win32-transient-fs.ts";
 import { checkpointContinuousChatRecovery } from "./continuous-chat-recovery.ts";
 
 /** Message entry: day number (4 bytes), line offset (6), line length (4), sourceKey digest (6). */
@@ -170,7 +172,7 @@ async function missingFile(filePath: string): Promise<boolean> {
 async function withDurableStagingFile(
 	filePath: string,
 	write: (handle: FileHandle) => Promise<void>,
-	options?: { readWrite?: boolean; beforePublish?: () => Promise<void> },
+	options?: { readWrite?: boolean; beforePublish?: () => Promise<void>; signal?: AbortSignal },
 ): Promise<void> {
 	await ensureDurableDirectory(dirname(filePath));
 	const temporaryPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
@@ -182,17 +184,29 @@ async function withDurableStagingFile(
 		await handle.sync();
 		await handle.close();
 		handle = undefined;
-		await options?.beforePublish?.();
-		await rename(temporaryPath, filePath);
+		await retryTransientWin32(() => rename(temporaryPath, filePath), {
+			beforeAttempt: options?.beforePublish,
+			signal: options?.signal,
+		});
 		renamed = true;
 		await fsyncDirectory(dirname(filePath));
+	} catch (primaryError) {
+		try {
+			await handle?.close();
+		} catch (closeError) {
+			throw new AggregateError([primaryError, closeError], "Staging file write and close failed");
+		}
+		throw primaryError;
 	} finally {
-		await handle?.close();
 		if (!renamed) {
 			try {
-				await unlink(temporaryPath);
-			} catch {
-				// The staging path was never created or was already consumed by rename.
+				await retryTransientWin32(() => unlink(temporaryPath));
+			} catch (cleanupError) {
+				if (!isMissingFileError(cleanupError))
+					harnessLog.warn("memory", "failed to remove temporary continuous-chat file", {
+						path: temporaryPath,
+						reason: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+					});
 			}
 		}
 	}
@@ -207,6 +221,16 @@ export async function writeDurableAtomic(filePath: string, content: string | Buf
 
 const NODE_INDEX_CHUNK_ENTRIES = 4096;
 
+/** Removes an obsolete node index during recovery, tolerating a concurrently removed entry. */
+export async function removeNodeIndexFile(filePath: string, signal?: AbortSignal): Promise<void> {
+	try {
+		await retryTransientWin32(() => unlink(filePath), { signal });
+	} catch (error) {
+		if (!isMissingFileError(error)) throw error;
+		signal?.throwIfAborted();
+	}
+}
+
 /**
  * Writes fixed-width node index entries atomically in bounded 4096-entry (64 KiB) chunks.
  * When highest < 0, writes an empty (0-byte) file.
@@ -215,21 +239,27 @@ export async function writeNodeIndexAtomic(
 	filePath: string,
 	highest: number,
 	entries: ReadonlyMap<number, { location: ContinuousChatSegmentLocation }>,
+	signal?: AbortSignal,
 ): Promise<void> {
-	await withDurableStagingFile(filePath, async (handle) => {
-		if (highest < 0) return;
-		for (let startOrdinal = 0; startOrdinal <= highest; startOrdinal += NODE_INDEX_CHUNK_ENTRIES) {
-			const count = Math.min(NODE_INDEX_CHUNK_ENTRIES, highest + 1 - startOrdinal);
-			const chunk = Buffer.alloc(count * CONTINUOUS_CHAT_NODE_INDEX_ENTRY_BYTES);
-			for (let i = 0; i < count; i++) {
-				const entry = entries.get(startOrdinal + i);
-				if (entry !== undefined) {
-					encodeNodeIndexEntry(entry.location).copy(chunk, i * CONTINUOUS_CHAT_NODE_INDEX_ENTRY_BYTES);
+	signal?.throwIfAborted();
+	await withDurableStagingFile(
+		filePath,
+		async (handle) => {
+			for (let startOrdinal = 0; startOrdinal <= highest; startOrdinal += NODE_INDEX_CHUNK_ENTRIES) {
+				signal?.throwIfAborted();
+				const count = Math.min(NODE_INDEX_CHUNK_ENTRIES, highest + 1 - startOrdinal);
+				const chunk = Buffer.alloc(count * CONTINUOUS_CHAT_NODE_INDEX_ENTRY_BYTES);
+				for (let i = 0; i < count; i++) {
+					const entry = entries.get(startOrdinal + i);
+					if (entry !== undefined) {
+						encodeNodeIndexEntry(entry.location).copy(chunk, i * CONTINUOUS_CHAT_NODE_INDEX_ENTRY_BYTES);
+					}
 				}
+				await handle.writeFile(chunk);
 			}
-			await handle.writeFile(chunk);
-		}
-	});
+		},
+		{ signal },
+	);
 }
 
 /**
@@ -720,7 +750,7 @@ export async function rebuildKeysIndex(
 				}
 				await pages.flush();
 			},
-			{ readWrite: true, beforePublish: validateSource },
+			{ readWrite: true, beforePublish: validateSource, signal },
 		);
 	} finally {
 		await source?.close();

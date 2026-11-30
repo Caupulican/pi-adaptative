@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
+const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
 
 export interface SqliteStatement {
 	get(...params: unknown[]): Record<string, unknown> | undefined;
@@ -31,6 +32,16 @@ type EngineDatabase = {
 	prepare(sql: string): EngineStatement;
 };
 
+/** Native Bun statement with an optional explicit finalizer. */
+export type BunEngineStatement = EngineStatement & { finalize?(): void };
+
+/** Bun connection operations needed to configure and synchronously close the database. */
+export type BunEngineDatabase = EngineDatabase & {
+	prepare(sql: string): BunEngineStatement;
+	close(throwOnError?: boolean): void;
+	inTransaction: boolean;
+};
+
 function asRow(value: unknown): Record<string, unknown> | undefined {
 	if (value === null || value === undefined) return undefined;
 	if (typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
@@ -57,6 +68,7 @@ function wrapStatement(statement: EngineStatement): SqliteStatement {
 }
 
 function wrapDatabase(database: EngineDatabase, isTransaction: () => boolean, dispose: () => void): SqliteDatabase {
+	let closed = false;
 	return {
 		exec(sql: string) {
 			database.exec(sql);
@@ -68,7 +80,9 @@ function wrapDatabase(database: EngineDatabase, isTransaction: () => boolean, di
 			return isTransaction();
 		},
 		[Symbol.dispose]() {
+			if (closed) return;
 			dispose();
+			closed = true;
 		},
 	};
 }
@@ -77,18 +91,59 @@ function isBunRuntime(): boolean {
 	return typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
 }
 
-function openBunDatabase(options: OpenSqliteDatabaseOptions): SqliteDatabase {
-	const bunSqlite = require("bun:sqlite") as {
-		Database: new (filename: string) => EngineDatabase & { close(): void; inTransaction: boolean };
-	};
-	const database = new bunSqlite.Database(options.databasePath);
+/** Configures a Bun connection and finalizes its live statements before releasing the SQLite file handle. */
+export function wrapBunDatabase(
+	database: BunEngineDatabase,
+	options?: Pick<OpenSqliteDatabaseOptions, "busyTimeoutMs">,
+): SqliteDatabase {
+	const busyTimeoutMs = options?.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS;
+	try {
+		if (!Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0)
+			throw new RangeError("SQLite busyTimeoutMs must be a non-negative integer");
+		database.exec(`PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyTimeoutMs};`);
+	} catch (error) {
+		try {
+			database.close(true);
+		} catch (cleanup) {
+			throw new AggregateError([error, cleanup], "Bun SQLite configuration and cleanup failed");
+		}
+		throw error;
+	}
+	const liveStatements = new Set<WeakRef<BunEngineStatement>>();
+	const statementCleanup = new FinalizationRegistry<WeakRef<BunEngineStatement>>((ref) => liveStatements.delete(ref));
 	return wrapDatabase(
-		database,
+		{
+			exec: (sql) => database.exec(sql),
+			prepare(sql) {
+				const statement = database.prepare(sql);
+				const ref = new WeakRef(statement);
+				liveStatements.add(ref);
+				statementCleanup.register(statement, ref, ref);
+				return statement;
+			},
+		},
 		() => database.inTransaction,
 		() => {
-			database.close();
+			for (const ref of [...liveStatements]) {
+				try {
+					ref.deref()?.finalize?.();
+				} catch {
+					// Retain this statement in case strict close also fails and disposal is retried.
+					continue;
+				}
+				statementCleanup.unregister(ref);
+				liveStatements.delete(ref);
+			}
+			database.close(true);
+			for (const ref of liveStatements) statementCleanup.unregister(ref);
+			liveStatements.clear();
 		},
 	);
+}
+
+function openBunDatabase(options: OpenSqliteDatabaseOptions): SqliteDatabase {
+	const bunSqlite = require("bun:sqlite") as { Database: new (filename: string) => BunEngineDatabase };
+	return wrapBunDatabase(new bunSqlite.Database(options.databasePath), options);
 }
 
 function openNodeDatabase(options: OpenSqliteDatabaseOptions): SqliteDatabase {
@@ -101,7 +156,7 @@ function openNodeDatabase(options: OpenSqliteDatabaseOptions): SqliteDatabase {
 	};
 	const database = new nodeSqlite.DatabaseSync(options.databasePath, {
 		enableForeignKeyConstraints: true,
-		timeout: options.busyTimeoutMs ?? 5_000,
+		timeout: options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS,
 	});
 	return wrapDatabase(
 		database,

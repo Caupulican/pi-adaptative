@@ -69,24 +69,26 @@ export function computeRetryDelayMs(policy: RetryPolicy, attempt: number, opts?:
  * Abortable sleep on `timers`: resolves after ms, rejects with the abort reason if the signal fires. The pending sleep
  * keeps the process alive (a one-shot run must not exit in the middle of a backoff it is waiting out).
  */
-export function sleepAbortable(ms: number, signal?: AbortSignal, timers: TimerPort = SYSTEM_TIMER_PORT): Promise<void> {
-	return new Promise((resolve, reject) => {
-		if (signal?.aborted) {
-			reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
-			return;
-		}
-		const timer = timers.setTimeout(
-			() => {
-				signal?.removeEventListener("abort", onAbort);
-				resolve();
-			},
-			ms,
-			{ keepAlive: true },
-		);
-		const onAbort = () => {
-			timers.clearTimeout(timer);
-			reject(signal?.reason instanceof Error ? signal.reason : new Error("Aborted"));
-		};
-		signal?.addEventListener("abort", onAbort, { once: true });
-	});
+export async function sleepAbortable(
+	ms: number,
+	signal?: AbortSignal,
+	timers: TimerPort = SYSTEM_TIMER_PORT,
+	abortReason: (signal: AbortSignal) => unknown = (s) => (s.reason instanceof Error ? s.reason : new Error("Aborted")),
+): Promise<void> {
+	if (signal?.aborted) throw abortReason(signal);
+	let onAbort: (() => void) | undefined;
+	try {
+		await new Promise<void>((resolve, reject) => {
+			const timer = timers.setTimeout(resolve, ms, { keepAlive: true });
+			if (!signal) return;
+			onAbort = () => {
+				timers.clearTimeout(timer);
+				reject(abortReason(signal));
+			};
+			if (signal.aborted) onAbort();
+			else signal.addEventListener("abort", onAbort, { once: true });
+		});
+	} finally {
+		if (onAbort) signal?.removeEventListener("abort", onAbort);
+	}
 }

@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Compiled Windows binaries now finalize prepared `bun:sqlite` statements and close SQLite file handles immediately on disposal. Continuous-chat queue migration and atomic file promotion retry transient Windows `EBUSY`, `EPERM`, and `EACCES` errors.
+
 ## [0.105.7] - 2026-11-30
 
 ### Changed

@@ -38,7 +38,7 @@ export class ContinuousChatRecordProjection {
 	private readonly fileIdentity: { dev: number; ino: number };
 	constructor(path: string, allowCreate: boolean, writable = true) {
 		this.path = path;
-		this.db = constructSqliteDatabase({ databasePath: path }, (db) => {
+		const opened = constructSqliteDatabase({ databasePath: path }, (db) => {
 			db.exec("PRAGMA busy_timeout=5000; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;");
 			const version = db.prepare("PRAGMA user_version").get()?.user_version;
 			if (version !== 1 && !(version === 0 && allowCreate))
@@ -70,10 +70,11 @@ export class ContinuousChatRecordProjection {
 				);
 			}
 			if (!writable) db.exec("PRAGMA query_only=ON;");
-			return db;
+			const file = statSync(path);
+			return { db, fileIdentity: { dev: file.dev, ino: file.ino } };
 		});
-		const stat = statSync(path);
-		this.fileIdentity = { dev: stat.dev, ino: stat.ino };
+		this.db = opened.db;
+		this.fileIdentity = opened.fileIdentity;
 	}
 	close(): void {
 		this.db[Symbol.dispose]();

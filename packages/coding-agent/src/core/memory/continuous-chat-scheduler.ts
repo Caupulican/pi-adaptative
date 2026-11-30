@@ -250,6 +250,7 @@ export class ContinuousChatScheduler {
 	}
 
 	close(): void {
+		this.statements.clear();
 		this.db[Symbol.dispose]();
 	}
 	private storedLengthRule(): number {

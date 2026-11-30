@@ -58,6 +58,7 @@ import {
 	readKeysHeader,
 	readRecordAt,
 	rebuildKeysIndex,
+	removeNodeIndexFile,
 	withContinuousChatBatchLookup,
 	writeDurableAtomic,
 	writeNodeIndexAtomic,
@@ -1335,13 +1336,12 @@ export class ContinuousChatStore {
 			await checkpointContinuousChatRecovery(signal);
 			const name = `${level}.idx`;
 			written.add(name);
-			await writeNodeIndexAtomic(join(this.nodeIndexDir, name), levelData.highest, levelData.entries);
+			await writeNodeIndexAtomic(join(this.nodeIndexDir, name), levelData.highest, levelData.entries, signal);
 			byLevel.delete(level);
 		}
 		for (const name of await readdir(this.nodeIndexDir)) {
-			signal?.throwIfAborted();
 			if (!/^\d+\.idx$/.test(name) || written.has(name)) continue;
-			await unlink(join(this.nodeIndexDir, name));
+			await removeNodeIndexFile(join(this.nodeIndexDir, name), signal);
 		}
 		this.nodeCache.clear();
 	}

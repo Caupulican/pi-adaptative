@@ -1,4 +1,5 @@
-import { SYSTEM_TIMER_PORT, type TimerPort } from "../timer-port.ts";
+import { sleepAbortable } from "../reliability/retry.ts";
+import type { TimerPort } from "../timer-port.ts";
 
 /**
  * Windows Defender and the Search indexer open a freshly written file without FILE_SHARE_DELETE.
@@ -30,9 +31,11 @@ function sleepMs(ms: number): void {
 
 export interface Win32TransientRetryOptions {
 	/** Runs before every attempt, including after a backoff wait; a throw ends the retry with that error. */
-	readonly beforeAttempt?: () => void;
+	readonly beforeAttempt?: () => void | Promise<void>;
+	/** Cancels outstanding backoff and prevents further filesystem attempts. */
+	readonly signal?: AbortSignal;
 	/**
-	 * The clock the backoff waits on. Defaults to {@link SYSTEM_TIMER_PORT}; each wait keeps the process alive, because
+	 * The clock the backoff waits on. Defaults to the system timer port; each wait keeps the process alive, because
 	 * the caller's own result is behind it. A host that drives time itself passes its own port.
 	 */
 	readonly timers?: TimerPort;
@@ -47,19 +50,25 @@ export async function retryTransientWin32(
 	operation: () => void | Promise<void>,
 	options: Win32TransientRetryOptions = {},
 ): Promise<void> {
-	const timers = options.timers ?? SYSTEM_TIMER_PORT;
+	const { signal } = options;
 	const isTransient = options.isTransientError ?? isTransientWin32FsError;
 	for (let attempt = 0; attempt <= WIN32_TRANSIENT_RETRY_ATTEMPTS; attempt++) {
-		options.beforeAttempt?.();
+		signal?.throwIfAborted();
+		const validation = options.beforeAttempt?.();
+		if (validation) await validation;
+		signal?.throwIfAborted();
 		try {
 			await operation();
 			return;
 		} catch (err) {
 			if (!isTransient(err) || attempt === WIN32_TRANSIENT_RETRY_ATTEMPTS) throw err;
 			const backoffMs = Math.min(WIN32_TRANSIENT_RETRY_MIN_MS * 2 ** attempt, WIN32_TRANSIENT_RETRY_MAX_MS);
-			await new Promise<void>((resolve) => {
-				timers.setTimeout(resolve, backoffMs, { keepAlive: true });
-			});
+			await sleepAbortable(
+				backoffMs,
+				signal,
+				options.timers,
+				(aborted) => aborted.reason ?? new DOMException("The operation was aborted.", "AbortError"),
+			);
 		}
 	}
 }
