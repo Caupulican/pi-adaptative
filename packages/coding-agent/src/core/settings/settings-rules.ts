@@ -475,7 +475,7 @@ export function normalizeBedrockScopeSettings(
 }
 
 /** The Decision graph's share of the conversation zone: the default and the bounds every writer clamps to. */
-export const DEFAULT_GRAPH_FRACTION = 0.32;
+export const DEFAULT_GRAPH_FRACTION = 0.3;
 export const MIN_GRAPH_FRACTION = 0.25;
 export const MAX_GRAPH_FRACTION = 0.5;
 

@@ -267,6 +267,7 @@ export class FlowTrace {
 		// Collection handoffs are maintenance metadata; their judgments and warnings have their own flow events.
 		knowledge_collection: () => {},
 		thinking_level_changed: () => {},
+		model_select: () => {},
 		// Memory activation is session state; a failed one reaches the trace as its warning.
 		memory_activation: () => {},
 	};

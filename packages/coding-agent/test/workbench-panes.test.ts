@@ -8,9 +8,11 @@ import { BashExecutionComponent } from "../src/modes/interactive/components/bash
 import type { DecisionGraphModel } from "../src/modes/interactive/components/decision-graph-model.ts";
 import { ViewportSelection } from "../src/modes/interactive/components/viewport-selection.ts";
 import { WorkbenchComponent, type WorkbenchGeometry } from "../src/modes/interactive/components/workbench.ts";
+import { surfaceRow } from "../src/modes/interactive/components/workbench-pane.ts";
 import { createExecutionPreview } from "../src/modes/interactive/components/workbench-tool-preview.ts";
 import { WorkbenchController } from "../src/modes/interactive/workbench-controller.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
+import { theme } from "../src/presentation/theme-model.ts";
 
 beforeAll(() => {
 	setInterfaceLanguage("en");
@@ -209,6 +211,41 @@ it("shows the Conversation/Execution column divider at a draggable cell", () => 
 	const row = view.conversationTop;
 	expect(rows[row]?.at(column)).toBe("│");
 	expect(view.hitTest(column, row)).toBe("columnSplit");
+});
+
+it.each([91, 119, 163])("joins the default stacked dividers at %i columns", (columns) => {
+	const { view } = setup();
+	view.setInspector([{ id: "orchestration", body: ["Root"] }]);
+	view.setExecution(new Text("Log", 0, 0));
+	const frame = view.render(columns);
+	const rows = frame.map(stripVTControlCharacters);
+	const upper = rows.findIndex((line) => line.includes("Orchestration") && line.includes("Execution"));
+	const lower = view.conversationTop - 1;
+	const rule = Math.floor(columns * 0.3);
+	const dock = view.conversationTop + view.conversationHeight;
+	expect(rows).toHaveLength(24);
+	expect(rows[upper]?.at(rule)).toBe("│");
+	expect(frame[upper]).toContain(surfaceRow(`${theme.fg("borderMuted", "│")} `, 2));
+	expect(rows[lower]).toContain("Chats");
+	expect(rows[lower]?.at(rule)).toBe("│");
+	expect(rows[view.dividerRow]?.at(rule)).toBe("┼");
+	expect(rows[dock]?.at(rule)).toBe("┴");
+	expect(view.hitTest(rule, dock)).toBe("other");
+});
+
+it("terminates both side-by-side dividers above the dock", () => {
+	const { view } = setup();
+	view.toggleLayout();
+	const rows = view.render(224).map(stripVTControlCharacters);
+	const dock = view.conversationTop + view.conversationHeight;
+	const split = view.columnSplitStart + 1;
+	expect(rows).toHaveLength(24);
+	expect(visibleWidth(rows[dock]!)).toBe(224);
+	for (const column of [view.resolvedGraphWidth(split), split]) {
+		expect(rows[dock - 1]?.at(column)).toBe("│");
+		expect(rows[dock]?.at(column)).toBe("┴");
+		expect(view.hitTest(column, dock)).toBe("other");
+	}
 });
 
 it("samples the graph only when it can fit inside the actual conversation column", () => {
@@ -524,4 +561,25 @@ it.each(["success", "failure"])("ignores a superseded clipboard %s notice", asyn
 	else older.reject(new Error("older failure"));
 	await pending;
 	expect(notice).toHaveBeenCalledTimes(1);
+});
+
+it.each([40, 60, 80, 100, 120, 160])("fits every frame row to %i cells across pane configurations", (width) => {
+	const { view, conversation } = setup();
+	conversation.addChild(new Text("Short conversation", 0, 0));
+	view.setInspector([{ id: "orchestration", body: ["Root"] }]);
+	view.setExecution(new Text("Log", 0, 0));
+	for (const layout of ["stacked", "columns"] as const) {
+		for (const leftPane of ["shown", "hidden"] as const) {
+			view.applyGeometry({ ...view.geometry(), layout, leftPane });
+			for (const title of [undefined, "Short title"]) {
+				view.setHeadline({ title });
+				const rows = view.render(width);
+				expect(rows).toHaveLength(24);
+				expect(rows.every((row) => visibleWidth(row) === width)).toBe(true);
+			}
+		}
+	}
+	const emergency = setup(() => 5).view.render(width);
+	expect(emergency).toHaveLength(5);
+	expect(emergency.every((row) => visibleWidth(row) === width)).toBe(true);
 });

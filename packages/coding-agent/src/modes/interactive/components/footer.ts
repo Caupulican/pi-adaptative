@@ -86,7 +86,7 @@ function formatExtensionStatuses(statuses: ReadonlyMap<string, string>): string[
 /**
  * Format token counts for compact footer display.
  */
-function formatTokens(count: number): string {
+export function formatTokens(count: number): string {
 	if (count < 1000) return count.toString();
 	if (count < 10000) return `${(count / 1000).toFixed(1)}k`;
 	if (count < 1000000) return `${Math.round(count / 1000)}k`;
@@ -246,6 +246,46 @@ export class FooterComponent implements Component {
 		return snapshot;
 	}
 
+	fastModeEnabled(): boolean {
+		return getFastModeStatus({
+			model: this.session.model,
+			settingsManager: this.services.settingsManager,
+			getFastModeCatalog: (model) => this.session.getFastModeCatalog(model),
+		}).enabled;
+	}
+
+	cacheHitPercent(includePersisted = false): number | undefined {
+		const state = this.session.state;
+		let lastAssistantUsage: { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined;
+		if (state.messages && state.messages.length > 0) {
+			for (let i = state.messages.length - 1; i >= 0; i--) {
+				const m = state.messages[i];
+				if (m.role === "assistant" && m.usage) {
+					lastAssistantUsage = m.usage;
+					break;
+				}
+			}
+		}
+		if (!lastAssistantUsage && includePersisted) {
+			const entries = this.services.sessionManager.getEntries();
+			for (let i = entries.length - 1; i >= 0; i--) {
+				const e = entries[i];
+				if (e.type === "message" && e.message.role === "assistant" && e.message.usage) {
+					lastAssistantUsage = e.message.usage;
+					break;
+				}
+			}
+		}
+		if (lastAssistantUsage) {
+			const u = lastAssistantUsage;
+			const totalInputWithCache = u.input + u.cacheRead + u.cacheWrite;
+			if (totalInputWithCache > 0 && (u.cacheRead > 0 || u.cacheWrite > 0)) {
+				return Math.round((u.cacheRead / totalInputWithCache) * 100);
+			}
+		}
+		return undefined;
+	}
+
 	render(width: number): string[] {
 		if (this.operatorFooter && !this.diagnosticsMode) {
 			// Location and branch live on the Workbench title strip; operator truth lives on the POV
@@ -284,34 +324,8 @@ export class FooterComponent implements Component {
 		if (totalCacheRead) statsParts.push(`R${formatTokens(totalCacheRead)}`);
 		if (totalCacheWrite) statsParts.push(`W${formatTokens(totalCacheWrite)}`);
 
-		let lastAssistantUsage: { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined;
-		if (state.messages && state.messages.length > 0) {
-			for (let i = state.messages.length - 1; i >= 0; i--) {
-				const m = state.messages[i];
-				if (m.role === "assistant" && m.usage) {
-					lastAssistantUsage = m.usage;
-					break;
-				}
-			}
-		}
-		if (!lastAssistantUsage) {
-			const entries = this.services.sessionManager.getEntries();
-			for (let i = entries.length - 1; i >= 0; i--) {
-				const e = entries[i];
-				if (e.type === "message" && e.message.role === "assistant" && e.message.usage) {
-					lastAssistantUsage = e.message.usage;
-					break;
-				}
-			}
-		}
-		if (lastAssistantUsage) {
-			const u = lastAssistantUsage;
-			const totalInputWithCache = u.input + u.cacheRead + u.cacheWrite;
-			if (totalInputWithCache > 0 && (u.cacheRead > 0 || u.cacheWrite > 0)) {
-				const hitRate = Math.round((u.cacheRead / totalInputWithCache) * 100);
-				statsParts.push(text.cacheHitRate(hitRate));
-			}
-		}
+		const hitRate = this.cacheHitPercent(true);
+		if (hitRate !== undefined) statsParts.push(text.cacheHitRate(hitRate));
 
 		const usingSubscription = state.model ? this.services.modelRegistry.isUsingSubscription(state.model) : false;
 		statsParts.push(...formatFooterCostParts(costSummary, 3, { subscription: usingSubscription }));
@@ -351,11 +365,7 @@ export class FooterComponent implements Component {
 
 		// Add model display name on the right side, plus thinking level if model supports it
 		const modelName = state.model?.name || state.model?.id || text.noModel;
-		const fastModeEnabled = getFastModeStatus({
-			model: this.session.model,
-			settingsManager: this.services.settingsManager,
-			getFastModeCatalog: (model) => this.session.getFastModeCatalog(model),
-		}).enabled;
+		const fastModeEnabled = this.fastModeEnabled();
 		const modelDisplayName = fastModeEnabled ? `${modelName} ${text.fastBadge}` : modelName;
 
 		// Calculate available space for padding (minimum 2 spaces between stats and model)

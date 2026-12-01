@@ -16,7 +16,7 @@ import {
 	type SessionTaskAndModelSummary,
 } from "../cost/cost-summary.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
-import { describeProviderAccountKey, providerAccountKey } from "./account-key.ts";
+import { describeProviderAccountKey, effectiveAccountKey } from "./account-key.ts";
 import { entryKey } from "./ledger.ts";
 import type { ProviderLimitReason, ProviderUsageRecord } from "./limit-state.ts";
 import type { ProviderLoadView } from "./load-view.ts";
@@ -46,6 +46,15 @@ export type AccountUsageFetchState =
 	| { kind: "pending"; last?: AccountUsageSnapshot }
 	| { kind: "fetched"; snapshot: AccountUsageSnapshot; nextRefreshAt?: number }
 	| { kind: "failed"; at: number; error: string; last?: AccountUsageSnapshot; nextRefreshAt?: number };
+
+/** Most recent successful observation, including one retained during a refresh or failure. */
+export function latestUsageSnapshot(state: AccountUsageFetchState): AccountUsageSnapshot | undefined {
+	return state.kind === "fetched"
+		? state.snapshot
+		: state.kind === "pending" || state.kind === "failed"
+			? state.last
+			: undefined;
+}
 
 export type AccountAuthKind = "subscription" | "oauth" | "api_key" | "environment" | "models_json" | "headers";
 
@@ -114,6 +123,7 @@ export interface UsageOverviewRegistry {
 	getProviderAuthStatus(provider: string): { configured: boolean; source?: string };
 	getApiKeyForProvider(provider: string): Promise<string | undefined>;
 	readonly authStorage: {
+		getRuntimeApiKey?(provider: string): string | undefined;
 		get(provider: string): AuthCredential | undefined;
 		getOAuthProviders(): ReadonlyArray<{ id: string; isSubscription?: boolean }>;
 		getOAuthRequestHeaders(provider: string, apiKey: string): Record<string, string> | undefined;
@@ -148,6 +158,7 @@ export const OPENROUTER_PROVIDER = "openrouter";
 export const XAI_PROVIDER = "xai";
 
 function authKind(registry: UsageOverviewRegistry, provider: string): AccountAuthKind {
+	if (registry.authStorage.getRuntimeApiKey?.(provider)) return "environment";
 	let credential: AuthCredential | undefined;
 	try {
 		credential = registry.authStorage.get(provider);
@@ -168,13 +179,7 @@ function authKind(registry: UsageOverviewRegistry, provider: string): AccountAut
 
 export function listAuthenticatedAccounts(registry: UsageOverviewRegistry): AuthenticatedAccount[] {
 	return registry.getAuthenticatedProviders().map((provider) => {
-		let credential: AuthCredential | undefined;
-		try {
-			credential = registry.authStorage.get(provider);
-		} catch {
-			credential = undefined;
-		}
-		const accountKey = providerAccountKey(provider, credential);
+		const accountKey = effectiveAccountKey(registry.authStorage, provider);
 		return {
 			provider,
 			displayName: registry.getProviderDisplayName(provider),

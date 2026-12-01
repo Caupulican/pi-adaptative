@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+### Changed
+
+- The Workbench bottom bar shows the context-window gauge, prompt-cache hit rate and countdown alongside the branch, pull request, model and thinking level. Supported subscription and OAuth accounts also show live five-hour and weekly quota usage, including weekly-only plans. On narrower terminals the readings shorten to fit.
+- Pane header controls now use text color and weight to indicate selection.
+
+### Fixed
+
+- The upper and lower Workbench dividers align at the default 30% split and meet at a `┼`. Pane backgrounds continue through their seams, and visible dividers end at a `┴` above the input dock when there is room.
+
 ## [0.105.8] - 2026-11-30
 
 ### Changed

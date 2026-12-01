@@ -31,6 +31,7 @@ import {
 	InMemoryAuthStorageBackend,
 	type ProviderRefreshLease,
 } from "./auth-storage-backend.ts";
+import { IndependentObserverSet } from "./observer-dispatch.ts";
 import { getCachedConfigValue, isCommandConfigValue, resolveConfigValue } from "./resolve-config-value.ts";
 import { isCredentialSecretKey } from "./secrets/credential-content-mock.ts";
 
@@ -146,6 +147,7 @@ type OAuthStorageRevision = {
  * Credential storage backed by a JSON file.
  */
 export class AuthStorage {
+	private readonly changeListeners = new IndependentObserverSet<(provider?: string) => void>();
 	private data: AuthStorageData = {};
 	private dataRevision = 0;
 	private reloadRevision = 0;
@@ -180,12 +182,25 @@ export class AuthStorage {
 		return AuthStorage.fromStorage(storage);
 	}
 
+	onDidChange(listener: (provider?: string) => void): () => void {
+		return this.changeListeners.subscribe(listener);
+	}
+
+	private notifyChange(provider?: string): void {
+		this.changeListeners.notify(
+			(listener) => listener(provider),
+			(error) => this.recordError(error),
+		);
+	}
+
 	/**
 	 * Set a runtime API key override (not persisted to disk).
 	 * Used for CLI --api-key flag.
 	 */
 	setRuntimeApiKey(provider: string, apiKey: string): void {
+		if (this.runtimeOverrides.get(provider) === apiKey) return;
 		this.runtimeOverrides.set(provider, apiKey);
+		this.notifyChange(provider);
 	}
 
 	/** Effective explicit override, without refreshing credentials or executing key commands. */
@@ -197,7 +212,7 @@ export class AuthStorage {
 	 * Remove a runtime API key override.
 	 */
 	removeRuntimeApiKey(provider: string): void {
-		this.runtimeOverrides.delete(provider);
+		if (this.runtimeOverrides.delete(provider)) this.notifyChange(provider);
 	}
 
 	/**
@@ -206,6 +221,7 @@ export class AuthStorage {
 	 */
 	setFallbackResolver(resolver: (provider: string) => string | undefined): void {
 		this.fallbackResolver = resolver;
+		this.notifyChange();
 	}
 
 	private recordError(error: unknown): void {
@@ -249,6 +265,7 @@ export class AuthStorage {
 			this.reloadRevision = ++this.dataRevision;
 			this.providerRevisions.clear();
 			this.loadError = null;
+			this.notifyChange();
 		} catch (error) {
 			this.loadError = error as Error;
 			this.recordError(error);
@@ -307,9 +324,11 @@ export class AuthStorage {
 		if (credential) this.data[provider] = credential;
 		else delete this.data[provider];
 		this.providerRevisions.set(provider, ++this.dataRevision);
+		const recovering = this.loadError !== null;
 		const persisted = this.persistProviderChange(provider, credential);
 		if (persisted) this.unpersistedChanges.delete(provider);
 		else if (type) this.unpersistedChanges.set(provider, type);
+		this.notifyChange(recovering && persisted ? undefined : provider);
 		return persisted;
 	}
 
@@ -535,6 +554,8 @@ export class AuthStorage {
 		// Fence the returned key as well as the cache: a superseded rotation must not
 		// authorize a pending request after a local logout, replacement or reload.
 		if (!committed || this.captureOAuthStorageRevision(providerId).provider !== revision.provider) return undefined;
+		const previous = this.data;
+		const previousCredential = previous[providerId];
 		if (this.dataRevision === revision.data) {
 			this.importDurableSnapshot(committed.data);
 		} else {
@@ -548,6 +569,11 @@ export class AuthStorage {
 		}
 		this.providerRevisions.set(providerId, ++this.dataRevision);
 		this.loadError = null;
+		if (previous !== this.data) {
+			if (!isDeepStrictEqual(previous, this.data)) this.notifyChange();
+		} else if (!isDeepStrictEqual(previousCredential, this.data[providerId])) {
+			this.notifyChange(providerId);
+		}
 		return committed.result;
 	}
 
@@ -680,6 +706,7 @@ export class AuthStorage {
 					this.data[providerId] = fallbackCandidate;
 					this.unpersistedChanges.set(providerId, "oauth");
 					this.providerRevisions.set(providerId, ++this.dataRevision);
+					this.notifyChange(providerId);
 					result = fallbackCandidate.refreshRefused ? undefined : fallbackCandidate;
 				} else if (!retryCommitted && this.unpersistedChanges.has(providerId)) {
 					result = undefined;

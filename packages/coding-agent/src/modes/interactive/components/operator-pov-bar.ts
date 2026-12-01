@@ -20,7 +20,7 @@ import type { SessionWorkState } from "../../../core/session-work-state.ts";
 import { type SemanticPlaneHealth, semanticPlaneHealthValue } from "../../../core/system-one/semantic-plane-health.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import type { ActivityStatusRow } from "./activity-lane.ts";
-import { SELF_COMPACTION_GAUGE_GLYPHS, selfCompactionGauge } from "./self-compaction-gauge.ts";
+import { paintGauge, selfCompactionGauge } from "./self-compaction-gauge.ts";
 
 /**
  * Everything the POV bar reads. Each getter is a live read of canonical runtime state — the
@@ -110,20 +110,6 @@ function formatCost(value: number): string {
 	return `$${interfaceText().reports.formats.amount(value, 3)}`;
 }
 
-const GAUGE_TONES: Readonly<Record<string, "accent" | "text" | "dim" | "muted" | "warning" | "error">> = {
-	[SELF_COMPACTION_GAUGE_GLYPHS.cached]: "accent",
-	[SELF_COMPACTION_GAUGE_GLYPHS.used]: "text",
-	[SELF_COMPACTION_GAUGE_GLYPHS.free]: "dim",
-	[SELF_COMPACTION_GAUGE_GLYPHS.notice]: "muted",
-	[SELF_COMPACTION_GAUGE_GLYPHS.warning]: "warning",
-	[SELF_COMPACTION_GAUGE_GLYPHS.forced]: "error",
-};
-
-/** The gauge's glyphs in their own tones: cached and used fill, free recedes, the trigger marks warn. */
-function paintGauge(bar: string): string {
-	return [...bar].map((glyph) => theme.fg(GAUGE_TONES[glyph] ?? "dim", glyph)).join("");
-}
-
 /**
  * System One in words, only when it is doing or needing something: judging (accent), degraded with the reason,
  * configured with no decision engine, or holding uncertain judgments. A healthy, idle or off System One says nothing;
@@ -153,7 +139,10 @@ function ciStyled(state: "running" | "red"): string {
  * Builds the full segment list from live state. Width handling is separate so the content is
  * testable as data; see {@link layoutOperatorPovSegments}.
  */
-export function buildOperatorPovSegments(source: OperatorPovSource): OperatorPovSegment[] {
+export function buildOperatorPovSegments(
+	source: OperatorPovSource,
+	options?: { omitContext?: boolean },
+): OperatorPovSegment[] {
 	const operator = interfaceText().frame.operator;
 	const projection = source.getProjection();
 	const route = source.getRouteSnapshot();
@@ -444,24 +433,26 @@ export function buildOperatorPovSegments(source: OperatorPovSource): OperatorPov
 		});
 	}
 
-	const view = source.getSelfCompactionView?.();
-	const gauge = view ? selfCompactionGauge(view) : null;
-	const contextPercent = projection.context?.percent;
-	if (gauge) {
-		const reading = [gauge.percent, gauge.tag].filter(Boolean).join(" ");
-		segments.push({
-			id: "ctx",
-			label: operator.context,
-			value: `${gauge.bar} ${reading}`,
-			compact: reading,
-			styled: `${paintGauge(gauge.bar)} ${gauge.tone ? theme.fg(gauge.tone, reading) : reading}`,
-			...(gauge.cycle ? { extension: gauge.cycle } : {}),
-			dropOrder: gauge.tag ? 45 : 10,
-			bare: true,
-		});
-	} else if (projection.context) {
-		const reading = contextPercent === undefined ? "?%" : `${contextPercent.toFixed(1)}%`;
-		segments.push({ id: "ctx", label: operator.context, value: reading, dropOrder: 10, bare: true });
+	if (!options?.omitContext) {
+		const view = source.getSelfCompactionView?.();
+		const gauge = view ? selfCompactionGauge(view) : null;
+		const contextPercent = projection.context?.percent;
+		if (gauge) {
+			const reading = [gauge.percent, gauge.tag].filter(Boolean).join(" ");
+			segments.push({
+				id: "ctx",
+				label: operator.context,
+				value: `${gauge.bar} ${reading}`,
+				compact: reading,
+				styled: `${paintGauge(gauge.bar)} ${gauge.tone ? theme.fg(gauge.tone, reading) : reading}`,
+				...(gauge.cycle ? { extension: gauge.cycle } : {}),
+				dropOrder: gauge.tag ? 45 : 10,
+				bare: true,
+			});
+		} else if (projection.context) {
+			const reading = contextPercent === undefined ? "?%" : `${contextPercent.toFixed(1)}%`;
+			segments.push({ id: "ctx", label: operator.context, value: reading, dropOrder: 10, bare: true });
+		}
 	}
 
 	return segments;
@@ -518,9 +509,11 @@ export function layoutOperatorPovSegments(
 
 	const leftRoom = (): number => width - (kept.length ? visibleWidth(renderBlock(kept)) + separator : 0);
 	while (leftRoom() < preferredWidth) {
-		const droppable = kept.filter((segment) => segment.dropOrder > 0).sort((a, b) => a.dropOrder - b.dropOrder);
-		if (droppable.length > 0) {
-			const victim = droppable[0];
+		const lowPriority = kept
+			.filter((segment) => segment.dropOrder > 0 && segment.dropOrder < 15)
+			.sort((a, b) => a.dropOrder - b.dropOrder);
+		if (lowPriority.length > 0) {
+			const victim = lowPriority[0];
 			kept = kept.filter((segment) => segment !== victim);
 			continue;
 		}
@@ -530,6 +523,12 @@ export function layoutOperatorPovSegments(
 		}
 		if (!compact && kept.some((segment) => segment.compact)) {
 			compact = true;
+			continue;
+		}
+		const highPriority = kept.filter((segment) => segment.dropOrder >= 15).sort((a, b) => a.dropOrder - b.dropOrder);
+		if (highPriority.length > 0) {
+			const victim = highPriority[0];
+			kept = kept.filter((segment) => segment !== victim);
 			continue;
 		}
 		break;

@@ -105,6 +105,8 @@ it.each(["stacked", "columns"] as const)("uses one status row in the %s layout",
 	expect(rows.filter((line) => line.includes("Working"))).toHaveLength(1);
 	expect(rows[editorIndex - 1]).toContain("Working (3s)");
 	expect(rows[editorIndex - 1]).toContain("$1.230");
+	expect(rows[editorIndex - 2]).toMatch(/^[─┴]+$/);
+	expect(view.hitTest(1, editorIndex - 2)).toBe("other");
 	expect(rows.join("\n")).not.toContain(interfaceText().status.operatorTurn);
 });
 

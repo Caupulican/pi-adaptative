@@ -159,11 +159,10 @@ export function drawChatRosterPane(input: ChatRosterPaneInput): ChatRosterPaneDr
 					{
 						action: "toggleLeftPaneMode" as const,
 						label: text.panes.graphChip(text.panes.graphView(graphView)),
-						raised: true,
 					},
 				]
 			: []),
-		{ action: "switchChat", label: text.panes.modal, raised: true },
+		{ action: "switchChat", label: text.panes.modal },
 	];
 	return {
 		lines: pane.render(text.panes.chats, meta, rows, originX, top, width, height, false, actions, mouseMode),

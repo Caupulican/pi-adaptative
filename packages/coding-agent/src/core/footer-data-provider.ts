@@ -98,7 +98,7 @@ function shouldPollGitHead(repoDir: string): boolean {
 
 function readHeadBranch(paths: GitPaths): string {
 	const content = readFileSync(paths.headPath, "utf8").trim();
-	return content.startsWith("ref: refs/heads/") ? content.slice(16) : "detached";
+	return content.startsWith("ref: refs/heads/") ? content.slice(16) : "HEAD";
 }
 
 /**
@@ -158,6 +158,12 @@ export class FooterDataProvider implements ReadonlyFooterDataProvider {
 
 	/** Current git branch, null if not in repo, "detached" if detached HEAD */
 	getGitBranch(): string | null {
+		const ref = this.getGitHeadRef();
+		return ref === "HEAD" ? "detached" : ref;
+	}
+
+	/** Short branch name, HEAD for a detached checkout, or null outside a repository. */
+	getGitHeadRef(): string | null {
 		if (this.cachedBranch === undefined) {
 			this.cachedBranch = this.resolveGitBranchSync();
 		}
@@ -279,7 +285,7 @@ export class FooterDataProvider implements ReadonlyFooterDataProvider {
 		try {
 			if (!this.gitPaths) return null;
 			const branch = readHeadBranch(this.gitPaths);
-			return branch === ".invalid" ? (resolveBranchWithGitSync(this.gitPaths.repoDir) ?? "detached") : branch;
+			return branch === ".invalid" ? (resolveBranchWithGitSync(this.gitPaths.repoDir) ?? "HEAD") : branch;
 		} catch {
 			return null;
 		}
@@ -289,9 +295,7 @@ export class FooterDataProvider implements ReadonlyFooterDataProvider {
 		try {
 			if (!this.gitPaths) return null;
 			const branch = readHeadBranch(this.gitPaths);
-			return branch === ".invalid"
-				? ((await resolveBranchWithGitAsync(this.gitPaths.repoDir)) ?? "detached")
-				: branch;
+			return branch === ".invalid" ? ((await resolveBranchWithGitAsync(this.gitPaths.repoDir)) ?? "HEAD") : branch;
 		} catch {
 			return null;
 		}

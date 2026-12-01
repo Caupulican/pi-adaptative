@@ -61,6 +61,7 @@ export interface ModelRegistryReloadSnapshot {
 export interface ModelRegistryContract {
 	readonly authStorage: AuthStorage;
 	refresh(): void;
+	subscribeRefresh?(listener: () => void): () => void;
 	getError(): string | undefined;
 	getAll(): Model<Api>[];
 	getKnownCredentialValues(): string[];
@@ -90,4 +91,35 @@ export interface ModelRegistryContract {
 	restoreReloadSnapshot(snapshot: ModelRegistryReloadSnapshot): void;
 	unregisterProvider(providerName: string): void;
 	unregisterProviders(providerNames: Iterable<string>): void;
+}
+
+export function cloneProviderConfigInput(config: ProviderConfigInput): ProviderConfigInput {
+	return {
+		...config,
+		headers: config.headers ? { ...config.headers } : undefined,
+		oauth: config.oauth ? { ...config.oauth } : undefined,
+		models: config.models?.map((model) => ({
+			...model,
+			thinkingLevelMap: model.thinkingLevelMap ? { ...model.thinkingLevelMap } : undefined,
+			input: [...model.input],
+			cost: { ...model.cost },
+			headers: model.headers ? { ...model.headers } : undefined,
+			compat: model.compat ? { ...model.compat } : undefined,
+		})),
+		modelOverrides: config.modelOverrides
+			? Object.fromEntries(
+					Object.entries(config.modelOverrides).map(([modelId, override]) => [
+						modelId,
+						{
+							...override,
+							thinkingLevelMap: override.thinkingLevelMap ? { ...override.thinkingLevelMap } : undefined,
+							input: override.input ? [...override.input] : undefined,
+							cost: override.cost ? { ...override.cost } : undefined,
+							headers: override.headers ? { ...override.headers } : undefined,
+							compat: override.compat ? { ...override.compat } : undefined,
+						},
+					]),
+				)
+			: undefined,
+	};
 }

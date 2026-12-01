@@ -1,4 +1,5 @@
-import { type Component, Container, hyperlink, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
+import { type Component, Container, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
+import type { SelfCompactionView } from "../../../core/compaction/self-compaction-controller.ts";
 import type { ActiveChatTarget } from "../../../core/delegation/persistent-bot-team-store.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { DecisionStage } from "../../../core/operator-projection/decision-stage-log.ts";
@@ -21,12 +22,15 @@ import {
 import { type DecisionGraphModel, graphHasContent } from "./decision-graph-model.ts";
 import { DecisionGraphPane } from "./decision-graph-pane.ts";
 import { FlowAnimator } from "./flow-animator.ts";
+import type { ActiveQuotaWindows } from "./usage-window-status.ts";
 import { ViewportSelection, type ViewportSelectionBounds } from "./viewport-selection.ts";
 import {
 	dividerJunctions,
+	dockSeparator,
 	fitRow,
 	gutter,
 	labelRow,
+	paneJoinRule,
 	surfaceRow,
 	type WorkbenchDividerJunction,
 	type WorkbenchHit,
@@ -34,18 +38,14 @@ import {
 	type WorkbenchPaneTitleButton,
 } from "./workbench-pane.ts";
 import { lastUserShell } from "./workbench-shell-lookup.ts";
+import { renderWorkbenchStatusLine, type WorkbenchModelStatus } from "./workbench-status-bar.ts";
 
 export type { WorkbenchDividerJunction, WorkbenchHit } from "./workbench-pane.ts";
+export type { WorkbenchModelStatus } from "./workbench-status-bar.ts";
 
 /** The title strip names the work; run state lives in the status band. */
 export interface WorkbenchHeadline {
 	title?: string;
-}
-
-/** The model on the status line; `thinking` is absent for a model that does not reason. */
-export interface WorkbenchModelStatus {
-	name: string;
-	thinking?: string;
 }
 
 /** One inspector block: a titled group of rows (plan steps, team members). */
@@ -94,15 +94,16 @@ export interface WorkbenchOptions {
 	pullRequest?: () => PullRequestView | undefined;
 	/** The model answering and its thinking level, shown at the right of the status line. */
 	model?: () => WorkbenchModelStatus | undefined;
+	readonly contextView?: () => SelfCompactionView | undefined;
+	readonly quotaWindows?: () => ActiveQuotaWindows | undefined;
+	readonly cacheHitPercent?: () => number | undefined;
+	readonly cacheRemainingMs?: () => number | undefined;
 	viewportRows: () => number;
 	/** Mounted for focus/lifecycle but not permanently reserved above the conversation. */
 	header?: Component;
 	/** The operator POV bar: the first row of the status band, above the editor's rules. */
 	operatorStatus?: Component;
 }
-
-const THINKING_METER_LEVELS = ["minimal", "low", "medium", "high", "xhigh"];
-const THINKING_METER_CELLS = THINKING_METER_LEVELS.length;
 
 /**
  * The inspector's sections, by what they hold: `plan` is the work plan, `orchestration` what runs the work (the brain,
@@ -596,9 +597,9 @@ export class WorkbenchComponent extends Container {
 		// The way back to the roster depends on the host offering one, not on this frame having composed it:
 		// a frame on the graph skips composing the roster, and the chip must still be there to return to it.
 		if (this.options.chatRoster !== undefined) {
-			buttons.push({ action: "toggleLeftPaneMode", label: text.chats, raised: true });
+			buttons.push({ action: "toggleLeftPaneMode", label: text.chats });
 		}
-		buttons.push({ action: "graphCycle", label: pill, raised: true });
+		buttons.push({ action: "graphCycle", label: pill });
 		return buttons;
 	}
 	headerAction(column: number): WorkbenchHeaderButtonAction | undefined {
@@ -689,7 +690,7 @@ export class WorkbenchComponent extends Container {
 		const fallback = this.options.title?.() ?? "";
 		const title = this.headlineState.title || (fallback === this.options.brand ? "" : fallback);
 		// The application's own name is already on the terminal's title; the row names the work, or stays empty.
-		return title ? ` ${truncateToWidth(theme.bold(theme.fg("text", title)), inner, "…")} ` : "";
+		return fitRow(title ? ` ${truncateToWidth(theme.bold(theme.fg("text", title)), inner, "…")} ` : "", columns);
 	}
 
 	private conversationHeader(columns: number, originX = 0): string {
@@ -772,57 +773,21 @@ export class WorkbenchComponent extends Container {
 		);
 	}
 
-	/** The PR as `PR #123`, a link where the terminal supports links; the color says where the PR stands. */
-	private pullRequestLabel(view: PullRequestView): { text: string; width: number } {
-		const tone =
-			view.state === "open"
-				? "success"
-				: view.state === "merged"
-					? "syntaxType"
-					: view.state === "closed"
-						? "error"
-						: "dim";
-		const state = interfaceText().panes.pullRequestState(view.state);
-		const plain = `PR #${view.number}${view.state === "open" ? "" : ` ${state}`}`;
-		return { text: theme.fg(tone, hyperlink(plain, view.url)), width: visibleWidth(plain) };
-	}
-
-	/** The thinking level as a meter that fills and warms with the level, then its name; shift+tab steps it. */
-	private thinkingMeter(level: string): { text: string; width: number } {
-		const index = THINKING_METER_LEVELS.indexOf(level);
-		const filled = level === "off" || level === "none" ? 0 : index >= 0 ? index + 1 : THINKING_METER_CELLS;
-		const tone = theme.getThinkingBorderColor(level as Parameters<typeof theme.getThinkingBorderColor>[0]);
-		const pips = tone("█".repeat(filled)) + theme.fg("dim", "░".repeat(THINKING_METER_CELLS - filled));
-		return { text: `${pips} ${tone(level)}`, width: THINKING_METER_CELLS + 1 + visibleWidth(level) };
-	}
-
-	/** The status line under the input: the branch and its pull request at the left, the model and its thinking at the right. */
 	private statusLine(columns: number): string {
-		const inner = Math.max(0, columns - 2);
-		const model = this.options.model?.();
-		const meter = model?.thinking ? this.thinkingMeter(model.thinking) : undefined;
-		// The terminal owning the mouse is a standing fact: a wheel that does nothing in the workbench needs its reason on screen.
-		const terminalMouse = interfaceText().panes.terminalMouse;
-		const parts: { text: string; width: number }[] = [
-			...(this.mouseMode ? [] : [{ text: theme.fg("muted", terminalMouse), width: visibleWidth(terminalMouse) }]),
-			...(model ? [{ text: theme.fg("text", model.name), width: visibleWidth(model.name) }] : []),
-			...(meter ? [meter] : []),
-		];
-		const right = parts.map((part) => part.text).join("  ");
-		const rightWidth = parts.reduce((sum, part) => sum + part.width, 0) + Math.max(0, parts.length - 1) * 2;
-		const branch = this.options.branch?.() ?? "";
-		const pr = this.options.pullRequest?.();
-		const pullRequest = pr ? this.pullRequestLabel(pr) : undefined;
-		const leftRoom = Math.max(0, inner - rightWidth - (rightWidth ? 3 : 0));
-		const prRoom = pullRequest ? pullRequest.width + 2 : 0;
-		// A narrow row cuts the branch name, not the PR number or the model.
-		const shownBranch = branch ? truncateToWidth(branch, Math.max(0, leftRoom - prRoom), "…") : "";
-		const left = [shownBranch && theme.fg("mdLink", shownBranch), leftRoom >= prRoom ? pullRequest?.text : undefined]
-			.filter(Boolean)
-			.join("  ");
-		const leftWidth =
-			visibleWidth(shownBranch) + (shownBranch && pullRequest ? 2 : 0) + (pullRequest ? pullRequest.width : 0);
-		return ` ${left}${" ".repeat(Math.max(0, inner - leftWidth - rightWidth))}${right}`;
+		const options = this.options;
+		return renderWorkbenchStatusLine(
+			{
+				branch: options.branch?.(),
+				pullRequest: options.pullRequest?.(),
+				model: options.model?.(),
+				contextView: options.contextView?.(),
+				quota: options.quotaWindows?.(),
+				cacheHitPercent: options.cacheHitPercent?.(),
+				cacheRemainingMs: options.cacheRemainingMs?.(),
+				mouseMode: this.mouseMode,
+			},
+			columns,
+		);
 	}
 
 	private inspectorContent(width: number): { title: string; meta: string; lines: string[] } {
@@ -938,7 +903,9 @@ export class WorkbenchComponent extends Container {
 			);
 		}
 		if (columns >= SIDE_BY_SIDE_MIN_COLUMNS) {
-			const leftWidth = Math.max(MIN_INSPECTOR_WIDTH, Math.floor(columns * this.inspectorFraction));
+			const alignedWidth =
+				originX === 0 && this.inspectorFraction === this.graphFraction ? this.resolvedGraphWidth(columns) : 0;
+			const leftWidth = alignedWidth || Math.max(MIN_INSPECTOR_WIDTH, Math.floor(columns * this.inspectorFraction));
 			const rightX = leftWidth + 2;
 			this.splitStart = originX + Math.max(0, leftWidth - 1);
 			this.splitEnd = originX + Math.min(columns, rightX + 1);
@@ -970,8 +937,8 @@ export class WorkbenchComponent extends Container {
 			);
 			// One-column rule between the panes, on every row including the titles; then one space.
 			this.paneRuleColumn = originX + leftWidth;
-			const rule = theme.fg("borderMuted", "│");
-			return left.map((line, row) => `${line}${rule} ${right[row]}`);
+			const rule = paneJoinRule(true);
+			return left.map((line, row) => `${line}${rule}${right[row]}`);
 		}
 		const width = Math.max(1, columns - 2);
 		const inspector = this.inspectorContent(width);
@@ -1011,7 +978,7 @@ export class WorkbenchComponent extends Container {
 				this.executionTitleButtons(),
 				this.mouseMode,
 			),
-			"",
+			" ".repeat(columns),
 			...this.inspectorPane.render(
 				inspector.title,
 				inspector.meta,
@@ -1036,7 +1003,7 @@ export class WorkbenchComponent extends Container {
 		const mode = this.effectiveLeftPaneMode(zoneWidth);
 		if (!mode) return 0;
 		const minWidth = mode === "chats" ? MIN_CHAT_ROSTER_WIDTH : MIN_GRAPH_WIDTH;
-		return Math.max(minWidth, Math.min(zoneWidth - 2 - MIN_CHAT_WIDTH, Math.round(zoneWidth * this.graphFraction)));
+		return Math.max(minWidth, Math.min(zoneWidth - 2 - MIN_CHAT_WIDTH, Math.floor(zoneWidth * this.graphFraction)));
 	}
 
 	/** This frame's roster, composed on first use so a frame that draws no roster never asks the host for one. */
@@ -1114,6 +1081,15 @@ export class WorkbenchComponent extends Container {
 		this.invalidate();
 	}
 
+	private conversationRows(width: number, originX: number, height: number): string[] {
+		const inner = Math.max(1, width - 2);
+		this.conversationLeft = originX + 1;
+		this.conversationWidth = inner;
+		const body = this.conversation.render(inner, height).map((line) => fitRow(gutter(line, inner), width));
+		while (body.length < height) body.push(" ".repeat(width));
+		return [fitRow(this.conversationHeader(width, originX), width), ...body];
+	}
+
 	/**
 	 * The conversation zone: its header row and `height` rows below it. With the graph shown, the
 	 * Decision graph pane takes the left of every row (its title beside the conversation header) and
@@ -1135,18 +1111,10 @@ export class WorkbenchComponent extends Container {
 			this.graphPane.hide();
 			this.chatRosterPane.hide();
 			this.chatTargetsByRow = [];
-			const inner = Math.max(1, zoneWidth - 2);
-			this.conversationLeft = originX + 1;
-			this.conversationWidth = inner;
-			const body = this.conversation.render(inner, height).map((line) => gutter(line, inner));
-			while (body.length < height) body.push("");
-			return [this.conversationHeader(zoneWidth, originX), ...body];
+			return this.conversationRows(zoneWidth, originX, height);
 		}
 		const rightX = graphWidth + 2;
 		const rightWidth = Math.max(1, zoneWidth - rightX);
-		const inner = Math.max(1, rightWidth - 2);
-		this.conversationLeft = originX + rightX + 1;
-		this.conversationWidth = inner;
 		this.graphRuleColumn = originX + graphWidth;
 		this.leftPaneKind = mode;
 		let left: string[];
@@ -1192,36 +1160,25 @@ export class WorkbenchComponent extends Container {
 				left = Array.from({ length: height + 1 }, () => " ".repeat(graphWidth));
 			}
 		}
-		const body = this.conversation.render(inner, height).map((line) => gutter(line, inner));
-		while (body.length < height) body.push("");
-		const right = [this.conversationHeader(rightWidth, originX + rightX), ...body];
-		const rule = theme.fg("borderMuted", "│");
-		return left.map((line, row) => `${line}${rule} ${right[row] ?? ""}`);
+		const right = this.conversationRows(rightWidth, originX + rightX, height);
+		const rule = paneJoinRule(false);
+		return right.map((line, row) => `${fitRow(left[row] ?? "", graphWidth)}${rule}${line}`);
 	}
 
-	private renderColumns(
-		columns: number,
-		leftWidth: number,
-		available: number,
-		head: string[],
-		dockRows: string[],
-	): string[] {
+	private renderColumns(columns: number, leftWidth: number, available: number, top: number): string[] {
 		const rightX = leftWidth + 2;
 		const rightWidth = Math.max(1, columns - rightX);
 		this.workLeft = rightX;
 		this.workWidth = rightWidth;
 		this.columnSplitStart = Math.max(0, leftWidth - 1);
 		this.columnSplitEnd = Math.min(columns, rightX + 1);
-		this.upperTop = head.length;
+		this.upperTop = top;
 		this.upperHeight = available;
 		this.dividerRow = -1;
-		const left = this.renderZone(0, leftWidth, head.length, Math.max(0, available - 1)).map((line) =>
-			fitRow(line, leftWidth),
-		);
-		const right = this.renderUpper(rightWidth, available, head.length, rightX);
-		const rule = theme.fg("borderMuted", "│");
-		const main = left.map((line, row) => `${line}${rule} ${fitRow(right[row] ?? "", rightWidth)}`);
-		return [...head, ...main, ...dockRows];
+		const left = this.renderZone(0, leftWidth, top, Math.max(0, available - 1));
+		const right = this.renderUpper(rightWidth, available, top, rightX);
+		const rule = paneJoinRule(true, false);
+		return left.map((line, row) => `${line}${rule}${fitRow(right[row] ?? "", rightWidth)}`);
 	}
 
 	override render(width: number): string[] {
@@ -1270,7 +1227,9 @@ export class WorkbenchComponent extends Container {
 						...this.options.dock.flatMap((component) => component.render(columns)),
 					].slice(-remaining)
 				: [];
-			return [...Array.from({ length: remaining - dock.length }, () => ""), ...dock, ...nativeEditor];
+			return [...Array.from({ length: remaining - dock.length }, () => ""), ...dock, ...nativeEditor].map((line) =>
+				fitRow(line, columns),
+			);
 		}
 		const dockBudget = Math.max(0, total - editor.length - 8);
 		const above =
@@ -1291,7 +1250,9 @@ export class WorkbenchComponent extends Container {
 		];
 		const head = [this.headline(columns)];
 		const available = total - head.length - dockRows.length;
-		this.lastAvailable = available;
+		const hasDockSeparator = available >= MIN_CONVERSATION_ROWS + 3;
+		const zoneAvailable = available - Number(hasDockSeparator);
+		this.lastAvailable = zoneAvailable;
 		this.workLeft = 0;
 		this.workWidth = columns;
 		const sideBySide = this.columns && columns >= SIDE_BY_SIDE_MIN_COLUMNS && !this.collapsed && available >= 2;
@@ -1301,26 +1262,32 @@ export class WorkbenchComponent extends Container {
 		const graphFits = zoneWidth >= leftPaneZoneMinimum("graph");
 		const model = this.graphSource?.(graphFits && !this.leftPaneHidden && !this.graphHidden);
 		if (model && graphHasContent(model)) this.frameGraphModel = model;
-		if (sideBySide) return this.renderColumns(columns, zoneWidth, available, head, dockRows);
-		if (this.workAreaIsEmpty(columns)) {
+		let main: string[];
+		if (sideBySide) {
+			main = this.renderColumns(columns, zoneWidth, zoneAvailable, head.length);
+		} else if (this.workAreaIsEmpty(columns)) {
 			this.upperTop = head.length;
 			this.upperHeight = 0;
 			this.dividerRow = -1;
-			const zone = this.renderZone(0, columns, head.length, Math.max(0, available - 1));
-			return [...head, ...zone, ...dockRows];
+			main = this.renderZone(0, columns, head.length, Math.max(0, zoneAvailable - 1));
+		} else {
+			const upperRows = workAreaRows(zoneAvailable, this.geometry());
+			const upper = upperRows >= 2 ? this.renderUpper(columns, upperRows, head.length) : [];
+			this.upperTop = head.length;
+			this.upperHeight = upper.length;
+			this.dividerRow = head.length + upper.length;
+			const zone = this.renderZone(0, columns, this.dividerRow + 1, Math.max(0, zoneAvailable - upper.length - 2));
+			const divider = this.divider(
+				columns,
+				upper.length > 0,
+				dividerJunctions(this.paneRuleColumn, this.graphRuleColumn),
+			);
+			main = [...upper, divider, ...zone];
 		}
-		const upperRows = workAreaRows(available, this.geometry());
-		const upper = upperRows >= 2 ? this.renderUpper(columns, upperRows, head.length) : [];
-		this.upperTop = head.length;
-		this.upperHeight = upper.length;
-		this.dividerRow = head.length + upper.length;
-		const zone = this.renderZone(0, columns, this.dividerRow + 1, Math.max(0, available - upper.length - 2));
-		return [
-			...head,
-			...upper,
-			this.divider(columns, upper.length > 0, dividerJunctions(this.paneRuleColumn, this.graphRuleColumn)),
-			...zone,
-			...dockRows,
-		];
+		if (hasDockSeparator) {
+			const joins = sideBySide ? [this.graphRuleColumn, zoneWidth, this.paneRuleColumn] : this.graphRuleColumn;
+			main.push(dockSeparator(columns, joins));
+		}
+		return [...head, ...main, ...dockRows];
 	}
 }

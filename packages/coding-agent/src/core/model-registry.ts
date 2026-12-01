@@ -30,11 +30,12 @@ import { warnDeprecation } from "../utils/deprecation.ts";
 import { stripJsonComments } from "../utils/json.ts";
 import { normalizePath } from "../utils/paths.ts";
 import type { AuthStatus, AuthStorage, OAuthCredential } from "./auth-storage.ts";
-import type {
-	ModelRegistryContract,
-	ModelRegistryReloadSnapshot,
-	ProviderConfigInput,
-	ResolvedRequestAuth,
+import {
+	cloneProviderConfigInput,
+	type ModelRegistryContract,
+	type ModelRegistryReloadSnapshot,
+	type ProviderConfigInput,
+	type ResolvedRequestAuth,
 } from "./model-registry-contract.ts";
 import {
 	type ModelOverride,
@@ -43,6 +44,7 @@ import {
 	type ProviderOverride,
 	type ProviderRequestConfig,
 } from "./models-config-schema.ts";
+import { IndependentObserverSet } from "./observer-dispatch.ts";
 import { fenceRecoveredProviderApiKey, resolveProviderAccountKey } from "./provider-admission/account-key.ts";
 import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "./provider-display-names.ts";
 import { bindRegistryRequestHeaders, hasAuthenticationHeaders, hasUsableRequestAuth } from "./request-auth.ts";
@@ -293,6 +295,7 @@ export function findRenamedFreeTierModel(
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry implements ModelRegistryContract {
+	private readonly refreshListeners = new IndependentObserverSet<() => void>();
 	private readonly integrationSourcePrefix = `model-registry:${nextModelRegistryId++}:`;
 	private readonly integrationSources = new Set<string>();
 	private readonly oauthIntegrationProviders = new Set<string>();
@@ -324,6 +327,10 @@ export class ModelRegistry implements ModelRegistryContract {
 		return new ModelRegistry(authStorage, undefined);
 	}
 
+	subscribeRefresh(listener: () => void): () => void {
+		return this.refreshListeners.subscribe(listener);
+	}
+
 	/**
 	 * Reload models from disk (built-in + custom from models.json).
 	 */
@@ -341,6 +348,10 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 
 		this.recomputeModels();
+		this.refreshListeners.notify(
+			(listener) => listener(),
+			() => process.stderr.write("Model registry refresh observer failed.\n"),
+		);
 	}
 
 	/**
@@ -1050,6 +1061,7 @@ export class ModelRegistry implements ModelRegistryContract {
 	 * Check if a model is using OAuth credentials (subscription).
 	 */
 	isUsingOAuth(model: Model<Api>): boolean {
+		if (this.authStorage.getRuntimeApiKey(model.provider)) return false;
 		const cred = this.authStorage.get(model.provider);
 		return cred?.type === "oauth";
 	}
@@ -1333,35 +1345,4 @@ export class ModelRegistry implements ModelRegistryContract {
 
 function cloneModels(models: readonly Model<Api>[]): Model<Api>[] {
 	return models.map((model) => structuredClone(model));
-}
-
-function cloneProviderConfigInput(config: ProviderConfigInput): ProviderConfigInput {
-	return {
-		...config,
-		headers: config.headers ? { ...config.headers } : undefined,
-		oauth: config.oauth ? { ...config.oauth } : undefined,
-		models: config.models?.map((model) => ({
-			...model,
-			thinkingLevelMap: model.thinkingLevelMap ? { ...model.thinkingLevelMap } : undefined,
-			input: [...model.input],
-			cost: { ...model.cost },
-			headers: model.headers ? { ...model.headers } : undefined,
-			compat: model.compat ? { ...model.compat } : undefined,
-		})),
-		modelOverrides: config.modelOverrides
-			? Object.fromEntries(
-					Object.entries(config.modelOverrides).map(([modelId, override]) => [
-						modelId,
-						{
-							...override,
-							thinkingLevelMap: override.thinkingLevelMap ? { ...override.thinkingLevelMap } : undefined,
-							input: override.input ? [...override.input] : undefined,
-							cost: override.cost ? { ...override.cost } : undefined,
-							headers: override.headers ? { ...override.headers } : undefined,
-							compat: override.compat ? { ...override.compat } : undefined,
-						},
-					]),
-				)
-			: undefined,
-	};
 }

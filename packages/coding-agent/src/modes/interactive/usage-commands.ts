@@ -12,7 +12,7 @@ import type { Component } from "@caupulican/pi-tui";
 import type { AgentSessionEvent } from "../../core/agent-session-contracts.ts";
 import type { SessionCostSummary, SessionTaskAndModelSummary } from "../../core/cost/cost-summary.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import { resolveProviderAccountKey } from "../../core/provider-admission/account-key.ts";
+import { effectiveAccountKey } from "../../core/provider-admission/account-key.ts";
 import type { AccountUsageMonitor } from "../../core/provider-admission/account-usage-monitor.ts";
 import type { ProviderLoadView } from "../../core/provider-admission/load-view.ts";
 import {
@@ -31,6 +31,10 @@ import { UsageDashboardComponent } from "./components/usage-dashboard.ts";
 const ACCOUNT_REQUEST_TIMEOUT_MS = 15_000;
 
 type UsageSessionModelRegistry = UsageOverviewRegistry & {
+	subscribeRefresh?(listener: () => void): () => void;
+	readonly authStorage: UsageOverviewRegistry["authStorage"] & {
+		onDidChange?(listener: (provider?: string) => void): () => void;
+	};
 	isUsingOAuth(model: Model<Api>): boolean;
 	isUsingSubscription(model: Model<Api>): boolean;
 };
@@ -210,44 +214,48 @@ function buildOverview(host: UsageCommandHost, accounts: readonly AuthenticatedA
 
 function openUsageDashboard(host: UsageCommandHost, client: OpenAICodexUsageResetClient): void {
 	const registry = host.modelRegistry;
-	const currentAccountKey = (provider: string) => resolveProviderAccountKey(registry.authStorage, provider);
+	const currentAccountKey = (provider: string) => effectiveAccountKey(registry.authStorage, provider);
 	host.showSelector((done) => {
 		let open = true;
 		const session = host.session;
 		const sessionId = session.sessionId;
-		let unsubscribe: (() => void) | undefined;
+		let refreshGeneration = 0;
+		const subscriptions: Array<(() => void) | undefined> = [];
 		const dispose = () => {
 			open = false;
-			unsubscribe?.();
-			unsubscribe = undefined;
+			for (const unsubscribe of subscriptions.splice(0)) unsubscribe?.();
 		};
 		const isCurrent = () => {
 			if (!open) return false;
-			if (host.session === session && session.sessionId === sessionId) return true;
+			if (host.modelRegistry === registry && host.session === session && session.sessionId === sessionId)
+				return true;
 			dispose();
 			return false;
 		};
-		let accounts = listAuthenticatedAccounts(registry);
+		const initialAccounts = listAuthenticatedAccounts(registry);
 		const close = () => {
 			dispose();
 			done();
 		};
-		const refresh = (force: boolean) => {
-			if (!isCurrent()) return;
-			accounts = listAuthenticatedAccounts(registry);
-			const running = host.usageMonitor.refresh(accounts, registry, { force, currentAccountKey });
+		const update = (accounts = listAuthenticatedAccounts(registry)) => {
 			dashboard.update(buildOverview(host, accounts), accounts.some(canRedeemReset));
 			host.requestRender();
-			void running.then(() => {
-				if (!isCurrent()) return;
-				dashboard.update(buildOverview(host, accounts), accounts.some(canRedeemReset));
-				host.requestRender();
-			});
+		};
+		const refresh = (force: boolean) => {
+			if (!isCurrent()) return;
+			const generation = ++refreshGeneration;
+			const accounts = listAuthenticatedAccounts(registry);
+			const running = host.usageMonitor.refresh(accounts, registry, { force, currentAccountKey });
+			if (generation === refreshGeneration && isCurrent()) update(accounts);
+			const settled = () => {
+				if (generation === refreshGeneration && isCurrent()) update();
+			};
+			void running.then(settled, settled);
 		};
 		const dashboard = new UsageDashboardComponent({
 			onDispose: dispose,
-			overview: buildOverview(host, accounts),
-			canRedeemReset: accounts.some(canRedeemReset),
+			overview: buildOverview(host, initialAccounts),
+			canRedeemReset: initialAccounts.some(canRedeemReset),
 			maxRows: () => host.terminalRows(),
 			requestRender: () => host.requestRender(),
 			onAction: (action) => {
@@ -260,11 +268,13 @@ function openUsageDashboard(host: UsageCommandHost, client: OpenAICodexUsageRese
 				if (action === "reset") void loadResetCredits(host, client);
 			},
 		});
-		unsubscribe = session.subscribe?.((event) => {
-			if (event.type !== "usage_updated" || !isCurrent()) return;
-			dashboard.update(buildOverview(host, accounts), accounts.some(canRedeemReset));
-			host.requestRender();
-		});
+		subscriptions.push(
+			session.subscribe?.((event) => {
+				if (event.type === "usage_updated" && isCurrent()) update();
+			}),
+			registry.subscribeRefresh?.(() => refresh(false)),
+			registry.authStorage.onDidChange?.(() => refresh(false)),
+		);
 		refresh(false);
 		return { component: dashboard, focus: dashboard };
 	});

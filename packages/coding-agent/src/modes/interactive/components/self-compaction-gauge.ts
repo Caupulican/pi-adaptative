@@ -1,6 +1,8 @@
 import type { SelfCompactionPhase, SelfCompactionView } from "../../../core/compaction/self-compaction-controller.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 
+import { theme } from "../../../presentation/theme-model.ts";
+
 export const SELF_COMPACTION_GAUGE_CELLS = 20;
 
 export const SELF_COMPACTION_GAUGE_GLYPHS = {
@@ -11,6 +13,20 @@ export const SELF_COMPACTION_GAUGE_GLYPHS = {
 	warning: "!",
 	forced: "|",
 } as const;
+
+const GAUGE_TONES: Readonly<Record<string, "accent" | "text" | "dim" | "muted" | "warning" | "error">> = {
+	[SELF_COMPACTION_GAUGE_GLYPHS.cached]: "accent",
+	[SELF_COMPACTION_GAUGE_GLYPHS.used]: "text",
+	[SELF_COMPACTION_GAUGE_GLYPHS.free]: "dim",
+	[SELF_COMPACTION_GAUGE_GLYPHS.notice]: "muted",
+	[SELF_COMPACTION_GAUGE_GLYPHS.warning]: "warning",
+	[SELF_COMPACTION_GAUGE_GLYPHS.forced]: "error",
+};
+
+/** The gauge's glyphs in their own tones: cached and used fill, free recedes, the trigger marks warn. */
+export function paintGauge(bar: string): string {
+	return [...bar].map((glyph) => theme.fg(GAUGE_TONES[glyph] ?? "dim", glyph)).join("");
+}
 
 export type SelfCompactionGaugeTone = "accent" | "warning" | "error";
 

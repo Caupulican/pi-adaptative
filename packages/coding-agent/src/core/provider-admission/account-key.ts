@@ -70,11 +70,18 @@ export function providerAccountKey(provider: string, credential: AuthCredential 
 	return identity ? `${provider}#${identity}` : provider;
 }
 
-export function resolveProviderAccountKey(
-	auth: { get(provider: string): AuthCredential | undefined },
-	provider: string,
-	apiKey?: string,
-): string {
+interface AccountKeySource {
+	get(provider: string): AuthCredential | undefined;
+	getRuntimeApiKey?(provider: string): string | undefined;
+}
+
+export function effectiveAccountKey(auth: AccountKeySource, provider: string): string {
+	return resolveProviderAccountKey(auth, provider, auth.getRuntimeApiKey?.(provider) || undefined);
+}
+
+export function resolveProviderAccountKey(auth: AccountKeySource, provider: string, apiKey?: string): string {
+	if (apiKey && apiKey === auth.getRuntimeApiKey?.(provider))
+		return providerAccountKey(provider, { type: "api_key", key: apiKey });
 	let credential: AuthCredential | undefined;
 	try {
 		credential = auth.get(provider);

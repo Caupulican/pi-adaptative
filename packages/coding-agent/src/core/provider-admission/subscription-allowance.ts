@@ -11,12 +11,13 @@ import { DEFAULT_OWNER_QUOTA_MAX_USED_PERCENT } from "../channels/channel-policy
 import type { InterfaceText } from "../language/interface-text.ts";
 import { isMeteredSpend } from "../orchestration/risk-budget.ts";
 import type { TimerSource } from "../util/timer-port.ts";
-import { resolveProviderAccountKey } from "./account-key.ts";
+import { effectiveAccountKey } from "./account-key.ts";
 import { AccountUsageMonitor } from "./account-usage-monitor.ts";
 import type { ModelExhaustion } from "./gate.ts";
 import {
 	type AccountUsageSnapshot,
 	type AuthenticatedAccount,
+	latestUsageSnapshot,
 	listAuthenticatedAccounts,
 	type UsageOverviewRegistry,
 	type UsageWindow,
@@ -218,11 +219,11 @@ export class SubscriptionAllowanceReader implements SubscriptionAllowancePort {
 		if (!account) return { kind: "unknown", cause: "notSignedIn", subscription: true };
 		const state = this.deps.monitor.state(account, registry);
 		if (state.kind === "unsupported") return { kind: "unknown", cause: "unsupported", subscription: true };
-		const snapshot = snapshotOf(state);
+		const snapshot = latestUsageSnapshot(state);
 		void this.deps.monitor
 			.refresh([account], registry, { currentAccountKey: this.deps.currentAccountKey })
 			.then(() => {
-				const next = snapshotOf(this.deps.monitor.state(account, registry));
+				const next = latestUsageSnapshot(this.deps.monitor.state(account, registry));
 				if (next?.observedAt === snapshot?.observedAt) return;
 				for (const listener of [...this.listeners]) {
 					try {
@@ -243,14 +244,6 @@ export class SubscriptionAllowanceReader implements SubscriptionAllowancePort {
 	}
 }
 
-function snapshotOf(state: ReturnType<AccountUsageMonitor["state"]>): AccountUsageSnapshot | undefined {
-	return state.kind === "fetched"
-		? state.snapshot
-		: state.kind === "pending" || state.kind === "failed"
-			? state.last
-			: undefined;
-}
-
 /** The production reader of a session: its own usage monitor over the provider's usage endpoint, for the registry and model it names. */
 export function createSubscriptionAllowanceReader(
 	deps: Pick<SubscriptionAllowanceReaderDeps, "getRegistry" | "getModel"> & { now?: () => number },
@@ -259,7 +252,7 @@ export function createSubscriptionAllowanceReader(
 	return new SubscriptionAllowanceReader({
 		...deps,
 		monitor: new AccountUsageMonitor({ now }),
-		currentAccountKey: (provider) => resolveProviderAccountKey(deps.getRegistry().authStorage, provider),
+		currentAccountKey: (provider) => effectiveAccountKey(deps.getRegistry().authStorage, provider),
 		now,
 	});
 }

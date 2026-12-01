@@ -60,7 +60,7 @@ export interface ModelSelectionControllerDeps {
 	getModelCapabilityProfile(): ModelCapabilityProfile;
 	/** Rebuild the base prompt after a live orchestration-level change without altering requested tools. */
 	refreshBaseSystemPrompt(): void;
-	/** Session event emit (warnings + thinking_level_changed; model_select goes via the extension runner). */
+	/** Notify session observers of changes to the selected model and thinking level, and of warnings. */
 	emit(event: AgentSessionEvent): void;
 	/** Context-window-usage warning check (session-owned, compaction-adjacent). */
 	checkContextWindowUsageWarning(): void;
@@ -83,6 +83,7 @@ export class ModelSelectionController {
 		source: "set" | "cycle" | "restore",
 	): Promise<void> {
 		if (modelsAreEqual(previousModel, nextModel)) return;
+		this.deps.emit({ type: "model_select" });
 		await this.deps.getExtensionRunner().emit({
 			type: "model_select",
 			model: nextModel,

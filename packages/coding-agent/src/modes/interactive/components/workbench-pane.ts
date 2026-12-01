@@ -103,8 +103,6 @@ export interface WorkbenchPaneTitleButton {
 	selected?: boolean;
 	/** A chevron at the start of the title that folds the pane; drawn bare, the title follows it. */
 	leading?: boolean;
-	/** A control that changes in place (a view switcher): drawn as a pill on a raised tone, not as a floating word. */
-	raised?: boolean;
 }
 
 /**
@@ -117,10 +115,26 @@ export type WorkbenchPaneFollow = boolean | { row: number; key?: string; newerPr
 /** Cells between a pane's meta text and its first title chip. */
 const CHIP_GAP = 2;
 
-export function titleChip(label: string, selected = false, interactive = true, raised = false): string {
-	if (raised) return theme.bg("selectedBg", theme.fg(interactive ? "accent" : "text", ` ${label} `));
+export function titleChip(label: string, selected = false, interactive = true): string {
 	if (selected) return theme.bold(theme.fg("accent", ` ${label} `));
 	return theme.fg(interactive ? "accent" : "muted", ` ${label} `);
+}
+
+/** Two cells at a pane boundary. Each cell continues the background of its adjoining pane. */
+export function paneJoinRule(surfaceRight: boolean, surfaceLeft = true): string {
+	const rule = theme.fg("borderMuted", "│");
+	if (surfaceLeft && surfaceRight) return surfaceRow(`${rule} `, 2);
+	return (surfaceLeft ? surfaceRow(rule, 1) : rule) + (surfaceRight ? surfaceRow(" ", 1) : " ");
+}
+
+/** Dock rule with a junction for every visible vertical divider that reaches it. */
+export function dockSeparator(columns: number, sidebarRuleColumn: number | readonly number[] = -1): string {
+	if (columns <= 0) return "";
+	const cells = Array<string>(columns).fill("─");
+	for (const column of typeof sidebarRuleColumn === "number" ? [sidebarRuleColumn] : sidebarRuleColumn) {
+		if (column >= 0 && column < columns) cells[column] = "┴";
+	}
+	return theme.fg("borderMuted", cells.join(""));
 }
 
 /** Small current-evidence viewport on a surface tone. It owns scroll position, not task/history state. */
@@ -323,7 +337,7 @@ export class WorkbenchPane {
 			let column = x + 1 + leadingWidth + titleWidth;
 			fittedActions.forEach((action, index) => {
 				this.titleActions.push({ action: action.action, start: column, end: column + actionWidths[index]! });
-				parts.push(titleChip(action.label, action.selected ?? false, interactive, action.raised ?? false));
+				parts.push(titleChip(action.label, action.selected ?? false, interactive));
 				column += actionWidths[index]! + 2;
 			});
 			heading = ` ${lead}${labelRow(title, combinedMeta, titleWidth - CHIP_GAP)}${" ".repeat(CHIP_GAP)}${parts.join("  ")} `;
