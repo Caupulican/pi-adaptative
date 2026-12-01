@@ -259,7 +259,7 @@ export function createCodeModeExecuteToolDefinition(
 			"Run JavaScript in a confined VM with `tools` and `search`. Batch file reads, searches, parallel async calls, and multi-step edits in one call instead of round-tripping.",
 		promptSnippet: "Execute JavaScript in a confined VM with tools.*",
 		promptGuidelines: [
-			"Batch multi-file reads, searches, and data processing inside execute() with Promise.all(...) and return only the distilled result.",
+			"Batch multi-file reads, searches, and disjoint-file edits in parallel inside execute() with Promise.all(...) or Promise.allSettled(...) and return only the distilled result.",
 			"Every tools.<name>(args) call returns Promise<string> (or rejects with ToolRefused, ToolFailed, ToolLimit, or ToolCancelled); search(queryOrOpts) / tools.search(queryOrOpts) returns { total, matches, text }.",
 		],
 		parameters: codeModeExecuteSchema,

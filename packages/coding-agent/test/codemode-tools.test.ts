@@ -5,7 +5,11 @@ import { join } from "node:path";
 import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
 import { searchCodeModeCatalog } from "../src/core/codemode/catalog.ts";
-import { MAX_OUTPUT_BYTES } from "../src/core/codemode/limits.ts";
+import {
+	MAX_CODEMODE_CONCURRENT_CALLS,
+	MAX_CODEMODE_CONCURRENT_PROCESS_CALLS,
+	MAX_OUTPUT_BYTES,
+} from "../src/core/codemode/limits.ts";
 import { CacheCustody } from "../src/core/context/cache-custody.ts";
 import type { PathAliasTable } from "../src/core/context/path-alias-table.ts";
 import { wrapToolWithPathAliasExpansion } from "../src/core/context/path-alias-tool-wrap.ts";
@@ -260,6 +264,7 @@ it("applies the parent deadline while draining a started child after a script re
 });
 
 it("fills the admitted body slots concurrently, then releases the remaining queue", async () => {
+	const total = MAX_CODEMODE_CONCURRENT_CALLS + 4;
 	const full = Promise.withResolvers<void>();
 	const released = Promise.withResolvers<void>();
 	let active = 0,
@@ -269,7 +274,7 @@ it("fills the admitted body slots concurrently, then releases the remaining queu
 		calls++;
 		active++;
 		peak = Math.max(peak, active);
-		if (active === 8) full.resolve();
+		if (active === MAX_CODEMODE_CONCURRENT_CALLS) full.resolve();
 		try {
 			await released.promise;
 			return path;
@@ -279,16 +284,16 @@ it("fills the admitted body slots concurrently, then releases the remaining queu
 	});
 	const run = surface([tool]).execute.execute("parallel", {
 		timeout: 2,
-		code: `return await Promise.all(Array.from({length:12}, (_, i) => tools.read({path: String(i)})));`,
+		code: `return await Promise.all(Array.from({length: ${total}}, (_, i) => tools.read({path: String(i)})));`,
 	});
 	try {
 		await Promise.race([full.promise, run]);
-		expect(calls).toBe(8);
+		expect(calls).toBe(MAX_CODEMODE_CONCURRENT_CALLS);
 	} finally {
 		released.resolve();
 	}
-	expect((await run).details.codeMode?.outcomes.ok).toBe(12);
-	expect(peak).toBe(8);
+	expect((await run).details.codeMode?.outcomes.ok).toBe(total);
+	expect(peak).toBe(MAX_CODEMODE_CONCURRENT_CALLS);
 	expect(active).toBe(0);
 });
 
@@ -517,8 +522,9 @@ it("freezes CodeModeReport and emits zero unhandledRejections when uncooperative
 });
 
 it("immediately rejects queued concurrency waiters on abort and abandons reservations without waiting for active slots", async () => {
+	const total = MAX_CODEMODE_CONCURRENT_CALLS + 4;
 	const gate = Promise.withResolvers<void>();
-	const eightRunning = Promise.withResolvers<void>();
+	const slotsFull = Promise.withResolvers<void>();
 	let started = 0;
 	let active = 0;
 	let admitted = 0;
@@ -526,7 +532,7 @@ it("immediately rejects queued concurrency waiters on abort and abandons reserva
 	const slow = fixtureTool("read", async (path, signal) => {
 		started++;
 		active++;
-		if (active === 8) eightRunning.resolve();
+		if (active === MAX_CODEMODE_CONCURRENT_CALLS) slotsFull.resolve();
 		await Promise.race([
 			gate.promise,
 			new Promise<void>((_, reject) =>
@@ -555,7 +561,7 @@ it("immediately rejects queued concurrency waiters on abort and abandons reserva
 			"abort-queue",
 			{
 				code: `
-				const calls = Array.from({length: 12}, (_, i) => tools.read({path: "f" + i}));
+				const calls = Array.from({length: ${total}}, (_, i) => tools.read({path: "f" + i}));
 				return await Promise.all(calls);
 			`,
 			},
@@ -565,15 +571,15 @@ it("immediately rejects queued concurrency waiters on abort and abandons reserva
 			settledWhileGateOpen = true;
 			throw err;
 		});
-	await eightRunning.promise;
-	// Let queued calls 9..12 settle past async admit() into the concurrency limiter queue.
-	for (let i = 0; i < 16 && admitted < 12; i++) await Promise.resolve();
-	expect(started).toBe(8);
-	expect(admitted).toBe(12);
+	await slotsFull.promise;
+	// Let queued calls settle past async admit() into the concurrency limiter queue.
+	for (let i = 0; i < 32 && admitted < total; i++) await Promise.resolve();
+	expect(started).toBe(MAX_CODEMODE_CONCURRENT_CALLS);
+	expect(admitted).toBe(total);
 	parentAbort.abort(new Error("stop queue"));
 	await expect(run).rejects.toThrow(/aborted|cancel|stop queue/i);
 	expect(settledWhileGateOpen).toBe(true);
-	expect(abandoned).toBe(admitted - started);
+	expect(abandoned).toBe(total - started);
 	gate.resolve();
 });
 
@@ -615,4 +621,233 @@ it("preserves Windows backslash paths in execute scripts while still expanding n
 	expect(JSON.stringify(res)).toContain("codemode-worker-target.ts");
 
 	expect(() => wrappedRead.execute("unminted", { path: "p/does-not-exist.ts" })).toThrow(/Unminted path alias/i);
+});
+
+it("isolates the heavy process pool so queued bash calls do not block read calls", async () => {
+	const bashTotal = MAX_CODEMODE_CONCURRENT_PROCESS_CALLS + 4;
+	const readTotal = 4;
+	const bashFull = Promise.withResolvers<void>();
+	const bashGate = Promise.withResolvers<void>();
+	const readsDone = Promise.withResolvers<void>();
+	let activeBash = 0;
+	let peakBash = 0;
+	let bashStarted = 0;
+	let readsCompleted = 0;
+
+	const bashTool = fixtureTool("bash", async (path) => {
+		bashStarted++;
+		activeBash++;
+		peakBash = Math.max(peakBash, activeBash);
+		if (activeBash === MAX_CODEMODE_CONCURRENT_PROCESS_CALLS) bashFull.resolve();
+		try {
+			await bashGate.promise;
+			return `bash:${path}`;
+		} finally {
+			activeBash--;
+		}
+	});
+	const readTool = fixtureTool("read", (path) => {
+		readsCompleted++;
+		if (readsCompleted === readTotal) readsDone.resolve();
+		return `read:${path}`;
+	});
+
+	const run = surface([bashTool, readTool]).execute.execute("two-tier-pool", {
+		code: `
+			const bashCalls = Array.from({ length: ${bashTotal} }, (_, i) => tools.bash({ path: "cmd-" + i }));
+			const readCalls = Array.from({ length: ${readTotal} }, (_, i) => tools.read({ path: "r-" + i }));
+			return await Promise.all([...bashCalls, ...readCalls]);
+		`,
+	});
+	try {
+		await Promise.race([Promise.all([bashFull.promise, readsDone.promise]), run]);
+		expect(readsCompleted).toBe(readTotal);
+		expect(bashStarted).toBe(MAX_CODEMODE_CONCURRENT_PROCESS_CALLS);
+		expect(activeBash).toBe(MAX_CODEMODE_CONCURRENT_PROCESS_CALLS);
+	} finally {
+		bashGate.resolve();
+	}
+	const result = await run;
+	expect(result.details.codeMode?.outcomes.ok).toBe(bashTotal + readTotal);
+	expect(peakBash).toBe(MAX_CODEMODE_CONCURRENT_PROCESS_CALLS);
+	expect(activeBash).toBe(0);
+});
+
+it("runs disjoint-file mutations in parallel while strictly serializing same-file mutations", async () => {
+	const disjointFull = Promise.withResolvers<void>();
+	const disjointGate = Promise.withResolvers<void>();
+	let disjointActive = 0;
+	let disjointPeak = 0;
+
+	const disjointWrite = fixtureTool("write", async (path) => {
+		disjointActive++;
+		disjointPeak = Math.max(disjointPeak, disjointActive);
+		if (disjointActive === 4) disjointFull.resolve();
+		try {
+			await disjointGate.promise;
+			return `wrote:${path}`;
+		} finally {
+			disjointActive--;
+		}
+	});
+
+	const disjointRun = surface([disjointWrite]).execute.execute("disjoint-writes", {
+		code: `return await Promise.all([
+			tools.write({ path: "a.txt" }),
+			tools.write({ path: "b.txt" }),
+			tools.write({ path: "c.txt" }),
+			tools.write({ path: "d.txt" }),
+		]);`,
+	});
+	try {
+		await Promise.race([disjointFull.promise, disjointRun]);
+	} finally {
+		disjointGate.resolve();
+	}
+	const disjointResult = await disjointRun;
+	expect(disjointResult.details.codeMode?.outcomes.ok).toBe(4);
+	expect(disjointPeak).toBe(4);
+	expect(disjointActive).toBe(0);
+
+	const firstStarted = Promise.withResolvers<void>();
+	const releaseFirst = Promise.withResolvers<void>();
+	let sameActive = 0;
+	let samePeak = 0;
+	const order: string[] = [];
+
+	const trackMutation = (kind: "write" | "edit") =>
+		fixtureTool(kind, async (path) => {
+			sameActive++;
+			samePeak = Math.max(samePeak, sameActive);
+			order.push(`${kind}:${path}`);
+			try {
+				if (order.length === 1) {
+					firstStarted.resolve();
+					await releaseFirst.promise;
+				} else {
+					await Promise.resolve();
+				}
+				return `${kind}:${path}`;
+			} finally {
+				sameActive--;
+			}
+		});
+
+	const sameRun = surface([trackMutation("write"), trackMutation("edit")]).execute.execute("same-file-writes", {
+		code: `return await Promise.all([
+			tools.write({ path: "same.txt" }),
+			tools.edit({ path: "./same.txt" }),
+			tools.write({ path: "sub/../same.txt" }),
+		]);`,
+	});
+	try {
+		await Promise.race([firstStarted.promise, sameRun]);
+		for (let i = 0; i < 16; i++) await Promise.resolve();
+		expect(sameActive).toBe(1);
+		expect(samePeak).toBe(1);
+		expect(order).toEqual(["write:same.txt"]);
+	} finally {
+		releaseFirst.resolve();
+	}
+	const sameResult = await sameRun;
+	expect(sameResult.details.codeMode?.outcomes.ok).toBe(3);
+	expect(samePeak).toBe(1);
+	expect(sameActive).toBe(0);
+	expect(order).toEqual(["write:same.txt", "edit:./same.txt", "write:sub/../same.txt"]);
+});
+
+it("admits read-only calls concurrently without head-of-line blocking behind a paused bash admission", async () => {
+	const readCount = 3;
+	const bashInAdmit = Promise.withResolvers<void>();
+	const bashAdmitGate = Promise.withResolvers<void>();
+	const readsInAdmit = Promise.withResolvers<void>();
+	const readAdmitGate = Promise.withResolvers<void>();
+	const readsFinished = Promise.withResolvers<void>();
+	let activeReadAdmits = 0;
+	let peakReadAdmits = 0;
+	let readAdmitsEntered = 0;
+	let readFinishCount = 0;
+	let bashAdmitDone = false;
+
+	const bashTool = fixtureTool("bash", (path) => `bash:${path}`);
+	const readTool = fixtureTool("read", (path) => `read:${path}`);
+
+	const { execute } = surface([bashTool, readTool], async (_parent, call) => {
+		if (call.toolName === "bash") {
+			bashInAdmit.resolve();
+			await bashAdmitGate.promise;
+			bashAdmitDone = true;
+		} else {
+			readAdmitsEntered++;
+			activeReadAdmits++;
+			peakReadAdmits = Math.max(peakReadAdmits, activeReadAdmits);
+			if (activeReadAdmits === readCount) readsInAdmit.resolve();
+			try {
+				await readAdmitGate.promise;
+			} finally {
+				activeReadAdmits--;
+			}
+		}
+		return {
+			kind: "admitted",
+			start() {},
+			finish: async (result, isError) => {
+				if (call.toolName === "read") {
+					readFinishCount++;
+					if (readFinishCount === readCount) readsFinished.resolve();
+				}
+				return { ...result, isError };
+			},
+			abandon() {},
+			consume() {},
+		};
+	});
+
+	const run = execute.execute("parallel-admit", {
+		code: `
+			const bashCall = tools.bash({ path: "slow-admit" });
+			for (let i = 0; i < 4; i++) await Promise.resolve();
+			const reads = await Promise.all([
+				tools.read({ path: "r1" }),
+				tools.read({ path: "r2" }),
+				tools.read({ path: "r3" }),
+			]);
+			return { reads, bash: await bashCall };
+		`,
+	});
+	try {
+		await Promise.race([Promise.all([bashInAdmit.promise, readsInAdmit.promise]), run]);
+		expect(bashAdmitDone).toBe(false);
+		expect(readAdmitsEntered).toBe(readCount);
+		expect(peakReadAdmits).toBeGreaterThan(1);
+		readAdmitGate.resolve();
+		await Promise.race([readsFinished.promise, run]);
+		expect(readFinishCount).toBe(readCount);
+		expect(bashAdmitDone).toBe(false);
+	} finally {
+		readAdmitGate.resolve();
+		bashAdmitGate.resolve();
+	}
+	const result = await run;
+	expect(result.details.codeMode?.outcomes.ok).toBe(readCount + 1);
+	expect(bashAdmitDone).toBe(true);
+});
+
+it("completes 100 parallel read calls under default maxCalls and VM budgets", async () => {
+	const readTool = fixtureTool("read", (path) => path);
+	const result = await surface([readTool]).execute.execute("fanout-100", {
+		code: `
+			const results = await Promise.all(
+				Array.from({ length: 100 }, (_, i) => tools.read({ path: "file-" + i })),
+			);
+			return { count: results.length, first: results[0], last: results[99] };
+		`,
+	});
+	expect(result.details.codeMode?.calls).toBe(100);
+	expect(result.details.codeMode?.outcomes.ok).toBe(100);
+	expect(JSON.parse(result.details.valuePreview!)).toEqual({
+		count: 100,
+		first: "file-0",
+		last: "file-99",
+	});
 });

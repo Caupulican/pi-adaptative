@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Scale Code Mode `execute` for massive parallel fan-out with a two-tier concurrency pool (32 concurrent I/O/file calls, 8 concurrent subprocess/heavy calls), per-path mutation serialization so disjoint-file `edit`/`write` calls run in parallel, pipelined parallel admission for read-only tools without head-of-line blocking, `O(1)` tool lookup, single-pass gate envelope checks when no `tool_call` hooks are registered, and higher default call and VM step/allocation budgets (`150` default calls, `500` max calls, `1,500,000` VM steps, `150,000` allocations).
+
 ### Fixed
 
 - Show successful, live-running, and mutating Code Mode `execute` calls in the Workbench Execution pane, with nested-tool summaries, workspace diff observation, and mid-turn inspector updates instead of displaying only failures.

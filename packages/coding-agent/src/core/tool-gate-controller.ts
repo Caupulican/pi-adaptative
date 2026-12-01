@@ -439,13 +439,10 @@ export class ToolGateController {
 		const refusedTest = this.deps.checkLocalTestExecution?.(toolCall.name, args);
 		if (refusedTest) return blockedCall(toolCall.name, "local_test_on_demand", refusedTest);
 
-		// The capability envelope is evaluated twice per call - once on the raw arguments before any
-		// extension hook can see them, once on the arguments the hooks actually hand to the tool (a
-		// hook may rewrite a path in place) - but it is PUBLISHED once: the pre-hook denial when it
-		// rejects, otherwise the final post-hook outcome. The `finally` below is the single owner of
-		// that publication, so an early hook block, hook failure or later cancellation still leaves
-		// exactly one record - the last envelope decision that actually completed. A call cancelled
-		// before any evaluation completes leaves none (there is no decision to record).
+		// The capability envelope is evaluated before extension hooks on the raw arguments and, when
+		// `tool_call` extension hooks ran (the only hooks that can rewrite `args` in place), once more on
+		// the post-hook arguments. It is PUBLISHED once in `finally`: the pre-hook denial when it rejects,
+		// otherwise the final outcome. A call cancelled before any evaluation completes leaves none.
 		const envelope = yolo ? undefined : structuredClone(this.deps.getCapabilityEnvelope());
 		const scopeCwd = this.deps.getCwd();
 		const evaluateEnvelope = async (currentArgs: unknown): Promise<GateOutcome> => {
@@ -494,8 +491,9 @@ export class ToolGateController {
 
 			// 2. Extension tool_call hooks
 			const runner = this.deps.getExtensionRunner();
+			const hasToolCallHooks = runner.hasHandlers("tool_call");
 			let extensionResult: BeforeToolCallResult | undefined;
-			if (runner.hasHandlers("tool_call")) {
+			if (hasToolCallHooks) {
 				try {
 					extensionResult = await runner.emitToolCall(
 						{
@@ -515,7 +513,7 @@ export class ToolGateController {
 				if (!yolo && extensionResult?.block) return blockedCall(toolCall.name, "extension", extensionResult);
 			}
 
-			// 3. Post-hook arguments: direct-script gate, then the envelope on what will really run
+			// 3. Post-hook arguments: direct-script gate, then re-evaluate the envelope only if `tool_call` hooks ran
 			// Hooks rewrite event.input in place. The executor retains this same args object;
 			// extension return values carry control decisions, never replacement arguments.
 			const effectiveCwd = executionContext?.cwd ?? scopeCwd;
@@ -525,9 +523,11 @@ export class ToolGateController {
 					return blockedCall(toolCall.name, "direct_script", directCheck);
 				}
 			}
-			terminalOutcome = await evaluateEnvelope(args);
-			const deniedAfterHook = blockedBy(terminalOutcome);
-			if (deniedAfterHook) return deniedAfterHook;
+			if (hasToolCallHooks) {
+				terminalOutcome = await evaluateEnvelope(args);
+				const deniedAfterHook = blockedBy(terminalOutcome);
+				if (deniedAfterHook) return deniedAfterHook;
+			}
 
 			// 4. Single edge authorization on the actual final operation
 			const purpose = this.nestedPurposes.get(toolCall);

@@ -32,6 +32,40 @@ export function isCodeModeMutationTool(name: string): boolean {
 	return CODEMODE_MUTATION_TOOL_NAMES.has(name);
 }
 
+export const CODEMODE_HEAVY_TOOL_NAMES: ReadonlySet<string> = new Set([
+	"bash",
+	"powershell",
+	"python",
+	"run_process",
+	"repo_read",
+	"delegate",
+	"assign",
+	"bot",
+	"peer",
+	"skill_audit",
+	"skillify",
+	"extensionify",
+]);
+
+export function isCodeModeHeavyTool(name: string): boolean {
+	return CODEMODE_HEAVY_TOOL_NAMES.has(name);
+}
+
+export const CODEMODE_PARALLEL_ADMIT_TOOL_NAMES: ReadonlySet<string> = new Set([
+	"read",
+	"grep",
+	"find",
+	"ls",
+	"repo_read",
+	"artifact_retrieve",
+	"decision_ledger_read",
+	"memory_read",
+]);
+
+export function isCodeModeParallelAdmitTool(name: string): boolean {
+	return CODEMODE_PARALLEL_ADMIT_TOOL_NAMES.has(name);
+}
+
 export type CodeModeOutcome = "ok" | ToolErrorKind;
 
 export interface CodeModeTraceEntry {

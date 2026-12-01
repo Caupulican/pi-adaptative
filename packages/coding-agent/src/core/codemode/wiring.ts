@@ -10,6 +10,21 @@ import type { NestedCallAdmitter } from "../tools/nested-tool-call.ts";
 import { buildCodeModePromptIndex, CODEMODE_EXCLUDED_META_TOOLS, type CodeModeSourceTool } from "./catalog.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "./receipt.ts";
 
+const toolLookupCache = new WeakMap<readonly AgentTool[], ReadonlyMap<string, AgentTool>>();
+
+function resolveToolByName(tools: readonly AgentTool[], name: string): AgentTool | undefined {
+	let map = toolLookupCache.get(tools);
+	if (!map) {
+		const built = new Map<string, AgentTool>();
+		for (const tool of tools) {
+			if (!built.has(tool.name)) built.set(tool.name, tool);
+		}
+		toolLookupCache.set(tools, built);
+		map = built;
+	}
+	return map.get(name);
+}
+
 export function codeModeOptions(
 	settings: CodeModeSettings,
 	getTools: () => readonly AgentTool[],
@@ -20,7 +35,7 @@ export function codeModeOptions(
 		pureSurface: settings.surface !== "hybrid",
 		getHost: () =>
 			admit && {
-				resolveTool: (name) => getTools().find((tool) => tool.name === name),
+				resolveTool: (name) => resolveToolByName(getTools(), name),
 				admit,
 			},
 	};
@@ -51,7 +66,7 @@ export function codeModePrompt(
 	const sections: string[] = [];
 	if (CODEMODE_PROMPT_TOOL_NAMES.every((name) => names.includes(name))) {
 		sections.push(
-			"CODE MODE is your primary native tool interface. Use search by query, category or namespace for exact TypeScript signatures. Use execute for async JS/TS calling tools.name(args) or tools.ns.name(args). Batch independent calls with Promise.all. Return a concise value or log the values you need. Catch ToolRefused, ToolFailed and ToolLimit.",
+			"CODE MODE is your primary native tool interface. Use search by query, category or namespace for exact TypeScript signatures. Use execute for async JS/TS calling tools.name(args) or tools.ns.name(args). Batch independent reads, searches, and disjoint-file edits with Promise.all or Promise.allSettled (same-file mutations auto-serialize). Return a concise value or log the values you need. Catch ToolRefused, ToolFailed and ToolLimit.",
 		);
 		let index = "";
 		for (const line of buildCodeModePromptIndex(tools).split("\n")) {
