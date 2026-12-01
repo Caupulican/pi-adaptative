@@ -12,6 +12,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { types } from "node:util";
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { Agent, AgentContext, AgentRequestId, AgentToolCall, BeforeToolCallResult } from "../kernel/index.ts";
@@ -110,12 +111,111 @@ function existingObservationCwd(targetDirectory: string): string {
 	}
 }
 
-function argsFingerprint(value: unknown): string | undefined {
+const NON_PLAIN = Symbol("non_plain");
+const MAX_PLAIN_DATA_DEPTH = 64;
+const MAX_PLAIN_DATA_NODES = 10_000;
+const CANONICAL_ARRAY_INDEX_RE = /^(0|[1-9]\d*)$/;
+
+type PlainPrimitive = string | number | boolean | null | undefined;
+type PlainArraySnapshot = { readonly kind: "array"; readonly items: readonly PlainDataValue[] };
+type PlainObjectSnapshot = { readonly kind: "object"; readonly entries: ReadonlyMap<string, PlainDataValue> };
+type PlainDataValue = PlainPrimitive | PlainArraySnapshot | PlainObjectSnapshot;
+type PlainDataSnapshot = PlainDataValue | typeof NON_PLAIN;
+
+function snapshotOwnDataProperty(
+	obj: object,
+	key: string,
+	seen: Set<object>,
+	depth: number,
+	budget: { remaining: number },
+): PlainDataSnapshot {
+	const desc = Object.getOwnPropertyDescriptor(obj, key);
+	if (!desc?.enumerable || !("value" in desc)) return NON_PLAIN;
+	return snapshotPlainData(desc.value, seen, depth + 1, budget);
+}
+
+function snapshotPlainData(
+	value: unknown,
+	seen: Set<object> = new Set(),
+	depth = 0,
+	budget: { remaining: number } = { remaining: MAX_PLAIN_DATA_NODES },
+): PlainDataSnapshot {
+	if (budget.remaining <= 0) return NON_PLAIN;
+	budget.remaining -= 1;
+
+	if (value === null || value === undefined) return value;
+	if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
+	if (typeof value !== "object") return NON_PLAIN;
+	if (depth >= MAX_PLAIN_DATA_DEPTH) return NON_PLAIN;
+
+	const obj = value as object;
+	if (types.isProxy(obj) || seen.has(obj)) return NON_PLAIN;
+	seen.add(obj);
 	try {
-		return JSON.stringify(value);
-	} catch {
-		return undefined;
+		if (Array.isArray(obj)) {
+			if (Object.getPrototypeOf(obj) !== Array.prototype) return NON_PLAIN;
+			const items = new Array<PlainDataValue>(obj.length);
+			let indexCount = 0;
+			for (const key of Reflect.ownKeys(obj)) {
+				if (typeof key !== "string") return NON_PLAIN;
+				if (key === "length") {
+					const lenDesc = Object.getOwnPropertyDescriptor(obj, "length");
+					if (!lenDesc || !("value" in lenDesc)) return NON_PLAIN;
+					continue;
+				}
+				if (!CANONICAL_ARRAY_INDEX_RE.test(key)) return NON_PLAIN;
+				const index = Number(key);
+				if (index >= obj.length) return NON_PLAIN;
+				const snapped = snapshotOwnDataProperty(obj, key, seen, depth, budget);
+				if (snapped === NON_PLAIN) return NON_PLAIN;
+				items[index] = snapped;
+				indexCount += 1;
+			}
+			if (indexCount !== obj.length) return NON_PLAIN;
+			return { kind: "array", items };
+		}
+
+		const proto = Object.getPrototypeOf(obj);
+		if (proto !== Object.prototype && proto !== null) return NON_PLAIN;
+		const entries = new Map<string, PlainDataValue>();
+		for (const key of Reflect.ownKeys(obj)) {
+			if (typeof key !== "string") return NON_PLAIN;
+			const snapped = snapshotOwnDataProperty(obj, key, seen, depth, budget);
+			if (snapped === NON_PLAIN) return NON_PLAIN;
+			entries.set(key, snapped);
+		}
+		return { kind: "object", entries };
+	} finally {
+		seen.delete(obj);
 	}
+}
+
+function isPlainContainer(value: PlainDataValue): value is PlainArraySnapshot | PlainObjectSnapshot {
+	return typeof value === "object" && value !== null;
+}
+
+function samePlainData(a: PlainDataSnapshot, b: PlainDataSnapshot): boolean {
+	if (a === NON_PLAIN || b === NON_PLAIN) return false;
+	if (!isPlainContainer(a) || !isPlainContainer(b)) {
+		return !isPlainContainer(a) && !isPlainContainer(b) && Object.is(a, b);
+	}
+	if (a.kind !== b.kind) return false;
+	if (a.kind === "array" && b.kind === "array") {
+		if (a.items.length !== b.items.length) return false;
+		for (let i = 0; i < a.items.length; i++) {
+			if (!samePlainData(a.items[i], b.items[i])) return false;
+		}
+		return true;
+	}
+	if (a.kind === "object" && b.kind === "object") {
+		if (a.entries.size !== b.entries.size) return false;
+		for (const [key, val] of a.entries) {
+			if (!b.entries.has(key)) return false;
+			if (!samePlainData(val, b.entries.get(key))) return false;
+		}
+		return true;
+	}
+	return false;
 }
 
 export interface ToolGateControllerDeps {
@@ -517,7 +617,7 @@ export class ToolGateController {
 			// 2. Extension tool_call hooks
 			const runner = this.deps.getExtensionRunner();
 			const hasToolCallHooks = runner.hasHandlers("tool_call");
-			const preHookFingerprint = hasToolCallHooks ? argsFingerprint(args) : undefined;
+			const preHookArgs = hasToolCallHooks ? snapshotPlainData(args) : NON_PLAIN;
 			let extensionResult: BeforeToolCallResult | undefined;
 			if (hasToolCallHooks) {
 				try {
@@ -540,11 +640,13 @@ export class ToolGateController {
 			}
 
 			// 3. Post-hook arguments: re-run arg policy (including direct-script gate) and re-evaluate the
-			// capability envelope only when `tool_call` hooks actually mutated `args` (or args cannot be fingerprinted).
+			// capability envelope only when `tool_call` hooks actually mutated `args` (or args are not plain data).
 			// Hooks rewrite event.input in place. The executor retains this same args object;
 			// extension return values carry control decisions, never replacement arguments.
+			const postHookArgs = hasToolCallHooks ? snapshotPlainData(args) : NON_PLAIN;
 			const argsChanged =
-				hasToolCallHooks && (preHookFingerprint === undefined || argsFingerprint(args) !== preHookFingerprint);
+				hasToolCallHooks &&
+				(preHookArgs === NON_PLAIN || postHookArgs === NON_PLAIN || !samePlainData(preHookArgs, postHookArgs));
 			if (argsChanged) {
 				const postHookArgBlock = await checkArgPolicy(args);
 				if (postHookArgBlock) return postHookArgBlock;

@@ -10,6 +10,7 @@ import {
 } from "../../kernel/index.ts";
 import { prepareToolCallArguments, toolCallForm } from "../../kernel/tool-call-arguments.ts";
 import { type BoundToolInvocation, bindToolInvocation } from "../../kernel/tool-invocation-binding.ts";
+import { isCodeModeMutatingTool, isCodeModeReadOnlyTool } from "../codemode/receipt.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import type { ReadToolDetails } from "./schemas/read.ts";
 import {
@@ -146,6 +147,9 @@ export type StartedNestedCall =
 	| {
 			readonly args: Readonly<Record<string, unknown>>;
 			readonly cwd?: string;
+			readonly isMutation: boolean;
+			readonly isReadOnly: boolean;
+			readonly mutationTarget?: string;
 			run: () => Promise<NestedCallOutcome>;
 			/** Release the pre-acquired admission and binding if `run()` will never execute. */
 			abandon: () => void;
@@ -242,6 +246,16 @@ function contentText(content: AgentToolResult<unknown>["content"]): string {
 	return `${text}${text ? "\n" : ""}[${images} attached image${images === 1 ? "" : "s"} included in the execute tool result]`;
 }
 
+function resolveMutationTarget(executor: AgentTool, args: Readonly<Record<string, unknown>>): string | undefined {
+	try {
+		const target = executor.mutationTarget?.(args);
+		if (typeof target === "string" && target.length > 0) return target;
+	} catch {
+		// Fall back to validated path if a tool's mutationTarget throws.
+	}
+	return typeof args.path === "string" && args.path.length > 0 ? args.path : undefined;
+}
+
 /** A sub-call is never handed off: it runs in its foreground form, the one a call that asked for a background task gets. */
 function validatedArguments(tool: AgentTool, id: string, args: Record<string, unknown>): Record<string, unknown> {
 	const toolCall = prepareToolCallArguments(tool, { type: "toolCall", id, name: tool.name, arguments: args });
@@ -294,6 +308,9 @@ export async function startNestedCall(
 		return { settled: refusedNestedOutcome(admission.reason, admission.correction) };
 	}
 	const executor = binding?.tool ?? tool;
+	const isMutation = isCodeModeMutatingTool(toolName, executor);
+	const isReadOnly = isCodeModeReadOnlyTool(toolName, executor);
+	const mutationTarget = isMutation ? resolveMutationTarget(executor, args) : undefined;
 	let claimed = false;
 	const abandon = (): void => {
 		if (claimed) return;
@@ -307,6 +324,9 @@ export async function startNestedCall(
 	return {
 		args,
 		...(binding?.executionContext.cwd ? { cwd: binding.executionContext.cwd } : {}),
+		isMutation,
+		isReadOnly,
+		...(mutationTarget ? { mutationTarget } : {}),
 		abandon,
 		run: async () => {
 			if (claimed) return outcomeFromThrown(signal?.reason, signal);

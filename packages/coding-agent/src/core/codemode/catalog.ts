@@ -5,7 +5,7 @@
 import type { AgentTool } from "../../kernel/index.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
-import { CODEMODE_EXECUTE_TOOL_NAME, CODEMODE_SEARCH_TOOL_NAME, isCodeModeMutationTool } from "./receipt.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME, CODEMODE_SEARCH_TOOL_NAME, isCodeModeMutatingTool } from "./receipt.ts";
 
 export const CODEMODE_EXCLUDED_META_TOOLS: ReadonlySet<string> = new Set([
 	CODEMODE_SEARCH_TOOL_NAME,
@@ -250,8 +250,7 @@ function isDeferredTool(tool: CodeModeSourceTool): boolean {
 }
 
 function isMutationTool(tool: CodeModeSourceTool): boolean {
-	if (isCodeModeMutationTool(tool.name)) return true;
-	return tool.readOnly !== true && typeof tool.mutationTarget === "function";
+	return isCodeModeMutatingTool(tool.name, tool);
 }
 
 function deduplicateTools(tools: readonly CodeModeSourceTool[]): CodeModeSourceTool[] {
@@ -268,19 +267,12 @@ function deduplicateTools(tools: readonly CodeModeSourceTool[]): CodeModeSourceT
 interface CachedToolBindings {
 	readonly sources: readonly CodeModeSourceTool[];
 	readonly resolved: CodeModeResolvedBinding[];
+	readonly allByName: ReadonlyMap<string, CodeModeSourceTool>;
 }
 
 const bindingCache = new WeakMap<readonly CodeModeSourceTool[], CachedToolBindings>();
 
-/**
- * Resolve tool entries along with safe namespace/member aliases so `catalog.ts` and `bridge.ts`
- * expose identical call paths.
- */
-export function resolveCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeModeResolvedBinding[] {
-	const cached = bindingCache.get(tools);
-	if (cached && cached.sources.length === tools.length && cached.sources.every((tool, idx) => tool === tools[idx])) {
-		return cached.resolved;
-	}
+function buildCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeModeResolvedBinding[] {
 	const uniqueTools = deduplicateTools(tools);
 	const rawNamespaces = new Set<string>();
 	const rawTopLevelNames = new Set<string>();
@@ -309,7 +301,7 @@ export function resolveCodeModeToolBindings(tools: readonly CodeModeSourceTool[]
 		if (safeFlat) safeFlatCounts.set(safeFlat, (safeFlatCounts.get(safeFlat) ?? 0) + 1);
 	}
 
-	const resolved = uniqueTools.map((tool) => {
+	return uniqueTools.map((tool) => {
 		const { namespace, member } = splitNamespace(tool.name);
 		const category = inferCategory(tool.name, namespace);
 		const summary = summarizeDescription(tool.description);
@@ -388,8 +380,44 @@ export function resolveCodeModeToolBindings(tools: readonly CodeModeSourceTool[]
 			},
 		};
 	});
-	bindingCache.set(tools, { sources: [...tools], resolved });
-	return resolved;
+}
+
+function getCachedToolBindings(tools: readonly CodeModeSourceTool[]): CachedToolBindings {
+	const cached = bindingCache.get(tools);
+	if (cached && cached.sources.length === tools.length && cached.sources.every((tool, idx) => tool === tools[idx])) {
+		return cached;
+	}
+	const allByName = new Map<string, CodeModeSourceTool>();
+	for (const tool of tools) {
+		if (tool && !allByName.has(tool.name)) {
+			allByName.set(tool.name, tool);
+		}
+	}
+	const entry: CachedToolBindings = {
+		sources: [...tools],
+		resolved: buildCodeModeToolBindings(tools),
+		allByName,
+	};
+	bindingCache.set(tools, entry);
+	return entry;
+}
+
+/**
+ * Resolve tool entries along with safe namespace/member aliases so `catalog.ts` and `bridge.ts`
+ * expose identical call paths.
+ */
+export function resolveCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeModeResolvedBinding[] {
+	return getCachedToolBindings(tools).resolved;
+}
+
+/**
+ * Resolve the first-seen tool for `name` using the same element-verified cache as `resolveCodeModeToolBindings`.
+ */
+export function resolveCodeModeToolByName<T extends CodeModeSourceTool>(
+	tools: readonly T[],
+	name: string,
+): T | undefined {
+	return getCachedToolBindings(tools).allByName.get(name) as T | undefined;
 }
 
 export function buildCodeModeCatalog(tools: readonly CodeModeSourceTool[]): CodeModeToolEntry[] {

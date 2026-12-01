@@ -7,28 +7,13 @@ import {
 	createCodeModeSearchToolDefinition,
 } from "../tools/codemode.ts";
 import type { NestedCallAdmitter } from "../tools/nested-tool-call.ts";
-import { buildCodeModePromptIndex, CODEMODE_EXCLUDED_META_TOOLS, type CodeModeSourceTool } from "./catalog.ts";
+import {
+	buildCodeModePromptIndex,
+	CODEMODE_EXCLUDED_META_TOOLS,
+	type CodeModeSourceTool,
+	resolveCodeModeToolByName,
+} from "./catalog.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "./receipt.ts";
-
-const toolIndexCache = new WeakMap<readonly AgentTool[], Map<string, number>>();
-
-function resolveToolByName(tools: readonly AgentTool[], name: string): AgentTool | undefined {
-	const indexMap = toolIndexCache.get(tools);
-	if (indexMap) {
-		const slot = indexMap.get(name);
-		if (slot !== undefined && slot < tools.length && tools[slot]?.name === name) {
-			return tools[slot];
-		}
-	}
-	const rebuilt = new Map<string, number>();
-	for (let i = 0; i < tools.length; i++) {
-		const tool = tools[i];
-		if (tool && !rebuilt.has(tool.name)) rebuilt.set(tool.name, i);
-	}
-	toolIndexCache.set(tools, rebuilt);
-	const slot = rebuilt.get(name);
-	return slot !== undefined ? tools[slot] : undefined;
-}
 
 export function codeModeOptions(
 	settings: CodeModeSettings,
@@ -42,7 +27,7 @@ export function codeModeOptions(
 		...(getCwd ? { getCwd } : {}),
 		getHost: () =>
 			admit && {
-				resolveTool: (name) => resolveToolByName(getTools(), name),
+				resolveTool: (name) => resolveCodeModeToolByName(getTools(), name),
 				admit,
 			},
 	};

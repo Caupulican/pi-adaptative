@@ -10,6 +10,13 @@ import type { ExtensionRunner } from "../src/core/extensions/index.ts";
 import { CapabilityGateway, CapabilityGatewayDeniedError } from "../src/core/orchestration/capability-gateway.ts";
 import type { ExecutionGrant, ToolCapabilityManifest } from "../src/core/orchestration/contracts.ts";
 import { ToolGateController } from "../src/core/tool-gate-controller.ts";
+import {
+	announceToolCall,
+	disposeMutationLockScope,
+	retainMutationLockScope,
+	withExclusiveMutationBarrier,
+	withFileMutationQueue,
+} from "../src/core/tools/file-mutation-queue.ts";
 import type { AgentContext, AgentToolCall, BeforeToolCallResult } from "../src/kernel/index.ts";
 
 function makeGrant(cwd: string, allowedTools: readonly string[], maxToolCalls: number): ExecutionGrant {
@@ -471,5 +478,144 @@ describe("ToolGateController post-hook argument re-validation", () => {
 		expect(recordGateOutcome).toHaveBeenCalledTimes(1);
 		expect(settleApprovedCall).toHaveBeenCalledTimes(1);
 		expect(settleApprovedCall).toHaveBeenCalledWith(args, false);
+	});
+
+	it.each([
+		{
+			name: "adds a non-enumerable property",
+			mutate: (input: Record<string, unknown>) => {
+				Object.defineProperty(input, "hidden", { value: "npx vitest run", enumerable: false });
+			},
+		},
+		{
+			name: "adds an enumerable custom toJSON returning the same string",
+			mutate: (input: Record<string, unknown>) => {
+				input.toJSON = () => JSON.stringify({ command: "echo safe" });
+			},
+		},
+		{
+			name: "adds a non-enumerable custom toJSON returning the same string",
+			mutate: (input: Record<string, unknown>) => {
+				Object.defineProperty(input, "toJSON", {
+					value: () => JSON.stringify({ command: "echo safe" }),
+					enumerable: false,
+				});
+			},
+		},
+	])("treats args as changed and re-runs policy checks when a tool_call hook $name", async ({ mutate }) => {
+		const checkLocalTestExecution = vi.fn(() => undefined);
+		const checkExternalAcquisition = vi.fn(async () => undefined);
+		const recordGateOutcome = vi.fn();
+		const settleApprovedCall = vi.fn();
+		const runner = {
+			hasHandlers: (event: string) => event === "tool_call",
+			emitToolCall: vi.fn(async (event: { input: Record<string, unknown> }) => {
+				mutate(event.input);
+				return undefined;
+			}),
+		} as unknown as ExtensionRunner;
+
+		const controller = new ToolGateController({
+			getExecutionMode: () => "guarded",
+			getCwd: () => process.cwd(),
+			getCapabilityEnvelope: () => ({ id: "env", capabilities: ["process.exec"] }),
+			recordGateOutcome,
+			getExtensionRunner: () => runner,
+			maybeEscalateToolCall: () => undefined,
+			checkLocalTestExecution,
+			checkExternalAcquisition,
+			settleApprovedCall,
+		});
+
+		const args = { command: "echo safe" };
+		const result = await controller.beforeToolCall({
+			toolCall: makeCall(args),
+			args,
+			assistantMessage: makeAssistantMessage(),
+			context: makeContext(),
+		});
+
+		expect(result).toBeUndefined();
+		expect(checkLocalTestExecution).toHaveBeenCalledTimes(2);
+		expect(checkExternalAcquisition).toHaveBeenCalledTimes(2);
+		expect(recordGateOutcome).toHaveBeenCalledTimes(1);
+		expect(settleApprovedCall).toHaveBeenCalledWith(args, true);
+	});
+});
+
+describe("withFileMutationQueue emission-order deadlock regression", () => {
+	it("settles [edit A (0), execute(bash) (1, child exec#1), edit B (2)] on one file when edit B arrives before edit A", async () => {
+		const temp = mkdtempSync(join(tmpdir(), "pi-mutation-deadlock-"));
+		const targetFile = join(temp, "shared.txt");
+		writeFileSync(targetFile, "initial\n");
+		const scope = `deadlock-regression:${temp}`;
+		const announcer = "session-1";
+		const batchId = "batch-1";
+		retainMutationLockScope(scope);
+		const releaseEditA = announceToolCall("edit-a", 0, "mutation", batchId, scope, announcer);
+		const releaseExec = announceToolCall("exec", 1, "other", batchId, scope, announcer);
+		const releaseEditB = announceToolCall("edit-b", 2, "mutation", batchId, scope, announcer);
+		try {
+			const events: string[] = [];
+			// 1. execute(bash) registers synthetic child "exec#1" at index 1 and waits for edit A (index 0).
+			const execPromise = withExclusiveMutationBarrier(
+				async () => {
+					events.push("exec#1:start");
+					await Promise.resolve();
+					events.push("exec#1:end");
+					return "exec";
+				},
+				{ holdId: "exec#1", scope, announcer },
+			);
+			// 2. edit B (index 2) enters withFileMutationQueue BEFORE edit A (index 0) and parks on exec#1.
+			const editBPromise = withFileMutationQueue(
+				targetFile,
+				async () => {
+					events.push("edit-b:start");
+					await Promise.resolve();
+					events.push("edit-b:end");
+					return "edit-b";
+				},
+				undefined,
+				{ callId: "edit-b", scope, announcer },
+			);
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(events).toEqual([]);
+
+			// 3. edit A (index 0) enters last; edit B holds no per-file or group lock while waiting for exec#1,
+			//    so all three settle cleanly in emission order without deadlocking.
+			const editAPromise = withFileMutationQueue(
+				targetFile,
+				async () => {
+					events.push("edit-a:start");
+					await Promise.resolve();
+					events.push("edit-a:end");
+					return "edit-a";
+				},
+				undefined,
+				{ callId: "edit-a", scope, announcer },
+			);
+
+			await expect(Promise.all([editAPromise, execPromise, editBPromise])).resolves.toEqual([
+				"edit-a",
+				"exec",
+				"edit-b",
+			]);
+			expect(events).toEqual([
+				"edit-a:start",
+				"edit-a:end",
+				"exec#1:start",
+				"exec#1:end",
+				"edit-b:start",
+				"edit-b:end",
+			]);
+		} finally {
+			releaseEditA();
+			releaseExec();
+			releaseEditB();
+			disposeMutationLockScope(scope);
+			rmSync(temp, { recursive: true, force: true });
+		}
 	});
 });

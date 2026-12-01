@@ -2670,9 +2670,11 @@ async function executePreparedToolCall(
 		} else {
 			const failureMessage = cancelled ? abortedToolCallText(signal?.reason, message) : message;
 			const failure = cancelled ? undefined : toolFailure;
+			const d = cancelled ? toolFailure?.details : undefined;
+			const ro = d?.kind === "codemode_execute" && d.readOnlyExecute === true && d.settledMutations === 0;
 			const failureCode = cancelled ? "aborted" : failure?.failureCode;
 			executed = {
-				result: createErrorToolResult(failureMessage, failure?.details, described.receipt),
+				result: createErrorToolResult(failureMessage, failure?.details ?? (ro ? d : undefined), described.receipt),
 				operationCompleted: failure?.errorKind === "operation_outcome",
 				isError: true,
 				errorClass: described.errorClass,

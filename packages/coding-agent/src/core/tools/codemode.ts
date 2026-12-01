@@ -163,13 +163,25 @@ function classifyExecutionFailure(error: unknown): {
 	return { failureCode: "codemode_error", errorKind: "tool_failure", message };
 }
 
+function readOnlyEmptyReport(): CodeModeReport {
+	return {
+		tools: [],
+		calls: 0,
+		byTool: {},
+		outcomes: { ok: 0, refused: 0, error: 0, limit: 0, cancelled: 0 },
+		ms: 0,
+		trace: [],
+		readOnly: true,
+	};
+}
+
 function toExecutionError(error: unknown, report: CodeModeReport | undefined): unknown {
 	if (readAgentToolPolicyDeniedError(error) !== undefined) return error;
 	const receipt = codeModeFailureReceipt(report);
 	const errorDetails = report
 		? {
 				kind: "codemode_execute",
-				readOnlyExecute: isReadOnlyCodeModeReport(report.tools, report.settledMutations),
+				readOnlyExecute: report.readOnly ?? isReadOnlyCodeModeReport(report.tools, report.settledMutations),
 				settledMutations: report.settledMutations ?? 0,
 			}
 		: undefined;
@@ -280,32 +292,37 @@ export function createCodeModeExecuteToolDefinition(
 			getTimeoutMs: ({ timeout }) => resolveCodeModeTimeoutMs(timeout),
 		},
 		async execute(toolCallId, input: CodeModeExecuteInput, signal, onUpdate) {
-			signal?.throwIfAborted();
-			if (typeof input.code !== "string" || input.code.trim().length === 0) {
-				throw new Error("Provide non-empty JavaScript code to execute.");
-			}
-			const timeoutMs = resolveCodeModeTimeoutMs(input.timeout);
-			const maxCalls = clampBound(input.maxCalls, DEFAULT_CODEMODE_MAX_CALLS, 1, MAX_CODEMODE_CALLS);
-			const timeout = new AbortController();
-			const grantedTools = options.getTools();
-			const host = options.getHost?.() ?? REFUSING_NESTED_HOST;
-			let lastProgressAt = -Infinity;
-			const emitProgress = (snapshot: () => CodeModeReport): void => {
-				if (!onUpdate) return;
-				const now = Date.now();
-				if (now - lastProgressAt < PROGRESS_THROTTLE_MS) return;
-				lastProgressAt = now;
-				const report = snapshot();
-				onUpdate({
-					content: [{ type: "text", text: `Running execute (${summarizeCodeModeReport(report)})...` }],
-					details: { kind: "codemode_execute", codeMode: report },
-				});
-			};
-
-			const deadline = setTimeout(() => timeout.abort(new CodeModeLimitError("Code Mode timed out")), timeoutMs);
-			const runSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+			let deadline: ReturnType<typeof setTimeout> | undefined;
 			let closedReport: CodeModeReport | undefined;
 			try {
+				if (signal?.aborted) {
+					closedReport = readOnlyEmptyReport();
+					signal.throwIfAborted();
+				}
+				if (typeof input.code !== "string" || input.code.trim().length === 0) {
+					closedReport = readOnlyEmptyReport();
+					throw new Error("Provide non-empty JavaScript code to execute.");
+				}
+				const timeoutMs = resolveCodeModeTimeoutMs(input.timeout);
+				const maxCalls = clampBound(input.maxCalls, DEFAULT_CODEMODE_MAX_CALLS, 1, MAX_CODEMODE_CALLS);
+				const timeout = new AbortController();
+				const grantedTools = options.getTools();
+				const host = options.getHost?.() ?? REFUSING_NESTED_HOST;
+				let lastProgressAt = -Infinity;
+				const emitProgress = (snapshot: () => CodeModeReport): void => {
+					if (!onUpdate) return;
+					const now = Date.now();
+					if (now - lastProgressAt < PROGRESS_THROTTLE_MS) return;
+					lastProgressAt = now;
+					const report = snapshot();
+					onUpdate({
+						content: [{ type: "text", text: `Running execute (${summarizeCodeModeReport(report)})...` }],
+						details: { kind: "codemode_execute", codeMode: report },
+					});
+				};
+
+				deadline = setTimeout(() => timeout.abort(new CodeModeLimitError("Code Mode timed out")), timeoutMs);
+				const runSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
 				const bridge = createCodeModeBridge({
 					host,
 					parentToolCallId: toolCallId,
@@ -374,7 +391,7 @@ export function createCodeModeExecuteToolDefinition(
 			} catch (error) {
 				throw toExecutionError(error, closedReport);
 			} finally {
-				clearTimeout(deadline);
+				if (deadline !== undefined) clearTimeout(deadline);
 			}
 		},
 		renderCall(args, theme) {

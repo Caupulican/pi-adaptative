@@ -705,63 +705,59 @@ export async function withFileMutationQueue<T>(
 	}
 	const queues = state.queues;
 	const signal = options?.signal;
-	// Resolve canonical file keys concurrently across disjoint files while keeping registration strictly ordered.
-	const keyPromise = signal?.aborted ? Promise.reject(signal.reason) : raceAbort(backend.resolveKey(filePath), signal);
-	keyPromise.catch(() => undefined);
-	let registeredQueue: FileMutationQueueRegistration | undefined;
-	const registration = state.registration.then(async () => {
-		// Registration is backend-wide so two spellings that resolve to one identity cannot overtake
-		// each other. Cancellation must still terminate this position: an abandoned resolver cannot
-		// retain the tail and block unrelated files forever.
-		if (signal?.aborted) throw signal.reason;
-		const key = await raceAbort(keyPromise, signal);
-		// The resolver and abort can settle in the same turn. Do not publish a queue position after
-		// cancellation won at the ownership handoff.
-		if (signal?.aborted) throw signal.reason;
-		if (typeof key !== "string" || key.length === 0)
-			throw new Error("Mutation backend returned an invalid resource identity.");
-		const currentQueue = queues.get(key) ?? Promise.resolve();
-
-		let releaseNext!: () => void;
-		const nextQueue = new Promise<void>((resolveQueue) => {
-			releaseNext = resolveQueue;
-		});
-		const chainedQueue = currentQueue.then(() => nextQueue);
-		registeredQueue = { key, currentQueue, chainedQueue, releaseNext };
-		queues.set(key, chainedQueue);
-
-		return registeredQueue;
-	});
-	state.registration = registration.then(
-		() => undefined,
-		() => undefined,
-	);
-
-	let scope: MutationLockScope | undefined;
+	const scope = getMutationLockScope(options?.scope);
 	let holdsLock = false;
+	let registeredQueue: FileMutationQueueRegistration | undefined;
 	try {
-		const { currentQueue } = await raceAbort(registration, signal);
-		scope = getMutationLockScope(options?.scope);
-		// Emission order, before the lock is touched: a mutation must not outrun a command run its own
-		// batch emitted earlier but that has not reached the lock yet.
+		if (signal?.aborted) throw signal.reason;
+		// Strict acyclic lock order:
+		// 1) Emission-order wait (no group lock or per-file queue held).
 		await scope.waitForEarlierAnnouncedCalls(options?.callId, "shell", signal, options?.announcer);
-		// Join the mutation group as soon as this call is admitted, before waiting on the per-file
-		// queue: a mutation already queued behind another on the same file must still count as
-		// in-flight for a command run, not just the one executing.
+		// 2) Join the mutation group BEFORE touching per-file queues so a waiting same-file caller
+		//    cannot invert lock order against an announced shell barrier.
 		await scope.joinMutationGroup(options?.callId, signal, options?.announcer);
 		holdsLock = true;
+		if (signal?.aborted) throw signal.reason;
+
+		// 3) Resolve canonical file key and register in the per-file queue while holding the group lock.
+		const keyPromise = raceAbort(backend.resolveKey(filePath), signal);
+		keyPromise.catch(() => undefined);
+		const registration = state.registration.then(async () => {
+			// Registration is backend-wide so two spellings that resolve to one identity cannot overtake
+			// each other. Cancellation must still terminate this position: an abandoned resolver cannot
+			// retain the tail and block unrelated files forever.
+			if (signal?.aborted) throw signal.reason;
+			const key = await raceAbort(keyPromise, signal);
+			// The resolver and abort can settle in the same turn. Do not publish a queue position after
+			// cancellation won at the ownership handoff.
+			if (signal?.aborted) throw signal.reason;
+			if (typeof key !== "string" || key.length === 0)
+				throw new Error("Mutation backend returned an invalid resource identity.");
+			const currentQueue = queues.get(key) ?? Promise.resolve();
+
+			let releaseNext!: () => void;
+			const nextQueue = new Promise<void>((resolveQueue) => {
+				releaseNext = resolveQueue;
+			});
+			const chainedQueue = currentQueue.then(() => nextQueue);
+			registeredQueue = { key, currentQueue, chainedQueue, releaseNext };
+			queues.set(key, chainedQueue);
+
+			return registeredQueue;
+		});
+		state.registration = registration.then(
+			() => undefined,
+			() => undefined,
+		);
+
+		const { currentQueue } = await raceAbort(registration, signal);
 		await raceAbort(currentQueue, signal);
 		// The predecessor can settle in the same turn that cancellation arrives. Recheck at the exact
 		// ownership handoff so a cancelled waiter never invokes its mutation after winning that race.
 		if (signal?.aborted) throw signal.reason;
 		return await fn();
 	} finally {
-		// A cancelled wait never joined the lock; releasing it would credit a holder that was never
-		// counted and let a command run start while mutations are still in flight.
-		if (holdsLock) scope?.releaseLock();
-		// The outer abort race can win after registration published its queue entry but before its
-		// promise resumes here. Cleanup waits until our chained tail settles (and identity confirms
-		// we are still the map tail) so cancelling a waiter never clears an earlier active holder.
+		// Release the per-file queue entry before dropping the group lock so waiting same-file callers unblock cleanly.
 		if (registeredQueue) {
 			const entry = registeredQueue;
 			entry.releaseNext();
@@ -771,5 +767,8 @@ export async function withFileMutationQueue<T>(
 				}
 			});
 		}
+		// A cancelled wait never joined the lock; releasing it would credit a holder that was never
+		// counted and let a command run start while mutations are still in flight.
+		if (holdsLock) scope.releaseLock();
 	}
 }

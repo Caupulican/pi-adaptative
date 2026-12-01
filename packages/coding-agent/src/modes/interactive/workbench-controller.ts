@@ -942,6 +942,10 @@ const TEAM_SECTIONS: ReadonlySet<string> = new Set(["workers", "backgroundTools"
 
 function isReadOnlyExecuteBatch(details: unknown): boolean {
 	if (!isRecordObject(details)) return false;
+	if (isRecordObject(details.codeMode) && details.codeMode.readOnly === false) return false;
+	if (isRecordObject(details.codeMode) && details.codeMode.readOnly === true) {
+		return !(typeof details.codeMode.settledMutations === "number" && details.codeMode.settledMutations > 0);
+	}
 	if (details.kind === "codemode_execute" && details.readOnlyExecute === true && details.settledMutations === 0) {
 		return true;
 	}

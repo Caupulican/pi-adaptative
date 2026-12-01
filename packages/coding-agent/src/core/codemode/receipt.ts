@@ -32,6 +32,21 @@ export function isCodeModeMutationTool(name: string): boolean {
 	return CODEMODE_MUTATION_TOOL_NAMES.has(name);
 }
 
+export function isCodeModeMutatingTool(
+	name: string,
+	tool?: { readonly readOnly?: boolean; readonly mutationTarget?: unknown },
+): boolean {
+	return isCodeModeMutationTool(name) || (tool?.readOnly !== true && typeof tool?.mutationTarget === "function");
+}
+
+export function isCodeModeReadOnlyTool(
+	name: string,
+	tool?: { readonly readOnly?: boolean; readonly mutationTarget?: unknown },
+): boolean {
+	if (isCodeModeMutatingTool(name, tool) || tool?.readOnly === false) return false;
+	return tool?.readOnly === true || CODEMODE_READ_ONLY_TOOL_NAMES.has(name);
+}
+
 export const CODEMODE_READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"read",
 	"grep",
@@ -115,6 +130,7 @@ export interface CodeModeReport {
 	readonly changedPaths?: readonly string[];
 	readonly settledMutations?: number;
 	readonly unsettledAfterAbort?: number;
+	readonly readOnly?: boolean;
 }
 
 /**

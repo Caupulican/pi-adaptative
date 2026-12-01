@@ -1024,3 +1024,49 @@ it("retires overlappedIds when a failed read-only execute finishes before baseli
 		"exec-ro-failed-nested",
 	);
 });
+
+it("does not skip workspace observation or retire overlappedIds for mutating read overrides with readOnly: false", async () => {
+	const snapshot = vi
+		.fn()
+		.mockResolvedValueOnce({ files: new Map([["a.ts", "v1"]]), limited: false })
+		.mockResolvedValueOnce({ files: new Map([["a.ts", "v2"]]), limited: false });
+	const patch = vi.fn().mockResolvedValue("+updated\n-old");
+	const workspace = new WorkspaceObservation({ snapshot, patch });
+	const { view, controller } = setup(() => 40, {}, [], workspace);
+
+	controller.beforeTool("execute", "/tmp/repo", "exec-mut-read");
+	await controller.afterTool("execute", { codeMode: { tools: ["read"], readOnly: false } }, "exec-mut-read");
+	expect(snapshot).toHaveBeenCalledTimes(2);
+	expect(patch).toHaveBeenCalledTimes(1);
+	expect(renderExecutionText(view)).toContain("a.ts");
+
+	const baseline = Promise.withResolvers<{ files: Map<string, string>; limited: boolean }>();
+	const overlapSnapshot = vi
+		.fn()
+		.mockReturnValueOnce(baseline.promise)
+		.mockResolvedValueOnce({
+			files: new Map([
+				["dirty.ts", "v1"],
+				["written.ts", "new"],
+			]),
+			limited: false,
+		});
+	const overlapPatch = vi.fn().mockResolvedValue("+new");
+	const notice = vi.fn();
+	const overlapWorkspace = new WorkspaceObservation({ snapshot: overlapSnapshot, patch: overlapPatch });
+	const overlapPane = setup(() => 40, { notice }, [], overlapWorkspace);
+
+	overlapPane.controller.beforeTool("execute", "/tmp/repo", "exec-mut-overlap");
+	const pendingAfter = overlapPane.controller.afterTool(
+		"execute",
+		{ codeMode: { tools: ["read"], readOnly: false } },
+		"exec-mut-overlap",
+	);
+	await Promise.resolve();
+	baseline.resolve({ files: new Map([["dirty.ts", "v1"]]), limited: false });
+	await pendingAfter;
+
+	expect(overlapSnapshot).toHaveBeenCalledTimes(2);
+	expect(overlapPatch).toHaveBeenCalledWith("/tmp/repo", ["dirty.ts", "written.ts"], expect.anything());
+	expect(notice).toHaveBeenCalledWith(interfaceText().panes.workspace.overlapped, true);
+});

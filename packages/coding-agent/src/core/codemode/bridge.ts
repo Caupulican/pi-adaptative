@@ -51,8 +51,9 @@ import {
 	type CodeModeReport,
 	type CodeModeTraceEntry,
 	isCodeModeHeavyTool,
-	isCodeModeMutationTool,
+	isCodeModeMutatingTool,
 	isCodeModeParallelAdmitTool,
+	isCodeModeReadOnlyTool,
 	isCodeModeSearchTool,
 } from "./receipt.ts";
 
@@ -96,41 +97,13 @@ function createKeyedConcurrencyLimiter(
 	};
 }
 
-function resolveMutationPath(
-	host: NestedCallHost,
-	toolName: string,
-	rawRecord: Readonly<Record<string, unknown>>,
-): string | undefined {
-	const tool = host.resolveTool(toolName);
-	let prepared: unknown = rawRecord;
-	if (tool?.prepareArguments) {
-		try {
-			prepared = tool.prepareArguments(structuredClone(rawRecord) as Record<string, unknown>);
-		} catch {
-			prepared = rawRecord;
-		}
-	}
-	try {
-		const target = tool?.mutationTarget?.(prepared);
-		if (typeof target === "string") return target;
-	} catch {
-		// Fall back to prepared/raw path if a tool's mutationTarget throws.
-	}
-	if (isPlainRecord(prepared) && typeof prepared.path === "string") return prepared.path;
-	return typeof rawRecord.path === "string" ? rawRecord.path : undefined;
-}
-
 function normalizeMutationPathKey(rawPath: string | undefined, cwd?: string): string {
 	if (typeof rawPath !== "string") return "*";
 	const trimmed = rawPath.trim();
 	if (trimmed.length === 0) return "*";
-	const unat = trimmed.startsWith("@") ? trimmed.slice(1) : trimmed;
-	const hasWinCwd = cwd !== undefined && (cwd.startsWith("\\\\") || /^[A-Za-z]:/.test(cwd));
 	const isWin =
 		process.platform === "win32" ||
-		/^[A-Za-z]:/.test(unat) ||
-		(cwd !== undefined && /^[A-Za-z]:/.test(cwd)) ||
-		(unat.startsWith("\\\\") && hasWinCwd);
+		(cwd !== undefined && (/^[A-Za-z]:[\\/]/.test(cwd) || /^\\\\[^\\/]+[\\/][^\\/]+/.test(cwd)));
 	if (isWin) {
 		const winInputOptions = {
 			flavor: "win32" as const,
@@ -149,13 +122,18 @@ function normalizeMutationPathKey(rawPath: string | undefined, cwd?: string): st
 		let normalized =
 			(!win32.isAbsolute(unwrapped) && winBaseCwd === undefined) || /^[A-Za-z]:(?![\\/])/u.test(unwrapped)
 				? win32.normalize(unwrapped)
-				: resolvePath(unwrapped, winBaseCwd ?? "C:\\", winInputOptions);
+				: resolvePath(unwrapped, winBaseCwd ?? "C:\\", {
+						flavor: "win32",
+						normalizeUnicodeSpaces: false,
+						stripAtPrefix: false,
+						expandTilde: false,
+					});
 		if (normalized.length > 3 && normalized.endsWith("\\") && !normalized.endsWith(":\\")) {
 			normalized = normalized.replace(/\\+$/, "");
 		}
 		return normalized.toLowerCase();
 	}
-	const hasPosixCwd = cwd !== undefined && cwd.length > 0 && !/^[A-Za-z]:/.test(cwd);
+	const hasPosixCwd = cwd !== undefined && cwd.length > 0;
 	let normalized = hasPosixCwd ? resolveToCwd(trimmed, cwd) : posix.normalize(expandPath(trimmed));
 	if (normalized.length > 1) normalized = normalized.replace(/\/+$/, "") || "/";
 	return process.platform === "darwin" ? normalized.toLowerCase() : normalized;
@@ -241,6 +219,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 	const attachedImages: ImageContent[] = [];
 	let attachedImageBytes = 0;
 	let settledMutations = 0;
+	let nonReadOnlyInvoked = false;
 	const inflight = new Set<Promise<void>>();
 	const callTimers = new Set<ReturnType<typeof setTimeout>>();
 	let admissionTail: Promise<unknown> = Promise.resolve();
@@ -257,6 +236,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 		outcomes: { ...outcomes },
 		ms: Date.now() - startedAt,
 		trace: [...trace],
+		readOnly: !nonReadOnlyInvoked && settledMutations === 0,
 		...(settledMutations > 0 ? { settledMutations, changedPaths: [...changedPaths] } : {}),
 		...(unsettledAfterAbort > 0 ? { unsettledAfterAbort } : {}),
 	});
@@ -358,6 +338,9 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 		if (n <= options.maxCalls) recordToolUse(toolName);
 
 		const runPromise = (async (): Promise<string> => {
+			if (!reportFrozen && (!available || toolName === CODEMODE_EXECUTE_TOOL_NAME || toolName === "tool_search")) {
+				nonReadOnlyInvoked = true;
+			}
 			if (closed || runAbort.signal.aborted) {
 				return failWith(n, toolName, "cancelled", startedCallMs, "the codemode run is ending");
 			}
@@ -375,6 +358,14 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 			}
 			if (!available) {
 				return failWith(n, toolName, "refused", startedCallMs, `${toolName} is not available in this session`);
+			}
+			const initialTool = options.host.resolveTool(toolName);
+			const toolHint = initialTool ?? grantedMap.get(toolName);
+			if (
+				!reportFrozen &&
+				(!isCodeModeReadOnlyTool(toolName, toolHint) || isCodeModeMutatingTool(toolName, toolHint))
+			) {
+				nonReadOnlyInvoked = true;
 			}
 			const provided = rawArgs === undefined ? {} : rawArgs;
 			if (!isPlainRecord(provided)) {
@@ -396,15 +387,14 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 			callTimers.add(callTimer);
 			const callSignal = AbortSignal.any([runAbort.signal, callTimeout.signal]);
 			const id = `${options.parentToolCallId}#${n}`;
-			const mutation = isCodeModeMutationTool(toolName);
 			const heavy = isCodeModeHeavyTool(toolName);
 			const searchTool = isCodeModeSearchTool(toolName);
-			const parallelAdmit = isCodeModeParallelAdmitTool(toolName);
+			const parallelAdmit = isCodeModeParallelAdmitTool(toolName) && isCodeModeReadOnlyTool(toolName, initialTool);
 			let abandonStarted: (() => void) | undefined;
 			const runBodyWithSearchCap = async (
 				started: Extract<StartedNestedCall, { run: () => Promise<NestedCallOutcome> }>,
 			): Promise<string> => {
-				const { args, run, abandon } = started;
+				const { run, abandon } = started;
 				abandonStarted = abandon;
 				const guardedRun = async (): Promise<NestedCallOutcome> => {
 					callSignal.throwIfAborted();
@@ -416,9 +406,9 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 					: searchTool
 						? runSearchTool(() => runBody(guardedRun, callSignal), callSignal)
 						: runBody(guardedRun, callSignal));
-				if (!reportFrozen && mutation && outcome.bodySucceeded) {
+				if (!reportFrozen && started.isMutation && outcome.bodySucceeded) {
 					settledMutations++;
-					const path = args.path;
+					const path = started.mutationTarget;
 					if (typeof path === "string" && path.length > 0 && !changedPathSet.has(path)) {
 						changedPathSet.add(path);
 						changedPaths.push(path);
@@ -430,11 +420,11 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 				started: Extract<StartedNestedCall, { run: () => Promise<NestedCallOutcome> }>,
 			): Promise<string> => {
 				abandonStarted = started.abandon;
-				if (!mutation) return runBodyWithSearchCap(started);
-				const key = normalizeMutationPathKey(
-					resolveMutationPath(options.host, toolName, started.args),
-					started.cwd ?? options.cwd,
-				);
+				if (!reportFrozen && (!started.isReadOnly || started.isMutation)) {
+					nonReadOnlyInvoked = true;
+				}
+				if (!started.isMutation) return runBodyWithSearchCap(started);
+				const key = normalizeMutationPathKey(started.mutationTarget, started.cwd ?? options.cwd);
 				return runMutationForPath(key, () => runBodyWithSearchCap(started), callSignal);
 			};
 			const executeCall = async (): Promise<string> => {
