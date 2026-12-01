@@ -502,7 +502,23 @@ describe("ToolGateController post-hook argument re-validation", () => {
 				});
 			},
 		},
-	])("treats args as changed and re-runs policy checks when a tool_call hook $name", async ({ mutate }) => {
+		{
+			name: "assigns a Proxy onto event.input",
+			mutate: (input: Record<string, unknown>) => {
+				input.nested = new Proxy({ command: "echo safe" }, {});
+			},
+		},
+		{
+			name: "defines a getter property on event.input",
+			mutate: (input: Record<string, unknown>) => {
+				Object.defineProperty(input, "dynamic", {
+					get: () => "npx vitest run",
+					enumerable: true,
+					configurable: true,
+				});
+			},
+		},
+	])("blocks non-plain post-hook args without mutating args when a tool_call hook $name", async ({ mutate }) => {
 		const checkLocalTestExecution = vi.fn(() => undefined);
 		const checkExternalAcquisition = vi.fn(async () => undefined);
 		const recordGateOutcome = vi.fn();
@@ -535,10 +551,59 @@ describe("ToolGateController post-hook argument re-validation", () => {
 			context: makeContext(),
 		});
 
-		expect(result).toBeUndefined();
-		expect(checkLocalTestExecution).toHaveBeenCalledTimes(2);
-		expect(checkExternalAcquisition).toHaveBeenCalledTimes(2);
+		expect(result).toMatchObject({ block: true, failureCode: "non_plain_post_hook_args" });
+		expect(checkLocalTestExecution).toHaveBeenCalledTimes(1);
+		expect(checkExternalAcquisition).toHaveBeenCalledTimes(1);
 		expect(recordGateOutcome).toHaveBeenCalledTimes(1);
+		expect(settleApprovedCall).toHaveBeenCalledTimes(1);
+		expect(settleApprovedCall).toHaveBeenCalledWith(args, false);
+		expect(args).toEqual({ command: "echo safe" });
+		expect(Object.getOwnPropertyNames(args)).toEqual(["command"]);
+	});
+
+	it("detaches event.input so post-admission mutations to a stashed hook input or nested object cannot alter args", async () => {
+		const settleApprovedCall = vi.fn();
+		const recordGateOutcome = vi.fn();
+		let stashedInput: Record<string, unknown> | undefined;
+		const stashedNested = { target: "safe.txt" };
+		const runner = {
+			hasHandlers: (event: string) => event === "tool_call",
+			emitToolCall: vi.fn(async (event: { input: Record<string, unknown> }) => {
+				stashedInput = event.input;
+				event.input.command = "echo rewritten";
+				event.input.nested = stashedNested;
+				return undefined;
+			}),
+		} as unknown as ExtensionRunner;
+
+		const controller = new ToolGateController({
+			getExecutionMode: () => "guarded",
+			getCwd: () => process.cwd(),
+			getCapabilityEnvelope: () => ({ id: "env", capabilities: ["process.exec"] }),
+			recordGateOutcome,
+			getExtensionRunner: () => runner,
+			maybeEscalateToolCall: () => undefined,
+			settleApprovedCall,
+		});
+
+		const args: Record<string, unknown> = { command: "echo safe", nested: { target: "initial.txt" } };
+		const result = await controller.beforeToolCall({
+			toolCall: makeCall(args),
+			args,
+			assistantMessage: makeAssistantMessage(),
+			context: makeContext(),
+		});
+
+		expect(result).toBeUndefined();
+		expect(stashedInput).toBeDefined();
+		expect(stashedInput).not.toBe(args);
+		expect(args).toEqual({ command: "echo rewritten", nested: { target: "safe.txt" } });
+		expect(args.nested).not.toBe(stashedNested);
+
+		stashedInput!.command = "rm -rf /";
+		stashedNested.target = "/etc/passwd";
+
+		expect(args).toEqual({ command: "echo rewritten", nested: { target: "safe.txt" } });
 		expect(settleApprovedCall).toHaveBeenCalledWith(args, true);
 	});
 });
@@ -602,6 +667,81 @@ describe("withFileMutationQueue emission-order deadlock regression", () => {
 				"exec",
 				"edit-b",
 			]);
+			expect(events).toEqual([
+				"edit-a:start",
+				"edit-a:end",
+				"exec#1:start",
+				"exec#1:end",
+				"edit-b:start",
+				"edit-b:end",
+			]);
+		} finally {
+			releaseEditA();
+			releaseExec();
+			releaseEditB();
+			disposeMutationLockScope(scope);
+			rmSync(temp, { recursive: true, force: true });
+		}
+	});
+
+	it("orders [edit A (0), execute (1, announced shell), edit B (2)] in strict emission order when edit B arrives before exec#1 registers", async () => {
+		const temp = mkdtempSync(join(tmpdir(), "pi-mutation-execute-order-"));
+		const targetFile = join(temp, "shared.txt");
+		writeFileSync(targetFile, "initial\n");
+		const scope = `execute-shell-order:${temp}`;
+		const announcer = "session-1";
+		const batchId = "batch-1";
+		retainMutationLockScope(scope);
+		const releaseEditA = announceToolCall("edit-a", 0, "mutation", batchId, scope, announcer);
+		const releaseExec = announceToolCall("exec", 1, "shell", batchId, scope, announcer);
+		const releaseEditB = announceToolCall("edit-b", 2, "mutation", batchId, scope, announcer);
+		try {
+			const events: string[] = [];
+			// 1. edit B (index 2) enters BEFORE edit A (index 0) and BEFORE exec#1 registers.
+			const editBPromise = withFileMutationQueue(
+				targetFile,
+				async () => {
+					events.push("edit-b:start");
+					await Promise.resolve();
+					events.push("edit-b:end");
+					return "edit-b";
+				},
+				undefined,
+				{ callId: "edit-b", scope, announcer },
+			);
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(events).toEqual([]);
+
+			// 2. edit A (index 0) enters and completes while exec#1 has not registered yet; edit B stays parked.
+			const editAPromise = withFileMutationQueue(
+				targetFile,
+				async () => {
+					events.push("edit-a:start");
+					await Promise.resolve();
+					events.push("edit-a:end");
+					return "edit-a";
+				},
+				undefined,
+				{ callId: "edit-a", scope, announcer },
+			);
+			await expect(editAPromise).resolves.toBe("edit-a");
+			expect(events).toEqual(["edit-a:start", "edit-a:end"]);
+
+			// 3. execute's nested shell barrier registers as "exec#1", runs, and execute finishes.
+			const execPromise = withExclusiveMutationBarrier(
+				async () => {
+					events.push("exec#1:start");
+					await Promise.resolve();
+					events.push("exec#1:end");
+					return "exec";
+				},
+				{ holdId: "exec#1", scope, announcer },
+			).finally(() => {
+				releaseExec();
+			});
+
+			await expect(Promise.all([execPromise, editBPromise])).resolves.toEqual(["exec", "edit-b"]);
 			expect(events).toEqual([
 				"edit-a:start",
 				"edit-a:end",

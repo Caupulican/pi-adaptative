@@ -97,10 +97,10 @@ function createKeyedConcurrencyLimiter(
 	};
 }
 
+const sharedMutationByPath = createKeyedConcurrencyLimiter(1);
+
 function normalizeMutationPathKey(rawPath: string | undefined, cwd?: string): string {
-	if (typeof rawPath !== "string") return "*";
-	const trimmed = rawPath.trim();
-	if (trimmed.length === 0) return "*";
+	if (typeof rawPath !== "string" || rawPath.trim().length === 0) return "*";
 	const isWin =
 		process.platform === "win32" ||
 		(cwd !== undefined && (/^[A-Za-z]:[\\/]/.test(cwd) || /^\\\\[^\\/]+[\\/][^\\/]+/.test(cwd)));
@@ -111,7 +111,7 @@ function normalizeMutationPathKey(rawPath: string | undefined, cwd?: string): st
 			stripAtPrefix: true,
 			...(process.platform === "win32" ? { homeDir: homedir() } : { expandTilde: false }),
 		};
-		let unwrapped = normalizePath(trimmed, winInputOptions).replaceAll("/", "\\");
+		let unwrapped = normalizePath(rawPath, winInputOptions).replaceAll("/", "\\");
 		if (/^\\\\\?\\UNC\\/i.test(unwrapped)) {
 			unwrapped = `\\\\${unwrapped.slice(8)}`;
 		} else if (unwrapped.startsWith("\\\\?\\")) {
@@ -134,7 +134,7 @@ function normalizeMutationPathKey(rawPath: string | undefined, cwd?: string): st
 		return normalized.toLowerCase();
 	}
 	const hasPosixCwd = cwd !== undefined && cwd.length > 0;
-	let normalized = hasPosixCwd ? resolveToCwd(trimmed, cwd) : posix.normalize(expandPath(trimmed));
+	let normalized = hasPosixCwd ? resolveToCwd(rawPath, cwd) : posix.normalize(expandPath(rawPath));
 	if (normalized.length > 1) normalized = normalized.replace(/\/+$/, "") || "/";
 	return process.platform === "darwin" ? normalized.toLowerCase() : normalized;
 }
@@ -227,7 +227,6 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 	const runProcess = createConcurrencyLimiter(MAX_CODEMODE_CONCURRENT_PROCESS_CALLS);
 	const runSearchTool = createConcurrencyLimiter(MAX_CODEMODE_CONCURRENT_SEARCH_CALLS);
 	const runParallelAdmission = createConcurrencyLimiter(MAX_CODEMODE_CONCURRENT_ADMISSIONS);
-	const runMutationForPath = createKeyedConcurrencyLimiter(1);
 
 	const snapshot = (): CodeModeReport => ({
 		tools: [...toolsUsed],
@@ -425,44 +424,67 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 				}
 				if (!started.isMutation) return runBodyWithSearchCap(started);
 				const key = normalizeMutationPathKey(started.mutationTarget, started.cwd ?? options.cwd);
-				return runMutationForPath(key, () => runBodyWithSearchCap(started), callSignal);
+				return sharedMutationByPath(key, () => runBodyWithSearchCap(started), callSignal);
 			};
 			const executeCall = async (): Promise<string> => {
+				const runSerialAdmission = async (): Promise<string> => {
+					const prevAdmission = admissionTail;
+					const step = Promise.withResolvers<void>();
+					admissionTail = Promise.allSettled([prevAdmission, step.promise]).then(() => undefined);
+					let runPromise: Promise<string>;
+					try {
+						await waitForSignalOrPromise(prevAdmission, callSignal);
+						const started = await startNestedCall(
+							options.host,
+							options.parentToolCallId,
+							id,
+							toolName,
+							rawRecord,
+							callSignal,
+						);
+						if (!("run" in started)) {
+							return settleOutcome(n, toolName, startedCallMs, started.settled, callTimeout.signal.aborted);
+						}
+						// Synchronously initiate sharedMutationByPath before step.resolve() wakes the next waiter
+						// so per-path lock acquisition/queueing stays in strict FIFO admission order.
+						runPromise = startLockedBody(started);
+					} finally {
+						step.resolve();
+					}
+					return await runPromise;
+				};
+
 				if (parallelAdmit) {
-					const started = await runParallelAdmission(
-						() => startNestedCall(options.host, options.parentToolCallId, id, toolName, rawRecord, callSignal),
-						callSignal,
-					);
+					const started = await runParallelAdmission(async () => {
+						const currentTool = options.host.resolveTool(toolName);
+						if (!isCodeModeReadOnlyTool(toolName, currentTool) || isCodeModeMutatingTool(toolName, currentTool)) {
+							if (!reportFrozen) nonReadOnlyInvoked = true;
+							return undefined;
+						}
+						return await startNestedCall(
+							options.host,
+							options.parentToolCallId,
+							id,
+							toolName,
+							rawRecord,
+							callSignal,
+						);
+					}, callSignal);
+					if (started === undefined) {
+						return await runSerialAdmission();
+					}
 					if (!("run" in started)) {
 						return settleOutcome(n, toolName, startedCallMs, started.settled, callTimeout.signal.aborted);
+					}
+					if (started.isMutation || !started.isReadOnly) {
+						if (!reportFrozen) nonReadOnlyInvoked = true;
+						started.abandon();
+						return await runSerialAdmission();
 					}
 					return await startLockedBody(started);
 				}
 
-				const prevAdmission = admissionTail;
-				const step = Promise.withResolvers<void>();
-				admissionTail = Promise.allSettled([prevAdmission, step.promise]).then(() => undefined);
-				let runPromise: Promise<string>;
-				try {
-					await waitForSignalOrPromise(prevAdmission, callSignal);
-					const started = await startNestedCall(
-						options.host,
-						options.parentToolCallId,
-						id,
-						toolName,
-						rawRecord,
-						callSignal,
-					);
-					if (!("run" in started)) {
-						return settleOutcome(n, toolName, startedCallMs, started.settled, callTimeout.signal.aborted);
-					}
-					// Synchronously initiate runMutationForPath before step.resolve() wakes the next waiter
-					// so per-path lock acquisition/queueing stays in strict FIFO admission order.
-					runPromise = startLockedBody(started);
-				} finally {
-					step.resolve();
-				}
-				return await runPromise;
+				return await runSerialAdmission();
 			};
 			try {
 				return await executeCall();

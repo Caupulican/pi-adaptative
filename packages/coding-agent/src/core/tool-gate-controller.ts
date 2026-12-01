@@ -40,6 +40,7 @@ import type { ToolSelectionController } from "./tool-selection/tool-selection-co
 import { retireToolCall } from "./tools/file-mutation-queue.ts";
 import { LOOKUP_TOOL_NAME } from "./tools/lookup-tool-name.ts";
 import type { NestedCall, NestedCallAdmitter, NestedCallPurpose } from "./tools/nested-tool-call.ts";
+import { isPlainRecord } from "./util/value-guards.ts";
 
 export const CONTROL_PLANE_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"task_steps",
@@ -216,6 +217,46 @@ function samePlainData(a: PlainDataSnapshot, b: PlainDataSnapshot): boolean {
 		return true;
 	}
 	return false;
+}
+
+function defineMaterializedProperty(target: object, key: string, value: PlainDataValue): void {
+	Object.defineProperty(target, key, {
+		value: materializePlainData(value),
+		writable: true,
+		enumerable: true,
+		configurable: true,
+	});
+}
+
+function materializePlainData(value: PlainDataValue): unknown {
+	if (!isPlainContainer(value)) return value;
+	if (value.kind === "array") {
+		return value.items.map((item) => materializePlainData(item));
+	}
+	const obj: Record<string, unknown> = {};
+	for (const [key, entryVal] of value.entries) {
+		defineMaterializedProperty(obj, key, entryVal);
+	}
+	return obj;
+}
+
+function replacePlainRecordInPlace(target: unknown, snapshot: PlainObjectSnapshot): boolean {
+	if (types.isProxy(target) || !isPlainRecord(target) || !Object.isExtensible(target)) return false;
+	const ownKeys = Reflect.ownKeys(target);
+	for (const key of ownKeys) {
+		if (typeof key !== "string") return false;
+		const desc = Object.getOwnPropertyDescriptor(target, key);
+		if (!desc?.configurable) return false;
+	}
+	for (const key of ownKeys) {
+		if (typeof key === "string" && !snapshot.entries.has(key)) {
+			Reflect.deleteProperty(target, key);
+		}
+	}
+	for (const [key, val] of snapshot.entries) {
+		defineMaterializedProperty(target, key, val);
+	}
+	return true;
 }
 
 export interface ToolGateControllerDeps {
@@ -615,18 +656,30 @@ export class ToolGateController {
 			if (acquisitionBlock) return acquisitionBlock;
 
 			// 2. Extension tool_call hooks
+			const blockNonPlainHookArgs = (
+				reason: string,
+				failureCode: "non_plain_tool_args" | "non_plain_post_hook_args",
+			): BeforeToolCallResult =>
+				blockedCall(toolCall.name, "extension", { block: true, reason, failureCode }, failureCode);
 			const runner = this.deps.getExtensionRunner();
 			const hasToolCallHooks = runner.hasHandlers("tool_call");
-			const preHookArgs = hasToolCallHooks ? snapshotPlainData(args) : NON_PLAIN;
 			let extensionResult: BeforeToolCallResult | undefined;
 			if (hasToolCallHooks) {
+				const preHookArgs = snapshotPlainData(args);
+				if (preHookArgs === NON_PLAIN || !isPlainContainer(preHookArgs) || preHookArgs.kind !== "object") {
+					return blockNonPlainHookArgs(
+						"Tool execution blocked: non-plain arguments cannot be passed to tool_call hooks.",
+						"non_plain_tool_args",
+					);
+				}
+				const hookInput = materializePlainData(preHookArgs) as Record<string, unknown>;
 				try {
 					extensionResult = await runner.emitToolCall(
 						{
 							type: "tool_call",
 							toolName: toolCall.name,
 							toolCallId: toolCall.id,
-							input: args as Record<string, unknown>,
+							input: hookInput,
 						},
 						executionContext,
 					);
@@ -637,22 +690,32 @@ export class ToolGateController {
 					throw new Error(`Extension failed, blocking execution: ${String(err)}`);
 				}
 				if (!yolo && extensionResult?.block) return blockedCall(toolCall.name, "extension", extensionResult);
-			}
 
-			// 3. Post-hook arguments: re-run arg policy (including direct-script gate) and re-evaluate the
-			// capability envelope only when `tool_call` hooks actually mutated `args` (or args are not plain data).
-			// Hooks rewrite event.input in place. The executor retains this same args object;
-			// extension return values carry control decisions, never replacement arguments.
-			const postHookArgs = hasToolCallHooks ? snapshotPlainData(args) : NON_PLAIN;
-			const argsChanged =
-				hasToolCallHooks &&
-				(preHookArgs === NON_PLAIN || postHookArgs === NON_PLAIN || !samePlainData(preHookArgs, postHookArgs));
-			if (argsChanged) {
-				const postHookArgBlock = await checkArgPolicy(args);
-				if (postHookArgBlock) return postHookArgBlock;
-				terminalOutcome = await evaluateEnvelope(args);
-				const deniedAfterHook = blockedBy(terminalOutcome);
-				if (deniedAfterHook) return deniedAfterHook;
+				// 3. Post-hook arguments: snapshot hookInput, re-run arg policy and re-evaluate the capability
+				// envelope on a detached copy when `tool_call` hooks actually mutated arguments, then commit into
+				// the admitted `args` record in place from the validated snapshot.
+				const postHookArgs = snapshotPlainData(hookInput);
+				if (postHookArgs === NON_PLAIN || !isPlainContainer(postHookArgs) || postHookArgs.kind !== "object") {
+					return blockNonPlainHookArgs(
+						"Tool execution blocked: extension tool_call hook left non-plain arguments.",
+						"non_plain_post_hook_args",
+					);
+				}
+				const argsChanged = !samePlainData(preHookArgs, postHookArgs);
+				if (argsChanged) {
+					const detachedPostHookArgs = materializePlainData(postHookArgs) as Record<string, unknown>;
+					const postHookArgBlock = await checkArgPolicy(detachedPostHookArgs);
+					if (postHookArgBlock) return postHookArgBlock;
+					terminalOutcome = await evaluateEnvelope(detachedPostHookArgs);
+					const deniedAfterHook = blockedBy(terminalOutcome);
+					if (deniedAfterHook) return deniedAfterHook;
+					if (!replacePlainRecordInPlace(args, postHookArgs)) {
+						return blockNonPlainHookArgs(
+							"Tool execution blocked: could not apply validated post-hook arguments.",
+							"non_plain_post_hook_args",
+						);
+					}
+				}
 			}
 
 			// 4. Single edge authorization on the actual final operation

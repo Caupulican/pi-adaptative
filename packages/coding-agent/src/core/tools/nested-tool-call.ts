@@ -11,6 +11,7 @@ import {
 import { prepareToolCallArguments, toolCallForm } from "../../kernel/tool-call-arguments.ts";
 import { type BoundToolInvocation, bindToolInvocation } from "../../kernel/tool-invocation-binding.ts";
 import { isCodeModeMutatingTool, isCodeModeReadOnlyTool } from "../codemode/receipt.ts";
+import { PATH_ALIAS_EXPANDER_SYMBOL, type PathAliasExpandableTool } from "../context/path-alias-tool-wrap.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import type { ReadToolDetails } from "./schemas/read.ts";
 import {
@@ -310,7 +311,12 @@ export async function startNestedCall(
 	const executor = binding?.tool ?? tool;
 	const isMutation = isCodeModeMutatingTool(toolName, executor);
 	const isReadOnly = isCodeModeReadOnlyTool(toolName, executor);
-	const mutationTarget = isMutation ? resolveMutationTarget(executor, args) : undefined;
+	const aliasExpander =
+		(executor as PathAliasExpandableTool)[PATH_ALIAS_EXPANDER_SYMBOL] ??
+		(tool as PathAliasExpandableTool)[PATH_ALIAS_EXPANDER_SYMBOL];
+	const expandedRaw = aliasExpander ? aliasExpander(args) : args;
+	const expandedArgs = isPlainRecord(expandedRaw) ? expandedRaw : args;
+	const mutationTarget = isMutation ? resolveMutationTarget(executor, expandedArgs) : undefined;
 	let claimed = false;
 	const abandon = (): void => {
 		if (claimed) return;

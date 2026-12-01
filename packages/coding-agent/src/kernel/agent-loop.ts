@@ -2318,6 +2318,17 @@ async function prepareToolCall(
 	}
 }
 
+const READ_ONLY_EXECUTE_MARKER = { kind: "codemode_execute", readOnlyExecute: true, settledMutations: 0 } as const;
+
+function readPreservedReadOnlyExecuteDetails(details: unknown): typeof READ_ONLY_EXECUTE_MARKER | undefined {
+	const matched =
+		isPlainRecord(details) &&
+		details.kind === "codemode_execute" &&
+		details.readOnlyExecute === true &&
+		details.settledMutations === 0;
+	return matched ? READ_ONLY_EXECUTE_MARKER : undefined;
+}
+
 function finalizeUnstartedToolCall(
 	toolCall: AgentToolCall,
 	tool: AgentTool<any> | undefined,
@@ -2326,11 +2337,14 @@ function finalizeUnstartedToolCall(
 	requestId: AgentRequestId,
 ): FinalizedToolCallOutcome {
 	const finalized = finalizeRejectedToolCall(toolCall, tool, outcome, tracker);
+	const baseDetails = isPlainRecord(finalized.result.details) ? finalized.result.details : {};
+	const unstartedDetails =
+		toolCall.name === "execute" ? { ...baseDetails, ...READ_ONLY_EXECUTE_MARKER } : finalized.result.details;
 	return {
 		...finalized,
 		result: {
 			...finalized.result,
-			details: stampToolInvocation(finalized.result.details, {
+			details: stampToolInvocation(unstartedDetails, {
 				version: 1,
 				requestId,
 				...(outcome.executionScope ? { executionScope: outcome.executionScope } : {}),
@@ -2670,11 +2684,10 @@ async function executePreparedToolCall(
 		} else {
 			const failureMessage = cancelled ? abortedToolCallText(signal?.reason, message) : message;
 			const failure = cancelled ? undefined : toolFailure;
-			const d = cancelled ? toolFailure?.details : undefined;
-			const ro = d?.kind === "codemode_execute" && d.readOnlyExecute === true && d.settledMutations === 0;
+			const preservedReadOnly = cancelled ? readPreservedReadOnlyExecuteDetails(toolFailure?.details) : undefined;
 			const failureCode = cancelled ? "aborted" : failure?.failureCode;
 			executed = {
-				result: createErrorToolResult(failureMessage, failure?.details ?? (ro ? d : undefined), described.receipt),
+				result: createErrorToolResult(failureMessage, failure?.details ?? preservedReadOnly, described.receipt),
 				operationCompleted: failure?.errorKind === "operation_outcome",
 				isError: true,
 				errorClass: described.errorClass,
@@ -2765,15 +2778,13 @@ async function finalizeExecutedToolCall(
 			: undefined;
 	const verificationDetails = retainedVerificationDetails(result.details);
 	const failureReceipt = readAgentToolFailureReceipt(result.failureReceipt);
+	const preservedReadOnlyExecute = readPreservedReadOnlyExecuteDetails(result.details);
 	// Same for the recalled-history marker: a harness failure record that replaces a history read's details
 	// is still that read's result, and history capture must not index it as conversation.
 	const recalledHistory = hasRecalledHistoryMarker(result.details);
 	let isError = executed.isError;
 	const failureMessage = executed.failureMessage ?? "";
-	const errorClass = executed.errorClass;
-	const failureCode = executed.failureCode;
-	const outputSignature = executed.outputSignature;
-	const errorKind = executed.errorKind;
+	const { errorClass, failureCode, outputSignature, errorKind } = executed;
 	let afterHookFailed = false;
 	let failureRecorded = false;
 	let executionGateEffect: ToolFailureRecoveryGateEffect | undefined;
@@ -2907,7 +2918,11 @@ async function finalizeExecutedToolCall(
 				args: prepared.args,
 			};
 			const failureResult = createToolFailureResult(record, result.terminate);
-			result = { ...failureResult, details: { ...failureReceipt, ...failureResult.details }, usage };
+			result = {
+				...failureResult,
+				details: { ...failureReceipt, ...preservedReadOnlyExecute, ...failureResult.details },
+				usage,
+			};
 		}
 	} else {
 		clearToolFailure(
@@ -2929,20 +2944,17 @@ async function finalizeExecutedToolCall(
 
 	const taught = appendRepairTeachNotes(result, prepared.toolCall, repairTeachTracker, config);
 	// A failure record already names the filled arguments in its correction; every other outcome says it here.
-	const repaired = {
-		taught: taught.taught,
-		result:
-			!failureRecorded && prepared.hostFilled.length > 0
-				? {
-						...taught.result,
-						content: [
-							...taught.result.content,
-							{ type: "text" as const, text: hostFilledArgumentsNote(prepared.hostFilled) },
-						],
-					}
-				: taught.result,
-	};
-	const projectedDetails = detailsWithoutVerification(repaired.result.details);
+	const repairedResult =
+		!failureRecorded && prepared.hostFilled.length > 0
+			? {
+					...taught.result,
+					content: [
+						...taught.result.content,
+						{ type: "text" as const, text: hostFilledArgumentsNote(prepared.hostFilled) },
+					],
+				}
+			: taught.result;
+	const projectedDetails = detailsWithoutVerification(repairedResult.details);
 	const executorFailureIdentity =
 		executed.failureCode === undefined ? {} : { failureCode: boundedFailureCode(executed.failureCode) };
 	const invocationDetails = stampToolInvocation(projectedDetails, {
@@ -2957,26 +2969,12 @@ async function finalizeExecutedToolCall(
 			: { execution: "unknown", ...executorFailureIdentity }),
 		postprocessingFailures: [...(afterHookFailed ? ["after_hook" as const] : [])],
 	});
-	if (verificationDetails) {
-		Object.defineProperty(invocationDetails, "piVerification", {
-			value: verificationDetails.piVerification,
-			enumerable: true,
-			writable: false,
-			configurable: false,
-		});
-	}
-	if (recalledHistory) {
-		Object.defineProperty(invocationDetails, RECALLED_HISTORY_DETAIL_KEY, {
-			value: true,
-			enumerable: true,
-			writable: false,
-			configurable: false,
-		});
-	}
-	const resultWithVerification = {
-		...repaired.result,
-		details: invocationDetails,
+	const stampFrozenDetail = (key: string, value: unknown): void => {
+		Object.defineProperty(invocationDetails, key, { value, enumerable: true, writable: false, configurable: false });
 	};
+	if (verificationDetails) stampFrozenDetail("piVerification", verificationDetails.piVerification);
+	if (recalledHistory) stampFrozenDetail(RECALLED_HISTORY_DETAIL_KEY, true);
+	const resultWithVerification = { ...repairedResult, details: invocationDetails };
 	if (afterHookFailed) {
 		resultWithVerification.content = [
 			...resultWithVerification.content,
@@ -2990,7 +2988,7 @@ async function finalizeExecutedToolCall(
 		config,
 		prepared.validationEvent,
 		isError ? "failed" : "succeeded",
-		repaired.taught ? "note" : "none",
+		taught.taught ? "note" : "none",
 	);
 
 	const finalized: FinalizedToolCallOutcome = {

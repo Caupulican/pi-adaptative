@@ -4,6 +4,7 @@ import { beforeAll, expect, it, type MockInstance, vi } from "vitest";
 import type { PersistentTeamRecord } from "../src/core/delegation/persistent-bot-team-store.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
+import { stampToolInvocation } from "../src/kernel/index.ts";
 import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.ts";
 import type { DecisionGraphModel } from "../src/modes/interactive/components/decision-graph-model.ts";
 import { DecisionGraphPane } from "../src/modes/interactive/components/decision-graph-pane.ts";
@@ -976,10 +977,13 @@ async function verifyReadOnlyExecuteRetiresOverlap(readOnlyDetails: unknown, too
 	const patch = vi.fn().mockResolvedValue("+new");
 	const notice = vi.fn();
 	const workspace = new WorkspaceObservation({ snapshot, patch });
+	const observeSpy = vi.spyOn(workspace, "observe");
 	const { view, controller } = setup(() => 40, { notice }, [], workspace);
 
 	controller.beforeTool("execute", "/tmp/repo", toolCallId);
 	await controller.afterTool("execute", readOnlyDetails, toolCallId);
+	expect(observeSpy).not.toHaveBeenCalled();
+	expect(snapshot).toHaveBeenCalledTimes(1);
 
 	baseline.resolve({ files: new Map([["dirty.ts", "v1"]]), limited: false });
 	await Promise.resolve();
@@ -988,6 +992,7 @@ async function verifyReadOnlyExecuteRetiresOverlap(readOnlyDetails: unknown, too
 	controller.beforeTool("execute", "/tmp/repo", "exec-mut");
 	await controller.afterTool("execute", { codeMode: { tools: ["write"] } }, "exec-mut");
 
+	expect(observeSpy).toHaveBeenCalledTimes(1);
 	expect(notice).not.toHaveBeenCalled();
 	expect(patch).toHaveBeenCalledTimes(1);
 	expect(patch).toHaveBeenCalledWith("/tmp/repo", ["written.ts"], expect.anything());
@@ -1069,4 +1074,52 @@ it("does not skip workspace observation or retire overlappedIds for mutating rea
 	expect(overlapSnapshot).toHaveBeenCalledTimes(2);
 	expect(overlapPatch).toHaveBeenCalledWith("/tmp/repo", ["dirty.ts", "written.ts"], expect.anything());
 	expect(notice).toHaveBeenCalledWith(interfaceText().panes.workspace.overlapped, true);
+});
+
+it("retires unstarted and unproductive-failure read-only execute outcomes without calling workspace.observe()", async () => {
+	const directive = {
+		version: 1,
+		state: "rejected" as const,
+		phase: "preflight" as const,
+		failureCode: "validation_error",
+		nextAction: "Provide non-empty code",
+	};
+	const unstartedDetails = stampToolInvocation(
+		{
+			kind: "codemode_execute",
+			readOnlyExecute: true,
+			settledMutations: 0,
+			piToolFailureDirective: directive,
+		},
+		{
+			version: 1,
+			requestId: "req-unstarted",
+			execution: "not_started",
+			postprocessingFailures: [],
+		},
+	);
+	await verifyReadOnlyExecuteRetiresOverlap(unstartedDetails, "exec-unstarted-ro");
+
+	const unproductiveDetails = {
+		kind: "codemode_execute",
+		readOnlyExecute: true,
+		settledMutations: 0,
+		piToolFailureDirective: {
+			version: 1,
+			state: "unproductive" as const,
+			phase: "execution" as const,
+			failureCode: "tool_error",
+			nextAction: "Fix the failing script",
+		},
+	};
+	await verifyReadOnlyExecuteRetiresOverlap(unproductiveDetails, "exec-unproductive-ro");
+
+	const stampedUnproductiveDetails = stampToolInvocation(unproductiveDetails, {
+		version: 1,
+		requestId: "req-unproductive",
+		execution: "completed",
+		operationStatus: "error",
+		postprocessingFailures: [],
+	});
+	await verifyReadOnlyExecuteRetiresOverlap(stampedUnproductiveDetails, "exec-unproductive-stamped-ro");
 });

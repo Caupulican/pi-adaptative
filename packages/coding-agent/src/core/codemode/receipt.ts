@@ -142,12 +142,23 @@ export function readCodeModeChangedPaths(details: unknown): readonly string[] {
 	if (!isPlainRecord(details)) return [];
 	const candidate = isPlainRecord(details.codeMode) ? details.codeMode : details;
 	const { tools, outcomes, changedPaths } = candidate;
-	if (!Array.isArray(tools) || !tools.some((name) => typeof name === "string" && isCodeModeMutationTool(name))) {
+	const settledCount =
+		typeof candidate.settledMutations === "number" &&
+		Number.isSafeInteger(candidate.settledMutations) &&
+		candidate.settledMutations > 0
+			? candidate.settledMutations
+			: undefined;
+	const hasSettledMutationCount = settledCount !== undefined;
+	const hasMutationTool =
+		Array.isArray(tools) && tools.some((name) => typeof name === "string" && isCodeModeMutationTool(name));
+	const hasAnyTool = Array.isArray(tools) && tools.some((name) => typeof name === "string" && name.length > 0);
+	if (!hasAnyTool || (!hasMutationTool && !hasSettledMutationCount)) {
 		return [];
 	}
 	if (!isPlainRecord(outcomes)) return [];
-	const okCount = candidate.settledMutations ?? outcomes.ok;
-	if (typeof okCount !== "number" || !Number.isSafeInteger(okCount) || okCount <= 0) return [];
+	if (typeof outcomes.ok !== "number" || !Number.isSafeInteger(outcomes.ok) || outcomes.ok <= 0) return [];
+	if (settledCount !== undefined && settledCount > outcomes.ok) return [];
+	const okCount = settledCount ?? outcomes.ok;
 	if (
 		!Array.isArray(changedPaths) ||
 		changedPaths.length === 0 ||

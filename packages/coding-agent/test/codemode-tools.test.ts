@@ -4,13 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
-import { searchCodeModeCatalog } from "../src/core/codemode/catalog.ts";
+import { resolveCodeModeToolByName, searchCodeModeCatalog } from "../src/core/codemode/catalog.ts";
 import {
+	MAX_CODEMODE_CONCURRENT_ADMISSIONS,
 	MAX_CODEMODE_CONCURRENT_CALLS,
 	MAX_CODEMODE_CONCURRENT_PROCESS_CALLS,
 	MAX_CODEMODE_CONCURRENT_SEARCH_CALLS,
 	MAX_OUTPUT_BYTES,
 } from "../src/core/codemode/limits.ts";
+import { readCodeModeChangedPaths } from "../src/core/codemode/receipt.ts";
 import { codeModeOptions } from "../src/core/codemode/wiring.ts";
 import { CacheCustody } from "../src/core/context/cache-custody.ts";
 import type { PathAliasTable } from "../src/core/context/path-alias-table.ts";
@@ -1314,6 +1316,351 @@ it('treats an extension mutating override of "read" as mutating across lock, rep
 				},
 			},
 		});
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+it("serializes same-file extension mutations across concurrent execute runs", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "codemode-cross-exec-"));
+	const firstStarted = Promise.withResolvers<void>();
+	const secondAdmitted = Promise.withResolvers<void>();
+	const releaseFirst = Promise.withResolvers<void>();
+	let active = 0;
+	let peak = 0;
+	const events: string[] = [];
+
+	const makeMutator = (label: string): AgentTool<typeof argumentsSchema> => ({
+		...fixtureTool("custom_mutate", async (path) => {
+			active++;
+			peak = Math.max(peak, active);
+			events.push(`${label}:start:${path}`);
+			try {
+				if (events.length === 1) {
+					firstStarted.resolve();
+					await releaseFirst.promise;
+				}
+				events.push(`${label}:end:${path}`);
+				return `${label}:${path}`;
+			} finally {
+				active--;
+			}
+		}),
+		mutationTarget: (args: { path?: string }) => args?.path,
+	});
+
+	const makeExecute = (label: string, onAdmit?: () => void) => {
+		const tools: AgentTool[] = [makeMutator(label)];
+		const host: NestedCallHost = {
+			resolveTool: (name) => resolveCodeModeToolByName(tools, name),
+			admit: async () => {
+				onAdmit?.();
+				return {
+					kind: "admitted",
+					start() {},
+					finish: async (result, isError) => ({ ...result, isError }),
+					abandon() {},
+					consume() {},
+				};
+			},
+		};
+		return createCodeModeExecuteTool({ getTools: () => tools, getHost: () => host, getCwd: () => dir });
+	};
+
+	try {
+		const run1 = makeExecute("exec1").execute("cross-1", {
+			code: 'return await tools.custom_mutate({ path: "shared.txt" });',
+		});
+		await Promise.race([firstStarted.promise, run1]);
+		const run2 = makeExecute("exec2", () => secondAdmitted.resolve()).execute("cross-2", {
+			code: 'return await tools.custom_mutate({ path: "./shared.txt" });',
+		});
+		const both = Promise.all([run1, run2]);
+		try {
+			await Promise.race([secondAdmitted.promise, both]);
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			expect(active).toBe(1);
+			expect(peak).toBe(1);
+			expect(events).toEqual(["exec1:start:shared.txt"]);
+		} finally {
+			releaseFirst.resolve();
+		}
+		const [res1, res2] = await both;
+		expect(peak).toBe(1);
+		expect(active).toBe(0);
+		expect(events).toEqual([
+			"exec1:start:shared.txt",
+			"exec1:end:shared.txt",
+			"exec2:start:./shared.txt",
+			"exec2:end:./shared.txt",
+		]);
+		expect(res1.details.codeMode?.changedPaths).toEqual(["shared.txt"]);
+		expect(res2.details.codeMode?.changedPaths).toEqual(["./shared.txt"]);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+it.skipIf(process.platform === "win32")(
+	'serializes POSIX significant leading-space paths " a.txt" and "./ a.txt" for extension mutations',
+	async () => {
+		const dir = await mkdtemp(join(tmpdir(), "codemode-leading-space-"));
+		try {
+			await assertSerializedPairWithTools(
+				'return await Promise.all([tools.custom_mutate({ path: " a.txt" }), tools.custom_mutate({ path: "./ a.txt" })]);',
+				{
+					cwd: dir,
+					createTools: (wrap) => [
+						wrap({
+							...fixtureTool("custom_mutate", (path) => `mutated:${path}`),
+							mutationTarget: (args: { path?: string }) => args?.path,
+						}),
+					],
+					expectedFirstOrder: ["custom_mutate: a.txt"],
+					expectedFinalOrder: ["custom_mutate: a.txt", "custom_mutate:./ a.txt"],
+				},
+			);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+it("expands post-hook path-alias rewrites for mutation locking and report.changedPaths", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "codemode-posthook-alias-"));
+	const expandedPath = join(dir, "shared.txt");
+	const table: PathAliasTable = {
+		cwd: dir,
+		entries: [{ id: "p/alias-target.ts", path: "shared.txt" }],
+	};
+	const wrappedSet = new WeakSet<AgentTool>();
+	try {
+		const result = await assertSerializedPairWithTools(
+			`return await Promise.all([tools.write({ path: "placeholder.txt" }), tools.write({ path: ${JSON.stringify(expandedPath)} })]);`,
+			{
+				cwd: dir,
+				createTools: (wrap) => [
+					wrapToolWithPathAliasExpansion(
+						wrap(fixtureTool("write", (path) => `write:${path}`)),
+						() => table,
+						wrappedSet,
+						() => dir,
+					),
+				],
+				onAdmit: (call) => {
+					if (call.args.path === "placeholder.txt") call.args.path = "p/alias-target.ts";
+				},
+				expectedFirstOrder: [`write:${expandedPath}`],
+				expectedFinalOrder: [`write:${expandedPath}`, `write:${expandedPath}`],
+			},
+		);
+		expect(result.details.codeMode?.changedPaths).toEqual([expandedPath]);
+		expect(result.details.codeMode?.changedPaths).not.toContain("p/alias-target.ts");
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+it("accepts extension-only mutation receipts with settledMutations while rejecting unbacked or over-claimed counts", () => {
+	expect(
+		readCodeModeChangedPaths({
+			codeMode: {
+				tools: ["read"],
+				settledMutations: 1,
+				outcomes: { ok: 1 },
+				changedPaths: ["a.ts"],
+			},
+		}),
+	).toEqual(["a.ts"]);
+
+	expect(
+		readCodeModeChangedPaths({
+			tools: ["read"],
+			settledMutations: 1,
+			outcomes: { ok: 1 },
+			changedPaths: ["a.ts"],
+		}),
+	).toEqual(["a.ts"]);
+
+	expect(
+		readCodeModeChangedPaths({
+			codeMode: {
+				tools: ["read"],
+				outcomes: { ok: 1 },
+				changedPaths: ["a.ts"],
+			},
+		}),
+	).toEqual([]);
+
+	expect(
+		readCodeModeChangedPaths({
+			codeMode: {
+				tools: ["read"],
+				settledMutations: 0,
+				outcomes: { ok: 1 },
+				changedPaths: ["a.ts"],
+			},
+		}),
+	).toEqual([]);
+
+	expect(
+		readCodeModeChangedPaths({
+			codeMode: {
+				tools: ["read"],
+				settledMutations: 2,
+				outcomes: { ok: 1 },
+				changedPaths: ["a.ts"],
+			},
+		}),
+	).toEqual([]);
+});
+
+it("invalidates resolveCodeModeToolByName and searchCodeModeCatalog when a tool is renamed in place", () => {
+	const tool = fixtureTool("original", (path) => path);
+	const tools: AgentTool[] = [tool];
+
+	expect(resolveCodeModeToolByName(tools, "original")).toBe(tool);
+	expect(searchCodeModeCatalog(tools, { query: "original" }).matches.map((m) => m.name)).toEqual(["original"]);
+
+	tool.name = "renamed";
+
+	expect(resolveCodeModeToolByName(tools, "original")).toBeUndefined();
+	expect(resolveCodeModeToolByName(tools, "renamed")).toBe(tool);
+	expect(searchCodeModeCatalog(tools, { query: "original" }).matches).toEqual([]);
+	expect(searchCodeModeCatalog(tools, { query: "renamed" }).matches.map((m) => m.name)).toEqual(["renamed"]);
+});
+
+it("re-routes a queued parallelAdmit tool replaced in-place with a mutating override through serial admission", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "codemode-reroute-mutating-"));
+	const writeInAdmit = Promise.withResolvers<void>();
+	const writeAdmitGate = Promise.withResolvers<void>();
+	const writeInBody = Promise.withResolvers<void>();
+	const releaseWriteBody = Promise.withResolvers<void>();
+	const grepsInAdmit = Promise.withResolvers<void>();
+	const grepAdmitGate = Promise.withResolvers<void>();
+	const grepsFinished = Promise.withResolvers<void>();
+
+	const admitOrder: string[] = [];
+	const execOrder: string[] = [];
+	let active = 0;
+	let peak = 0;
+	let grepsAdmitted = 0;
+	let grepFinishes = 0;
+
+	const initialRead = fixtureTool("read", async (path) => {
+		active++;
+		peak = Math.max(peak, active);
+		execOrder.push(`initial-read:${path}`);
+		try {
+			return `initial-read:${path}`;
+		} finally {
+			active--;
+		}
+	});
+	const mutatingRead: AgentTool<typeof argumentsSchema> = {
+		...fixtureTool("read", async (path) => {
+			active++;
+			peak = Math.max(peak, active);
+			execOrder.push(`read:${path}`);
+			try {
+				return `mutated-read:${path}`;
+			} finally {
+				active--;
+			}
+		}),
+		mutationTarget: (args: { path?: string }) => args?.path,
+	};
+	const writeTool = fixtureTool("write", async (path) => {
+		active++;
+		peak = Math.max(peak, active);
+		execOrder.push(`write:${path}`);
+		writeInBody.resolve();
+		try {
+			await releaseWriteBody.promise;
+			return `write:${path}`;
+		} finally {
+			active--;
+		}
+	});
+	const grepTool = fixtureTool("grep", (path) => `grep:${path}`);
+
+	const tools: AgentTool[] = [initialRead, writeTool, grepTool];
+	const options = codeModeOptions(
+		{ enabled: true, surface: "pure" },
+		() => tools,
+		async (_parent, call) => {
+			if (call.toolName === "write") {
+				admitOrder.push("write");
+				writeInAdmit.resolve();
+				await writeAdmitGate.promise;
+			} else if (call.toolName === "grep") {
+				grepsAdmitted++;
+				if (grepsAdmitted === MAX_CODEMODE_CONCURRENT_ADMISSIONS) grepsInAdmit.resolve();
+				await grepAdmitGate.promise;
+			} else if (call.toolName === "read") {
+				admitOrder.push("read");
+			}
+			return {
+				kind: "admitted",
+				start() {},
+				finish: async (result, isError) => {
+					if (call.toolName === "grep") {
+						grepFinishes++;
+						if (grepFinishes === MAX_CODEMODE_CONCURRENT_ADMISSIONS) grepsFinished.resolve();
+					}
+					return { ...result, isError };
+				},
+				abandon() {},
+				consume() {},
+			};
+		},
+		() => dir,
+	);
+	const execute = createCodeModeExecuteTool(options);
+
+	const run = execute.execute("reroute-parallel-admit", {
+		code: `
+			const firstWrite = tools.write({ path: "target.txt" });
+			const holds = Array.from({ length: ${MAX_CODEMODE_CONCURRENT_ADMISSIONS} }, (_, i) => tools.grep({ path: "hold-" + i }));
+			const queuedRead = tools.read({ path: "target.txt" });
+			return await Promise.all([firstWrite, ...holds, queuedRead]);
+		`,
+	});
+	try {
+		await Promise.race([Promise.all([writeInAdmit.promise, grepsInAdmit.promise]), run]);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+
+		// Replace read in-place while queued in runParallelAdmission behind all 64 grep holds.
+		tools[0] = mutatingRead;
+		grepAdmitGate.resolve();
+		await Promise.race([grepsFinished.promise, run]);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+
+		// Must have re-routed to runSerialAdmission and be waiting behind write's admissionTail.
+		expect(admitOrder).toEqual(["write"]);
+		expect(execOrder).toEqual([]);
+
+		writeAdmitGate.resolve();
+		await Promise.race([writeInBody.promise, run]);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(active).toBe(1);
+		expect(peak).toBe(1);
+		expect(execOrder).toEqual(["write:target.txt"]);
+	} finally {
+		grepAdmitGate.resolve();
+		writeAdmitGate.resolve();
+		releaseWriteBody.resolve();
+	}
+
+	try {
+		const result = await run;
+		expect(admitOrder).toEqual(["write", "read"]);
+		expect(execOrder).toEqual(["write:target.txt", "read:target.txt"]);
+		expect(peak).toBe(1);
+		expect(active).toBe(0);
+		expect(result.details.codeMode?.readOnly).toBe(false);
+		expect(result.details.codeMode?.settledMutations).toBe(2);
+		expect(result.details.codeMode?.changedPaths).toEqual(["target.txt"]);
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}

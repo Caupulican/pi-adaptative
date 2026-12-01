@@ -10,6 +10,12 @@ import { collectUnknownAliasTokensInPathParams, expandParams, type PathAliasTabl
 
 const MAX_REPORTED_UNKNOWN_TOKENS = 3;
 
+export const PATH_ALIAS_EXPANDER_SYMBOL = Symbol.for("@caupulican/pi-coding-agent/path-alias-expander");
+
+export interface PathAliasExpandableTool {
+	[PATH_ALIAS_EXPANDER_SYMBOL]?: (params: Record<string, unknown>) => Record<string, unknown>;
+}
+
 /**
  * Reject alias ids the harness never minted, before the tool runs.
  *
@@ -42,8 +48,11 @@ export function wrapToolWithPathAliasExpansion(
 	// Never text-expand path aliases inside JS `execute` code: nested tools already expand structured arguments.
 	if (wrapped.has(tool) || tool.name === CODEMODE_EXECUTE_TOOL_NAME) return tool;
 	const prepareArguments = tool.prepareArguments?.bind(tool);
+	const expandAliasParams = (params: Record<string, unknown>): Record<string, unknown> =>
+		expandParams(getTable(), params, true) as Record<string, unknown>;
 	const next = wrapToolExecution(tool, (executor, context) => ({
 		...executor,
+		[PATH_ALIAS_EXPANDER_SYMBOL]: expandAliasParams,
 		// Arguments are prepared before any directory is admitted and executed inside one: the only
 		// spelling that means the same file in both places is absolute under the legend root.
 		prepareArguments: (args) => {
@@ -56,6 +65,7 @@ export function wrapToolWithPathAliasExpansion(
 			return executor.execute(toolCallId, expandParams(table, params, true) as typeof params, signal, onUpdate);
 		},
 	}));
+	(next as AgentTool & PathAliasExpandableTool)[PATH_ALIAS_EXPANDER_SYMBOL] = expandAliasParams;
 	// Only a descriptor that actually owns expansion is wrapped. The registry may reactivate
 	// the original descriptor repeatedly; marking that original would bypass expansion later.
 	wrapped.add(next);

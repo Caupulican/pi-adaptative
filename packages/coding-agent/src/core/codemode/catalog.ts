@@ -266,6 +266,7 @@ function deduplicateTools(tools: readonly CodeModeSourceTool[]): CodeModeSourceT
 
 interface CachedToolBindings {
 	readonly sources: readonly CodeModeSourceTool[];
+	readonly names: readonly (string | undefined)[];
 	readonly resolved: CodeModeResolvedBinding[];
 	readonly allByName: ReadonlyMap<string, CodeModeSourceTool>;
 }
@@ -384,7 +385,11 @@ function buildCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeMo
 
 function getCachedToolBindings(tools: readonly CodeModeSourceTool[]): CachedToolBindings {
 	const cached = bindingCache.get(tools);
-	if (cached && cached.sources.length === tools.length && cached.sources.every((tool, idx) => tool === tools[idx])) {
+	if (
+		cached &&
+		cached.sources.length === tools.length &&
+		cached.sources.every((tool, idx) => tool === tools[idx] && cached.names[idx] === tool?.name)
+	) {
 		return cached;
 	}
 	const allByName = new Map<string, CodeModeSourceTool>();
@@ -395,6 +400,7 @@ function getCachedToolBindings(tools: readonly CodeModeSourceTool[]): CachedTool
 	}
 	const entry: CachedToolBindings = {
 		sources: [...tools],
+		names: tools.map((tool) => tool?.name),
 		resolved: buildCodeModeToolBindings(tools),
 		allByName,
 	};
