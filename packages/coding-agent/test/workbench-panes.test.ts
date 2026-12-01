@@ -929,6 +929,12 @@ it("preserves collapsed/expanded state and pinned scroll position across running
 	expect(afterTailDone).toContain("step-0");
 	expect(afterTailDone).not.toContain("tail-final");
 
+	controller.clearRunning();
+	controller.refreshExecution();
+	const afterClearAndRefresh = renderExecutionText(view);
+	expect(afterClearAndRefresh).toContain("step-0");
+	expect(afterClearAndRefresh).not.toContain("tail-final");
+
 	// Collapsing a running tail entry also persists across progress updates and final record completion.
 	const collapsePane = setup(() => 24);
 	collapsePane.view.setMouseMode(true);
@@ -955,7 +961,7 @@ it("preserves collapsed/expanded state and pinned scroll position across running
 	expect(renderExecutionText(collapsePane.view)).not.toContain("collapse-final");
 });
 
-it("does not mark a subsequent mutating execute overlapped when a read-only execute finishes before baseline completes", async () => {
+async function verifyReadOnlyExecuteRetiresOverlap(readOnlyDetails: unknown, toolCallId: string): Promise<void> {
 	const baseline = Promise.withResolvers<{ files: Map<string, string>; limited: boolean }>();
 	const snapshot = vi
 		.fn()
@@ -972,8 +978,8 @@ it("does not mark a subsequent mutating execute overlapped when a read-only exec
 	const workspace = new WorkspaceObservation({ snapshot, patch });
 	const { view, controller } = setup(() => 40, { notice }, [], workspace);
 
-	controller.beforeTool("execute", "/tmp/repo", "exec-ro");
-	await controller.afterTool("execute", { codeMode: { tools: ["read"] } }, "exec-ro");
+	controller.beforeTool("execute", "/tmp/repo", toolCallId);
+	await controller.afterTool("execute", readOnlyDetails, toolCallId);
 
 	baseline.resolve({ files: new Map([["dirty.ts", "v1"]]), limited: false });
 	await Promise.resolve();
@@ -988,4 +994,33 @@ it("does not mark a subsequent mutating execute overlapped when a read-only exec
 	const rendered = renderExecutionText(view);
 	expect(rendered).toContain("written.ts");
 	expect(rendered).not.toContain("dirty.ts");
+}
+
+it("does not mark a subsequent mutating execute overlapped when a read-only execute finishes before baseline completes", async () => {
+	await verifyReadOnlyExecuteRetiresOverlap({ codeMode: { tools: ["read"] } }, "exec-ro");
+});
+
+it("retires overlappedIds when a failed read-only execute finishes before baseline completes", async () => {
+	await verifyReadOnlyExecuteRetiresOverlap(
+		{
+			kind: "codemode_execute",
+			readOnlyExecute: true,
+			settledMutations: 0,
+		},
+		"exec-ro-failed-flat",
+	);
+	await verifyReadOnlyExecuteRetiresOverlap(
+		{
+			kind: "codemode_execute",
+			codeMode: {
+				tools: ["read"],
+				calls: 2,
+				byTool: { read: 2 },
+				outcomes: { ok: 1, error: 1, refused: 0, limit: 0, cancelled: 0 },
+				ms: 5,
+				trace: [],
+			},
+		},
+		"exec-ro-failed-nested",
+	);
 });

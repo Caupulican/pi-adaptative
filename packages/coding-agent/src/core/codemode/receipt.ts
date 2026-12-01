@@ -32,6 +32,27 @@ export function isCodeModeMutationTool(name: string): boolean {
 	return CODEMODE_MUTATION_TOOL_NAMES.has(name);
 }
 
+export const CODEMODE_READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
+	"read",
+	"grep",
+	"find",
+	"ls",
+	"repo_read",
+	"webfetch",
+	"websearch",
+	"search",
+	"artifact_retrieve",
+	"decision_ledger_read",
+	"memory_read",
+	"skill_audit",
+]);
+
+/** Whether a Code Mode run recorded zero mutations and touched only known read-only tools. */
+export function isReadOnlyCodeModeReport(tools: readonly unknown[], settledMutations: unknown): boolean {
+	if (typeof settledMutations === "number" && settledMutations > 0) return false;
+	return tools.every((tool) => typeof tool === "string" && CODEMODE_READ_ONLY_TOOL_NAMES.has(tool));
+}
+
 export const CODEMODE_SEARCH_TOOL_NAMES: ReadonlySet<string> = new Set(["grep", "find"]);
 
 export function isCodeModeSearchTool(name: string): boolean {

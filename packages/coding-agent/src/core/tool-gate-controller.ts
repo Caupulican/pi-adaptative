@@ -110,6 +110,14 @@ function existingObservationCwd(targetDirectory: string): string {
 	}
 }
 
+function argsFingerprint(value: unknown): string | undefined {
+	try {
+		return JSON.stringify(value);
+	} catch {
+		return undefined;
+	}
+}
+
 export interface ToolGateControllerDeps {
 	/** Whether the current owner input requests any task work. */
 	currentRequestWorkRefusal?(): string | undefined;
@@ -422,7 +430,9 @@ export class ToolGateController {
 		const yolo = this.deps.getExecutionMode?.() === "yolo" && this.deps.runsGuardedRemoteOwner?.() !== true;
 		const selfCompactionBlock = this.deps.gateSelfCompaction?.(toolCall.name, assistantMessage);
 		if (selfCompactionBlock) return blockedCall(toolCall.name, "self_compaction", selfCompactionBlock);
-		const checkSyncArgPolicy = (currentArgs: unknown): BeforeToolCallResult | undefined => {
+		const scopeCwd = this.deps.getCwd();
+		const effectiveCwd = executionContext?.cwd ?? scopeCwd;
+		const checkSyncArgPolicy = (currentArgs: unknown, checkCwd: string): BeforeToolCallResult | undefined => {
 			const applicabilityBlock = this.deps.checkToolApplicability?.(toolCall.name, currentArgs);
 			if (applicabilityBlock) return blockedCall(toolCall.name, "applicability", applicabilityBlock);
 			const escalation = this.deps.maybeEscalateToolCall(toolCall.name, currentArgs);
@@ -437,6 +447,10 @@ export class ToolGateController {
 			if (refusedPush) return blockedCall(toolCall.name, "local_push", refusedPush);
 			const refusedTest = this.deps.checkLocalTestExecution?.(toolCall.name, currentArgs);
 			if (refusedTest) return blockedCall(toolCall.name, "local_test_on_demand", refusedTest);
+			if (!yolo && this.deps.checkDirectScriptExecution) {
+				const directCheck = this.deps.checkDirectScriptExecution(toolCall.name, currentArgs, checkCwd);
+				if (directCheck) return blockedCall(toolCall.name, "direct_script", directCheck);
+			}
 			return undefined;
 		};
 		const checkAcquisitionPolicy = async (currentArgs: unknown): Promise<BeforeToolCallResult | undefined> => {
@@ -447,18 +461,17 @@ export class ToolGateController {
 			return undefined;
 		};
 		const checkArgPolicy = async (currentArgs: unknown): Promise<BeforeToolCallResult | undefined> =>
-			checkSyncArgPolicy(currentArgs) ?? (await checkAcquisitionPolicy(currentArgs));
-		const preHookSyncBlock = checkSyncArgPolicy(args);
+			checkSyncArgPolicy(currentArgs, effectiveCwd) ?? (await checkAcquisitionPolicy(currentArgs));
+		const preHookSyncBlock = checkSyncArgPolicy(args, effectiveCwd);
 		if (preHookSyncBlock) return preHookSyncBlock;
 		// Session model selection may change during a provider response or any awaited hook.
 		const modelRef = `${assistantMessage.provider}/${assistantMessage.model}`;
 
 		// The capability envelope is evaluated before extension hooks on the raw arguments and, when
-		// `tool_call` extension hooks ran (the only hooks that can rewrite `args` in place), once more on
-		// the post-hook arguments. It is PUBLISHED once in `finally`: the pre-hook denial when it rejects,
-		// otherwise the final outcome. A call cancelled before any evaluation completes leaves none.
+		// `tool_call` extension hooks rewrite `args` in place, once more on the post-hook arguments.
+		// It is PUBLISHED once in `finally`: the pre-hook denial when it rejects, otherwise the final
+		// outcome. A call cancelled before any evaluation completes leaves none.
 		const envelope = yolo ? undefined : structuredClone(this.deps.getCapabilityEnvelope());
-		const scopeCwd = this.deps.getCwd();
 		const evaluateEnvelope = async (currentArgs: unknown): Promise<GateOutcome> => {
 			signal?.throwIfAborted();
 			return evaluateToolGateAsync({
@@ -466,7 +479,7 @@ export class ToolGateController {
 				args: currentArgs,
 				// Read per pass: a hook that rewrites the args may name another target.
 				facts: this.deps.toolCallFacts?.(toolCall.name, currentArgs),
-				cwd: executionContext?.cwd ?? scopeCwd,
+				cwd: effectiveCwd,
 				scopeCwd,
 				envelope,
 				pathAuthority,
@@ -504,6 +517,7 @@ export class ToolGateController {
 			// 2. Extension tool_call hooks
 			const runner = this.deps.getExtensionRunner();
 			const hasToolCallHooks = runner.hasHandlers("tool_call");
+			const preHookFingerprint = hasToolCallHooks ? argsFingerprint(args) : undefined;
 			let extensionResult: BeforeToolCallResult | undefined;
 			if (hasToolCallHooks) {
 				try {
@@ -525,21 +539,15 @@ export class ToolGateController {
 				if (!yolo && extensionResult?.block) return blockedCall(toolCall.name, "extension", extensionResult);
 			}
 
-			// 3. Post-hook arguments: re-run arg policy when `tool_call` hooks ran, direct-script gate, then re-evaluate the envelope
+			// 3. Post-hook arguments: re-run arg policy (including direct-script gate) and re-evaluate the
+			// capability envelope only when `tool_call` hooks actually mutated `args` (or args cannot be fingerprinted).
 			// Hooks rewrite event.input in place. The executor retains this same args object;
 			// extension return values carry control decisions, never replacement arguments.
-			if (hasToolCallHooks) {
+			const argsChanged =
+				hasToolCallHooks && (preHookFingerprint === undefined || argsFingerprint(args) !== preHookFingerprint);
+			if (argsChanged) {
 				const postHookArgBlock = await checkArgPolicy(args);
 				if (postHookArgBlock) return postHookArgBlock;
-			}
-			const effectiveCwd = executionContext?.cwd ?? scopeCwd;
-			if (!yolo && this.deps.checkDirectScriptExecution) {
-				const directCheck = this.deps.checkDirectScriptExecution(toolCall.name, args, effectiveCwd);
-				if (directCheck) {
-					return blockedCall(toolCall.name, "direct_script", directCheck);
-				}
-			}
-			if (hasToolCallHooks) {
 				terminalOutcome = await evaluateEnvelope(args);
 				const deniedAfterHook = blockedBy(terminalOutcome);
 				if (deniedAfterHook) return deniedAfterHook;

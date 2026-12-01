@@ -380,7 +380,7 @@ function createLaneTools(
 						"execute",
 						() =>
 							createCodeModeExecuteTool(
-								codeModeOptions(shared.codeMode ?? {}, getNestedTools, nestedHost.admit),
+								codeModeOptions(shared.codeMode ?? {}, getNestedTools, nestedHost.admit, () => cwd),
 							),
 					],
 				] as const)
@@ -922,7 +922,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 					const refused = await admission.admit({ toolCallId, toolName: tool.name, args }, signal);
 					signal?.throwIfAborted();
 					toolUsage.assertOpen();
-					admission.assertHealthy();
+					admission.assertAdmittedHealthy();
 					if (refused?.block) {
 						throw new AgentToolPolicyDeniedError(refused.reason, refused.terminate, refused.correction);
 					}

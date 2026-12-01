@@ -2,10 +2,18 @@
  * In-process CodeMode tool bridge routing confined script `tools.*` calls through `startNestedCall`.
  */
 
+import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import type { ImageContent } from "@caupulican/pi-ai";
+import { normalizePath, resolvePath } from "../../kernel/utils/paths.ts";
 import { formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
-import { type NestedCallHost, type NestedCallOutcome, startNestedCall } from "../tools/nested-tool-call.ts";
+import {
+	type NestedCallHost,
+	type NestedCallOutcome,
+	type StartedNestedCall,
+	startNestedCall,
+} from "../tools/nested-tool-call.ts";
+import { expandPath, resolveToCwd } from "../tools/path-utils.ts";
 import {
 	acquireConcurrencyPoolSlot,
 	type ConcurrencyPoolBucket,
@@ -91,13 +99,13 @@ function createKeyedConcurrencyLimiter(
 function resolveMutationPath(
 	host: NestedCallHost,
 	toolName: string,
-	rawRecord: Record<string, unknown>,
+	rawRecord: Readonly<Record<string, unknown>>,
 ): string | undefined {
 	const tool = host.resolveTool(toolName);
 	let prepared: unknown = rawRecord;
 	if (tool?.prepareArguments) {
 		try {
-			prepared = tool.prepareArguments(structuredClone(rawRecord));
+			prepared = tool.prepareArguments(structuredClone(rawRecord) as Record<string, unknown>);
 		} catch {
 			prepared = rawRecord;
 		}
@@ -116,27 +124,39 @@ function normalizeMutationPathKey(rawPath: string | undefined, cwd?: string): st
 	if (typeof rawPath !== "string") return "*";
 	const trimmed = rawPath.trim();
 	if (trimmed.length === 0) return "*";
-	const isWin = process.platform === "win32" || trimmed.startsWith("\\\\") || /^[A-Za-z]:/.test(trimmed);
+	const unat = trimmed.startsWith("@") ? trimmed.slice(1) : trimmed;
+	const hasWinCwd = cwd !== undefined && (cwd.startsWith("\\\\") || /^[A-Za-z]:/.test(cwd));
+	const isWin =
+		process.platform === "win32" ||
+		/^[A-Za-z]:/.test(unat) ||
+		(cwd !== undefined && /^[A-Za-z]:/.test(cwd)) ||
+		(unat.startsWith("\\\\") && hasWinCwd);
 	if (isWin) {
-		let slashed = trimmed.replaceAll("/", "\\");
-		if (/^\\\\\?\\UNC\\/i.test(slashed)) {
-			slashed = `\\\\${slashed.slice(8)}`;
-		} else if (slashed.startsWith("\\\\?\\")) {
-			slashed = slashed.slice(4);
+		const winInputOptions = {
+			flavor: "win32" as const,
+			normalizeUnicodeSpaces: true,
+			stripAtPrefix: true,
+			...(process.platform === "win32" ? { homeDir: homedir() } : { expandTilde: false }),
+		};
+		let unwrapped = normalizePath(trimmed, winInputOptions).replaceAll("/", "\\");
+		if (/^\\\\\?\\UNC\\/i.test(unwrapped)) {
+			unwrapped = `\\\\${unwrapped.slice(8)}`;
+		} else if (unwrapped.startsWith("\\\\?\\")) {
+			unwrapped = unwrapped.slice(4);
 		}
-		const hasWinCwd =
-			cwd !== undefined &&
-			cwd.length > 0 &&
-			win32.isAbsolute(cwd) &&
-			(process.platform === "win32" || /^[A-Za-z]:/.test(cwd) || cwd.startsWith("\\\\"));
-		let normalized = !win32.isAbsolute(slashed) && hasWinCwd ? win32.resolve(cwd, slashed) : win32.normalize(slashed);
+		const winBaseCwd =
+			cwd !== undefined && (/^[A-Za-z]:[\\/]/.test(cwd) || /^\\\\[^\\/]+[\\/][^\\/]+/.test(cwd)) ? cwd : undefined;
+		let normalized =
+			(!win32.isAbsolute(unwrapped) && winBaseCwd === undefined) || /^[A-Za-z]:(?![\\/])/u.test(unwrapped)
+				? win32.normalize(unwrapped)
+				: resolvePath(unwrapped, winBaseCwd ?? "C:\\", winInputOptions);
 		if (normalized.length > 3 && normalized.endsWith("\\") && !normalized.endsWith(":\\")) {
 			normalized = normalized.replace(/\\+$/, "");
 		}
 		return normalized.toLowerCase();
 	}
 	const hasPosixCwd = cwd !== undefined && cwd.length > 0 && !/^[A-Za-z]:/.test(cwd);
-	let normalized = !posix.isAbsolute(trimmed) && hasPosixCwd ? posix.resolve(cwd, trimmed) : posix.normalize(trimmed);
+	let normalized = hasPosixCwd ? resolveToCwd(trimmed, cwd) : posix.normalize(expandPath(trimmed));
 	if (normalized.length > 1) normalized = normalized.replace(/\/+$/, "") || "/";
 	return process.platform === "darwin" ? normalized.toLowerCase() : normalized;
 }
@@ -381,25 +401,9 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 			const searchTool = isCodeModeSearchTool(toolName);
 			const parallelAdmit = isCodeModeParallelAdmitTool(toolName);
 			let abandonStarted: (() => void) | undefined;
-			const admitCall = () => {
-				if (parallelAdmit) {
-					return runParallelAdmission(
-						() => startNestedCall(options.host, options.parentToolCallId, id, toolName, rawRecord, callSignal),
-						callSignal,
-					);
-				}
-				const prevAdmission = admissionTail;
-				const admission = waitForSignalOrPromise(prevAdmission, callSignal).then(() =>
-					startNestedCall(options.host, options.parentToolCallId, id, toolName, rawRecord, callSignal),
-				);
-				admissionTail = Promise.allSettled([prevAdmission, admission]).then(() => undefined);
-				return admission;
-			};
-			const executeCall = async (): Promise<string> => {
-				const started = await admitCall();
-				if (!("run" in started)) {
-					return settleOutcome(n, toolName, startedCallMs, started.settled, callTimeout.signal.aborted);
-				}
+			const runBodyWithSearchCap = async (
+				started: Extract<StartedNestedCall, { run: () => Promise<NestedCallOutcome> }>,
+			): Promise<string> => {
 				const { args, run, abandon } = started;
 				abandonStarted = abandon;
 				const guardedRun = async (): Promise<NestedCallOutcome> => {
@@ -422,14 +426,56 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 				}
 				return settleOutcome(n, toolName, startedCallMs, outcome, callTimeout.signal.aborted);
 			};
+			const startLockedBody = (
+				started: Extract<StartedNestedCall, { run: () => Promise<NestedCallOutcome> }>,
+			): Promise<string> => {
+				abandonStarted = started.abandon;
+				if (!mutation) return runBodyWithSearchCap(started);
+				const key = normalizeMutationPathKey(
+					resolveMutationPath(options.host, toolName, started.args),
+					started.cwd ?? options.cwd,
+				);
+				return runMutationForPath(key, () => runBodyWithSearchCap(started), callSignal);
+			};
+			const executeCall = async (): Promise<string> => {
+				if (parallelAdmit) {
+					const started = await runParallelAdmission(
+						() => startNestedCall(options.host, options.parentToolCallId, id, toolName, rawRecord, callSignal),
+						callSignal,
+					);
+					if (!("run" in started)) {
+						return settleOutcome(n, toolName, startedCallMs, started.settled, callTimeout.signal.aborted);
+					}
+					return await startLockedBody(started);
+				}
+
+				const prevAdmission = admissionTail;
+				const step = Promise.withResolvers<void>();
+				admissionTail = Promise.allSettled([prevAdmission, step.promise]).then(() => undefined);
+				let runPromise: Promise<string>;
+				try {
+					await waitForSignalOrPromise(prevAdmission, callSignal);
+					const started = await startNestedCall(
+						options.host,
+						options.parentToolCallId,
+						id,
+						toolName,
+						rawRecord,
+						callSignal,
+					);
+					if (!("run" in started)) {
+						return settleOutcome(n, toolName, startedCallMs, started.settled, callTimeout.signal.aborted);
+					}
+					// Synchronously initiate runMutationForPath before step.resolve() wakes the next waiter
+					// so per-path lock acquisition/queueing stays in strict FIFO admission order.
+					runPromise = startLockedBody(started);
+				} finally {
+					step.resolve();
+				}
+				return await runPromise;
+			};
 			try {
-				return mutation
-					? await runMutationForPath(
-							normalizeMutationPathKey(resolveMutationPath(options.host, toolName, rawRecord), options.cwd),
-							executeCall,
-							callSignal,
-						)
-					: await executeCall();
+				return await executeCall();
 			} catch (error) {
 				try {
 					abandonStarted?.();

@@ -9,6 +9,7 @@ import {
 } from "@caupulican/pi-tui";
 import type { LaneRecord } from "../../core/autonomy/lane-tracker.ts";
 import { backgroundToolInvocationObservations } from "../../core/background-tool-task-controller.ts";
+import { isReadOnlyCodeModeReport } from "../../core/codemode/receipt.ts";
 import type { TaskExecutionMetrics } from "../../core/cost/cost-summary.ts";
 import type { LeaderRow } from "../../core/delegation/leader-view.ts";
 import {
@@ -363,8 +364,13 @@ export class WorkbenchController {
 	}
 
 	clearRunning(id?: string): void {
-		if (id === undefined || this.runningEvidence?.id === id) this.runningEvidence = undefined;
 		const targets = id !== undefined ? [this.runningPreviews.get(id)] : [...this.runningPreviews.values()];
+		if (
+			(id !== undefined && this.runningEvidence?.id === id) ||
+			targets.some((target) => target !== undefined && target === this.runningEvidence?.target)
+		) {
+			this.runningEvidence = undefined;
+		}
 		if (id !== undefined) this.runningPreviews.delete(id);
 		else this.runningPreviews.clear();
 		for (const target of targets) if (target) this.removePreview(target);
@@ -933,17 +939,15 @@ export class WorkbenchController {
 const DEFAULT_PREVIEW_LIMIT = 24;
 /** The row headings that belong to the Team block rather than the plan's checklist. */
 const TEAM_SECTIONS: ReadonlySet<string> = new Set(["workers", "backgroundTools"]);
-const READ_ONLY_CODEMODE_TOOLS: ReadonlySet<string> = new Set(
-	"read grep find ls repo_read webfetch websearch search artifact_retrieve decision_ledger_read memory_read skill_audit".split(
-		" ",
-	),
-);
 
 function isReadOnlyExecuteBatch(details: unknown): boolean {
-	if (!isRecordObject(details) || !isRecordObject(details.codeMode)) return false;
+	if (!isRecordObject(details)) return false;
+	if (details.kind === "codemode_execute" && details.readOnlyExecute === true && details.settledMutations === 0) {
+		return true;
+	}
+	if (!isRecordObject(details.codeMode)) return false;
 	const { settledMutations, tools } = details.codeMode;
-	if (typeof settledMutations === "number" && settledMutations > 0) return false;
-	return Array.isArray(tools) && tools.every((tool) => typeof tool === "string" && READ_ONLY_CODEMODE_TOOLS.has(tool));
+	return Array.isArray(tools) && isReadOnlyCodeModeReport(tools, settledMutations);
 }
 
 function rowsComponent(model: OrchestrationPanelModel): Component {

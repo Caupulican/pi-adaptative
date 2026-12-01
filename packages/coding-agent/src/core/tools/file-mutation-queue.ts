@@ -398,7 +398,24 @@ export class MutationLockScope {
 		const holdId = options?.holdId;
 		const announcer = options?.announcer;
 		const holdIdentity = holdId === undefined ? undefined : ownedCallId(holdId, announcer);
-		const initialAnnouncement = holdIdentity === undefined ? undefined : this.announcements.get(holdIdentity);
+		let initialAnnouncement = holdIdentity === undefined ? undefined : this.announcements.get(holdIdentity);
+		let syntheticAnnouncement: ToolCallAnnouncement | undefined;
+		if (holdIdentity !== undefined && initialAnnouncement === undefined) {
+			const resolved = this.resolveAnnouncement(holdId, announcer);
+			if (resolved && !resolved.isOwn && resolved.announcement.kind !== "mutation") {
+				// Nested shell runs inherit their parent's wave position via a temporary child announcement
+				// so later-emitted mutations wait for this run without mutating the parent announcement.
+				syntheticAnnouncement = {
+					index: resolved.announcement.index,
+					kind: "shell",
+					joined: false,
+					batchId: resolved.announcement.batchId,
+					announcer: resolved.announcement.announcer,
+				};
+				this.announcements.set(holdIdentity, syntheticAnnouncement);
+				initialAnnouncement = syntheticAnnouncement;
+			}
+		}
 		// Declared synchronously, before any await: from here on a later-emitted mutation knows there is
 		// a command run ahead of it that has not taken the lock yet.
 		const group: LockGroup = this.declareAnnouncedShellRun(holdId, announcer) ? "shell" : "exclusive";
@@ -411,6 +428,14 @@ export class MutationLockScope {
 			// never a later wave that reused the same provider call id.
 			if (initialAnnouncement !== undefined) {
 				this.markAnnouncementJoined(holdId, announcer, initialAnnouncement);
+			}
+			if (
+				syntheticAnnouncement !== undefined &&
+				holdIdentity !== undefined &&
+				this.announcements.get(holdIdentity) === syntheticAnnouncement
+			) {
+				this.announcements.delete(holdIdentity);
+				this.releaseClearedWaiters();
 			}
 			if (holdIdentity !== undefined && this.exclusiveHolds.get(holdIdentity) === hold)
 				this.exclusiveHolds.delete(holdIdentity);

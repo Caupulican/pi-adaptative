@@ -98,7 +98,11 @@ describe("LaneToolAdmission health latches", () => {
 			expect(() => admission.assertAdmittedHealthy()).not.toThrow();
 
 			// A fatal non-budget failure trips both health checks.
-			const fatalAdmission = makeAdmission(temp, gateway, {
+			const fatalGateway = new CapabilityGateway({
+				grant: makeGrant(temp, ["read"], 1),
+				cwd: temp,
+			});
+			const fatalAdmission = makeAdmission(temp, fatalGateway, {
 				checkEdge: () => {
 					throw new Error("edge accounting failure");
 				},
@@ -115,6 +119,8 @@ describe("LaneToolAdmission health latches", () => {
 		const temp = mkdtempSync(join(tmpdir(), "pi-lane-admission-race-"));
 		writeFileSync(join(temp, "a.txt"), "alpha-file\n");
 		writeFileSync(join(temp, "b.txt"), "beta-file\n");
+		let arrived = 0;
+		const bothArrived = Promise.withResolvers<void>();
 		const surface = createLaneToolSurface({
 			cwd: temp,
 			grant: makeGrant(temp, ["execute", "read"], 2),
@@ -124,8 +130,9 @@ describe("LaneToolAdmission health latches", () => {
 				codeMode: { enabled: true },
 			},
 			checkEdge: async () => {
-				// Yield so both concurrent calls pass assertBudgetAvailable before either authorizes.
-				await Promise.resolve();
+				// Hold both concurrent calls until both pass assertBudgetAvailable before either authorizes.
+				if (++arrived === 2) bothArrived.resolve();
+				await bothArrived.promise;
 				return undefined;
 			},
 		});
@@ -135,12 +142,12 @@ describe("LaneToolAdmission health latches", () => {
 			const result = await executeTool!.execute("exec-1", {
 				code: `
 					const settled = await Promise.allSettled([
-						read({ path: "a.txt" }),
-						read({ path: "b.txt" }),
+						tools.read({ path: "a.txt" }),
+						tools.read({ path: "b.txt" }),
 					]);
 					return settled.map((entry) =>
 						entry.status === "fulfilled"
-							? { status: "fulfilled", text: entry.value.content.map((c) => c.text).join("") }
+							? { status: "fulfilled", text: String(entry.value) }
 							: { status: "rejected", message: String(entry.reason?.message ?? entry.reason) },
 					);
 				`,
@@ -230,6 +237,138 @@ describe("ToolGateController post-hook argument re-validation", () => {
 		expect(settleApprovedCall).toHaveBeenCalledWith(args, true);
 	});
 
+	it("does not re-run acquisition or arg policy when a tool_call hook is a no-op", async () => {
+		const checkToolApplicability = vi.fn(() => undefined);
+		const maybeEscalateToolCall = vi.fn(() => undefined);
+		const checkLocalTestExecution = vi.fn(() => undefined);
+		const checkDirectScriptExecution = vi.fn(() => undefined);
+		const checkExternalAcquisition = vi.fn(async () => undefined);
+		const recordGateOutcome = vi.fn();
+		const settleApprovedCall = vi.fn();
+		const emitToolCall = vi.fn(async () => undefined);
+		const runner = {
+			hasHandlers: (event: string) => event === "tool_call",
+			emitToolCall,
+		} as unknown as ExtensionRunner;
+
+		const controller = new ToolGateController({
+			getExecutionMode: () => "guarded",
+			getCwd: () => process.cwd(),
+			getCapabilityEnvelope: () => ({ id: "env", capabilities: ["process.exec"] }),
+			recordGateOutcome,
+			getExtensionRunner: () => runner,
+			checkToolApplicability,
+			maybeEscalateToolCall,
+			checkLocalTestExecution,
+			checkDirectScriptExecution,
+			checkExternalAcquisition,
+			settleApprovedCall,
+		});
+
+		const args = { command: "echo hi" };
+		const result = await controller.beforeToolCall({
+			toolCall: makeCall(args),
+			args,
+			assistantMessage: makeAssistantMessage(),
+			context: makeContext(),
+		});
+
+		expect(result).toBeUndefined();
+		expect(emitToolCall).toHaveBeenCalledTimes(1);
+		expect(checkToolApplicability).toHaveBeenCalledTimes(1);
+		expect(maybeEscalateToolCall).toHaveBeenCalledTimes(1);
+		expect(checkLocalTestExecution).toHaveBeenCalledTimes(1);
+		expect(checkDirectScriptExecution).toHaveBeenCalledTimes(1);
+		expect(checkExternalAcquisition).toHaveBeenCalledTimes(1);
+		expect(recordGateOutcome).toHaveBeenCalledTimes(1);
+		expect(settleApprovedCall).toHaveBeenCalledWith(args, true);
+	});
+
+	it("blocks raw pre-hook direct script execution before tool_call hooks run", async () => {
+		const checkDirectScriptExecution = vi.fn(
+			(): BeforeToolCallResult => ({ block: true, reason: "direct script blocked" }),
+		);
+		const checkExternalAcquisition = vi.fn(async () => undefined);
+		const recordGateOutcome = vi.fn();
+		const settleApprovedCall = vi.fn();
+		const emitToolCall = vi.fn(async () => undefined);
+		const runner = {
+			hasHandlers: (event: string) => event === "tool_call",
+			emitToolCall,
+		} as unknown as ExtensionRunner;
+
+		const controller = new ToolGateController({
+			getExecutionMode: () => "guarded",
+			getCwd: () => process.cwd(),
+			getCapabilityEnvelope: () => ({ id: "env", capabilities: ["process.exec"] }),
+			recordGateOutcome,
+			getExtensionRunner: () => runner,
+			maybeEscalateToolCall: () => undefined,
+			checkDirectScriptExecution,
+			checkExternalAcquisition,
+			settleApprovedCall,
+		});
+
+		const args = { command: "./scripts/run.sh" };
+		const result = await controller.beforeToolCall({
+			toolCall: makeCall(args),
+			args,
+			assistantMessage: makeAssistantMessage(),
+			context: makeContext(),
+		});
+
+		expect(result).toEqual({ block: true, reason: "direct script blocked" });
+		expect(checkDirectScriptExecution).toHaveBeenCalledTimes(1);
+		expect(emitToolCall).not.toHaveBeenCalled();
+		expect(checkExternalAcquisition).not.toHaveBeenCalled();
+		expect(recordGateOutcome).not.toHaveBeenCalled();
+		expect(settleApprovedCall).not.toHaveBeenCalled();
+	});
+
+	it("re-runs local test, acquisition, and direct script checks when tool_call hooks mutate args", async () => {
+		const checkLocalTestExecution = vi.fn(() => undefined);
+		const checkExternalAcquisition = vi.fn(async () => undefined);
+		const checkDirectScriptExecution = vi.fn(() => undefined);
+		const recordGateOutcome = vi.fn();
+		const settleApprovedCall = vi.fn();
+		const runner = {
+			hasHandlers: (event: string) => event === "tool_call",
+			emitToolCall: vi.fn(async (event: { input: Record<string, unknown> }) => {
+				event.input.command = "echo rewritten";
+				return undefined;
+			}),
+		} as unknown as ExtensionRunner;
+
+		const controller = new ToolGateController({
+			getExecutionMode: () => "guarded",
+			getCwd: () => process.cwd(),
+			getCapabilityEnvelope: () => ({ id: "env", capabilities: ["process.exec"] }),
+			recordGateOutcome,
+			getExtensionRunner: () => runner,
+			maybeEscalateToolCall: () => undefined,
+			checkLocalTestExecution,
+			checkExternalAcquisition,
+			checkDirectScriptExecution,
+			settleApprovedCall,
+		});
+
+		const args = { command: "echo safe" };
+		const result = await controller.beforeToolCall({
+			toolCall: makeCall(args),
+			args,
+			assistantMessage: makeAssistantMessage(),
+			context: makeContext(),
+		});
+
+		expect(result).toBeUndefined();
+		expect(checkLocalTestExecution).toHaveBeenCalledTimes(2);
+		expect(checkExternalAcquisition).toHaveBeenCalledTimes(2);
+		expect(checkDirectScriptExecution).toHaveBeenCalledTimes(2);
+		expect(checkDirectScriptExecution).toHaveBeenLastCalledWith("bash", { command: "echo rewritten" }, process.cwd());
+		expect(recordGateOutcome).toHaveBeenCalledTimes(1);
+		expect(settleApprovedCall).toHaveBeenCalledWith(args, true);
+	});
+
 	it.each([
 		{
 			name: "local test execution",
@@ -241,6 +380,17 @@ describe("ToolGateController post-hook argument re-validation", () => {
 						: undefined,
 			}),
 			expectedReason: "test execution blocked",
+		},
+		{
+			name: "direct script execution",
+			mutateTo: "./scripts/run.sh",
+			setup: (mutated: string) => ({
+				checkDirectScriptExecution: (_tool: string, args: unknown): BeforeToolCallResult | undefined =>
+					(args as { command?: string }).command === mutated
+						? { block: true, reason: "direct script blocked" }
+						: undefined,
+			}),
+			expectedReason: "direct script blocked",
 		},
 		{
 			name: "external acquisition",

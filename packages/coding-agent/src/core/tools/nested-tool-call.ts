@@ -145,6 +145,7 @@ export interface NestedCallOutcome extends NestedOutputEvidence {
 export type StartedNestedCall =
 	| {
 			readonly args: Readonly<Record<string, unknown>>;
+			readonly cwd?: string;
 			run: () => Promise<NestedCallOutcome>;
 			/** Release the pre-acquired admission and binding if `run()` will never execute. */
 			abandon: () => void;
@@ -305,6 +306,7 @@ export async function startNestedCall(
 	};
 	return {
 		args,
+		...(binding?.executionContext.cwd ? { cwd: binding.executionContext.cwd } : {}),
 		abandon,
 		run: async () => {
 			if (claimed) return outcomeFromThrown(signal?.reason, signal);

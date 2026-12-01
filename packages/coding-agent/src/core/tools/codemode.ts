@@ -34,6 +34,7 @@ import {
 	type CodeModeReport,
 	codeModeFailureReceipt,
 	formatCodeModeReport,
+	isReadOnlyCodeModeReport,
 	summarizeCodeModeReport,
 } from "../codemode/receipt.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
@@ -165,10 +166,21 @@ function classifyExecutionFailure(error: unknown): {
 function toExecutionError(error: unknown, report: CodeModeReport | undefined): unknown {
 	if (readAgentToolPolicyDeniedError(error) !== undefined) return error;
 	const receipt = codeModeFailureReceipt(report);
+	const errorDetails = report
+		? {
+				kind: "codemode_execute",
+				readOnlyExecute: isReadOnlyCodeModeReport(report.tools, report.settledMutations),
+				settledMutations: report.settledMutations ?? 0,
+			}
+		: undefined;
 	const existing = readAgentToolExecutionError(error);
 	if (existing) {
 		const boundedMessage = formatBoundedCodeModeOutput(existing.message);
-		if (boundedMessage === existing.message && (existing.receipt !== undefined || receipt === undefined)) {
+		if (
+			boundedMessage === existing.message &&
+			(existing.receipt !== undefined || receipt === undefined) &&
+			(existing.details !== undefined || errorDetails === undefined)
+		) {
 			return existing;
 		}
 		return new AgentToolExecutionError(
@@ -176,7 +188,7 @@ function toExecutionError(error: unknown, report: CodeModeReport | undefined): u
 			existing.failureCode,
 			existing.outputSignature,
 			existing.errorKind,
-			existing.details,
+			existing.details ?? errorDetails,
 			existing.receipt ?? receipt,
 		);
 	}
@@ -187,7 +199,7 @@ function toExecutionError(error: unknown, report: CodeModeReport | undefined): u
 		classified.failureCode,
 		"",
 		classified.errorKind,
-		undefined,
+		errorDetails,
 		receipt,
 	);
 }

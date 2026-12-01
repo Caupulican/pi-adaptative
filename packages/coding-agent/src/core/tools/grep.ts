@@ -519,12 +519,6 @@ function buildGrepToolDefinition(
 							}
 						}
 
-						const rgPath = await resolveManagedSearchTool("rg", options?.managedToolResolver);
-						if (signal?.aborted) {
-							settle(() => reject(new Error("Operation aborted")));
-							return;
-						}
-
 						const fileCache = new Map<string, string[]>();
 						const getFileLines = async (filePath: string): Promise<string[]> => {
 							let lines = fileCache.get(filePath);
@@ -548,6 +542,10 @@ function buildGrepToolDefinition(
 
 						const { terminal, code, stderr, matchCount, matchLimitReached, aborted, killedDueToLimit, matches } =
 							await withSearchSubprocessSlot(async () => {
+								const rgPath = await resolveManagedSearchTool("rg", options?.managedToolResolver);
+								if (signal?.aborted) {
+									throw new Error("Operation aborted");
+								}
 								const child = spawn(rgPath, args, {
 									detached: process.platform !== "win32",
 									stdio: ["ignore", "pipe", "pipe"],

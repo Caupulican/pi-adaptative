@@ -265,7 +265,12 @@ function deduplicateTools(tools: readonly CodeModeSourceTool[]): CodeModeSourceT
 	return unique;
 }
 
-const bindingCache = new WeakMap<readonly CodeModeSourceTool[], CodeModeResolvedBinding[]>();
+interface CachedToolBindings {
+	readonly sources: readonly CodeModeSourceTool[];
+	readonly resolved: CodeModeResolvedBinding[];
+}
+
+const bindingCache = new WeakMap<readonly CodeModeSourceTool[], CachedToolBindings>();
 
 /**
  * Resolve tool entries along with safe namespace/member aliases so `catalog.ts` and `bridge.ts`
@@ -273,7 +278,9 @@ const bindingCache = new WeakMap<readonly CodeModeSourceTool[], CodeModeResolved
  */
 export function resolveCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeModeResolvedBinding[] {
 	const cached = bindingCache.get(tools);
-	if (cached) return cached;
+	if (cached && cached.sources.length === tools.length && cached.sources.every((tool, idx) => tool === tools[idx])) {
+		return cached.resolved;
+	}
 	const uniqueTools = deduplicateTools(tools);
 	const rawNamespaces = new Set<string>();
 	const rawTopLevelNames = new Set<string>();
@@ -381,7 +388,7 @@ export function resolveCodeModeToolBindings(tools: readonly CodeModeSourceTool[]
 			},
 		};
 	});
-	bindingCache.set(tools, resolved);
+	bindingCache.set(tools, { sources: [...tools], resolved });
 	return resolved;
 }
 

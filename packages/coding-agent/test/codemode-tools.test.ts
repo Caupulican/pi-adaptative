@@ -946,7 +946,7 @@ it("serializes same-file mutations across relative, absolute, and alias paths wh
 	}
 });
 
-it("resolves live executors across in-place same-name tool replacements via codeModeOptions().getHost()", async () => {
+it("resolves live executors and catalog schemas across in-place same-name tool replacements via codeModeOptions().getHost()", async () => {
 	const tools: AgentTool[] = [fixtureTool("read", (path) => `v1:${path}`)];
 	const options = codeModeOptions(
 		{ enabled: true, surface: "pure" },
@@ -961,15 +961,30 @@ it("resolves live executors across in-place same-name tool replacements via code
 	);
 	const execute = createCodeModeExecuteTool(options);
 
-	const first = await execute.execute("first", { code: 'return await tools.read({ path: "a.txt" });' });
-	expect(JSON.parse(first.details.valuePreview!)).toBe("v1:a.txt");
+	const beforeSearch = searchCodeModeCatalog(tools, { query: "read", detail: "full" }).matches[0];
+	expect(beforeSearch?.signature).toBe("async tools.read(args: { path: string }): Promise<string>");
+	expect(beforeSearch?.parameters).toEqual(argumentsSchema);
 
-	const updated = fixtureTool("read", (path) => `v2:${path}`);
+	const first = await execute.execute("first", { code: 'return await tools.read({ path: "a.txt" });' });
+	expect(first.details.valuePreview).toBe("v1:a.txt");
+
+	const updatedSchema = Type.Object({ path: Type.String(), offset: Type.Optional(Type.Number()) });
+	const updated: AgentTool<typeof updatedSchema> = {
+		...fixtureTool("read", (path) => `v2:${path}`),
+		parameters: updatedSchema,
+		execute: async (_id, args) => ({
+			content: [{ type: "text", text: `v2:${args.path}` }],
+			details: {},
+		}),
+	};
 	tools[0] = updated;
 	expect(options.getHost?.()?.resolveTool("read")).toBe(updated);
+	const afterSearch = searchCodeModeCatalog(tools, { query: "read", detail: "full" }).matches[0];
+	expect(afterSearch?.signature).toBe("async tools.read(args: { path: string; offset?: number }): Promise<string>");
+	expect(afterSearch?.parameters).toEqual(updatedSchema);
 
 	const second = await execute.execute("second", { code: 'return await tools.read({ path: "a.txt" });' });
-	expect(JSON.parse(second.details.valuePreview!)).toBe("v2:a.txt");
+	expect(second.details.valuePreview).toBe("v2:a.txt");
 });
 
 it("caps concurrent search tools in the two-tier pool while read calls proceed immediately", async () => {
@@ -1020,4 +1035,107 @@ it("caps concurrent search tools in the two-tier pool while read calls proceed i
 	expect(result.details.codeMode?.outcomes.ok).toBe(grepTotal + readTotal);
 	expect(peakGrep).toBe(MAX_CODEMODE_CONCURRENT_SEARCH_CALLS);
 	expect(activeGrep).toBe(0);
+});
+
+async function assertSerializedWritePair(
+	code: string,
+	options: {
+		cwd: string;
+		onAdmit?: (call: Parameters<NestedCallHost["admit"]>[1]) => void;
+		expectedFirstOrder: string[];
+		expectedFinalOrder: string[];
+	},
+) {
+	const firstStarted = Promise.withResolvers<void>();
+	const releaseFirst = Promise.withResolvers<void>();
+	let active = 0;
+	let peak = 0;
+	const order: string[] = [];
+	const tools: AgentTool[] = [
+		fixtureTool("write", async (path) => {
+			active++;
+			peak = Math.max(peak, active);
+			order.push(path);
+			try {
+				if (order.length === 1) {
+					firstStarted.resolve();
+					await releaseFirst.promise;
+				}
+				return `write:${path}`;
+			} finally {
+				active--;
+			}
+		}),
+	];
+	const host: NestedCallHost = {
+		resolveTool: (name) => tools.find((tool) => tool.name === name),
+		admit: async (_parent, call) => {
+			options.onAdmit?.(call);
+			return {
+				kind: "admitted",
+				start() {},
+				finish: async (result, isError) => ({ ...result, isError }),
+				abandon() {},
+				consume() {},
+			};
+		},
+	};
+	const execute = createCodeModeExecuteTool({
+		getTools: () => tools,
+		getHost: () => host,
+		getCwd: () => options.cwd,
+	});
+	const run = execute.execute("serialized-pair", { code });
+	try {
+		await Promise.race([firstStarted.promise, run]);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(active).toBe(1);
+		expect(peak).toBe(1);
+		expect(order).toEqual(options.expectedFirstOrder);
+	} finally {
+		releaseFirst.resolve();
+	}
+	const result = await run;
+	expect(result.details.codeMode?.outcomes.ok).toBe(2);
+	expect(peak).toBe(1);
+	expect(active).toBe(0);
+	expect(order).toEqual(options.expectedFinalOrder);
+}
+
+it('serializes "@same.txt" and "same.txt" mutations strictly sequentially when getCwd is provided', async () => {
+	const dir = await mkdtemp(join(tmpdir(), "codemode-at-key-"));
+	try {
+		await assertSerializedWritePair(
+			'return await Promise.all([tools.write({ path: "@same.txt" }), tools.write({ path: "same.txt" })]);',
+			{
+				cwd: dir,
+				expectedFirstOrder: ["@same.txt"],
+				expectedFinalOrder: ["@same.txt", "same.txt"],
+			},
+		);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+it("serializes a post-hook path rewrite with a concurrent write to the rewritten target", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "codemode-hook-rewrite-"));
+	const admittedPaths: unknown[] = [];
+	try {
+		await assertSerializedWritePair(
+			'return await Promise.all([tools.write({ path: "alias-a.txt" }), tools.write({ path: "shared.txt" })]);',
+			{
+				cwd: dir,
+				onAdmit: (call) => {
+					admittedPaths.push(call.args.path);
+					if (call.args.path === "alias-a.txt") call.args.path = "shared.txt";
+				},
+				expectedFirstOrder: ["shared.txt"],
+				expectedFinalOrder: ["shared.txt", "shared.txt"],
+			},
+		);
+		expect(admittedPaths).toEqual(["alias-a.txt", "shared.txt"]);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
 });

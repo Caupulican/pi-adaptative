@@ -560,11 +560,6 @@ function buildFindToolDefinition(
 						}
 
 						// Default implementation uses fd.
-						const fdPath = await resolveManagedSearchTool("fd", options?.managedToolResolver);
-						if (signal?.aborted) {
-							settle(() => reject(new Error("Operation aborted")));
-							return;
-						}
 						// Build fd arguments. --no-require-git makes fd apply hierarchical .gitignore
 						// semantics whether or not the search path is inside a git repository, without
 						// leaking sibling-directory rules the way --ignore-file (a global source) would.
@@ -600,6 +595,10 @@ function buildFindToolDefinition(
 
 						const { terminal, stderr, sawOutput, portableLimitReached, relativized } =
 							await withSearchSubprocessSlot(async () => {
+								const fdPath = await resolveManagedSearchTool("fd", options?.managedToolResolver);
+								if (signal?.aborted) {
+									throw new Error("Operation aborted");
+								}
 								const child = spawn(fdPath, args, {
 									detached: process.platform !== "win32",
 									stdio: ["ignore", "pipe", "pipe"],
