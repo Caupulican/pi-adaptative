@@ -74,7 +74,8 @@ interface LaneToolAdmissionOptions {
 /** One execution admission path; preparation may inspect structure but cannot spend or admit work. */
 export class LaneToolAdmission {
 	private readonly options: LaneToolAdmissionOptions;
-	private failure: { readonly error: unknown } | undefined;
+	private fatalFailure: { readonly error: unknown } | undefined;
+	private budgetFailure: { readonly error: unknown } | undefined;
 	private observer: ((event: LaneToolAdmissionEvent) => void) | undefined;
 	private hadObserver = false;
 
@@ -83,7 +84,13 @@ export class LaneToolAdmission {
 	}
 
 	assertHealthy(): void {
-		if (this.failure) throw this.failure.error;
+		const failure = this.fatalFailure ?? this.budgetFailure;
+		if (failure) throw failure.error;
+	}
+
+	/** Already-admitted work aborts only on fatal accounting failures, not sibling budget exhaustion. */
+	assertAdmittedHealthy(): void {
+		if (this.fatalFailure) throw this.fatalFailure.error;
 	}
 
 	/** The executor owns admission-dependent attribution; a callback failure prevents dispatch. */
@@ -295,9 +302,16 @@ export class LaneToolAdmission {
 				reason: `Lane tool blocked (${error.reasonCode}): ${error.message}${error.reasonCode === "scope_denied" ? ` ${WORKER_WRITE_SCOPE_GUIDANCE}` : ""}`,
 			};
 		}
-		// The kernel projects thrown tool errors. Retain fatal admission failures independently
-		// so a later report cannot turn exhausted authority or failed accounting into success.
-		if (!signal?.aborted) this.failure ??= { error };
+		// The kernel projects thrown tool errors. Retain fatal and budget failures independently
+		// so a later report cannot turn exhausted authority or failed accounting into success, while
+		// sibling budget exhaustion does not abort work that has already paid its quota charge.
+		if (!signal?.aborted) {
+			if (error instanceof CapabilityGatewayDeniedError && error.status === "budget_exhausted") {
+				this.budgetFailure ??= { error };
+			} else {
+				this.fatalFailure ??= { error };
+			}
+		}
 		throw error;
 	}
 }

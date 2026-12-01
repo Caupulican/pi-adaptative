@@ -6,6 +6,12 @@ import { posix, win32 } from "node:path";
 import type { ImageContent } from "@caupulican/pi-ai";
 import { formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
 import { type NestedCallHost, type NestedCallOutcome, startNestedCall } from "../tools/nested-tool-call.ts";
+import {
+	acquireConcurrencyPoolSlot,
+	type ConcurrencyPoolBucket,
+	createConcurrencyLimiter,
+	poolAbortError,
+} from "../tools/search-tool-runtime.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import {
 	type CodeModeSearchInput,
@@ -18,6 +24,7 @@ import {
 	MAX_CODEMODE_CONCURRENT_ADMISSIONS,
 	MAX_CODEMODE_CONCURRENT_CALLS,
 	MAX_CODEMODE_CONCURRENT_PROCESS_CALLS,
+	MAX_CODEMODE_CONCURRENT_SEARCH_CALLS,
 	MAX_CODEMODE_IMAGE_BYTES,
 	MAX_CODEMODE_IMAGES,
 	MAX_CODEMODE_TIMEOUT_SECONDS,
@@ -38,6 +45,7 @@ import {
 	isCodeModeHeavyTool,
 	isCodeModeMutationTool,
 	isCodeModeParallelAdmitTool,
+	isCodeModeSearchTool,
 } from "./receipt.ts";
 
 export interface CodeModeBridgeOptions {
@@ -45,6 +53,7 @@ export interface CodeModeBridgeOptions {
 	readonly parentToolCallId: string;
 	readonly grantedTools: readonly CodeModeSourceTool[];
 	readonly maxCalls: number;
+	readonly cwd?: string;
 	readonly signal?: AbortSignal;
 	readonly onProgress?: (snapshot: () => CodeModeReport) => void;
 }
@@ -62,109 +71,80 @@ function emptyOutcomes(): Record<CodeModeOutcome, number> {
 	return { ok: 0, refused: 0, error: 0, limit: 0, cancelled: 0 };
 }
 
-type LimiterWaiter = {
-	readonly grant: () => void;
-};
-
-type LimiterBucket = {
-	active: number;
-	readonly waiters: Set<LimiterWaiter>;
-};
-
-function abortError(signal: AbortSignal | undefined): Error {
-	return signal?.reason instanceof Error ? signal.reason : new Error("Operation aborted");
-}
-
-async function acquirePoolSlot<T>(
-	bucket: LimiterBucket,
-	limit: number,
-	task: () => Promise<T>,
-	signal?: AbortSignal,
-	onIdle?: () => void,
-): Promise<T> {
-	if (signal?.aborted) throw abortError(signal);
-	if (bucket.active >= limit) {
-		await new Promise<void>((resolve, reject) => {
-			let settled = false;
-			const entry: LimiterWaiter = {
-				grant: () => {
-					if (settled) return;
-					settled = true;
-					signal?.removeEventListener("abort", onAbort);
-					resolve();
-				},
-			};
-			const onAbort = () => {
-				if (settled) return;
-				settled = true;
-				bucket.waiters.delete(entry);
-				if (bucket.active === 0 && bucket.waiters.size === 0) onIdle?.();
-				reject(abortError(signal));
-			};
-			bucket.waiters.add(entry);
-			signal?.addEventListener("abort", onAbort, { once: true });
-		});
-	} else {
-		bucket.active++;
-	}
-	try {
-		if (signal?.aborted) throw abortError(signal);
-		return await task();
-	} finally {
-		const next = bucket.waiters.values().next().value;
-		if (next) {
-			bucket.waiters.delete(next);
-			next.grant();
-		} else {
-			bucket.active--;
-			if (bucket.active === 0 && bucket.waiters.size === 0) onIdle?.();
-		}
-	}
-}
-
-function createConcurrencyLimiter(limit: number): <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T> {
-	const bucket: LimiterBucket = { active: 0, waiters: new Set() };
-	return (task, signal) => acquirePoolSlot(bucket, limit, task, signal);
-}
-
 function createKeyedConcurrencyLimiter(
 	limitPerKey = 1,
 ): <T>(key: string, task: () => Promise<T>, signal?: AbortSignal) => Promise<T> {
-	const buckets = new Map<string, LimiterBucket>();
+	const buckets = new Map<string, ConcurrencyPoolBucket>();
 	return (key, task, signal) => {
-		if (signal?.aborted) return Promise.reject(abortError(signal));
+		if (signal?.aborted) return Promise.reject(poolAbortError(signal));
 		let bucket = buckets.get(key);
 		if (!bucket) {
 			bucket = { active: 0, waiters: new Set() };
 			buckets.set(key, bucket);
 		}
-		return acquirePoolSlot(bucket, limitPerKey, task, signal, () => {
+		return acquireConcurrencyPoolSlot(bucket, limitPerKey, task, signal, () => {
 			if (buckets.get(key) === bucket) buckets.delete(key);
 		});
 	};
 }
 
-function normalizeMutationPathKey(args: Record<string, unknown>): string {
-	if (typeof args.path !== "string") return "*";
-	const trimmed = args.path.trim();
+function resolveMutationPath(
+	host: NestedCallHost,
+	toolName: string,
+	rawRecord: Record<string, unknown>,
+): string | undefined {
+	const tool = host.resolveTool(toolName);
+	let prepared: unknown = rawRecord;
+	if (tool?.prepareArguments) {
+		try {
+			prepared = tool.prepareArguments(structuredClone(rawRecord));
+		} catch {
+			prepared = rawRecord;
+		}
+	}
+	try {
+		const target = tool?.mutationTarget?.(prepared);
+		if (typeof target === "string") return target;
+	} catch {
+		// Fall back to prepared/raw path if a tool's mutationTarget throws.
+	}
+	if (isPlainRecord(prepared) && typeof prepared.path === "string") return prepared.path;
+	return typeof rawRecord.path === "string" ? rawRecord.path : undefined;
+}
+
+function normalizeMutationPathKey(rawPath: string | undefined, cwd?: string): string {
+	if (typeof rawPath !== "string") return "*";
+	const trimmed = rawPath.trim();
 	if (trimmed.length === 0) return "*";
-	const isWindowsPath = trimmed.startsWith("\\\\") || trimmed.startsWith("//") || /^[A-Za-z]:/.test(trimmed);
-	if (isWindowsPath) {
-		let normalized = win32.normalize(trimmed.replaceAll("/", "\\"));
-		if (normalized.length > 3 && normalized.endsWith("\\")) {
+	const isWin = process.platform === "win32" || trimmed.startsWith("\\\\") || /^[A-Za-z]:/.test(trimmed);
+	if (isWin) {
+		let slashed = trimmed.replaceAll("/", "\\");
+		if (/^\\\\\?\\UNC\\/i.test(slashed)) {
+			slashed = `\\\\${slashed.slice(8)}`;
+		} else if (slashed.startsWith("\\\\?\\")) {
+			slashed = slashed.slice(4);
+		}
+		const hasWinCwd =
+			cwd !== undefined &&
+			cwd.length > 0 &&
+			win32.isAbsolute(cwd) &&
+			(process.platform === "win32" || /^[A-Za-z]:/.test(cwd) || cwd.startsWith("\\\\"));
+		let normalized = !win32.isAbsolute(slashed) && hasWinCwd ? win32.resolve(cwd, slashed) : win32.normalize(slashed);
+		if (normalized.length > 3 && normalized.endsWith("\\") && !normalized.endsWith(":\\")) {
 			normalized = normalized.replace(/\\+$/, "");
 		}
 		return normalized.toLowerCase();
 	}
-	let normalized = posix.normalize(trimmed.replaceAll("\\", "/"));
+	const hasPosixCwd = cwd !== undefined && cwd.length > 0 && !/^[A-Za-z]:/.test(cwd);
+	let normalized = !posix.isAbsolute(trimmed) && hasPosixCwd ? posix.resolve(cwd, trimmed) : posix.normalize(trimmed);
 	if (normalized.length > 1) normalized = normalized.replace(/\/+$/, "") || "/";
-	return process.platform === "win32" || process.platform === "darwin" ? normalized.toLowerCase() : normalized;
+	return process.platform === "darwin" ? normalized.toLowerCase() : normalized;
 }
 
 function waitForSignalOrPromise(promise: Promise<unknown>, signal: AbortSignal): Promise<void> {
-	if (signal.aborted) return Promise.reject(abortError(signal));
+	if (signal.aborted) return Promise.reject(poolAbortError(signal));
 	return new Promise<void>((resolve, reject) => {
-		const onAbort = () => reject(abortError(signal));
+		const onAbort = () => reject(poolAbortError(signal));
 		signal.addEventListener("abort", onAbort, { once: true });
 		promise.then(
 			() => {
@@ -246,6 +226,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 	let admissionTail: Promise<unknown> = Promise.resolve();
 	const runBody = createConcurrencyLimiter(MAX_CODEMODE_CONCURRENT_CALLS);
 	const runProcess = createConcurrencyLimiter(MAX_CODEMODE_CONCURRENT_PROCESS_CALLS);
+	const runSearchTool = createConcurrencyLimiter(MAX_CODEMODE_CONCURRENT_SEARCH_CALLS);
 	const runParallelAdmission = createConcurrencyLimiter(MAX_CODEMODE_CONCURRENT_ADMISSIONS);
 	const runMutationForPath = createKeyedConcurrencyLimiter(1);
 
@@ -397,6 +378,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 			const id = `${options.parentToolCallId}#${n}`;
 			const mutation = isCodeModeMutationTool(toolName);
 			const heavy = isCodeModeHeavyTool(toolName);
+			const searchTool = isCodeModeSearchTool(toolName);
 			const parallelAdmit = isCodeModeParallelAdmitTool(toolName);
 			let abandonStarted: (() => void) | undefined;
 			const admitCall = () => {
@@ -424,10 +406,12 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 					callSignal.throwIfAborted();
 					return run();
 				};
-				// Acquire the process slot before the general body slot so queued subprocesses cannot starve I/O.
+				// Acquire the process or search slot before the general body slot so queued work cannot starve I/O.
 				const outcome = await (heavy
 					? runProcess(() => runBody(guardedRun, callSignal), callSignal)
-					: runBody(guardedRun, callSignal));
+					: searchTool
+						? runSearchTool(() => runBody(guardedRun, callSignal), callSignal)
+						: runBody(guardedRun, callSignal));
 				if (!reportFrozen && mutation && outcome.bodySucceeded) {
 					settledMutations++;
 					const path = args.path;
@@ -440,7 +424,11 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 			};
 			try {
 				return mutation
-					? await runMutationForPath(normalizeMutationPathKey(rawRecord), executeCall, callSignal)
+					? await runMutationForPath(
+							normalizeMutationPathKey(resolveMutationPath(options.host, toolName, rawRecord), options.cwd),
+							executeCall,
+							callSignal,
+						)
 					: await executeCall();
 			} catch (error) {
 				try {

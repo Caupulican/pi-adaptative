@@ -32,6 +32,12 @@ export function isCodeModeMutationTool(name: string): boolean {
 	return CODEMODE_MUTATION_TOOL_NAMES.has(name);
 }
 
+export const CODEMODE_SEARCH_TOOL_NAMES: ReadonlySet<string> = new Set(["grep", "find"]);
+
+export function isCodeModeSearchTool(name: string): boolean {
+	return CODEMODE_SEARCH_TOOL_NAMES.has(name);
+}
+
 export const CODEMODE_HEAVY_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"bash",
 	"powershell",

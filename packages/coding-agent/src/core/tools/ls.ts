@@ -164,7 +164,24 @@ function buildLsToolDefinition(
 					return;
 				}
 
-				const onAbort = () => reject(new Error("Operation aborted"));
+				let settled = false;
+				const finishResolve = (value: {
+					content: Array<{ type: "text"; text: string }>;
+					details: LsToolDetails | undefined;
+				}) => {
+					if (settled) return;
+					settled = true;
+					signal?.removeEventListener("abort", onAbort);
+					resolve(value);
+				};
+				const finishReject = (error: unknown) => {
+					if (settled) return;
+					settled = true;
+					signal?.removeEventListener("abort", onAbort);
+					reject(error);
+				};
+				const rejectAbort = () => finishReject(new Error("Operation aborted"));
+				const onAbort = () => rejectAbort();
 				signal?.addEventListener("abort", onAbort, { once: true });
 
 				(async () => {
@@ -173,15 +190,28 @@ function buildLsToolDefinition(
 						const effectiveLimit = limit ?? DEFAULT_LIMIT;
 
 						// Check if path exists.
-						if (!(await operations.exists(dirPath))) {
-							reject(new Error(`Path not found: ${dirPath}`));
+						if (settled || signal?.aborted) {
+							rejectAbort();
+							return;
+						}
+						const pathIsPresent = await operations.exists(dirPath);
+						if (settled || signal?.aborted) {
+							rejectAbort();
+							return;
+						}
+						if (!pathIsPresent) {
+							finishReject(new Error(`Path not found: ${dirPath}`));
 							return;
 						}
 
 						// Check if path is a directory.
 						const stat = await operations.stat(dirPath);
+						if (settled || signal?.aborted) {
+							rejectAbort();
+							return;
+						}
 						if (!stat.isDirectory()) {
-							reject(new Error(`Not a directory: ${dirPath}`));
+							finishReject(new Error(`Not a directory: ${dirPath}`));
 							return;
 						}
 
@@ -190,7 +220,15 @@ function buildLsToolDefinition(
 						try {
 							entries = await operations.readdir(dirPath);
 						} catch (e: any) {
-							reject(new Error(`Cannot read directory: ${e.message}`));
+							if (settled || signal?.aborted) {
+								rejectAbort();
+								return;
+							}
+							finishReject(new Error(`Cannot read directory: ${e.message}`));
+							return;
+						}
+						if (settled || signal?.aborted) {
+							rejectAbort();
 							return;
 						}
 
@@ -201,6 +239,10 @@ function buildLsToolDefinition(
 						const results: string[] = [];
 						let entryLimitReached = false;
 						for (const entry of entries) {
+							if (settled || signal?.aborted) {
+								rejectAbort();
+								return;
+							}
 							if (results.length >= effectiveLimit) {
 								entryLimitReached = true;
 								break;
@@ -212,6 +254,10 @@ function buildLsToolDefinition(
 							let modeStr = "";
 							try {
 								const entryStat = await operations.stat(fullPath);
+								if (settled || signal?.aborted) {
+									rejectAbort();
+									return;
+								}
 								const isDir = entryStat.isDirectory();
 								if (isDir) suffix = "/";
 
@@ -229,6 +275,10 @@ function buildLsToolDefinition(
 									}
 								}
 							} catch {
+								if (settled || signal?.aborted) {
+									rejectAbort();
+									return;
+								}
 								if (metadata) {
 									sizeStr = "???????";
 									modeStr = "??????????";
@@ -241,10 +291,13 @@ function buildLsToolDefinition(
 							}
 						}
 
-						signal?.removeEventListener("abort", onAbort);
+						if (settled || signal?.aborted) {
+							rejectAbort();
+							return;
+						}
 
 						if (results.length === 0) {
-							resolve({ content: [{ type: "text", text: "(empty directory)" }], details: undefined });
+							finishResolve({ content: [{ type: "text", text: "(empty directory)" }], details: undefined });
 							return;
 						}
 
@@ -268,10 +321,13 @@ function buildLsToolDefinition(
 							output += `\n\n[${notices.join(". ")}]`;
 						}
 
-						resolve(toolTextResult({ text: output, details }));
+						finishResolve(toolTextResult({ text: output, details }));
 					} catch (e: any) {
-						signal?.removeEventListener("abort", onAbort);
-						reject(e);
+						if (settled || signal?.aborted) {
+							rejectAbort();
+							return;
+						}
+						finishReject(e);
 					}
 				})();
 			});

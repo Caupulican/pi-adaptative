@@ -557,7 +557,7 @@ export class InteractiveEventController {
 
 			case "tool_execution_start": {
 				const workbench = this.port.getWorkbench();
-				workbench?.beforeTool(event.toolName, this.port.getSessionManager().getCwd());
+				workbench?.beforeTool(event.toolName, this.port.getSessionManager().getCwd(), event.toolCallId);
 				workbench?.trackRunning(
 					event.toolCallId,
 					createRunningWorkbenchToolPreview(event.toolName, event.args, undefined, workbench.attribution()),
@@ -645,7 +645,7 @@ export class InteractiveEventController {
 					isError: event.isError,
 					details: event.result.details,
 				});
-				void workbench?.afterTool(event.toolName, event.result.details);
+				void workbench?.afterTool(event.toolName, event.result.details, event.toolCallId);
 				break;
 			}
 

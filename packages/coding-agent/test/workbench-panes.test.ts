@@ -844,3 +844,148 @@ it("skips workspace observation for read-only execute batches and observes mutat
 	expect(patch).toHaveBeenCalledTimes(1);
 	expect(renderExecutionText(view)).toContain("a.ts");
 });
+
+it("preserves collapsed/expanded state and pinned scroll position across running progress and completion", () => {
+	const runningOutput = (text: string) => ({
+		isError: false,
+		content: [{ type: "text" as const, text }],
+		details: {
+			kind: "codemode_execute",
+			codeMode: { tools: ["read"], calls: 1, byTool: { read: 1 }, outcomes: { ok: 1 }, ms: 5, trace: [] },
+		},
+	});
+	const tailLines = (extra?: string) =>
+		[...Array.from({ length: 10 }, (_, i) => `tail-line-${i}`), ...(extra ? [extra] : [])].join("\n");
+
+	const { view, controller } = setup(() => 24);
+	view.toggleExecutionMaximized();
+	view.setMouseMode(true);
+
+	for (let i = 0; i < 4; i++) {
+		controller.record(createExecutionPreview({ name: `step-${i}`, state: "done", body: [`step-body-${i}`] }), {
+			toolCallId: `step-${i}`,
+			isError: false,
+			details: undefined,
+		});
+	}
+
+	controller.trackRunning(
+		"run-bg",
+		createRunningWorkbenchToolPreview("bash", { command: "echo bg" }, runningOutput("bg-progress-1")),
+	);
+	controller.trackRunning(
+		"run-tail",
+		createRunningWorkbenchToolPreview("execute", { code: "tail()" }, runningOutput(tailLines())),
+	);
+
+	const initial = renderExecutionText(view);
+	expect(initial).toContain("tail-line-9");
+	expect(initial).not.toContain("step-0");
+	expect(initial).not.toContain("bg-progress-1");
+
+	// Pin scroll up so step-0 and run-bg are in view and tail-line-9 is off-screen.
+	controller.handleInput("\x1b[5;5~");
+	const scrolled = renderExecutionText(view);
+	expect(scrolled).toContain("step-0");
+	expect(scrolled).toContain("echo bg");
+	expect(scrolled).not.toContain("tail-line-9");
+
+	// Expand run-bg by clicking its bar.
+	const bgCell = textCell(view, "echo bg", 140);
+	controller.handleInput(mouse(0, bgCell.column, bgCell.row));
+	controller.handleInput(mouse(0, bgCell.column, bgCell.row, "m"));
+	expect(renderExecutionText(view)).toContain("bg-progress-1");
+
+	// Progress update and completion on run-bg keep its expanded state and pinned scroll.
+	controller.trackRunning(
+		"run-bg",
+		createRunningWorkbenchToolPreview("bash", { command: "echo bg" }, runningOutput("bg-progress-2")),
+	);
+	expect(renderExecutionText(view)).toContain("bg-progress-2");
+	controller.record(createWorkbenchToolPreview("bash", { command: "echo bg" }, runningOutput("bg-final")), {
+		toolCallId: "run-bg",
+		isError: false,
+		details: undefined,
+	});
+	const afterBgDone = renderExecutionText(view);
+	expect(afterBgDone).toContain("bg-final");
+	expect(afterBgDone).toContain("step-0");
+
+	// Progress update and completion on the tail running entry keep scroll pinned.
+	controller.trackRunning(
+		"run-tail",
+		createRunningWorkbenchToolPreview("execute", { code: "tail()" }, runningOutput(tailLines("tail-progress"))),
+	);
+	const afterTailProgress = renderExecutionText(view);
+	expect(afterTailProgress).toContain("step-0");
+	expect(afterTailProgress).not.toContain("tail-progress");
+
+	controller.record(
+		createWorkbenchToolPreview("execute", { code: "tail()" }, runningOutput(tailLines("tail-final"))),
+		{ toolCallId: "run-tail", isError: false, details: undefined },
+	);
+	controller.complete();
+	const afterTailDone = renderExecutionText(view);
+	expect(afterTailDone).toContain("step-0");
+	expect(afterTailDone).not.toContain("tail-final");
+
+	// Collapsing a running tail entry also persists across progress updates and final record completion.
+	const collapsePane = setup(() => 24);
+	collapsePane.view.setMouseMode(true);
+	collapsePane.controller.trackRunning(
+		"run-collapse",
+		createRunningWorkbenchToolPreview("bash", { command: "echo collapse" }, runningOutput("collapse-1")),
+	);
+	expect(renderExecutionText(collapsePane.view)).toContain("collapse-1");
+	const collapseCell = textCell(collapsePane.view, "echo collapse", 140);
+	collapsePane.controller.handleInput(mouse(0, collapseCell.column, collapseCell.row));
+	collapsePane.controller.handleInput(mouse(0, collapseCell.column, collapseCell.row, "m"));
+	expect(renderExecutionText(collapsePane.view)).not.toContain("collapse-1");
+
+	collapsePane.controller.trackRunning(
+		"run-collapse",
+		createRunningWorkbenchToolPreview("bash", { command: "echo collapse" }, runningOutput("collapse-2")),
+	);
+	expect(renderExecutionText(collapsePane.view)).not.toContain("collapse-2");
+
+	collapsePane.controller.record(
+		createWorkbenchToolPreview("bash", { command: "echo collapse" }, runningOutput("collapse-final")),
+		{ toolCallId: "run-collapse", isError: false, details: undefined },
+	);
+	expect(renderExecutionText(collapsePane.view)).not.toContain("collapse-final");
+});
+
+it("does not mark a subsequent mutating execute overlapped when a read-only execute finishes before baseline completes", async () => {
+	const baseline = Promise.withResolvers<{ files: Map<string, string>; limited: boolean }>();
+	const snapshot = vi
+		.fn()
+		.mockReturnValueOnce(baseline.promise)
+		.mockResolvedValueOnce({
+			files: new Map([
+				["dirty.ts", "v1"],
+				["written.ts", "new"],
+			]),
+			limited: false,
+		});
+	const patch = vi.fn().mockResolvedValue("+new");
+	const notice = vi.fn();
+	const workspace = new WorkspaceObservation({ snapshot, patch });
+	const { view, controller } = setup(() => 40, { notice }, [], workspace);
+
+	controller.beforeTool("execute", "/tmp/repo", "exec-ro");
+	await controller.afterTool("execute", { codeMode: { tools: ["read"] } }, "exec-ro");
+
+	baseline.resolve({ files: new Map([["dirty.ts", "v1"]]), limited: false });
+	await Promise.resolve();
+	await Promise.resolve();
+
+	controller.beforeTool("execute", "/tmp/repo", "exec-mut");
+	await controller.afterTool("execute", { codeMode: { tools: ["write"] } }, "exec-mut");
+
+	expect(notice).not.toHaveBeenCalled();
+	expect(patch).toHaveBeenCalledTimes(1);
+	expect(patch).toHaveBeenCalledWith("/tmp/repo", ["written.ts"], expect.anything());
+	const rendered = renderExecutionText(view);
+	expect(rendered).toContain("written.ts");
+	expect(rendered).not.toContain("dirty.ts");
+});

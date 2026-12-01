@@ -829,7 +829,8 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 			const refused = hostTool ? undefined : await admission.admitNested(call.toolName, args, signal);
 			signal?.throwIfAborted();
 			toolUsage.assertOpen();
-			admission.assertHealthy();
+			if (hostTool) admission.assertHealthy();
+			else admission.assertAdmittedHealthy();
 			if (refused?.block)
 				return {
 					kind: "refused",
@@ -850,7 +851,8 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 				start() {
 					signal?.throwIfAborted();
 					toolUsage.assertOpen();
-					admission.assertHealthy();
+					if (hostTool) admission.assertHealthy();
+					else admission.assertAdmittedHealthy();
 					for (const observer of executionObservers) {
 						observers.push(observer);
 						observer.start(call.id, call.toolName, args, parentToolCallId);

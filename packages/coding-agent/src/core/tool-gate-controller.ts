@@ -422,22 +422,36 @@ export class ToolGateController {
 		const yolo = this.deps.getExecutionMode?.() === "yolo" && this.deps.runsGuardedRemoteOwner?.() !== true;
 		const selfCompactionBlock = this.deps.gateSelfCompaction?.(toolCall.name, assistantMessage);
 		if (selfCompactionBlock) return blockedCall(toolCall.name, "self_compaction", selfCompactionBlock);
-		const applicabilityBlock = this.deps.checkToolApplicability?.(toolCall.name, args);
-		if (applicabilityBlock) return blockedCall(toolCall.name, "applicability", applicabilityBlock);
+		const checkSyncArgPolicy = (currentArgs: unknown): BeforeToolCallResult | undefined => {
+			const applicabilityBlock = this.deps.checkToolApplicability?.(toolCall.name, currentArgs);
+			if (applicabilityBlock) return blockedCall(toolCall.name, "applicability", applicabilityBlock);
+			const escalation = this.deps.maybeEscalateToolCall(toolCall.name, currentArgs);
+			if (escalation) {
+				return blockedCall(toolCall.name, "router", escalation);
+			}
+			const refusedPush = refuseLocalPush(
+				this.deps.localCommitBranch ? { branch: () => this.deps.localCommitBranch?.() } : undefined,
+				toolCall.name,
+				currentArgs,
+			);
+			if (refusedPush) return blockedCall(toolCall.name, "local_push", refusedPush);
+			const refusedTest = this.deps.checkLocalTestExecution?.(toolCall.name, currentArgs);
+			if (refusedTest) return blockedCall(toolCall.name, "local_test_on_demand", refusedTest);
+			return undefined;
+		};
+		const checkAcquisitionPolicy = async (currentArgs: unknown): Promise<BeforeToolCallResult | undefined> => {
+			if (!yolo && this.deps.checkExternalAcquisition) {
+				const acquisitionBlock = await this.deps.checkExternalAcquisition(toolCall.name, currentArgs, signal);
+				if (acquisitionBlock) return blockedCall(toolCall.name, "acquisition", acquisitionBlock);
+			}
+			return undefined;
+		};
+		const checkArgPolicy = async (currentArgs: unknown): Promise<BeforeToolCallResult | undefined> =>
+			checkSyncArgPolicy(currentArgs) ?? (await checkAcquisitionPolicy(currentArgs));
+		const preHookSyncBlock = checkSyncArgPolicy(args);
+		if (preHookSyncBlock) return preHookSyncBlock;
 		// Session model selection may change during a provider response or any awaited hook.
 		const modelRef = `${assistantMessage.provider}/${assistantMessage.model}`;
-		const escalation = this.deps.maybeEscalateToolCall(toolCall.name, args);
-		if (escalation) {
-			return blockedCall(toolCall.name, "router", escalation);
-		}
-		const refusedPush = refuseLocalPush(
-			this.deps.localCommitBranch ? { branch: () => this.deps.localCommitBranch?.() } : undefined,
-			toolCall.name,
-			args,
-		);
-		if (refusedPush) return blockedCall(toolCall.name, "local_push", refusedPush);
-		const refusedTest = this.deps.checkLocalTestExecution?.(toolCall.name, args);
-		if (refusedTest) return blockedCall(toolCall.name, "local_test_on_demand", refusedTest);
 
 		// The capability envelope is evaluated before extension hooks on the raw arguments and, when
 		// `tool_call` extension hooks ran (the only hooks that can rewrite `args` in place), once more on
@@ -484,10 +498,8 @@ export class ToolGateController {
 
 			// External acquisition is screened before any extension hook can rewrite the command, so the
 			// bytes the gate judged are the bytes that would have run.
-			if (!yolo && this.deps.checkExternalAcquisition) {
-				const acquisitionBlock = await this.deps.checkExternalAcquisition(toolCall.name, args, signal);
-				if (acquisitionBlock) return blockedCall(toolCall.name, "acquisition", acquisitionBlock);
-			}
+			const acquisitionBlock = await checkAcquisitionPolicy(args);
+			if (acquisitionBlock) return acquisitionBlock;
 
 			// 2. Extension tool_call hooks
 			const runner = this.deps.getExtensionRunner();
@@ -513,9 +525,13 @@ export class ToolGateController {
 				if (!yolo && extensionResult?.block) return blockedCall(toolCall.name, "extension", extensionResult);
 			}
 
-			// 3. Post-hook arguments: direct-script gate, then re-evaluate the envelope only if `tool_call` hooks ran
+			// 3. Post-hook arguments: re-run arg policy when `tool_call` hooks ran, direct-script gate, then re-evaluate the envelope
 			// Hooks rewrite event.input in place. The executor retains this same args object;
 			// extension return values carry control decisions, never replacement arguments.
+			if (hasToolCallHooks) {
+				const postHookArgBlock = await checkArgPolicy(args);
+				if (postHookArgBlock) return postHookArgBlock;
+			}
 			const effectiveCwd = executionContext?.cwd ?? scopeCwd;
 			if (!yolo && this.deps.checkDirectScriptExecution) {
 				const directCheck = this.deps.checkDirectScriptExecution(toolCall.name, args, effectiveCwd);

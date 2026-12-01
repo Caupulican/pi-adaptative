@@ -10,29 +10,36 @@ import type { NestedCallAdmitter } from "../tools/nested-tool-call.ts";
 import { buildCodeModePromptIndex, CODEMODE_EXCLUDED_META_TOOLS, type CodeModeSourceTool } from "./catalog.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "./receipt.ts";
 
-const toolLookupCache = new WeakMap<readonly AgentTool[], ReadonlyMap<string, AgentTool>>();
+const toolIndexCache = new WeakMap<readonly AgentTool[], Map<string, number>>();
 
 function resolveToolByName(tools: readonly AgentTool[], name: string): AgentTool | undefined {
-	let map = toolLookupCache.get(tools);
-	if (!map) {
-		const built = new Map<string, AgentTool>();
-		for (const tool of tools) {
-			if (!built.has(tool.name)) built.set(tool.name, tool);
+	const indexMap = toolIndexCache.get(tools);
+	if (indexMap) {
+		const slot = indexMap.get(name);
+		if (slot !== undefined && slot < tools.length && tools[slot]?.name === name) {
+			return tools[slot];
 		}
-		toolLookupCache.set(tools, built);
-		map = built;
 	}
-	return map.get(name);
+	const rebuilt = new Map<string, number>();
+	for (let i = 0; i < tools.length; i++) {
+		const tool = tools[i];
+		if (tool && !rebuilt.has(tool.name)) rebuilt.set(tool.name, i);
+	}
+	toolIndexCache.set(tools, rebuilt);
+	const slot = rebuilt.get(name);
+	return slot !== undefined ? tools[slot] : undefined;
 }
 
 export function codeModeOptions(
 	settings: CodeModeSettings,
 	getTools: () => readonly AgentTool[],
 	admit?: NestedCallAdmitter,
+	getCwd?: () => string,
 ): CodeModeExecuteToolOptions {
 	return {
 		getTools,
 		pureSurface: settings.surface !== "hybrid",
+		...(getCwd ? { getCwd } : {}),
 		getHost: () =>
 			admit && {
 				resolveTool: (name) => resolveToolByName(getTools(), name),

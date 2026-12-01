@@ -64,6 +64,13 @@ import {
 } from "./components/workbench-tool-preview.ts";
 import { WorkspaceObservation } from "./workbench-workspace.ts";
 
+const HEADER_HITS: ReadonlySet<WorkbenchHit> = new Set([
+	"conversationHeader",
+	"graphTitle",
+	"inspectorTitle",
+	"executionTitle",
+]);
+
 type ResizeAxis = "rows" | "split" | "columns" | "graph";
 const resizeHandles: Partial<Record<WorkbenchHit, ResizeAxis>> = {
 	divider: "rows",
@@ -174,7 +181,7 @@ export class WorkbenchController {
 	/** A failed evaluation keeps its own row: it needs attention, unlike a routine judgment. */
 	private readonly systemOneFailures = new Map<string, Component>();
 	private readonly runningPreviews = new Map<string, Component>();
-	private runningEvidence?: { id: string; token: Component };
+	private runningEvidence?: { id: string; token: Component; target: Component };
 	/** Evidence of the previous cycle stays on screen until the new cycle produces its own. */
 	private staleEvidence = false;
 	private selecting = false;
@@ -306,8 +313,18 @@ export class WorkbenchController {
 	/** Replace `previous` with `next` where it stands, or append `next` when it is not shown, and enforce `previewLimit()`. */
 	private placePreview(previous: Component | undefined, next: Component): void {
 		const index = previous ? this.previews.indexOf(previous) : -1;
-		if (index >= 0) this.previews[index] = next;
-		else this.previews.push(next);
+		if (index >= 0) {
+			this.previews[index] = next;
+			if (previous && isExecutionPreview(previous) && isExecutionPreview(next)) {
+				for (const views of [this.entryViews, this.drawnViews]) {
+					const saved = views.get(previous.entryId);
+					if (saved !== undefined) {
+						views.delete(previous.entryId);
+						views.set(next.entryId, saved);
+					}
+				}
+			}
+		} else this.previews.push(next);
 		this.trimPreviews();
 	}
 
@@ -331,9 +348,18 @@ export class WorkbenchController {
 		const previous = this.runningPreviews.get(toolCallId);
 		this.runningPreviews.set(toolCallId, preview);
 		this.placePreview(previous, preview);
-		if (this.previews.at(-1) === preview && this.runningEvidence?.id !== toolCallId)
-			this.runningEvidence = { id: toolCallId, token: preview };
+		this.syncRunningEvidence(toolCallId, preview, true);
 		this.refreshExecution();
+	}
+
+	private syncRunningEvidence(id: string, preview: Component | undefined, create: boolean): void {
+		const tail = this.previews.at(-1);
+		if (preview && tail === preview && (create || this.runningEvidence?.id === id)) {
+			const token = this.runningEvidence?.id === id ? this.runningEvidence.token : preview;
+			this.runningEvidence = { id, token, target: preview };
+		} else if (this.runningEvidence?.id === id || tail !== this.runningEvidence?.target) {
+			this.runningEvidence = undefined;
+		}
 	}
 
 	clearRunning(id?: string): void {
@@ -363,15 +389,18 @@ export class WorkbenchController {
 		this.view.setHeadline({ title: this.workTitle });
 	}
 
-	beforeTool(name: string, cwd: string): void {
+	beforeTool(name: string, cwd: string, toolCallId?: string): void {
 		if (name !== "python" && name !== "bash" && name !== "execute") return;
 		this.observationReady ??= this.workspace.begin(cwd);
-		this.workspace.noteExecution();
+		this.workspace.noteExecution(toolCallId);
 	}
 
-	async afterTool(name: string, details?: unknown): Promise<void> {
+	async afterTool(name: string, details?: unknown, toolCallId?: string): Promise<void> {
 		if (!this.observationReady || (name !== "python" && name !== "bash" && name !== "execute")) return;
-		if (name === "execute" && isReadOnlyExecuteBatch(details)) return;
+		if (name === "execute" && isReadOnlyExecuteBatch(details)) {
+			this.workspace.retireExecution(toolCallId);
+			return;
+		}
 		const turn = this.observationTurn;
 		await this.observationReady;
 		if (turn !== this.observationTurn || this.disposed) return;
@@ -418,11 +447,11 @@ export class WorkbenchController {
 		this.view.dismissUserShell();
 		this.beginEvidence();
 		this.invocations.record(observation);
-		if (this.runningEvidence?.id === observation.toolCallId) this.runningEvidence = undefined;
 		const existing = this.runningPreviews.get(observation.toolCallId);
 		this.runningPreviews.delete(observation.toolCallId);
 		if (preview) this.placePreview(existing, preview);
 		else if (existing) this.removePreview(existing);
+		this.syncRunningEvidence(observation.toolCallId, preview, false);
 		this.refreshExecution();
 	}
 
@@ -472,19 +501,16 @@ export class WorkbenchController {
 		].join(" · ");
 		const tail = this.previews.at(-1);
 		const running = this.runningEvidence;
-		const evidence = tail && running && tail === this.runningPreviews.get(running.id) ? running.token : tail;
-		this.view.setExecution(
-			{
-				render: (width) => this.renderExecution(width, summary),
-				invalidate: () => {
-					this.executionLayouts.clear();
-					for (const preview of this.previews) preview.invalidate();
-				},
+		if (running && tail !== running.target) this.runningEvidence = undefined;
+		const evidence = tail && running && tail === running.target ? running.token : tail;
+		const execution = {
+			render: (width: number) => this.renderExecution(width, summary),
+			invalidate: () => {
+				this.executionLayouts.clear();
+				for (const preview of this.previews) preview.invalidate();
 			},
-			false,
-			evidence,
-			theme.fg("muted", accounting),
-		);
+		};
+		this.view.setExecution(execution, false, evidence, theme.fg("muted", accounting));
 		this.ports.requestRender();
 	}
 
@@ -631,34 +657,27 @@ export class WorkbenchController {
 	private headerOrTitleClick(hit: WorkbenchHit, column: number, row: number): (() => void) | undefined {
 		const action =
 			hit === "conversationHeader" ? this.view.headerAction(column) : this.view.paneTitleAction(column, row);
-		switch (action) {
-			case "latest":
-				return () => this.view.conversation.latest();
-			case "switchChat":
-				return this.ports.onSwitchChat;
-			case "layout":
-				return () => this.changeGeometry(() => this.view.toggleLayout());
-			case "showLeftPane":
-				return () => this.changeGeometry(() => this.view.showLeftPane());
-			case "graphCycle":
-				return () => this.changeGeometry(() => this.view.cycleGraphView());
-			case "followCurrent":
-				return () => this.changeGeometry(() => this.view.followCurrentGraph());
-			case "hideLeftPane":
-				return () => this.changeGeometry(() => this.view.hideLeftPane());
-			case "toggleLeftPaneMode":
-				return () => this.changeGeometry(() => this.view.toggleLeftPaneMode());
-			case "hideInspector":
-			case "showInspector":
-				return () => this.changeGeometry(() => this.view.toggleInspector());
-			case "maximize":
-				return () => this.changeGeometry(() => this.view.toggleExecutionMaximized());
-		}
-		if (hit === "inspectorTitle" && !this.view.inspectorHasTitleActions())
-			return () => this.changeGeometry(() => this.view.toggleInspector());
-		if (hit === "executionTitle" && !this.view.executionHasTitleActions())
-			return () => this.changeGeometry(() => this.view.toggleExecutionMaximized());
-		return undefined;
+		if (action === "latest") return () => this.view.conversation.latest();
+		if (action === "switchChat") return this.ports.onSwitchChat;
+		const geom: Partial<Record<string, () => void>> = {
+			layout: () => this.view.toggleLayout(),
+			showLeftPane: () => this.view.showLeftPane(),
+			graphCycle: () => this.view.cycleGraphView(),
+			followCurrent: () => this.view.followCurrentGraph(),
+			hideLeftPane: () => this.view.hideLeftPane(),
+			toggleLeftPaneMode: () => this.view.toggleLeftPaneMode(),
+			hideInspector: () => this.view.toggleInspector(),
+			showInspector: () => this.view.toggleInspector(),
+			maximize: () => this.view.toggleExecutionMaximized(),
+		};
+		const mutate =
+			(action && geom[action]) ||
+			(hit === "inspectorTitle" && !this.view.inspectorHasTitleActions()
+				? geom.hideInspector
+				: hit === "executionTitle" && !this.view.executionHasTitleActions()
+					? geom.maximize
+					: undefined);
+		return mutate ? () => this.changeGeometry(mutate) : undefined;
 	}
 
 	private pressLeft(hit: WorkbenchHit, column: number, row: number): void {
@@ -685,12 +704,7 @@ export class WorkbenchController {
 			if (!selection.isFrozen()) this.pendingClick = this.paneClick(column, row, hit === "graph");
 			return;
 		}
-		if (
-			hit === "conversationHeader" ||
-			hit === "graphTitle" ||
-			hit === "inspectorTitle" ||
-			hit === "executionTitle"
-		) {
+		if (HEADER_HITS.has(hit)) {
 			this.viewportPress = { column, row, frameLines: [], frameWidth: 0 };
 			this.pendingClick = this.headerOrTitleClick(hit, column, row);
 			return;
@@ -787,43 +801,29 @@ export class WorkbenchController {
 					if (scrolled) this.view.viewportSelection.markPendingPaint();
 				}
 			} else if (this.geometryDrag && (action === "drag" || action === "up") && button === "left") {
-				if (row !== this.geometryDrag.startRow || column !== this.geometryDrag.startColumn) {
-					this.geometryDrag.pointerMoved = true;
-				}
-				const axisMoved =
-					this.geometryDrag.kind === "rows"
-						? row !== this.geometryDrag.startRow
-						: column !== this.geometryDrag.startColumn;
-				if (axisMoved) this.geometryDrag.moved = true;
-				if (this.geometryDrag.moved) {
-					const origin = this.geometryDrag.origin;
-					if (this.geometryDrag.kind === "rows") {
-						if (row === this.geometryDrag.startRow) {
-							this.view.applyGeometry({
-								...this.view.geometry(),
-								rows: origin.rows,
-								collapsed: origin.collapsed,
-								executionMaximized: origin.executionMaximized,
-							});
+				const drag = this.geometryDrag;
+				if (row !== drag.startRow || column !== drag.startColumn) drag.pointerMoved = true;
+				if (drag.kind === "rows" ? row !== drag.startRow : column !== drag.startColumn) drag.moved = true;
+				if (drag.moved) {
+					const origin = drag.origin;
+					if (drag.kind === "rows") {
+						if (row === drag.startRow) {
+							const { rows, collapsed, executionMaximized } = origin;
+							this.view.applyGeometry({ ...this.view.geometry(), rows, collapsed, executionMaximized });
 						} else this.view.resizeUpperFromPointer(row);
-					} else if (this.geometryDrag.kind === "columns") {
-						if (column === this.geometryDrag.startColumn) {
-							this.view.resizeConversation(origin.conversationFraction ?? 0.5);
-						} else this.view.resizeConversationFromPointer(column);
-					} else if (this.geometryDrag.kind === "graph") {
-						if (column === this.geometryDrag.startColumn) {
+					} else if (drag.kind === "columns") {
+						if (column === drag.startColumn) this.view.resizeConversation(origin.conversationFraction ?? 0.5);
+						else this.view.resizeConversationFromPointer(column);
+					} else if (drag.kind === "graph") {
+						if (column === drag.startColumn)
 							this.view.resizeGraph(origin.graphFraction ?? DEFAULT_GRAPH_FRACTION);
-						} else this.view.resizeGraphFromPointer(column);
-					} else if (column === this.geometryDrag.startColumn) {
-						this.view.resizeInspector(origin.inspectorFraction ?? 0.3);
-					} else this.view.resizeInspectorFromPointer(column);
+						else this.view.resizeGraphFromPointer(column);
+					} else if (column === drag.startColumn) this.view.resizeInspector(origin.inspectorFraction ?? 0.3);
+					else this.view.resizeInspectorFromPointer(column);
 				}
 				if (action === "up") {
-					if (!this.geometryDrag.pointerMoved && this.geometryDrag.kind === "rows") {
-						this.changeGeometry(() => this.view.toggleUpper());
-					} else if (this.geometryDrag.moved) {
-						this.ports.geometry?.save(this.view.geometry());
-					}
+					if (!drag.pointerMoved && drag.kind === "rows") this.changeGeometry(() => this.view.toggleUpper());
+					else if (drag.moved) this.ports.geometry?.save(this.view.geometry());
 					this.geometryDrag = undefined;
 				}
 			} else if (this.viewportPress && button === "left" && (action === "drag" || action === "up")) {
@@ -933,10 +933,11 @@ export class WorkbenchController {
 const DEFAULT_PREVIEW_LIMIT = 24;
 /** The row headings that belong to the Team block rather than the plan's checklist. */
 const TEAM_SECTIONS: ReadonlySet<string> = new Set(["workers", "backgroundTools"]);
-const READ_ONLY_CODEMODE_TOOLS: ReadonlySet<string> = new Set([
-	..."read grep find ls repo_read webfetch websearch search".split(" "),
-	..."artifact_retrieve decision_ledger_read memory_read skill_audit".split(" "),
-]);
+const READ_ONLY_CODEMODE_TOOLS: ReadonlySet<string> = new Set(
+	"read grep find ls repo_read webfetch websearch search artifact_retrieve decision_ledger_read memory_read skill_audit".split(
+		" ",
+	),
+);
 
 function isReadOnlyExecuteBatch(details: unknown): boolean {
 	if (!isRecordObject(details) || !isRecordObject(details.codeMode)) return false;
@@ -999,22 +1000,21 @@ function renderRootRow(facts: WorkbenchTeamFacts): string {
 	const { projection, route } = facts;
 	const running =
 		facts.rootStreaming &&
-		projection.active_actors.some((actor) => actor.kind === "root") &&
 		projection.phase !== "done" &&
-		projection.control.owner !== "user";
+		projection.control.owner !== "user" &&
+		projection.active_actors.some((actor) => actor.kind === "root");
 	const model = shortModelName(route.activeModel ?? route.rootModel);
 	const glyph = running ? theme.fg("accent", "●") : theme.fg("muted", "○");
-	const task = running ? `  ${theme.fg("muted", projection.current_action)}` : "";
-	return `  ${glyph} ${theme.fg("muted", interfaceText().inspector.root)} ${theme.fg(running ? "accent" : "text", model)}${task}`;
+	return `  ${glyph} ${theme.fg("muted", interfaceText().inspector.root)} ${theme.fg(running ? "accent" : "text", model)}${running ? `  ${theme.fg("muted", projection.current_action)}` : ""}`;
 }
 
-const LEADER_TONE: Readonly<Record<LeaderRow["tone"], "accent" | "muted" | "warning" | "success">> = {
+const LEADER_TONE = {
 	working: "accent",
 	waiting: "muted",
 	paused: "warning",
 	done: "success",
 	attention: "warning",
-};
+} as const;
 
 /** The Leaders group: who leads which goal and where it stands, in plain words; no ids. */
 export function renderLeaderRows(rows: readonly LeaderRow[]): string[] {
@@ -1114,22 +1114,25 @@ export function buildWorkbenchSections(
 	// Failed verifications are the operator's to see and to resolve; they never hide inside an error.
 	const checks = snapshot.verification ?? [];
 	if (checks.length) {
-		const rows = checks.slice(0, 3).map((check) => {
-			const what = check.command ?? check.id;
-			return `  ${theme.fg("error", "✗")} ${theme.fg("text", what)}`;
-		});
+		const rows = checks.slice(0, 3).map((c) => `  ${theme.fg("error", "✗")} ${theme.fg("text", c.command ?? c.id)}`);
 		if (checks.length > 3) rows.push(`  ${theme.fg("dim", text.more(checks.length - 3))}`);
-		rows.push(`  ${theme.fg("dim", text.checkHint)}`);
-		sections.push({ id: "checks", meta: text.failing(checks.length), body: rows });
+		sections.push({
+			id: "checks",
+			meta: text.failing(checks.length),
+			body: [...rows, `  ${theme.fg("dim", text.checkHint)}`],
+		});
 	}
 	const peerFindings = snapshot.peerFindings ?? [];
 	if (peerFindings.length) {
 		const rows = peerFindings
 			.slice(0, 3)
-			.map((finding) => `  ${theme.fg("warning", "!")} ${theme.fg("text", `${finding.id}: ${finding.reason}`)}`);
+			.map((f) => `  ${theme.fg("warning", "!")} ${theme.fg("text", `${f.id}: ${f.reason}`)}`);
 		if (peerFindings.length > 3) rows.push(`  ${theme.fg("dim", text.more(peerFindings.length - 3))}`);
-		rows.push(`  ${theme.fg("dim", text.findingHint)}`);
-		sections.push({ id: "peerFindings", meta: text.activeFindings(peerFindings.length), body: rows });
+		sections.push({
+			id: "peerFindings",
+			meta: text.activeFindings(peerFindings.length),
+			body: [...rows, `  ${theme.fg("dim", text.findingHint)}`],
+		});
 	}
 	// Edge grants stay armed in the host; they are not a workbench inspector section.
 	// The team is its specialists, not its task history: a specialist with three finished tasks and
@@ -1144,12 +1147,10 @@ export function buildWorkbenchSections(
 		const executors = active ? text.executorsRunning(active) : text.executorsIdle;
 		const idle = [`  ${theme.fg("muted", text.noWorkersRunning)}`];
 		const lanePanel = { ...panel, rows: shown.map((row) => ({ ...row, section: undefined })) };
-		const executorRows = (width: number): string[] =>
-			shown.length ? renderOrchestrationPanelRows(theme, lanePanel, width) : idle;
+		const executorRows = (w: number) => (shown.length ? renderOrchestrationPanelRows(theme, lanePanel, w) : idle);
 		const hasSpecialists = shown.length > 0 || specialists.length > 0;
 		const group = (label: string) => `  ${theme.fg("dim", label.toUpperCase())}`;
-		const clampLines = (lines: string[], width: number): string[] =>
-			lines.map((line) => truncateToWidth(line, Math.max(1, width), ""));
+		const clampLines = (lines: string[], w: number) => lines.map((line) => truncateToWidth(line, Math.max(1, w), ""));
 		if (!team) {
 			sections.push({
 				id: "orchestration",
@@ -1174,19 +1175,11 @@ export function buildWorkbenchSections(
 					);
 				const facts = team();
 				const routing = renderRoutingRows(facts);
-				return clampLines(
-					[
-						group(text.group.brain),
-						renderRootRow(facts),
-						group(text.group.decider),
-						...renderDeciderRows(facts, Date.now()),
-						...leaderLines(),
-						group(text.group.workers),
-						...(hasSpecialists ? executorRows(width) : idle),
-						...(routing.length ? [group(text.group.routing), ...routing] : []),
-					],
-					width,
-				);
+				const out = [group(text.group.brain), renderRootRow(facts), group(text.group.decider)];
+				out.push(...renderDeciderRows(facts, Date.now()), ...leaderLines(), group(text.group.workers));
+				out.push(...(hasSpecialists ? executorRows(width) : idle));
+				if (routing.length) out.push(group(text.group.routing), ...routing);
+				return clampLines(out, width);
 			},
 			invalidate() {},
 		};

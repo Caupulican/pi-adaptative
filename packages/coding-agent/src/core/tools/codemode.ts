@@ -70,6 +70,7 @@ export interface CodeModeExecuteToolOptions {
 	readonly getTools: () => readonly CodeModeSourceTool[];
 	readonly getHost?: () => NestedCallHost | undefined;
 	readonly pureSurface?: boolean;
+	readonly getCwd?: () => string;
 }
 
 function clampBound(value: number | undefined, fallback: number, min: number, max: number): number {
@@ -298,6 +299,7 @@ export function createCodeModeExecuteToolDefinition(
 					parentToolCallId: toolCallId,
 					grantedTools,
 					maxCalls,
+					cwd: options.getCwd?.(),
 					signal: runSignal,
 					onProgress: emitProgress,
 				});

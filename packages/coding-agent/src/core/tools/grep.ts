@@ -44,7 +44,7 @@ import {
 } from "./render-utils.ts";
 import { type GrepOperations, type GrepToolDetails, grepSchema } from "./schemas/grep.ts";
 import type { SearchRouter } from "./search-router.ts";
-import { resolveSearchToolRuntime } from "./search-tool-runtime.ts";
+import { resolveSearchToolRuntime, withSearchSubprocessSlot } from "./search-tool-runtime.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const DEFAULT_LIMIT = 100;
@@ -520,6 +520,10 @@ function buildGrepToolDefinition(
 						}
 
 						const rgPath = await resolveManagedSearchTool("rg", options?.managedToolResolver);
+						if (signal?.aborted) {
+							settle(() => reject(new Error("Operation aborted")));
+							return;
+						}
 
 						const fileCache = new Map<string, string[]>();
 						const getFileLines = async (filePath: string): Promise<string[]> => {
@@ -542,38 +546,104 @@ function buildGrepToolDefinition(
 						if (glob) args.push("--glob", glob);
 						args.push("--", pattern, searchPath);
 
-						const child = spawn(rgPath, args, {
-							detached: process.platform !== "win32",
-							stdio: ["ignore", "pipe", "pipe"],
-						});
-						const rl = createInterface({ input: child.stdout });
-						let stderr = "";
-						let matchCount = 0;
-						let matchLimitReached = false;
+						const { terminal, code, stderr, matchCount, matchLimitReached, aborted, killedDueToLimit, matches } =
+							await withSearchSubprocessSlot(async () => {
+								const child = spawn(rgPath, args, {
+									detached: process.platform !== "win32",
+									stdio: ["ignore", "pipe", "pipe"],
+								});
+								const rl = createInterface({ input: child.stdout });
+								let stderr = "";
+								let matchCount = 0;
+								let matchLimitReached = false;
+								let aborted = false;
+								let killedDueToLimit = false;
+
+								const terminationController = new AbortController();
+								const cleanup = () => {
+									rl.close();
+									signal?.removeEventListener("abort", onAbort);
+								};
+								const stopChild = (dueToLimit = false) => {
+									if (dueToLimit) killedDueToLimit = true;
+									terminationController.abort();
+								};
+								const onAbort = () => {
+									aborted = true;
+									stopChild();
+								};
+								if (signal?.aborted) onAbort();
+								else signal?.addEventListener("abort", onAbort, { once: true });
+								child.stderr?.on("data", (chunk) => {
+									stderr += chunk.toString();
+								});
+
+								// Collect matches during streaming, then format them after rg exits.
+								const matches: Array<{ filePath: string; lineNumber: number; lineText?: string }> = [];
+								rl.on("line", (line) => {
+									if (!line.trim() || matchLimitReached) return;
+									let event: any;
+									try {
+										event = JSON.parse(line);
+									} catch {
+										return;
+									}
+									if (event.type === "match") {
+										const filePath = event.data?.path?.text;
+										if (isDirectory && typeof filePath === "string" && options?.excludeFile?.(filePath))
+											return;
+										matchCount++;
+										if (matchCount > effectiveLimit) {
+											matchLimitReached = true;
+											stopChild(true);
+											return;
+										}
+										const lineNumber = event.data?.line_number;
+										const lineText = event.data?.lines?.text;
+										if (filePath && typeof lineNumber === "number")
+											matches.push({ filePath, lineNumber, lineText });
+									}
+								});
+
+								const terminal = await waitForChildProcessWithTermination(child, {
+									signal: terminationController.signal,
+									timeoutMs: GREP_PROCESS_TIMEOUT_MS,
+									killGraceMs: GREP_PROCESS_KILL_GRACE_MS,
+								}).finally(cleanup);
+								return {
+									terminal,
+									code: terminal.code,
+									stderr,
+									matchCount,
+									matchLimitReached,
+									aborted,
+									killedDueToLimit,
+									matches,
+								};
+							}, signal);
+
+						if (terminal.reason === "timeout") {
+							settle(() => reject(new Error(`ripgrep timed out after ${GREP_PROCESS_TIMEOUT_MS}ms`)));
+							return;
+						}
+						if (aborted || signal?.aborted) {
+							settle(() => reject(new Error("Operation aborted")));
+							return;
+						}
+						if (!killedDueToLimit && code !== 0 && code !== 1) {
+							const errorMsg = stderr.trim() || `ripgrep exited with code ${code}`;
+							settle(() => reject(new Error(errorMsg)));
+							return;
+						}
+						if (matchCount === 0) {
+							settle(() =>
+								resolve({ content: [{ type: "text", text: "No matches found" }], details: undefined }),
+							);
+							return;
+						}
+
 						let linesTruncated = false;
-						let aborted = false;
-						let killedDueToLimit = false;
 						const outputLines: string[] = [];
-
-						const terminationController = new AbortController();
-						const cleanup = () => {
-							rl.close();
-							signal?.removeEventListener("abort", onAbort);
-						};
-						const stopChild = (dueToLimit = false) => {
-							if (dueToLimit) killedDueToLimit = true;
-							terminationController.abort();
-						};
-						const onAbort = () => {
-							aborted = true;
-							stopChild();
-						};
-						if (signal?.aborted) onAbort();
-						else signal?.addEventListener("abort", onAbort, { once: true });
-						child.stderr?.on("data", (chunk) => {
-							stderr += chunk.toString();
-						});
-
 						const formatBlock = async (filePath: string, lineNumber: number): Promise<string[]> => {
 							const relativePath = formatPath(filePath);
 							const lines = await getFileLines(filePath);
@@ -593,58 +663,6 @@ function buildGrepToolDefinition(
 							}
 							return block;
 						};
-
-						// Collect matches during streaming, then format them after rg exits.
-						const matches: Array<{ filePath: string; lineNumber: number; lineText?: string }> = [];
-						rl.on("line", (line) => {
-							if (!line.trim() || matchLimitReached) return;
-							let event: any;
-							try {
-								event = JSON.parse(line);
-							} catch {
-								return;
-							}
-							if (event.type === "match") {
-								const filePath = event.data?.path?.text;
-								if (isDirectory && typeof filePath === "string" && options?.excludeFile?.(filePath)) return;
-								matchCount++;
-								if (matchCount > effectiveLimit) {
-									matchLimitReached = true;
-									stopChild(true);
-									return;
-								}
-								const lineNumber = event.data?.line_number;
-								const lineText = event.data?.lines?.text;
-								if (filePath && typeof lineNumber === "number")
-									matches.push({ filePath, lineNumber, lineText });
-							}
-						});
-
-						const terminal = await waitForChildProcessWithTermination(child, {
-							signal: terminationController.signal,
-							timeoutMs: GREP_PROCESS_TIMEOUT_MS,
-							killGraceMs: GREP_PROCESS_KILL_GRACE_MS,
-						}).finally(cleanup);
-						const code = terminal.code;
-						if (terminal.reason === "timeout") {
-							settle(() => reject(new Error(`ripgrep timed out after ${GREP_PROCESS_TIMEOUT_MS}ms`)));
-							return;
-						}
-						if (aborted) {
-							settle(() => reject(new Error("Operation aborted")));
-							return;
-						}
-						if (!killedDueToLimit && code !== 0 && code !== 1) {
-							const errorMsg = stderr.trim() || `ripgrep exited with code ${code}`;
-							settle(() => reject(new Error(errorMsg)));
-							return;
-						}
-						if (matchCount === 0) {
-							settle(() =>
-								resolve({ content: [{ type: "text", text: "No matches found" }], details: undefined }),
-							);
-							return;
-						}
 
 						// Format matches after streaming finishes so custom readFile() backends can be async.
 						const fileGroups = new Map<string, string[]>();

@@ -40,7 +40,7 @@ import {
 } from "./render-utils.ts";
 import { type FindOperations, type FindToolDetails, findSchema } from "./schemas/find.ts";
 import type { SearchRouter } from "./search-router.ts";
-import { resolveSearchToolRuntime } from "./search-tool-runtime.ts";
+import { resolveSearchToolRuntime, withSearchSubprocessSlot } from "./search-tool-runtime.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 function toPosixPath(value: string): string {
@@ -598,62 +598,67 @@ function buildFindToolDefinition(
 						}
 						args.push("--", portablePathGlob ? "" : finalPattern, searchPath);
 
-						const child = spawn(fdPath, args, {
-							detached: process.platform !== "win32",
-							stdio: ["ignore", "pipe", "pipe"],
-						});
-						const rl = createInterface({ input: child.stdout });
-						let stderr = "";
-						let sawOutput = false;
-						let portableLimitReached = false;
-						const relativized: string[] = [];
-						const terminationController = new AbortController();
+						const { terminal, stderr, sawOutput, portableLimitReached, relativized } =
+							await withSearchSubprocessSlot(async () => {
+								const child = spawn(fdPath, args, {
+									detached: process.platform !== "win32",
+									stdio: ["ignore", "pipe", "pipe"],
+								});
+								const rl = createInterface({ input: child.stdout });
+								let stderr = "";
+								let sawOutput = false;
+								let portableLimitReached = false;
+								const relativized: string[] = [];
+								const terminationController = new AbortController();
 
-						stopChild = () => terminationController.abort();
+								stopChild = () => terminationController.abort();
 
-						const cleanup = () => {
-							rl.close();
-						};
+								const cleanup = () => {
+									stopChild = undefined;
+									rl.close();
+								};
 
-						child.stderr?.on("data", (chunk) => {
-							stderr += chunk.toString();
-						});
+								child.stderr?.on("data", (chunk) => {
+									stderr += chunk.toString();
+								});
 
-						rl.on("line", (rawLine) => {
-							sawOutput = true;
-							const line = rawLine.replace(/\r$/, "").trim();
-							if (!line) return;
-							const hadTrailingSlash = line.endsWith("/") || line.endsWith("\\");
-							let relativePath = line;
-							if (line.startsWith(searchPath)) {
-								relativePath = line.slice(searchPath.length + 1);
-							} else {
-								relativePath = path.relative(searchPath, line);
-							}
-							relativePath = toPosixPath(relativePath);
-							if (isExcludedRelativePath(relativePath, excludedRelPaths)) return;
-							if (
-								portablePathGlob &&
-								!minimatch(relativePath.replace(/\/$/, ""), effectivePattern, {
-									dot: true,
-									nocase: ignoreCase,
-								})
-							) {
-								return;
-							}
-							if (hadTrailingSlash && !relativePath.endsWith("/")) relativePath += "/";
-							relativized.push(relativePath);
-							if (portablePathGlob && relativized.length >= probeLimit && !portableLimitReached) {
-								portableLimitReached = true;
-								stopChild?.();
-							}
-						});
+								rl.on("line", (rawLine) => {
+									sawOutput = true;
+									const line = rawLine.replace(/\r$/, "").trim();
+									if (!line) return;
+									const hadTrailingSlash = line.endsWith("/") || line.endsWith("\\");
+									let relativePath = line;
+									if (line.startsWith(searchPath)) {
+										relativePath = line.slice(searchPath.length + 1);
+									} else {
+										relativePath = path.relative(searchPath, line);
+									}
+									relativePath = toPosixPath(relativePath);
+									if (isExcludedRelativePath(relativePath, excludedRelPaths)) return;
+									if (
+										portablePathGlob &&
+										!minimatch(relativePath.replace(/\/$/, ""), effectivePattern, {
+											dot: true,
+											nocase: ignoreCase,
+										})
+									) {
+										return;
+									}
+									if (hadTrailingSlash && !relativePath.endsWith("/")) relativePath += "/";
+									relativized.push(relativePath);
+									if (portablePathGlob && relativized.length >= probeLimit && !portableLimitReached) {
+										portableLimitReached = true;
+										stopChild?.();
+									}
+								});
 
-						const terminal = await waitForChildProcessWithTermination(child, {
-							signal: terminationController.signal,
-							timeoutMs: FIND_PROCESS_TIMEOUT_MS,
-							killGraceMs: FIND_PROCESS_KILL_GRACE_MS,
-						}).finally(cleanup);
+								const terminal = await waitForChildProcessWithTermination(child, {
+									signal: terminationController.signal,
+									timeoutMs: FIND_PROCESS_TIMEOUT_MS,
+									killGraceMs: FIND_PROCESS_KILL_GRACE_MS,
+								}).finally(cleanup);
+								return { terminal, stderr, sawOutput, portableLimitReached, relativized };
+							}, signal);
 						const code = terminal.code;
 						if (terminal.reason === "timeout") {
 							settle(() => reject(new Error(`fd timed out after ${FIND_PROCESS_TIMEOUT_MS}ms`)));

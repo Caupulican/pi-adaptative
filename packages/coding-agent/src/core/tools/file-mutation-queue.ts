@@ -335,16 +335,29 @@ export class MutationLockScope {
 		this.releaseClearedWaiters();
 	}
 
+	private resolveAnnouncement(
+		callId: string | undefined,
+		announcer: string | undefined,
+	): { announcement: ToolCallAnnouncement; isOwn: boolean } | undefined {
+		if (callId === undefined) return undefined;
+		const own = this.announcements.get(ownedCallId(callId, announcer));
+		if (own) return { announcement: own, isOwn: true };
+		const hashIndex = callId.lastIndexOf("#");
+		if (hashIndex === -1) return undefined;
+		const parent = this.announcements.get(ownedCallId(callId.slice(0, hashIndex), announcer));
+		return parent ? { announcement: parent, isOwn: false } : undefined;
+	}
+
 	/**
 	 * Declare an announced call a command run. Taking the group lock is the declaration: only the run
 	 * itself knows it is one, since the host announces a command exactly like any other non-mutating
 	 * tool. Returns false for a call nobody announced, which keeps the pre-announcement behavior.
 	 */
 	private declareAnnouncedShellRun(callId: string | undefined, announcer: string | undefined): boolean {
-		if (callId === undefined) return false;
-		const announcement = this.announcements.get(ownedCallId(callId, announcer));
-		if (!announcement || announcement.kind === "mutation") return false;
-		announcement.kind = "shell";
+		const resolved = this.resolveAnnouncement(callId, announcer);
+		if (!resolved || resolved.announcement.kind === "mutation") return false;
+		// Nested sub-calls inherit their parent wave position without overwriting the shared parent kind.
+		if (resolved.isOwn) resolved.announcement.kind = "shell";
 		return true;
 	}
 
@@ -358,9 +371,10 @@ export class MutationLockScope {
 		signal: AbortSignal | undefined,
 		announcer?: string,
 	): Promise<void> {
-		if (callId === undefined) return;
-		const announcement = this.announcements.get(ownedCallId(callId, announcer));
-		if (!announcement || !this.hasPendingCallBefore(announcement.index, awaited, announcement.announcer)) return;
+		const resolved = this.resolveAnnouncement(callId, announcer);
+		if (!resolved || (!resolved.isOwn && resolved.announcement.kind === "mutation")) return;
+		const { announcement } = resolved;
+		if (!this.hasPendingCallBefore(announcement.index, awaited, announcement.announcer)) return;
 		let waiter!: EarlierCallWaiter;
 		const cleared = new Promise<void>((resolveCleared) => {
 			waiter = { index: announcement.index, awaited, announcer: announcement.announcer, resolve: resolveCleared };
@@ -666,13 +680,16 @@ export async function withFileMutationQueue<T>(
 	}
 	const queues = state.queues;
 	const signal = options?.signal;
+	// Resolve canonical file keys concurrently across disjoint files while keeping registration strictly ordered.
+	const keyPromise = signal?.aborted ? Promise.reject(signal.reason) : raceAbort(backend.resolveKey(filePath), signal);
+	keyPromise.catch(() => undefined);
 	let registeredQueue: FileMutationQueueRegistration | undefined;
 	const registration = state.registration.then(async () => {
 		// Registration is backend-wide so two spellings that resolve to one identity cannot overtake
 		// each other. Cancellation must still terminate this position: an abandoned resolver cannot
 		// retain the tail and block unrelated files forever.
 		if (signal?.aborted) throw signal.reason;
-		const key = await raceAbort(backend.resolveKey(filePath), signal);
+		const key = await raceAbort(keyPromise, signal);
 		// The resolver and abort can settle in the same turn. Do not publish a queue position after
 		// cancellation won at the ownership handoff.
 		if (signal?.aborted) throw signal.reason;

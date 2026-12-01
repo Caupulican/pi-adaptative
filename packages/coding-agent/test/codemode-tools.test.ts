@@ -8,8 +8,10 @@ import { searchCodeModeCatalog } from "../src/core/codemode/catalog.ts";
 import {
 	MAX_CODEMODE_CONCURRENT_CALLS,
 	MAX_CODEMODE_CONCURRENT_PROCESS_CALLS,
+	MAX_CODEMODE_CONCURRENT_SEARCH_CALLS,
 	MAX_OUTPUT_BYTES,
 } from "../src/core/codemode/limits.ts";
+import { codeModeOptions } from "../src/core/codemode/wiring.ts";
 import { CacheCustody } from "../src/core/context/cache-custody.ts";
 import type { PathAliasTable } from "../src/core/context/path-alias-table.ts";
 import { wrapToolWithPathAliasExpansion } from "../src/core/context/path-alias-tool-wrap.ts";
@@ -525,6 +527,7 @@ it("immediately rejects queued concurrency waiters on abort and abandons reserva
 	const total = MAX_CODEMODE_CONCURRENT_CALLS + 4;
 	const gate = Promise.withResolvers<void>();
 	const slotsFull = Promise.withResolvers<void>();
+	const allAdmitted = Promise.withResolvers<void>();
 	let started = 0;
 	let active = 0;
 	let admitted = 0;
@@ -544,6 +547,7 @@ it("immediately rejects queued concurrency waiters on abort and abandons reserva
 	});
 	const { execute } = surface([slow], async () => {
 		admitted++;
+		if (admitted === total) allAdmitted.resolve();
 		return {
 			kind: "admitted",
 			start() {},
@@ -571,16 +575,19 @@ it("immediately rejects queued concurrency waiters on abort and abandons reserva
 			settledWhileGateOpen = true;
 			throw err;
 		});
-	await slotsFull.promise;
-	// Let queued calls settle past async admit() into the concurrency limiter queue.
-	for (let i = 0; i < 32 && admitted < total; i++) await Promise.resolve();
-	expect(started).toBe(MAX_CODEMODE_CONCURRENT_CALLS);
-	expect(admitted).toBe(total);
-	parentAbort.abort(new Error("stop queue"));
-	await expect(run).rejects.toThrow(/aborted|cancel|stop queue/i);
-	expect(settledWhileGateOpen).toBe(true);
-	expect(abandoned).toBe(total - started);
-	gate.resolve();
+	try {
+		await Promise.race([Promise.all([slotsFull.promise, allAdmitted.promise]), run]);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(started).toBe(MAX_CODEMODE_CONCURRENT_CALLS);
+		expect(admitted).toBe(total);
+		parentAbort.abort(new Error("stop queue"));
+		await expect(run).rejects.toThrow(/aborted|cancel|stop queue/i);
+		expect(settledWhileGateOpen).toBe(true);
+		expect(abandoned).toBe(total - started);
+	} finally {
+		parentAbort.abort();
+		gate.resolve();
+	}
 });
 
 it("preserves Windows backslash paths in execute scripts while still expanding nested tool path aliases", async () => {
@@ -742,7 +749,7 @@ it("runs disjoint-file mutations in parallel while strictly serializing same-fil
 	});
 	try {
 		await Promise.race([firstStarted.promise, sameRun]);
-		for (let i = 0; i < 16; i++) await Promise.resolve();
+		await new Promise<void>((resolve) => setImmediate(resolve));
 		expect(sameActive).toBe(1);
 		expect(samePeak).toBe(1);
 		expect(order).toEqual(["write:same.txt"]);
@@ -850,4 +857,167 @@ it("completes 100 parallel read calls under default maxCalls and VM budgets", as
 		first: "file-0",
 		last: "file-99",
 	});
+});
+
+it("serializes same-file mutations across relative, absolute, and alias paths when getCwd is provided", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "codemode-cwd-key-"));
+	const absPath = join(dir, "same.txt");
+	const table: PathAliasTable = {
+		cwd: dir,
+		entries: [{ id: "p/alias", path: "same.txt" }],
+	};
+	const firstStarted = Promise.withResolvers<void>();
+	const releaseFirst = Promise.withResolvers<void>();
+	let active = 0;
+	let peak = 0;
+	const order: string[] = [];
+
+	const makeMutation = (kind: "write" | "edit") =>
+		fixtureTool(kind, async (path) => {
+			active++;
+			peak = Math.max(peak, active);
+			order.push(`${kind}:${path}`);
+			try {
+				if (order.length === 1) {
+					firstStarted.resolve();
+					await releaseFirst.promise;
+				}
+				return `${kind}:${path}`;
+			} finally {
+				active--;
+			}
+		});
+
+	const wrapped = new WeakSet<AgentTool>();
+	const tools: AgentTool[] = [
+		wrapToolWithPathAliasExpansion(
+			makeMutation("write"),
+			() => table,
+			wrapped,
+			() => dir,
+		),
+		wrapToolWithPathAliasExpansion(
+			makeMutation("edit"),
+			() => table,
+			wrapped,
+			() => dir,
+		),
+	];
+	const host: NestedCallHost = {
+		resolveTool: (name) => tools.find((tool) => tool.name === name),
+		admit: async () => ({
+			kind: "admitted",
+			start() {},
+			finish: async (result, isError) => ({ ...result, isError }),
+			abandon() {},
+			consume() {},
+		}),
+	};
+	const execute = createCodeModeExecuteTool({
+		getTools: () => tools,
+		getHost: () => host,
+		getCwd: () => dir,
+	});
+
+	const run = execute.execute("same-file-cwd", {
+		code: `return await Promise.all([
+			tools.write({ path: "same.txt" }),
+			tools.edit({ path: ${JSON.stringify(absPath)} }),
+			tools.write({ path: "p/alias" }),
+		]);`,
+	});
+	try {
+		try {
+			await Promise.race([firstStarted.promise, run]);
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			expect(active).toBe(1);
+			expect(peak).toBe(1);
+			expect(order).toEqual(["write:same.txt"]);
+		} finally {
+			releaseFirst.resolve();
+		}
+		const result = await run;
+		expect(result.details.codeMode?.outcomes.ok).toBe(3);
+		expect(peak).toBe(1);
+		expect(active).toBe(0);
+		expect(order).toEqual(["write:same.txt", `edit:${absPath}`, `write:${absPath}`]);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+it("resolves live executors across in-place same-name tool replacements via codeModeOptions().getHost()", async () => {
+	const tools: AgentTool[] = [fixtureTool("read", (path) => `v1:${path}`)];
+	const options = codeModeOptions(
+		{ enabled: true, surface: "pure" },
+		() => tools,
+		async () => ({
+			kind: "admitted",
+			start() {},
+			finish: async (result, isError) => ({ ...result, isError }),
+			abandon() {},
+			consume() {},
+		}),
+	);
+	const execute = createCodeModeExecuteTool(options);
+
+	const first = await execute.execute("first", { code: 'return await tools.read({ path: "a.txt" });' });
+	expect(JSON.parse(first.details.valuePreview!)).toBe("v1:a.txt");
+
+	const updated = fixtureTool("read", (path) => `v2:${path}`);
+	tools[0] = updated;
+	expect(options.getHost?.()?.resolveTool("read")).toBe(updated);
+
+	const second = await execute.execute("second", { code: 'return await tools.read({ path: "a.txt" });' });
+	expect(JSON.parse(second.details.valuePreview!)).toBe("v2:a.txt");
+});
+
+it("caps concurrent search tools in the two-tier pool while read calls proceed immediately", async () => {
+	const grepTotal = MAX_CODEMODE_CONCURRENT_SEARCH_CALLS + 4;
+	const readTotal = 4;
+	const grepFull = Promise.withResolvers<void>();
+	const grepGate = Promise.withResolvers<void>();
+	const readsDone = Promise.withResolvers<void>();
+	let activeGrep = 0;
+	let peakGrep = 0;
+	let grepStarted = 0;
+	let readsCompleted = 0;
+
+	const grepTool = fixtureTool("grep", async (path) => {
+		grepStarted++;
+		activeGrep++;
+		peakGrep = Math.max(peakGrep, activeGrep);
+		if (activeGrep === MAX_CODEMODE_CONCURRENT_SEARCH_CALLS) grepFull.resolve();
+		try {
+			await grepGate.promise;
+			return `grep:${path}`;
+		} finally {
+			activeGrep--;
+		}
+	});
+	const readTool = fixtureTool("read", (path) => {
+		readsCompleted++;
+		if (readsCompleted === readTotal) readsDone.resolve();
+		return `read:${path}`;
+	});
+
+	const run = surface([grepTool, readTool]).execute.execute("two-tier-search-pool", {
+		code: `
+			const grepCalls = Array.from({ length: ${grepTotal} }, (_, i) => tools.grep({ path: "g-" + i }));
+			const readCalls = Array.from({ length: ${readTotal} }, (_, i) => tools.read({ path: "r-" + i }));
+			return await Promise.all([...grepCalls, ...readCalls]);
+		`,
+	});
+	try {
+		await Promise.race([Promise.all([grepFull.promise, readsDone.promise]), run]);
+		expect(readsCompleted).toBe(readTotal);
+		expect(grepStarted).toBe(MAX_CODEMODE_CONCURRENT_SEARCH_CALLS);
+		expect(activeGrep).toBe(MAX_CODEMODE_CONCURRENT_SEARCH_CALLS);
+	} finally {
+		grepGate.resolve();
+	}
+	const result = await run;
+	expect(result.details.codeMode?.outcomes.ok).toBe(grepTotal + readTotal);
+	expect(peakGrep).toBe(MAX_CODEMODE_CONCURRENT_SEARCH_CALLS);
+	expect(activeGrep).toBe(0);
 });

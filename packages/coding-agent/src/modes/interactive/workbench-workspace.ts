@@ -31,6 +31,7 @@ interface ObservationScope {
 	ready: Promise<void>;
 	queue: Promise<void>;
 	overlapped: boolean;
+	readonly overlappedIds: Set<string>;
 }
 
 // Unlike the tool's git executor, UI observations never spill output or wait for long operations.
@@ -118,6 +119,7 @@ export class WorkspaceObservation {
 			ready: Promise.resolve(),
 			queue: Promise.resolve(),
 			overlapped: false,
+			overlappedIds: new Set(),
 		};
 		this.scope = scope;
 		scope.ready = this.port.snapshot(cwd, scope.abort.signal).then(
@@ -131,8 +133,14 @@ export class WorkspaceObservation {
 		return scope.ready;
 	}
 
-	noteExecution(): void {
-		if (this.scope && !this.scope.baseline && !this.scope.error) this.scope.overlapped = true;
+	noteExecution(id?: string): void {
+		if (!this.scope || this.scope.baseline || this.scope.error) return;
+		if (id !== undefined) this.scope.overlappedIds.add(id);
+		else this.scope.overlapped = true;
+	}
+
+	retireExecution(id?: string): void {
+		if (id !== undefined) this.scope?.overlappedIds.delete(id);
 	}
 
 	observe(): Promise<WorkspaceObservationResult | undefined> {
@@ -153,7 +161,8 @@ export class WorkspaceObservation {
 		try {
 			const snapshot = await this.port.snapshot(scope.cwd, scope.abort.signal);
 			if (this.scope !== scope) return undefined;
-			const previous = scope.overlapped ? undefined : scope.baseline;
+			const overlapped = scope.overlapped || scope.overlappedIds.size > 0;
+			const previous = overlapped ? undefined : scope.baseline;
 			const paths = [...snapshot.files]
 				.filter(([path, fingerprint]) => previous?.files.get(path) !== fingerprint)
 				.map(([path]) => path);
@@ -161,11 +170,7 @@ export class WorkspaceObservation {
 				for (const path of previous?.files.keys() ?? []) if (!snapshot.files.has(path)) paths.push(path);
 			let patch = "";
 			const words = interfaceText().panes.workspace;
-			let note = snapshot.limited
-				? words.limitedPaths(DIRTY_PATH_LIMIT)
-				: scope.overlapped
-					? words.overlapped
-					: undefined;
+			let note = snapshot.limited ? words.limitedPaths(DIRTY_PATH_LIMIT) : overlapped ? words.overlapped : undefined;
 			if (paths.length) {
 				try {
 					patch = await this.port.patch(scope.cwd, paths.slice(0, 32), scope.abort.signal);
@@ -176,6 +181,7 @@ export class WorkspaceObservation {
 			if (this.scope !== scope) return undefined;
 			scope.baseline = snapshot;
 			scope.overlapped = false;
+			scope.overlappedIds.clear();
 			return { paths, patch, note };
 		} catch {
 			return this.scope === scope && !scope.abort.signal.aborted

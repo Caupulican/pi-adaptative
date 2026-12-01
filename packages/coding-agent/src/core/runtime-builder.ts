@@ -1555,7 +1555,12 @@ export class RuntimeBuilder {
 		const shellOperations = this.deps.getShellOperations();
 		const codeMode = settingsManager.getCodeModeSettings();
 		const toolOptions: ToolDefinitionOptions = {
-			codemode: codeModeOptions(codeMode, () => this.getActiveToolsForCodeMode(), this.deps.admitNestedToolCall),
+			codemode: codeModeOptions(
+				codeMode,
+				() => this.getActiveToolsForCodeMode(),
+				this.deps.admitNestedToolCall,
+				() => this.deps.getCwd(),
+			),
 			read: { autoResizeImages, fileEncodings },
 			bash: {
 				outputReduction,
