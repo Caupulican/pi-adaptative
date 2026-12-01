@@ -48,12 +48,16 @@ export class WorkbenchViewProjection<View> {
 		return this.model;
 	}
 
-	reset(): void {
+	markStale(): void {
 		this.cancelSample();
-		this.generation++;
-		this.model = undefined;
 		this.revision = undefined;
 		this.nextSampleAt = 0;
+	}
+
+	reset(): void {
+		this.markStale();
+		this.generation++;
+		this.model = undefined;
 	}
 
 	private cancelSample(): void {

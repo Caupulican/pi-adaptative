@@ -6,9 +6,18 @@ import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.ts";
 import type { DecisionGraphModel } from "../src/modes/interactive/components/decision-graph-model.ts";
+import { DecisionGraphPane } from "../src/modes/interactive/components/decision-graph-pane.ts";
 import { ViewportSelection } from "../src/modes/interactive/components/viewport-selection.ts";
 import { WorkbenchComponent, type WorkbenchGeometry } from "../src/modes/interactive/components/workbench.ts";
-import { paneHeaderRow, surfaceRow } from "../src/modes/interactive/components/workbench-pane.ts";
+import {
+	fitRow,
+	gutter,
+	gutterFitRow,
+	paneHeaderRow,
+	surfaceGutteredRow,
+	surfaceRow,
+	WorkbenchPane,
+} from "../src/modes/interactive/components/workbench-pane.ts";
 import { createExecutionPreview } from "../src/modes/interactive/components/workbench-tool-preview.ts";
 import { WorkbenchController } from "../src/modes/interactive/workbench-controller.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
@@ -634,4 +643,72 @@ it.each([40, 60, 80, 100, 120, 160])("fits every frame row to %i cells across pa
 	const emergency = setup(() => 5).view.render(width);
 	expect(emergency).toHaveLength(5);
 	expect(emergency.every((row) => visibleWidth(row) === width)).toBe(true);
+});
+
+it("gutter fast paths preserve fitted cells and terminal escapes", () => {
+	for (const line of [
+		"",
+		"short",
+		"longer than the pane",
+		"你界",
+		"a\tbc",
+		"\x1b[31mcolored text\x1b[0m",
+		"e\u0301",
+	]) {
+		for (const [inner, width] of [
+			[0, 0],
+			[0, 1],
+			[0, 3],
+			[1, 3],
+			[3, 2],
+			[3, 5],
+			[20, 24],
+		] as const) {
+			const raw = gutter(line, inner);
+			expect(gutterFitRow(line, inner, width)).toBe(fitRow(raw, width));
+			expect(surfaceGutteredRow(line, inner, width)).toBe(surfaceRow(raw, width));
+		}
+	}
+});
+
+it.each([WorkbenchPane, DecisionGraphPane])(
+	"reuses visible pane rows and hit targets until the content or cache changes",
+	(Pane) => {
+		const pane = new Pane();
+		const actions = [{ action: "showInspector" as const, label: "+", leading: true }];
+		const render = (lines: string[]) => pane.render("Plan", "", lines, 0, 0, 20, 2, false, actions);
+		const first = render(["visible", "hidden"]);
+		pane.hide();
+		expect(pane.titleAction(1)).toBeUndefined();
+		expect(render(["visible", "offscreen"])).toBe(first);
+		expect(pane.titleAction(1)).toBe("showInspector");
+		const changed = render(["changed", "offscreen"]);
+		expect(changed).not.toBe(first);
+		expect(stripVTControlCharacters(changed[1]!)).toContain("changed");
+		pane.invalidate();
+		const rebuilt = render(["changed", "offscreen"]);
+		expect(rebuilt).not.toBe(changed);
+		expect(rebuilt).toEqual(changed);
+	},
+);
+
+it("reuses execution pane rows across Workbench frames and rebuilds on invalidation", () => {
+	const { view } = setup();
+	view.setExecution(new Text("Command output", 0, 0));
+	const spy = vi.spyOn(WorkbenchPane.prototype, "render");
+	const executionRows = () => {
+		spy.mockClear();
+		view.render(140);
+		const index = spy.mock.calls.findIndex(([title]) => title === "Execution");
+		expect(index).toBeGreaterThanOrEqual(0);
+		return spy.mock.results[index]!.value;
+	};
+	try {
+		const first = executionRows();
+		expect(executionRows()).toBe(first);
+		view.invalidate();
+		expect(executionRows()).not.toBe(first);
+	} finally {
+		spy.mockRestore();
+	}
 });

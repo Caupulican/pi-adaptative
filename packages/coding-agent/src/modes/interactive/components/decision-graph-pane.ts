@@ -52,7 +52,8 @@ export class DecisionGraphPane extends WorkbenchPane {
 		rows: DecisionGraphRows;
 	};
 
-	invalidate(): void {
+	override invalidate(): void {
+		super.invalidate();
 		this.settledRows = undefined;
 	}
 

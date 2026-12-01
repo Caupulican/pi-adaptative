@@ -28,10 +28,11 @@ import {
 	dividerJunctions,
 	dockSeparator,
 	fitRow,
-	gutter,
+	gutterFitRow,
 	joinPaneRows,
 	labelRow,
 	paneHeaderRow,
+	surfaceGutteredRow,
 	surfaceRow,
 	titleChip,
 	type WorkbenchDividerJunction,
@@ -40,7 +41,7 @@ import {
 	type WorkbenchPaneTitleButton,
 } from "./workbench-pane.ts";
 import { lastUserShell } from "./workbench-shell-lookup.ts";
-import { renderWorkbenchStatusLine, type WorkbenchModelStatus } from "./workbench-status-bar.ts";
+import { type WorkbenchModelStatus, WorkbenchStatusLineCache } from "./workbench-status-bar.ts";
 
 export type { WorkbenchDividerJunction, WorkbenchHit } from "./workbench-pane.ts";
 export type { WorkbenchModelStatus } from "./workbench-status-bar.ts";
@@ -226,6 +227,7 @@ export class WorkbenchComponent extends Container {
 	private executionCompact = false;
 	/** Who owns the mouse; the status line reports the terminal owning it so a silent wheel is never a mystery. */
 	private mouseMode = false;
+	private readonly statusLineCache = new WorkbenchStatusLineCache();
 	private readonly inspectorPane = new WorkbenchPane();
 	private readonly executionPane = new WorkbenchPane();
 	private readonly graphPane = new DecisionGraphPane();
@@ -678,6 +680,10 @@ export class WorkbenchComponent extends Container {
 
 	override invalidate(): void {
 		super.invalidate();
+		this.statusLineCache.invalidate();
+		this.inspectorPane.invalidate();
+		this.executionPane.invalidate();
+		this.chatRosterPane.invalidate();
 		this.graphPane.invalidate();
 		this.frameExecutionLines.clear();
 		this.conversation.invalidate();
@@ -783,7 +789,7 @@ export class WorkbenchComponent extends Container {
 
 	private statusLine(columns: number): string {
 		const options = this.options;
-		return renderWorkbenchStatusLine(
+		return this.statusLineCache.render(
 			{
 				branch: options.branch?.(),
 				pullRequest: options.pullRequest?.(),
@@ -1096,7 +1102,7 @@ export class WorkbenchComponent extends Container {
 		const inner = Math.max(1, width - 2);
 		this.conversationLeft = originX + 1;
 		this.conversationWidth = inner;
-		const body = this.conversation.render(inner, height).map((line) => fitRow(gutter(line, inner), width));
+		const body = this.conversation.render(inner, height).map((line) => gutterFitRow(line, inner, width));
 		while (body.length < height) body.push(" ".repeat(width));
 		return [paneHeaderRow(this.conversationHeader(width, originX), width), ...body];
 	}
@@ -1251,7 +1257,7 @@ export class WorkbenchComponent extends Container {
 		// own two rules (they carry its scroll indicators and mode colour).
 		const povRows = this.operatorStatus?.render(inner) ?? [];
 		const dockRows = [
-			...[...povRows, ...above, ...editor, ...below].map((line) => surfaceRow(gutter(line, inner), columns)),
+			...[...povRows, ...above, ...editor, ...below].map((line) => surfaceGutteredRow(line, inner, columns)),
 			surfaceRow(this.statusLine(columns), columns),
 		];
 		const head = [this.headline(columns)];

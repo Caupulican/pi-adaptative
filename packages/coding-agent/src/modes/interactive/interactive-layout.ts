@@ -57,6 +57,8 @@ import {
 	type ActiveQuotaWindows,
 	mergeUsageSnapshots,
 	nextQuotaExpiryMs,
+	QuotaSelectionSignature,
+	quotaSelectionExpiresAt,
 	selectQuotaWindows,
 } from "./components/usage-window-status.ts";
 import { WorkbenchComponent } from "./components/workbench.ts";
@@ -192,10 +194,28 @@ export class InteractiveLayout {
 	private get usageMonitor(): AccountUsageMonitor {
 		return this.port.usageMonitor ?? getSharedAccountUsageMonitor(this.port.getSession().modelRegistry);
 	}
-	private activeQuota?: { accountKey: string; modelKey: string; snapshot?: AccountUsageSnapshot };
+	private activeQuota?: {
+		accountKey: string;
+		modelKey: string;
+		fetched?: AccountUsageSnapshot;
+		fetchedSignature?: QuotaSelectionSignature;
+		passive?: AccountUsageSnapshot;
+		passiveSignature?: QuotaSelectionSignature;
+		snapshot?: AccountUsageSnapshot;
+	};
+	private quotaSelection?: {
+		snapshot: AccountUsageSnapshot;
+		snapshotSignature: QuotaSelectionSignature;
+		modelKey: string;
+		accountKey: string;
+		sampledAt: number;
+		expiresAtMs: number;
+		windows: ActiveQuotaWindows | undefined;
+	};
 	/** Last quota projection sent to the UI, retained across refreshes that read the same raw snapshot. */
 	private publishedQuotaWindows?: ActiveQuotaWindows;
 	private quotaExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+	private quotaExpiryAt: number | undefined;
 	private cacheTicker: ReturnType<typeof setInterval> | undefined;
 	private cacheBoundaryTimer: ReturnType<typeof setTimeout> | undefined;
 	/** The objective the session listeners last saw; a change clears the flow trace and System One evidence. */
@@ -403,6 +423,7 @@ export class InteractiveLayout {
 	private subscribe(): void {
 		this.disposeOperatorProjection?.();
 		this.cacheClock = new CacheClock();
+		this.quotaSelection = undefined;
 		this.graphProjection.reset();
 		this.statusProjection?.reset();
 		this.rosterProjection?.reset();
@@ -412,7 +433,7 @@ export class InteractiveLayout {
 			refreshPullRequestView(port.getSessionManager().getCwd(), port.footerDataProvider.getGitHeadRef());
 		const unsubscribeBranch = port.footerDataProvider.onBranchChange(refreshPr);
 		const unsubscribeStatus = port.footerDataProvider.onStatusChange(() => {
-			this.statusProjection?.reset();
+			this.statusProjection?.markStale();
 			port.ui.requestRender();
 		});
 		this.quotaStore = new ProviderLimitStore(port.getSessionManager().getStorageRoots().agentDir);
@@ -449,12 +470,12 @@ export class InteractiveLayout {
 					event.type === "turn_end" ||
 					event.type === "model_select"
 				) {
-					this.statusProjection?.reset();
+					this.statusProjection?.markStale();
 					port.ui.requestRender();
 					this.refreshActiveQuota();
 				}
 				if (event.type === "agent_end") refreshPr();
-				this.syncCacheTicker();
+				if (event.type === "message_end" && event.message.role === "assistant") this.syncCacheTicker();
 				this.settleCompletedGoal();
 			},
 			{ publishesMessageEdits: true },
@@ -486,7 +507,7 @@ export class InteractiveLayout {
 		const unsubscribeLanes = session.onLaneRecordsChanged((records) => {
 			flow.observeLanes(records);
 			port.footerDataProvider.setAutonomyStatusSnapshot(session.getAutonomyStatusSnapshot());
-			this.statusProjection?.reset();
+			this.statusProjection?.markStale();
 			this.settleCompletedGoal();
 			port.refreshActivityLane?.();
 			port.ui.requestRender();
@@ -545,6 +566,7 @@ export class InteractiveLayout {
 			port.activityLane?.setExternalClock("decision-graph", false);
 			this.disposeOperatorProjection = undefined;
 		};
+		this.syncCacheTicker();
 	}
 
 	/** Tick the warm countdown, then schedule one redraw at the conservative cold bound. */
@@ -556,8 +578,7 @@ export class InteractiveLayout {
 			if (next !== undefined) {
 				this.cacheBoundaryTimer = setTimeout(() => {
 					this.cacheBoundaryTimer = undefined;
-					this.port.ui.requestRender();
-					this.syncCacheTicker();
+					this.tickCacheClock();
 				}, next);
 				this.cacheBoundaryTimer.unref();
 			}
@@ -566,11 +587,14 @@ export class InteractiveLayout {
 		if (this.cacheBoundaryTimer) clearTimeout(this.cacheBoundaryTimer);
 		this.cacheBoundaryTimer = undefined;
 		if (this.cacheTicker) return;
-		this.cacheTicker = setInterval(() => {
-			this.port.ui.requestRender();
-			this.syncCacheTicker();
-		}, 1000);
+		this.cacheTicker = setInterval(() => this.tickCacheClock(), 1000);
 		this.cacheTicker.unref();
+	}
+
+	private tickCacheClock(): void {
+		this.statusProjection?.markStale();
+		this.port.ui.requestPresentationRender();
+		this.syncCacheTicker();
 	}
 
 	private stopCacheTicker(): void {
@@ -583,6 +607,24 @@ export class InteractiveLayout {
 	private stopQuotaExpiryTimer(): void {
 		clearTimeout(this.quotaExpiryTimer);
 		this.quotaExpiryTimer = undefined;
+		this.quotaExpiryAt = undefined;
+	}
+
+	private armQuotaExpiryTimer(
+		windows: ActiveQuotaWindows | undefined,
+		observedAt: number | undefined,
+		now: number,
+	): void {
+		this.stopQuotaExpiryTimer();
+		const delay = nextQuotaExpiryMs(windows, observedAt, now);
+		if (delay === undefined) return;
+		this.quotaExpiryAt = now + delay;
+		this.quotaExpiryTimer = setTimeout(() => {
+			this.quotaExpiryTimer = undefined;
+			this.quotaExpiryAt = undefined;
+			this.refreshActiveQuota();
+		}, delay);
+		this.quotaExpiryTimer.unref();
 	}
 
 	private publishQuotaWindows(): void {
@@ -593,23 +635,53 @@ export class InteractiveLayout {
 			this.publishedQuotaWindows = windows;
 			this.port.ui.requestPresentationRender();
 		}
-		const delay = nextQuotaExpiryMs(windows, this.activeQuota?.snapshot?.observedAt, now);
-		if (delay === undefined) return;
-		this.quotaExpiryTimer = setTimeout(() => {
-			this.quotaExpiryTimer = undefined;
-			this.refreshActiveQuota();
-		}, delay);
-		this.quotaExpiryTimer.unref();
+		this.armQuotaExpiryTimer(windows, this.activeQuota?.snapshot?.observedAt, now);
 	}
 
 	private readActiveQuotaWindows(now = Date.now()): ActiveQuotaWindows | undefined {
 		const { model, modelRegistry } = this.port.getSession();
 		const quota = this.activeQuota;
-		if (!model || !quota?.snapshot || quota.modelKey !== `${model.provider}/${model.id}`) return undefined;
+		if (!model || !quota || quota.modelKey !== `${model.provider}/${model.id}`) return undefined;
 		if (overridesStoredOAuth(modelRegistry, model.provider)) return undefined;
 		if (effectiveAccountKey(modelRegistry.authStorage, model.provider, modelRegistry) !== quota.accountKey)
 			return undefined;
-		return selectQuotaWindows(quota.snapshot, now, model.id);
+		if (
+			(quota.fetched && !quota.fetchedSignature?.matches(quota.fetched)) ||
+			(quota.passive && !quota.passiveSignature?.matches(quota.passive))
+		) {
+			quota.snapshot = mergeUsageSnapshots(quota.fetched, quota.passive);
+			quota.fetchedSignature = quota.fetched ? new QuotaSelectionSignature(quota.fetched) : undefined;
+			quota.passiveSignature = quota.passive ? new QuotaSelectionSignature(quota.passive) : undefined;
+		}
+		const snapshot = quota.snapshot;
+		if (!snapshot) return undefined;
+		const cached = this.quotaSelection;
+		if (
+			cached?.snapshot === snapshot &&
+			cached.modelKey === quota.modelKey &&
+			cached.accountKey === quota.accountKey &&
+			now >= cached.sampledAt &&
+			now < cached.expiresAtMs &&
+			cached.snapshotSignature.matches(snapshot)
+		)
+			return cached.windows;
+		const windows = selectQuotaWindows(snapshot, now, model.id);
+		this.quotaSelection = {
+			snapshot,
+			snapshotSignature: new QuotaSelectionSignature(snapshot),
+			modelKey: quota.modelKey,
+			accountKey: quota.accountKey,
+			sampledAt: now,
+			expiresAtMs: quotaSelectionExpiresAt(snapshot, now),
+			windows,
+		};
+		if (!this.disposed) {
+			const delay = nextQuotaExpiryMs(windows, snapshot.observedAt, now);
+			if (delay !== undefined && (this.quotaExpiryAt === undefined || now + delay < this.quotaExpiryAt)) {
+				this.armQuotaExpiryTimer(windows, snapshot.observedAt, now);
+			}
+		}
+		return windows;
 	}
 
 	private watchUsage(key: string | undefined): void {
@@ -636,15 +708,26 @@ export class InteractiveLayout {
 			(candidate) => candidate.provider === model?.provider && monitor.supports(candidate, registry),
 		);
 		this.watchUsage(account?.accountKey);
-		this.activeQuota = undefined;
 		if (model && account) {
+			const fetched = latestUsageSnapshot(monitor.state(account, registry));
 			const record = this.quotaStore?.readUsage(account.accountKey);
-			const snapshot = mergeUsageSnapshots(
-				latestUsageSnapshot(monitor.state(account, registry)),
-				record && passiveSnapshot(record),
-			);
-			this.activeQuota = { modelKey: `${model.provider}/${model.id}`, accountKey: account.accountKey, snapshot };
+			const passive = record && passiveSnapshot(record);
+			const snapshot = mergeUsageSnapshots(fetched, passive);
+			this.activeQuota = snapshot
+				? {
+						modelKey: `${model.provider}/${model.id}`,
+						accountKey: account.accountKey,
+						fetched,
+						fetchedSignature: fetched ? new QuotaSelectionSignature(fetched) : undefined,
+						passive,
+						passiveSignature: passive ? new QuotaSelectionSignature(passive) : undefined,
+						snapshot,
+					}
+				: undefined;
+		} else {
+			this.activeQuota = undefined;
 		}
+		if (!this.activeQuota) this.quotaSelection = undefined;
 		this.publishQuotaWindows();
 		if (fetch && account)
 			void monitor
@@ -663,6 +746,7 @@ export class InteractiveLayout {
 	/** Releases the session listeners, the input listener and the workbench. */
 	dispose(): void {
 		this.disposed = true;
+		this.quotaSelection = undefined;
 		this.activeQuota = undefined;
 		this.publishedQuotaWindows = undefined;
 		this.stopQuotaExpiryTimer();
@@ -727,7 +811,7 @@ export class InteractiveLayout {
 		this.rosterProjection = this.projectView(() => port.getChatRoster?.());
 		const operatorStatus = new OperatorPovBarComponent(
 			() => statusProjection.read(),
-			() => statusProjection.reset(),
+			() => statusProjection.markStale(),
 			() => {
 				// Compatibility loaders (e.g. extension indicators) are another source for the same row.
 				return port.activityLane?.readStatusRow(

@@ -76,6 +76,13 @@ export interface ProviderLimitStoreOptions {
 /** A subscription window counts as exhausted only when fully used. */
 export const USAGE_WINDOW_EXHAUSTED_PERCENT = 100;
 const MAX_DETAIL_LENGTH = 500;
+const MAX_USAGE_CACHE_ENTRIES = 64;
+const MAX_USAGE_CACHE_ENTRY_BYTES = 64 * 1024;
+
+interface CachedUsageRecord {
+	readonly raw: Buffer;
+	readonly record: ProviderUsageRecord | undefined;
+}
 
 function isLimitRecord(value: unknown): value is ProviderLimitRecord {
 	return (
@@ -97,6 +104,15 @@ function isUsageRecord(value: unknown): value is ProviderUsageRecord {
 		Number.isSafeInteger(value.pid) &&
 		Array.isArray(value.rateLimits)
 	);
+}
+
+function parseUsageRecord(raw: Buffer): ProviderUsageRecord | undefined {
+	try {
+		const parsed: unknown = JSON.parse(raw.toString("utf8"));
+		return isUsageRecord(parsed) ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 export { splitProviderAccountKey };
@@ -146,6 +162,7 @@ export class ProviderLimitStore {
 	private readonly now: () => number;
 	private readonly pid: number;
 	private readonly sessionId: string | undefined;
+	private readonly usageCache = new Map<string, CachedUsageRecord>();
 
 	constructor(agentDir: string, options: ProviderLimitStoreOptions = {}) {
 		this.limitsDir = join(providerAdmissionDir(agentDir), "limits");
@@ -205,7 +222,8 @@ export class ProviderLimitStore {
 	}
 
 	subscribeUsage(provider: string, onChange: () => void): () => void {
-		return this.subscribeRecord(this.usageDir, this.usagePath(provider), () => {
+		const path = this.usagePath(provider);
+		return this.subscribeRecord(this.usageDir, path, () => {
 			try {
 				onChange();
 			} catch (error) {
@@ -309,10 +327,26 @@ export class ProviderLimitStore {
 	}
 
 	readUsage(provider: string): ProviderUsageRecord | undefined {
+		const path = this.usagePath(provider);
 		try {
-			const parsed = JSON.parse(readFileSync(this.usagePath(provider), "utf-8")) as unknown;
-			return isUsageRecord(parsed) ? parsed : undefined;
+			const raw = readFileSync(path);
+			let cached = this.usageCache.get(path);
+			if (!cached || !raw.equals(cached.raw)) {
+				const record = parseUsageRecord(raw);
+				if (record === undefined || raw.byteLength > MAX_USAGE_CACHE_ENTRY_BYTES) {
+					this.usageCache.delete(path);
+					return record ? structuredClone(record) : undefined;
+				}
+				if (!cached && this.usageCache.size >= MAX_USAGE_CACHE_ENTRIES) {
+					const oldest = this.usageCache.keys().next().value;
+					if (oldest !== undefined) this.usageCache.delete(oldest);
+				}
+				cached = { raw, record };
+				this.usageCache.set(path, cached);
+			}
+			return cached.record ? structuredClone(cached.record) : undefined;
 		} catch {
+			this.usageCache.delete(path);
 			return undefined;
 		}
 	}
@@ -323,8 +357,8 @@ export class ProviderLimitStore {
 		for (const name of readdirSync(this.usageDir)) {
 			if (!name.endsWith(".json")) continue;
 			try {
-				const parsed = JSON.parse(readFileSync(join(this.usageDir, name), "utf-8")) as unknown;
-				if (isUsageRecord(parsed)) records.push(parsed);
+				const record = parseUsageRecord(readFileSync(join(this.usageDir, name)));
+				if (record) records.push(record);
 			} catch {
 				// A half-written usage file is not evidence.
 			}

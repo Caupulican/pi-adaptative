@@ -1,10 +1,11 @@
 /** Exercises quota ownership through the mounted workbench, credential store and registry. */
 import * as childProcess from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import * as fs from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { CommandCodeAccountError, createEmptyUsage } from "@caupulican/pi-ai";
+import { type AssistantMessage, CommandCodeAccountError, createEmptyUsage } from "@caupulican/pi-ai";
 import { Container } from "@caupulican/pi-tui";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../src/core/agent-session-contracts.ts";
@@ -12,6 +13,7 @@ import { AuthStorage, InMemoryAuthStorageBackend, type OAuthCredential } from ".
 import { CacheClock } from "../src/core/cache-clock.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import {
+	configuredUsageAccount,
 	effectiveAccountKey,
 	providerAccountKey,
 	resolveProviderAccountKey,
@@ -24,10 +26,12 @@ import * as admissionWatch from "../src/core/provider-admission/admission-watch.
 import { observeProviderResult, ProviderLimitStore } from "../src/core/provider-admission/limit-state.ts";
 import {
 	type AccountUsageAdapter,
+	type AccountUsageSnapshot,
 	accountUsageApiKey,
 	listAuthenticatedAccounts,
 } from "../src/core/provider-admission/usage-overview.ts";
 import * as configValues from "../src/core/resolve-config-value.ts";
+import * as quotaStatus from "../src/modes/interactive/components/usage-window-status.ts";
 import { MAX_QUOTA_WINDOW_AGE_WITHOUT_RESET_MS } from "../src/modes/interactive/components/usage-window-status.ts";
 import { InteractiveLayout, type InteractiveLayoutPort } from "../src/modes/interactive/interactive-layout.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
@@ -38,6 +42,9 @@ vi.mock("node:child_process", async (load) => ({
 	...(await load<typeof import("node:child_process")>()),
 	execFile: gh,
 }));
+
+// A writable export lets the collision regression supply coarse stat results for its usage read.
+vi.mock("node:fs", async (load) => ({ ...(await load<typeof import("node:fs")>()) }));
 
 const provider = "anthropic";
 const credential = (accountId: string): OAuthCredential => ({
@@ -226,6 +233,30 @@ it.each(["stored", "models.json"])(
 		expect(resolve).toHaveBeenCalledTimes(2);
 	},
 );
+
+it("scopes prepared command identities to the current provider, command and config kind", () => {
+	const config = { apiKey: "!command-one" };
+	const resolve = vi.spyOn(configValues, "resolveConfigValueUncached").mockReturnValue("prepared-key");
+	const prepared = () => configuredUsageAccount("one", config, true)?.accountKey;
+	const current = () => configuredUsageAccount("one", config, false)?.accountKey;
+	const expected = providerAccountKey("one", { type: "api_key", key: "prepared-key" });
+	expect(prepared()).toBe(expected);
+	expect(current()).toBe(expected);
+	expect(configuredUsageAccount("two", config, false)?.accountKey).toBe("two");
+	expect(prepared()).toBe(expected);
+	config.apiKey = "!command-two";
+	expect(current()).toBe("one");
+	expect(prepared()).toBe(expected);
+	config.apiKey = "static-key";
+	expect(current()).toBe(providerAccountKey("one", { type: "api_key", key: config.apiKey }));
+	config.apiKey = "!command-two";
+	expect(current()).toBe("one");
+	config.apiKey = "";
+	expect(configuredUsageAccount("one", config, false)).toBeUndefined();
+	config.apiKey = "!command-one";
+	expect(current()).toBe("one");
+	expect(resolve).toHaveBeenCalledTimes(3);
+});
 
 it("keeps normal request authentication and quota on the same stored command result", async () => {
 	const id = "command-code";
@@ -475,6 +506,10 @@ function mountLayout(
 		frame,
 		readStats,
 		tokens,
+		renderRevision: () => revision,
+		emit(event: AgentSessionEvent) {
+			for (const listener of listeners) listener(event);
+		},
 		cacheHitPercent,
 		store,
 		changeLanes() {
@@ -888,4 +923,199 @@ it("paints cached PRs and refreshes on mount, turn end and branch change", () =>
 	checkout("feature/after-dispose");
 	agentEnd();
 	expect(gh).toHaveBeenCalledTimes(3);
+});
+
+it("ticks warm cache and the cold boundary through presentation renders, ignoring streaming deltas", async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(10_000);
+	let started: number | undefined;
+	const remaining = vi.spyOn(CacheClock.prototype, "remainingMs").mockImplementation(() => {
+		if (started === undefined) return undefined;
+		const elapsed = Date.now() - started;
+		return elapsed < 2000 ? 2000 - elapsed : elapsed < 4000 ? undefined : 0;
+	});
+	const boundary = vi
+		.spyOn(CacheClock.prototype, "nextBoundaryMs")
+		.mockImplementation(() =>
+			started !== undefined && Date.now() - started < 4000 ? started + 4000 - Date.now() : undefined,
+		);
+	const { layout, frame, emit, redraw, renderRevision } = mountLayout({ override: true });
+	try {
+		const message: AssistantMessage = {
+			role: "assistant",
+			provider,
+			api: "anthropic-messages",
+			model: "fixture",
+			content: [],
+			usage: createEmptyUsage(),
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+		started = Date.now();
+		emit({ type: "message_end", message });
+		frame();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(frame().at(-2)).toContain("◷ 0:02");
+		const revision = renderRevision();
+		remaining.mockClear();
+		boundary.mockClear();
+		for (let i = 0; i < 4; i++)
+			emit({
+				type: "message_update",
+				message,
+				assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "x", partial: message },
+			});
+		expect(remaining).not.toHaveBeenCalled();
+		expect(boundary).not.toHaveBeenCalled();
+		redraw.mockClear();
+		await vi.advanceTimersByTimeAsync(999);
+		expect(redraw).toHaveBeenCalled();
+		expect(frame().at(-2)).toContain("◷ 0:02");
+		await vi.advanceTimersByTimeAsync(1);
+		expect(frame().at(-2)).toContain("◷ 0:01");
+		await vi.advanceTimersByTimeAsync(999);
+		frame();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(frame().at(-2)).not.toContain("◷");
+		redraw.mockClear();
+		await vi.advanceTimersByTimeAsync(1999);
+		expect(redraw).toHaveBeenCalled();
+		frame();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(frame().at(-2)).toContain("◷ cold");
+		expect(renderRevision()).toBe(revision);
+	} finally {
+		layout.dispose();
+	}
+});
+
+it("reuses a quota selection across paints, checks silent key changes, and expires without a timer event", () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(1_000_000);
+	const select = vi.spyOn(quotaStatus, "selectQuotaWindows");
+	const id = "command-code";
+	const { layout, auth, bottom } = mountLayout({ activeProvider: id });
+	try {
+		expect(bottom()).toMatch(/7d.*11%/);
+		select.mockClear();
+		expect(bottom()).toMatch(/7d.*11%/);
+		expect(select).not.toHaveBeenCalled();
+		const stored = auth.get(id);
+		if (stored?.type !== "api_key") throw new Error("expected stored API key");
+		const key = stored.key;
+		stored.key = "rotated-without-event";
+		expect(bottom()).not.toContain("7d");
+		stored.key = key;
+		expect(bottom()).toMatch(/7d.*11%/);
+		const ageLimit = 1_000_000 + MAX_QUOTA_WINDOW_AGE_WITHOUT_RESET_MS;
+		vi.setSystemTime(ageLimit);
+		expect(bottom()).toMatch(/7d.*11%/);
+		vi.setSystemTime(ageLimit + 1);
+		expect(bottom()).not.toContain("7d");
+		select.mockClear();
+		bottom();
+		expect(select).not.toHaveBeenCalled();
+	} finally {
+		layout.dispose();
+	}
+});
+
+it("reselects quota on the next paint when a fetched snapshot changes in place and arms expiry", () => {
+	vi.useFakeTimers();
+	const now = 2_000_000;
+	vi.setSystemTime(now);
+	const { layout, store, usageMonitor, usageUpdated, bottom, redraw } = mountLayout({ realLedger: true });
+	try {
+		const snapshot: AccountUsageSnapshot = { observedAt: now, source: "account_api", windows: [] };
+		vi.spyOn(usageMonitor, "state").mockReturnValue({ kind: "fetched", snapshot });
+		usageUpdated();
+		expect(bottom()).not.toMatch(/5h|7d/);
+		const window = { label: "5h", usedPercent: 37 };
+		snapshot.windows.push(window);
+		expect(bottom()).toMatch(/5h.*37%/);
+		window.usedPercent = 62;
+		expect(bottom()).toMatch(/5h.*62%/);
+
+		redraw.mockClear();
+		vi.advanceTimersByTime(MAX_QUOTA_WINDOW_AGE_WITHOUT_RESET_MS + 250);
+		expect(redraw).toHaveBeenCalled();
+		expect(bottom()).not.toMatch(/5h|7d/);
+
+		const mergedTime = Date.now();
+		const fiveHour = { id: "5h", label: "5h", usedPercent: 37 };
+		snapshot.observedAt = mergedTime;
+		snapshot.windows = [fiveHour];
+		vi.advanceTimersByTime(10);
+		store.recordUsage("anthropic#first", [
+			{ limitName: "weekly", secondary: { usedPercent: 20, resetsAt: (mergedTime + 3_600_000) / 1000 } },
+		]);
+		usageUpdated();
+		expect(bottom()).toMatch(/5h.*37%.*7d.*20%/);
+		fiveHour.usedPercent = 62;
+		expect(bottom()).toMatch(/5h.*62%.*7d.*20%/);
+	} finally {
+		layout.dispose();
+	}
+});
+
+it("reuses parsed usage bytes, skips caching malformed or oversized files, and isolates returned credits", () => {
+	const dir = mkdtempSync(join(tmpdir(), "usage-cache-"));
+	dirs.push(dir);
+	const reader = new ProviderLimitStore(dir);
+	const writer = new ProviderLimitStore(dir);
+	const watch = vi.spyOn(admissionWatch, "retainDirectoryWatch").mockReturnValue(() => {});
+	const unsubscribe = writer.subscribeUsage("fixture", () => {});
+	const [path] = watch.mock.calls[0]!;
+	unsubscribe();
+	writer.recordUsage("fixture", [{ limitName: "weekly" }], { hasCredits: false, unlimited: false });
+	const limit = writer.record("fixture", { reason: "usage_window", limitedUntil: Date.now() + 60_000 });
+	const stamp = new Date("2026-01-01T00:00:00Z");
+	utimesSync(path, stamp, stamp);
+	const metadata = fs.statSync(path);
+	const parse = vi.spyOn(JSON, "parse");
+	const first = reader.readUsage("fixture");
+	const second = reader.readUsage("fixture");
+	const parses = parse.mock.calls.length;
+	parse.mockRestore();
+	expect(parses).toBe(1);
+	expect(second).toEqual(first);
+	expect(second).not.toBe(first);
+	if (!first?.credits || !second?.credits) throw new Error("missing fixture credits");
+	first.credits.hasCredits = true;
+	first.rateLimits.length = 0;
+	expect(second.credits.hasCredits).toBe(false);
+	expect(second.rateLimits).toEqual([{ limitName: "weekly" }]);
+	expect(reader.read("fixture")).toEqual(limit);
+
+	const original = readFileSync(path, "utf8");
+	const replacement = original.replace('"hasCredits":false', '"hasCredits":true ');
+	expect(Buffer.byteLength(replacement)).toBe(metadata.size);
+	writeFileSync(path, replacement);
+	utimesSync(path, metadata.atime, metadata.mtime);
+	expect(fs.statSync(path).mtimeMs).toBe(metadata.mtimeMs);
+	// ctime is OS-owned. Simulate a filesystem with identical stat fields across these writes.
+	const stat = vi.spyOn(fs, "statSync").mockReturnValue(metadata);
+	const updated = reader.readUsage("fixture");
+	stat.mockRestore();
+	expect(updated?.credits?.hasCredits).toBe(true);
+	expect(updated?.rateLimits).toEqual([{ limitName: "weekly" }]);
+	expect(reader.read("fixture")).toBeUndefined();
+
+	writeFileSync(path, "{broken");
+	const malformedParse = vi.spyOn(JSON, "parse");
+	expect(reader.readUsage("fixture")).toBeUndefined();
+	expect(reader.readUsage("fixture")).toBeUndefined();
+	expect(malformedParse).toHaveBeenCalledTimes(2);
+	malformedParse.mockRestore();
+
+	writeFileSync(path, `${replacement}${" ".repeat(70 * 1024)}`);
+	const oversizedParse = vi.spyOn(JSON, "parse");
+	expect(reader.readUsage("fixture")?.credits?.hasCredits).toBe(true);
+	expect(reader.readUsage("fixture")?.credits?.hasCredits).toBe(true);
+	expect(oversizedParse).toHaveBeenCalledTimes(2);
+	oversizedParse.mockRestore();
+
+	rmSync(path);
+	expect(reader.readUsage("fixture")).toBeUndefined();
+	expect(reader.read("fixture")).toEqual(limit);
 });

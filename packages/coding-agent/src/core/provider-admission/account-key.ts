@@ -29,17 +29,55 @@ function nonEmptyString(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+interface CachedCredentialIdentity {
+	readonly type: AuthCredential["type"];
+	readonly accountId: unknown;
+	readonly userId: unknown;
+	readonly access: string | undefined;
+	readonly refresh: string | undefined;
+	readonly key: string | undefined;
+	readonly identity: string | undefined;
+}
+
+/** Cache derived identities by credential reference, checking identity fields so in-place mutations miss. */
+const credentialIdentityCache = new WeakMap<AuthCredential, CachedCredentialIdentity>();
+
 export function credentialIdentity(credential: AuthCredential | undefined): string | undefined {
 	if (!credential) return undefined;
-	if (credential.type === "oauth") {
-		return (
-			nonEmptyString(credential.accountId) ??
-			nonEmptyString(credential.userId) ??
-			jwtSubject(credential.access) ??
-			digest(credential.refresh || credential.access)
-		);
+	const type = credential.type;
+	const accountId = credential.type === "oauth" ? credential.accountId : undefined;
+	const userId = credential.type === "oauth" ? credential.userId : undefined;
+	const access = credential.type === "oauth" ? credential.access : undefined;
+	const refresh = credential.type === "oauth" ? credential.refresh : undefined;
+	const key = credential.type === "oauth" ? undefined : credential.key;
+	const cached = credentialIdentityCache.get(credential);
+	if (
+		cached &&
+		cached.type === type &&
+		cached.accountId === accountId &&
+		cached.userId === userId &&
+		cached.access === access &&
+		cached.refresh === refresh &&
+		cached.key === key
+	) {
+		return cached.identity;
 	}
-	return credential.key ? digest(credential.key) : undefined;
+	const identity =
+		credential.type === "oauth"
+			? (nonEmptyString(accountId) ?? nonEmptyString(userId) ?? jwtSubject(access) ?? digest(refresh || access))
+			: key
+				? digest(key)
+				: undefined;
+	credentialIdentityCache.set(credential, {
+		type,
+		accountId,
+		userId,
+		access,
+		refresh,
+		key,
+		identity,
+	});
+	return identity;
 }
 
 function jwtSubject(token: string | undefined): string | undefined {
@@ -91,7 +129,12 @@ export interface UsageKeyConfigSource {
 }
 
 /** Commands may rotate their result. Rendering reads the last fingerprint for this exact config generation. */
-const commandAccountKeys = new WeakMap<object, { accountKey: string; generation?: symbol }>();
+const commandAccountKeys = new WeakMap<
+	object,
+	{ provider: string; value: string; accountKey: string; generation?: symbol }
+>();
+/** Non-command config keys cache per owner while re-checking the resolved value for env var changes. */
+const staticAccountKeys = new WeakMap<object, { provider: string; resolved: string; accountKey: string }>();
 function bindApiKey(provider: string, key: string | undefined, prepare: boolean): UsageAccountBinding {
 	const accountKey = providerAccountKey(provider, key ? { type: "api_key", key } : undefined);
 	return prepare ? { accountKey, apiKey: key } : { accountKey };
@@ -102,7 +145,14 @@ export function configuredUsageAccount(
 	config: { readonly apiKey?: string } | undefined,
 	prepare: boolean,
 ): UsageAccountBinding | undefined {
-	return config?.apiKey ? bindConfigKey(provider, config, config.apiKey, prepare) : undefined;
+	if (!config?.apiKey) {
+		if (config) {
+			commandAccountKeys.delete(config);
+			staticAccountKeys.delete(config);
+		}
+		return undefined;
+	}
+	return bindConfigKey(provider, config, config.apiKey, prepare);
 }
 
 function bindConfigKey(
@@ -113,17 +163,43 @@ function bindConfigKey(
 	stored = false,
 ): UsageAccountBinding | undefined {
 	if (!isCommandConfigValue(value)) {
+		commandAccountKeys.delete(owner);
 		const resolved = resolveConfigValue(value);
-		return resolved ? bindApiKey(provider, resolved, prepare) : undefined;
+		if (!resolved) {
+			staticAccountKeys.delete(owner);
+			return undefined;
+		}
+		const previous = staticAccountKeys.get(owner);
+		if (previous && previous.provider === provider && previous.resolved === resolved) {
+			return prepare ? { accountKey: previous.accountKey, apiKey: resolved } : { accountKey: previous.accountKey };
+		}
+		const binding = bindApiKey(provider, resolved, prepare);
+		staticAccountKeys.set(owner, { provider, resolved, accountKey: binding.accountKey });
+		return binding;
 	}
+	staticAccountKeys.delete(owner);
 	const cachedResult = () => (stored ? getCachedCommandResult(value) : undefined);
 	if (!prepare) {
 		const result = cachedResult();
-		if (result && result.value === undefined) return undefined;
+		if (result && result.value === undefined) {
+			commandAccountKeys.delete(owner);
+			return undefined;
+		}
 		const previous = commandAccountKeys.get(owner);
-		if (previous && previous.generation === result?.generation) return { accountKey: previous.accountKey };
+		if (
+			previous &&
+			previous.provider === provider &&
+			previous.value === value &&
+			previous.generation === result?.generation
+		)
+			return { accountKey: previous.accountKey };
 		const binding = bindApiKey(provider, result?.value, false);
-		commandAccountKeys.set(owner, { accountKey: binding.accountKey, generation: result?.generation });
+		commandAccountKeys.set(owner, {
+			provider,
+			value,
+			accountKey: binding.accountKey,
+			generation: result?.generation,
+		});
 		return binding;
 	}
 	const resolvedKey = resolveConfigValueUncached(value, { updateCommandCache: stored });
@@ -133,7 +209,12 @@ function bindConfigKey(
 		return undefined;
 	}
 	const binding = bindApiKey(provider, key, true);
-	commandAccountKeys.set(owner, { accountKey: binding.accountKey, generation: cachedResult()?.generation });
+	commandAccountKeys.set(owner, {
+		provider,
+		value,
+		accountKey: binding.accountKey,
+		generation: cachedResult()?.generation,
+	});
 	return binding;
 }
 

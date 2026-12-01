@@ -7,6 +7,7 @@ import type { ReadonlyFooterDataProvider } from "../../../core/footer-data-contr
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { ModelRegistry } from "../../../core/model-registry.ts";
 import type { SettingsManager } from "../../../core/settings-manager.ts";
+import { messageContentEpoch, messageRevision } from "../../../kernel/message-revision.ts";
 import type { SessionManager } from "../../../kernel/node.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { formatExtensionStatuses, sanitizeStatusText } from "./footer-status-text.ts";
@@ -59,6 +60,38 @@ type FooterUsageSnapshot = {
 	gauge: SelfCompactionGauge | null;
 };
 
+type CacheUsageSample = {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+};
+
+function hasCacheInputUsage(usage: CacheUsageSample | undefined): usage is CacheUsageSample {
+	return usage !== undefined && usage.input + usage.cacheRead + usage.cacheWrite > 0;
+}
+
+type FooterCacheHitCache = {
+	includePersisted: boolean;
+	sessionManager: SessionManager;
+	leafId: string | null | undefined;
+	messagesRevision: number;
+	contentEpoch: number;
+	messages: unknown;
+	messageCount: number;
+	lastMessage: unknown;
+	lastUsage: CacheUsageSample | undefined;
+	lastInput: number;
+	lastCacheRead: number;
+	lastCacheWrite: number;
+	resolvedUsage: CacheUsageSample | undefined;
+	resolvedInput: number;
+	resolvedCacheRead: number;
+	resolvedCacheWrite: number;
+	entryCount: number;
+	value: number | undefined;
+};
+
 export class FooterComponent implements Component {
 	private autoCompactEnabled = true;
 	/** One status row when the width allows (Workbench); otherwise the classic stacked rows. */
@@ -70,6 +103,13 @@ export class FooterComponent implements Component {
 	private footerData: ReadonlyFooterDataProvider;
 	private usageSnapshot?: FooterUsageSnapshot;
 	private cumulativeUsage?: Omit<FooterUsageSnapshot, "messageCount" | "contextUsage" | "gauge">;
+	private cacheHitCache?: FooterCacheHitCache;
+	private persistedCacheUsage?: {
+		sessionManager: SessionManager;
+		entryCount: number;
+		leafId: string | null | undefined;
+		usage?: CacheUsageSample;
+	};
 
 	constructor(session: AgentSession, services: FooterServices, footerData: ReadonlyFooterDataProvider) {
 		this.session = session;
@@ -82,6 +122,8 @@ export class FooterComponent implements Component {
 		this.services = services;
 		this.usageSnapshot = undefined;
 		this.cumulativeUsage = undefined;
+		this.cacheHitCache = undefined;
+		this.persistedCacheUsage = undefined;
 	}
 
 	setCompact(compact: boolean): void {
@@ -109,6 +151,8 @@ export class FooterComponent implements Component {
 	 */
 	invalidate(): void {
 		this.usageSnapshot = undefined;
+		this.cacheHitCache = undefined;
+		this.persistedCacheUsage = undefined;
 	}
 
 	/**
@@ -119,11 +163,15 @@ export class FooterComponent implements Component {
 		// Git watcher cleanup handled by provider
 	}
 
-	private getUsageSnapshot(messageCount: number): FooterUsageSnapshot {
+	private getSessionEntryCount(): number {
 		const sessionManager = this.services.sessionManager as SessionManager & {
 			getEntryCount?: () => number;
 		};
-		const entryCount = sessionManager.getEntryCount?.() ?? sessionManager.getEntries().length;
+		return sessionManager.getEntryCount?.() ?? sessionManager.getEntries().length;
+	}
+
+	private getUsageSnapshot(messageCount: number): FooterUsageSnapshot {
+		const entryCount = this.getSessionEntryCount();
 		const cached = this.usageSnapshot;
 		if (cached && cached.entryCount === entryCount && cached.messageCount === messageCount) {
 			return cached;
@@ -132,8 +180,8 @@ export class FooterComponent implements Component {
 		// Session entries are append ordered. Reuse accumulated totals and process only the delta;
 		// invalidating footer layout/context state must not force a full history scan.
 		const previous = this.cumulativeUsage;
-		const incrementalSessionManager = sessionManager as unknown as {
-			getEntriesSince?: (startIndex: number) => ReturnType<typeof sessionManager.getEntries>;
+		const incrementalSessionManager = this.services.sessionManager as unknown as {
+			getEntriesSince?: (startIndex: number) => ReturnType<SessionManager["getEntries"]>;
 		};
 		const canExtend = previous !== undefined && entryCount >= previous.entryCount;
 		let totalInput = canExtend ? previous.totalInput : 0;
@@ -184,35 +232,108 @@ export class FooterComponent implements Component {
 	}
 
 	cacheHitPercent(includePersisted = false): number | undefined {
-		const state = this.session.state;
-		let lastAssistantUsage: { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined;
-		if (state.messages && state.messages.length > 0) {
-			for (let i = state.messages.length - 1; i >= 0; i--) {
-				const m = state.messages[i];
-				if (m.role === "assistant" && m.usage) {
+		const messages = this.session.state.messages;
+		const messageCount = messages?.length ?? 0;
+		const lastMessage = messageCount > 0 ? messages[messageCount - 1] : undefined;
+		const lastUsage = lastMessage?.role === "assistant" ? lastMessage.usage : undefined;
+		const lastInput = lastUsage?.input ?? -1;
+		const lastCacheRead = lastUsage?.cacheRead ?? -1;
+		const lastCacheWrite = lastUsage?.cacheWrite ?? -1;
+		const { sessionManager } = this.services;
+		const leafId =
+			includePersisted && typeof sessionManager.getLeafId === "function" ? sessionManager.getLeafId() : undefined;
+		const rev = messages && messageRevision(messages);
+		const contentEpoch = messageContentEpoch();
+		const entryCount = includePersisted ? this.getSessionEntryCount() : 0;
+
+		const cached = this.cacheHitCache;
+		if (
+			rev !== undefined &&
+			cached?.messagesRevision === rev &&
+			cached.contentEpoch === contentEpoch &&
+			cached.sessionManager === sessionManager &&
+			cached.leafId === leafId &&
+			cached.includePersisted === includePersisted &&
+			cached.messages === messages &&
+			cached.messageCount === messageCount &&
+			cached.lastMessage === lastMessage &&
+			cached.lastUsage === lastUsage &&
+			cached.lastInput === lastInput &&
+			cached.lastCacheRead === lastCacheRead &&
+			cached.lastCacheWrite === lastCacheWrite &&
+			cached.entryCount === entryCount &&
+			(cached.resolvedUsage === undefined ||
+				(cached.resolvedUsage.input === cached.resolvedInput &&
+					cached.resolvedUsage.cacheRead === cached.resolvedCacheRead &&
+					cached.resolvedUsage.cacheWrite === cached.resolvedCacheWrite))
+		) {
+			return cached.value;
+		}
+
+		let lastAssistantUsage: CacheUsageSample | undefined;
+		if (messages && messageCount > 0) {
+			for (let i = messageCount - 1; i >= 0; i--) {
+				const m = messages[i];
+				if (m.role === "assistant" && hasCacheInputUsage(m.usage)) {
 					lastAssistantUsage = m.usage;
 					break;
 				}
 			}
 		}
 		if (!lastAssistantUsage && includePersisted) {
-			const entries = this.services.sessionManager.getEntries();
-			for (let i = entries.length - 1; i >= 0; i--) {
-				const e = entries[i];
-				if (e.type === "message" && e.message.role === "assistant" && e.message.usage) {
-					lastAssistantUsage = e.message.usage;
-					break;
-				}
+			if (
+				this.persistedCacheUsage?.sessionManager !== sessionManager ||
+				this.persistedCacheUsage.entryCount !== entryCount ||
+				this.persistedCacheUsage.leafId !== leafId
+			) {
+				const entries =
+					typeof sessionManager.getBranch === "function"
+						? sessionManager.getBranch()
+						: sessionManager.getEntries();
+				const entry = entries.findLast(
+					(entry) =>
+						entry.type === "message" &&
+						entry.message.role === "assistant" &&
+						hasCacheInputUsage(entry.message.usage),
+				);
+				const usage =
+					entry?.type === "message" && entry.message.role === "assistant" ? entry.message.usage : undefined;
+				this.persistedCacheUsage = { sessionManager, entryCount, leafId, usage };
 			}
+			lastAssistantUsage = this.persistedCacheUsage.usage;
 		}
+
+		let value: number | undefined;
 		if (lastAssistantUsage) {
-			const u = lastAssistantUsage;
-			const totalInputWithCache = u.input + u.cacheRead + u.cacheWrite;
-			if (totalInputWithCache > 0 && (u.cacheRead > 0 || u.cacheWrite > 0)) {
-				return Math.round((u.cacheRead / totalInputWithCache) * 100);
+			const totalInputWithCache =
+				lastAssistantUsage.input + lastAssistantUsage.cacheRead + lastAssistantUsage.cacheWrite;
+			if (totalInputWithCache > 0 && (lastAssistantUsage.cacheRead > 0 || lastAssistantUsage.cacheWrite > 0)) {
+				value = Math.round((lastAssistantUsage.cacheRead / totalInputWithCache) * 100);
 			}
 		}
-		return undefined;
+
+		if (rev === undefined) return value;
+		this.cacheHitCache = {
+			messagesRevision: rev,
+			contentEpoch,
+			sessionManager,
+			leafId,
+			includePersisted,
+			messages,
+			messageCount,
+			lastMessage,
+			lastUsage,
+			lastInput,
+			lastCacheRead,
+			lastCacheWrite,
+			resolvedUsage: lastAssistantUsage,
+			resolvedInput: lastAssistantUsage?.input ?? -1,
+			resolvedCacheRead: lastAssistantUsage?.cacheRead ?? -1,
+			resolvedCacheWrite: lastAssistantUsage?.cacheWrite ?? -1,
+			entryCount,
+			value,
+		};
+		return value;
 	}
 
 	render(width: number): string[] {

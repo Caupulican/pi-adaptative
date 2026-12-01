@@ -6,7 +6,7 @@ import type { PullRequestView } from "../../../core/pull-request-view.ts";
 import { type ThemeColor, theme } from "../../../presentation/theme-model.ts";
 import { formatTokens } from "./footer.ts";
 import { paintGauge, selfCompactionGauge } from "./self-compaction-gauge.ts";
-import { type ActiveQuotaWindows, formatQuotaStatus } from "./usage-window-status.ts";
+import { type ActiveQuotaWindows, formatQuotaStatus, formatResetCountdown } from "./usage-window-status.ts";
 
 export interface WorkbenchModelStatus {
 	name: string;
@@ -224,4 +224,120 @@ export function renderWorkbenchStatusLine(input: Omit<WorkbenchStatusLineInput, 
 	const gap = Math.max(0, inner - leftWidth - rightWidth);
 	const row = ` ${leftText}${" ".repeat(gap)}${rightText}`;
 	return visibleWidth(row) <= columns ? row : truncateToWidth(row, columns, "");
+}
+
+type StatusLineCacheKey = readonly (string | number | boolean | null | undefined)[];
+
+function sameStatusKey(a: StatusLineCacheKey, b: StatusLineCacheKey): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (!Object.is(a[i], b[i])) return false;
+	}
+	return true;
+}
+
+function statusThemeSignature(thinking: string | undefined): string {
+	const thinkingSig = thinking
+		? theme.getThinkingBorderColor(thinking as Parameters<typeof theme.getThinkingBorderColor>[0])("x")
+		: "";
+	return (
+		theme.fg("text", "t") +
+		theme.fg("accent", "a") +
+		theme.fg("muted", "m") +
+		theme.fg("dim", "d") +
+		theme.fg("warning", "w") +
+		theme.fg("error", "e") +
+		theme.fg("success", "s") +
+		theme.fg("syntaxType", "y") +
+		theme.fg("mdLink", "l") +
+		theme.bg("selectedBg", "b") +
+		thinkingSig +
+		interfaceText().panes.terminalMouse +
+		interfaceText().frame.footer.fastBadge
+	);
+}
+
+function buildStatusCacheKey(
+	input: Omit<WorkbenchStatusLineInput, "columns">,
+	columns: number,
+	now: number,
+): StatusLineCacheKey {
+	const pr = input.pullRequest;
+	const model = input.model;
+	const cv = input.contextView;
+	const quota = input.quota;
+	const cacheHitPercent =
+		input.cacheHitPercent !== undefined && Number.isFinite(input.cacheHitPercent)
+			? Math.max(0, Math.min(100, Math.round(input.cacheHitPercent)))
+			: undefined;
+	const hasRemaining =
+		input.cacheRemainingMs !== undefined && Number.isFinite(input.cacheRemainingMs) && input.cacheRemainingMs > 0;
+	const cacheRemainingSec = hasRemaining ? Math.ceil(input.cacheRemainingMs! / 1000) : 0;
+	const cacheWarning = hasRemaining && input.cacheRemainingMs! < 60_000;
+	const fiveHourCountdown =
+		quota?.fiveHour?.resetsAt !== undefined ? formatResetCountdown(quota.fiveHour.resetsAt, now) : "";
+	const weeklyCountdown =
+		quota?.weekly?.resetsAt !== undefined ? formatResetCountdown(quota.weekly.resetsAt, now) : "";
+	return [
+		columns,
+		input.branch?.trim() ?? "",
+		Boolean(pr),
+		pr?.number,
+		pr?.state,
+		pr?.url,
+		input.mouseMode,
+		Boolean(model),
+		model?.name,
+		model?.thinking,
+		Boolean(model?.fast),
+		cacheHitPercent,
+		cacheRemainingSec,
+		cacheWarning,
+		Boolean(cv),
+		cv?.contextWindow,
+		cv?.usedTokens,
+		cv?.cachedTokens,
+		cv?.usedPercent,
+		cv?.hardTriggerTokens,
+		cv?.phase,
+		cv?.cycles,
+		Boolean(cv?.thresholds),
+		cv?.thresholds?.contextWindow,
+		cv?.thresholds?.noticeTokens,
+		cv?.thresholds?.warningTokens,
+		cv?.thresholds?.forcedTokens,
+		Boolean(quota),
+		quota?.limitReached,
+		quota?.fiveHour?.label,
+		quota?.fiveHour?.usedPercent,
+		quota?.fiveHour?.resetsAt,
+		fiveHourCountdown,
+		quota?.weekly?.label,
+		quota?.weekly?.usedPercent,
+		quota?.weekly?.resetsAt,
+		weeklyCountdown,
+		statusThemeSignature(model?.thinking),
+	];
+}
+
+/** Caches the rendered Workbench status line across frames when all effective inputs match. */
+export class WorkbenchStatusLineCache {
+	private cached?: { key: StatusLineCacheKey; row: string };
+
+	/** Clear the cached status line so the next render recomputes it. */
+	invalidate(): void {
+		this.cached = undefined;
+	}
+
+	/** Return the cached status line if unchanged, or render and cache a fresh one. */
+	render(input: Omit<WorkbenchStatusLineInput, "columns">, columns: number): string {
+		const now = input.now ?? Date.now();
+		const key = buildStatusCacheKey(input, columns, now);
+		if (this.cached && sameStatusKey(this.cached.key, key)) {
+			return this.cached.row;
+		}
+		const row = renderWorkbenchStatusLine({ ...input, now }, columns);
+		this.cached = { key, row };
+		return row;
+	}
 }

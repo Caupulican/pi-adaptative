@@ -1,7 +1,7 @@
 /** Verifies quota window selection, snapshot merging, and responsive Workbench status bar rendering. */
 import { stripVTControlCharacters } from "node:util";
 import { Container, visibleWidth } from "@caupulican/pi-tui";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { SelfCompactionView } from "../src/core/compaction/self-compaction-controller.ts";
 import { setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import type { AccountUsageSnapshot } from "../src/core/provider-admission/usage-overview.ts";
@@ -15,8 +15,12 @@ import {
 } from "../src/modes/interactive/components/usage-window-status.ts";
 import { WorkbenchComponent } from "../src/modes/interactive/components/workbench.ts";
 import { surfaceRow } from "../src/modes/interactive/components/workbench-pane.ts";
-import { renderWorkbenchStatusLine } from "../src/modes/interactive/components/workbench-status-bar.ts";
+import {
+	renderWorkbenchStatusLine,
+	WorkbenchStatusLineCache,
+} from "../src/modes/interactive/components/workbench-status-bar.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
+import { Theme } from "../src/presentation/theme-model.ts";
 
 beforeAll(() => {
 	setInterfaceLanguage("en");
@@ -442,4 +446,41 @@ describe("renderWorkbenchStatusLine", () => {
 			expect(plain).toMatch(/[█░]{5}\s+medium/);
 		}
 	});
+});
+
+it("reuses the status line until its visible countdown, theme, or invalidation changes", () => {
+	const cache = new WorkbenchStatusLineCache();
+	const input = {
+		branch: "cache-fixture",
+		mouseMode: true,
+		now: 1000,
+		quota: { weekly: { label: "7d" as const, usedPercent: 40, resetsAt: 126_000 } },
+	};
+	const original = Theme.prototype.fg;
+	let branchPaints = 0;
+	let tint = "";
+	const fg = vi.spyOn(Theme.prototype, "fg").mockImplementation(function (this: Theme, color, text) {
+		if (text === input.branch) branchPaints++;
+		const rendered = original.call(this, color, text);
+		return color === "mdLink" ? tint + rendered : rendered;
+	});
+	try {
+		const first = cache.render(input, 120);
+		expect(stripVTControlCharacters(first)).toContain("(2m)");
+		expect(cache.render({ ...input, now: 2000 }, 120)).toBe(first);
+		expect(branchPaints).toBe(1);
+		input.now = 8000;
+		const later = cache.render(input, 120);
+		expect(stripVTControlCharacters(later)).toContain("(1m)");
+		expect(branchPaints).toBe(2);
+		tint = "\x1b[4m";
+		const restyled = cache.render(input, 120);
+		expect(restyled).not.toBe(later);
+		expect(branchPaints).toBe(3);
+		cache.invalidate();
+		expect(cache.render(input, 120)).toBe(restyled);
+		expect(branchPaints).toBe(4);
+	} finally {
+		fg.mockRestore();
+	}
 });

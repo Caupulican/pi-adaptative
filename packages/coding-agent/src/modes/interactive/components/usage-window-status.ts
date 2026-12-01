@@ -11,6 +11,56 @@ interface ObservedUsageWindow extends UsageWindow {
 }
 type QuotaSnapshot = Omit<AccountUsageSnapshot, "windows"> & { windows: ObservedUsageWindow[] };
 
+/** Detached selection inputs allow a monitor to update the same snapshot between paints. */
+export class QuotaSelectionSignature {
+	private readonly observedAt: number;
+	private readonly limitReached?: string;
+	private readonly windows: ObservedUsageWindow[];
+
+	constructor(snapshot: QuotaSnapshot) {
+		this.observedAt = snapshot.observedAt;
+		this.limitReached = snapshot.limitReached;
+		this.windows = snapshot.windows.map(({ id, label, usedPercent, resetsAt, observedAt, modelFamilies }) => ({
+			id,
+			label,
+			usedPercent,
+			resetsAt,
+			observedAt,
+			modelFamilies: modelFamilies?.slice(),
+		}));
+	}
+
+	matches(snapshot: QuotaSnapshot): boolean {
+		if (
+			!Object.is(this.observedAt, snapshot.observedAt) ||
+			this.limitReached !== snapshot.limitReached ||
+			this.windows.length !== snapshot.windows.length
+		)
+			return false;
+		for (let i = 0; i < this.windows.length; i++) {
+			const previous = this.windows[i]!;
+			const current = snapshot.windows[i]!;
+			if (
+				previous.id !== current.id ||
+				previous.label !== current.label ||
+				!Object.is(previous.usedPercent, current.usedPercent) ||
+				!Object.is(previous.resetsAt, current.resetsAt) ||
+				!Object.is(previous.observedAt, current.observedAt)
+			)
+				return false;
+			const families = current.modelFamilies;
+			const saved = previous.modelFamilies;
+			if (saved?.length !== families?.length) return false;
+			if (saved && families) {
+				for (let j = 0; j < saved.length; j++) {
+					if (saved[j] !== families[j]) return false;
+				}
+			}
+		}
+		return true;
+	}
+}
+
 export interface QuotaWindowReading {
 	readonly observedAt?: number;
 	readonly label: "5h" | "7d";
@@ -118,11 +168,6 @@ export function mergeUsageSnapshots(
 		(!Number.isFinite(fetched.observedAt) || passive.observedAt > fetched.observedAt);
 	const [newer, older] = passiveNewer ? [passive, fetched] : [fetched, passive];
 	const newerKeys = new Set(newer.windows.map(windowKey));
-	const windowExpiry = (window: ObservedUsageWindow): number =>
-		window.resetsAt ??
-		(window.observedAt !== undefined && Number.isFinite(window.observedAt)
-			? window.observedAt + MAX_QUOTA_WINDOW_AGE_WITHOUT_RESET_MS
-			: -Infinity);
 	const borrowedByKey = new Map<string, ObservedUsageWindow>();
 	for (const window of olderWindows(older)) {
 		const key = windowKey(window);
@@ -166,21 +211,40 @@ export function formatResetCountdown(resetsAt: number, now: number): string {
 	return `${Math.floor(hours / 24)}d`;
 }
 
+function windowExpiry(window: Pick<ObservedUsageWindow, "observedAt" | "resetsAt">, fallback?: number): number {
+	const observedAt = window.observedAt ?? fallback;
+	return (
+		window.resetsAt ??
+		(observedAt !== undefined && Number.isFinite(observedAt)
+			? observedAt + MAX_QUOTA_WINDOW_AGE_WITHOUT_RESET_MS
+			: -Infinity)
+	);
+}
+
+function validWindowExpiry(window: ObservedUsageWindow, observedAt: number, now: number): number | undefined {
+	if (!Number.isFinite(window.usedPercent) || window.usedPercent < 0) return undefined;
+	const expiry = windowExpiry(window, observedAt);
+	const current = window.resetsAt === undefined ? now <= expiry : now < expiry;
+	return current && Number.isFinite(expiry) ? expiry : undefined;
+}
+
+/** Earliest time any currently valid candidate needs reevaluation, including borrowed windows. */
+export function quotaSelectionExpiresAt(snapshot: QuotaSnapshot, now: number): number {
+	let expiresAt = Infinity;
+	for (const window of snapshot.windows) {
+		const expiry = validWindowExpiry(window, snapshot.observedAt, now);
+		if (expiry !== undefined) expiresAt = Math.min(expiresAt, expiry);
+	}
+	return expiresAt;
+}
+
 export function selectQuotaWindows(
 	snapshot: QuotaSnapshot | undefined,
 	now: number,
 	modelId?: string,
 ): ActiveQuotaWindows | undefined {
 	if (!snapshot) return undefined;
-	const valid = snapshot.windows.filter(
-		(window) =>
-			Number.isFinite(window.usedPercent) &&
-			window.usedPercent >= 0 &&
-			(window.resetsAt === undefined
-				? Number.isFinite(window.observedAt ?? snapshot.observedAt) &&
-					now - (window.observedAt ?? snapshot.observedAt) <= MAX_QUOTA_WINDOW_AGE_WITHOUT_RESET_MS
-				: Number.isFinite(window.resetsAt) && window.resetsAt > now),
-	);
+	const valid = snapshot.windows.filter((window) => validWindowExpiry(window, snapshot.observedAt, now) !== undefined);
 	const model = modelId ? words(modelId) : undefined;
 	const fiveHour = pickWindow(valid, "5h", model);
 	const weekly = pickWindow(valid, "7d", model);
@@ -201,10 +265,7 @@ export function nextQuotaExpiryMs(
 	let soonest = Infinity;
 	for (const window of [reading?.fiveHour, reading?.weekly]) {
 		if (!window) continue;
-		const observed = window.observedAt ?? observedAt;
-		const expires =
-			window.resetsAt ?? (observed === undefined ? NaN : observed + MAX_QUOTA_WINDOW_AGE_WITHOUT_RESET_MS);
-		const delay = expires - now + 250;
+		const delay = windowExpiry(window, observedAt) - now + 250;
 		if (delay > 0 && Number.isFinite(delay)) soonest = Math.min(soonest, delay);
 	}
 	return Number.isFinite(soonest) ? Math.min(2_147_483_647, Math.max(1_000, soonest)) : undefined;

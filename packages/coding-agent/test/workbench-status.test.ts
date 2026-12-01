@@ -1,10 +1,15 @@
 /** Verifies the Workbench's single status row, its live clock, and the priority of actionable states. */
 import { stripVTControlCharacters } from "node:util";
+import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
 import { Container, Text, visibleWidth } from "@caupulican/pi-tui";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
+import { createVersionedMessageHistory } from "../src/kernel/message-revision.ts";
+import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { ActivityLaneComponent, RUNTIME_TURN_ACTIVITY_ID } from "../src/modes/interactive/components/activity-lane.ts";
 import { ACTIVITY_FRAME_MS } from "../src/modes/interactive/components/activity-status-animation.ts";
+import { FooterComponent } from "../src/modes/interactive/components/footer.ts";
 import {
 	buildOperatorPovSegments,
 	layoutOperatorPovSegments,
@@ -12,6 +17,7 @@ import {
 	type OperatorPovSource,
 } from "../src/modes/interactive/components/operator-pov-bar.ts";
 import { WorkbenchComponent } from "../src/modes/interactive/components/workbench.ts";
+import { WorkbenchViewProjection } from "../src/modes/interactive/workbench-view-projection.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 import { theme } from "../src/presentation/theme-model.ts";
 
@@ -244,7 +250,7 @@ it("renders session tokens, combined cache hit/countdown, autonomy, and extensio
 	});
 	expect(segments.find((segment) => segment.id === "cache")).toMatchObject({
 		value: "cache 85% ◷ 4:30",
-		compact: "cache 85%",
+		compact: "85% ◷4:30",
 		dropOrder: 18,
 	});
 	expect(segments.find((segment) => segment.id === "autonomy")).toMatchObject({
@@ -265,7 +271,9 @@ it("renders session tokens, combined cache hit/countdown, autonomy, and extensio
 	const bar = statusBar({}, undefined, sourceOverrides);
 	const [row120] = bar.render(120).map(stripVTControlCharacters);
 	expect(row120).toContain("↑12k ↓3.2k");
-	expect(row120).toContain("cache 85%");
+	expect(row120).toMatch(/85% ◷ ?4:30/);
+	const cacheSegments = segments.filter((segment) => segment.id === "cache");
+	expect(layoutOperatorPovSegments(cacheSegments, 53, { plain: true })).toContain("85% ◷4:30");
 	for (const width of [20, 40, 60, 80, 120, 160]) {
 		const [row] = bar.render(width);
 		expect(visibleWidth(row!)).toBeLessThanOrEqual(width);
@@ -286,7 +294,7 @@ it("applies warning tone on expiring cache and omits zero session tokens", () =>
 	expect(warmWarning.find((segment) => segment.id === "tokens")).toBeUndefined();
 	expect(warmWarning.find((segment) => segment.id === "cache")).toMatchObject({
 		value: "cache 85% ◷ 0:45",
-		compact: "cache 85%",
+		compact: "85% ◷0:45",
 		tone: "warning",
 		dropOrder: 18,
 	});
@@ -296,4 +304,100 @@ it("applies warning tone on expiring cache and omits zero session tokens", () =>
 		value: `◷ ${interfaceText().frame.operator.cacheCold}`,
 		dropOrder: 18,
 	});
+});
+
+it("keeps the rendered projection until the next immediate stale sample publishes", () => {
+	vi.useFakeTimers();
+	const compose = vi.fn(() => ({ sample: 1 }));
+	const publish = vi.fn();
+	const projection = new WorkbenchViewProjection({ requestedRevision: () => 0, compose, publish });
+	try {
+		expect(projection.read()).toBeUndefined();
+		vi.advanceTimersByTime(0);
+		const first = projection.read();
+		expect(first).toEqual({ sample: 1 });
+		compose.mockReturnValue({ sample: 2 });
+		projection.markStale();
+		expect(projection.read()).toBe(first);
+		expect(projection.read()).toBe(first);
+		expect(compose).toHaveBeenCalledTimes(1);
+		vi.advanceTimersByTime(0);
+		expect(projection.read()).toEqual({ sample: 2 });
+		expect(publish).toHaveBeenCalledTimes(2);
+	} finally {
+		projection.reset();
+		vi.useRealTimers();
+	}
+});
+
+function assistant(input: number, cacheRead: number): AssistantMessage {
+	return {
+		role: "assistant",
+		api: "anthropic-messages",
+		model: "fixture",
+		provider: "anthropic",
+		content: [],
+		stopReason: "stop",
+		timestamp: 1,
+		usage: { ...createEmptyUsage(), input, cacheRead },
+	};
+}
+
+function usageFooter(
+	state: { messages: unknown[] },
+	sessionManager: { getEntryCount(): number; getEntries(): unknown[] },
+) {
+	type Args = ConstructorParameters<typeof FooterComponent>;
+	return new FooterComponent({ state } as Args[0], { sessionManager } as Args[1], {} as Args[2]);
+}
+
+it("keeps the prior cache hit rate through streaming placeholders and reuses persisted usage by entry count", () => {
+	const state = { messages: [assistant(20, 80), assistant(0, 0)] };
+	const entries = [{ type: "message", message: assistant(15, 85) }];
+	const getEntries = vi.fn(() => entries);
+	const footer = usageFooter(state, { getEntries, getEntryCount: () => entries.length });
+	expect(footer.cacheHitPercent(true)).toBe(80);
+	expect(getEntries).not.toHaveBeenCalled();
+	state.messages = [assistant(0, 0)];
+	expect(footer.cacheHitPercent(true)).toBe(85);
+	state.messages[0] = assistant(0, 0);
+	expect(footer.cacheHitPercent(true)).toBe(85);
+	expect(getEntries).toHaveBeenCalledOnce();
+	entries.push({ type: "message", message: assistant(40, 60) });
+	expect(footer.cacheHitPercent(true)).toBe(60);
+	expect(getEntries).toHaveBeenCalledTimes(2);
+	state.messages[0]!.usage.input = 10;
+	expect(footer.cacheHitPercent(true)).toBeUndefined();
+	expect(getEntries).toHaveBeenCalledTimes(2);
+});
+
+it("reads persisted usage on the active sibling branch at the same entry count", () => {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
+	const fork = manager.appendMessage({ role: "user", content: "fork", timestamp: 0 });
+	const left = manager.appendMessage(assistant(20, 80));
+	manager.branch(fork);
+	const right = manager.appendMessage(assistant(65, 35));
+	const entryCount = manager.getEntryCount();
+	const getBranch = vi.spyOn(manager, "getBranch");
+	const footer = usageFooter({ messages: createVersionedMessageHistory() }, manager);
+	expect(footer.cacheHitPercent(true)).toBe(35);
+	expect(footer.cacheHitPercent(true)).toBe(35);
+	expect(getBranch).toHaveBeenCalledTimes(1);
+	manager.branch(left);
+	expect(manager.getEntryCount()).toBe(entryCount);
+	expect(footer.cacheHitPercent(true)).toBe(80);
+	manager.branch(right);
+	expect(footer.cacheHitPercent(true)).toBe(35);
+	expect(getBranch).toHaveBeenCalledTimes(3);
+});
+
+it("resamples replaced non-tail assistant usage in an untracked transcript", () => {
+	const sample = assistant(20, 80);
+	const state = { messages: [sample, { role: "toolResult" }] };
+	const getEntries = vi.fn(() => []);
+	const footer = usageFooter(state, { getEntries, getEntryCount: () => 0 });
+	expect(footer.cacheHitPercent(true)).toBe(80);
+	sample.usage = assistant(60, 40).usage;
+	expect(footer.cacheHitPercent(true)).toBe(40);
+	expect(getEntries).not.toHaveBeenCalled();
 });

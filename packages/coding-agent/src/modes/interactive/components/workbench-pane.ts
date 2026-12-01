@@ -50,16 +50,38 @@ export function fitRow(content: string, width: number): string {
 	return fitToWidth(content, width, true);
 }
 
+function toneFittedRow(background: Parameters<typeof theme.getBgAnsi>[0], fitted: string, width: number): string {
+	if (width <= 0) return "";
+	const tone = theme.getBgAnsi(background);
+	let result = fitted;
+	if (result.includes(FULL_RESET)) result = result.split(FULL_RESET).join(FULL_RESET + tone);
+	if (result.includes(BG_RESET)) result = result.split(BG_RESET).join(BG_RESET + tone);
+	return `${tone}${result}${BG_RESET}`;
+}
+
 /** Paint a themed background under one row. Inner resets re-open it; rows never exceed `width`. */
 export function toneRow(background: Parameters<typeof theme.getBgAnsi>[0], content: string, width: number): string {
 	if (width <= 0) return "";
-	const tone = theme.getBgAnsi(background);
-	const padded = fitRow(content, width);
-	return `${tone}${padded
-		.split(FULL_RESET)
-		.join(FULL_RESET + tone)
-		.split(BG_RESET)
-		.join(BG_RESET + tone)}${BG_RESET}`;
+	return toneFittedRow(background, fitRow(content, width), width);
+}
+
+/** One-cell left gutter fitted to `width` cells in a single width lookup. */
+export function gutterFitRow(line: string, inner: number, width: number): string {
+	if (!line) return width > 0 ? " ".repeat(width) : "";
+	if (width <= 1 || inner < 1) return fitRow(gutter(line, inner), width);
+	const lineWidth = visibleWidth(line);
+	if (lineWidth <= inner) {
+		const row = ` ${line}`;
+		return 1 + lineWidth > width ? fitRow(row, width) : `${row}${" ".repeat(width - 1 - lineWidth)}`;
+	}
+	if (1 + inner > width) return fitRow(gutter(line, inner), width);
+	const clipped = truncateToWidth(line, inner, "", true);
+	return ` ${clipped}${" ".repeat(width - 1 - inner)}`;
+}
+
+/** Paint the pane surface under a gutter-fitted row. */
+export function surfaceGutteredRow(line: string, inner: number, width: number): string {
+	return toneFittedRow("workbenchSurface", gutterFitRow(line, inner, width), width);
 }
 
 /** Paint the pane surface under one row. */
@@ -157,6 +179,60 @@ export function dockSeparator(columns: number, sidebarRuleColumn: number | reado
 	return theme.fg("borderMuted", cells.join(""));
 }
 
+interface PaneFrameCache {
+	title: string;
+	meta: string;
+	lineCount: number;
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+	offset: number;
+	pinnedCount: number;
+	newerProgress: boolean;
+	interactive: boolean;
+	surfaceBg: string;
+	headerBg: string;
+	fgSignature: string;
+	newRowsText: string;
+	actions: readonly WorkbenchPaneTitleButton[];
+	visibleLines: readonly string[];
+	titleActions: readonly { action: WorkbenchPaneTitleAction; start: number; end: number }[];
+	rows: string[];
+}
+
+function samePaneActions(a: readonly WorkbenchPaneTitleButton[], b: readonly WorkbenchPaneTitleButton[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		const left = a[i]!;
+		const right = b[i]!;
+		if (
+			left.action !== right.action ||
+			left.label !== right.label ||
+			Boolean(left.selected) !== Boolean(right.selected) ||
+			Boolean(left.leading) !== Boolean(right.leading)
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function sameVisibleLines(
+	cached: readonly string[],
+	lines: readonly string[],
+	height: number,
+	pinnedCount: number,
+	offset: number,
+): boolean {
+	if (cached.length !== height) return false;
+	for (let row = 0; row < height; row++) {
+		const index = row < pinnedCount ? row : offset + row;
+		if (cached[row] !== (lines[index] ?? "")) return false;
+	}
+	return true;
+}
+
 /** Small current-evidence viewport on a surface tone. It owns scroll position, not task/history state. */
 export class WorkbenchPane {
 	private offset = 0;
@@ -181,6 +257,7 @@ export class WorkbenchPane {
 	/** Last render used `{ row, key }` follow; wheel/page then pin even at the last page. */
 	private followByKey = false;
 	private titleActions: { action: WorkbenchPaneTitleAction; start: number; end: number }[] = [];
+	private frameCache?: PaneFrameCache;
 
 	/**
 	 * Resume following. The followed row and key are forgotten so the next `{ row, key }` render sees
@@ -208,7 +285,13 @@ export class WorkbenchPane {
 		this.followedKey = undefined;
 		this.newerProgress = false;
 		this.followByKey = false;
+		this.invalidate();
 		this.hide();
+	}
+
+	/** Clear the cached frame so the next render rebuilds all rows. */
+	invalidate(): void {
+		this.frameCache = undefined;
 	}
 
 	hide(): void {
@@ -324,13 +407,41 @@ export class WorkbenchPane {
 		}
 		this.offset = Math.max(0, Math.min(end, target));
 		if (!this.pinned) this.newerProgress = false;
+
+		const surfaceBg = theme.getBgAnsi("workbenchSurface");
+		const headerBg = theme.hasBg("codeBlockBg") ? theme.getBgAnsi("codeBlockBg") : surfaceBg;
+		const fgSignature = `${theme.fg("text", "t")}${theme.fg("accent", "a")}${theme.fg("muted", "m")}${theme.bold("b")}`;
+		const newRowsText = this.newerProgress ? interfaceText().panes.newRows : "";
+		const cached = this.frameCache;
+		if (
+			cached &&
+			cached.title === title &&
+			cached.meta === meta &&
+			cached.lineCount === lines.length &&
+			cached.x === x &&
+			cached.y === y &&
+			cached.width === width &&
+			cached.height === height &&
+			cached.offset === this.offset &&
+			cached.pinnedCount === this.pinnedCount &&
+			cached.newerProgress === this.newerProgress &&
+			cached.interactive === interactive &&
+			cached.surfaceBg === surfaceBg &&
+			cached.headerBg === headerBg &&
+			cached.fgSignature === fgSignature &&
+			cached.newRowsText === newRowsText &&
+			samePaneActions(cached.actions, actions) &&
+			sameVisibleLines(cached.visibleLines, lines, this.height, this.pinnedCount, this.offset)
+		) {
+			this.titleActions = cached.titleActions.map((button) => ({ ...button }));
+			return cached.rows;
+		}
+
 		const range =
 			this.count > this.viewport && this.viewport > 0
 				? `${this.pinnedCount + this.offset + 1}-${this.pinnedCount + Math.min(this.count, this.offset + this.viewport)}/${lines.length} ↕`
 				: "";
-		const combinedMeta = [meta, range, this.newerProgress ? interfaceText().panes.newRows : ""]
-			.filter(Boolean)
-			.join(" · ");
+		const combinedMeta = [meta, range, newRowsText].filter(Boolean).join(" · ");
 		const leading = actions.find((action) => action.leading);
 		// The chevron and the space after it; the title follows.
 		const leadingWidth = leading ? visibleWidth(leading.label) + 1 : 0;
@@ -364,11 +475,34 @@ export class WorkbenchPane {
 		} else {
 			heading = ` ${lead}${labelRow(title, combinedMeta, this.width - leadingWidth)} `;
 		}
-		const rows = [heading];
+		const rows: string[] = [paneHeaderRow(heading, width)];
+		const visibleLines: string[] = new Array(this.height);
 		for (let row = 0; row < this.height; row++) {
-			const index = row < this.pinnedCount ? row : this.offset + row;
-			rows.push(` ${fitRow(lines[index] ?? "", this.width)} `);
+			const line = lines[row < this.pinnedCount ? row : this.offset + row] ?? "";
+			visibleLines[row] = line;
+			rows.push(surfaceRow(` ${fitRow(line, this.width)} `, width));
 		}
-		return rows.map((row, index) => (index === 0 ? paneHeaderRow(row, width) : surfaceRow(row, width)));
+		this.frameCache = {
+			title,
+			meta,
+			lineCount: lines.length,
+			x,
+			y,
+			width,
+			height,
+			offset: this.offset,
+			pinnedCount: this.pinnedCount,
+			newerProgress: this.newerProgress,
+			interactive,
+			surfaceBg,
+			headerBg,
+			fgSignature,
+			newRowsText,
+			actions: actions.map((action) => ({ ...action })),
+			visibleLines,
+			titleActions: this.titleActions.map((button) => ({ ...button })),
+			rows,
+		};
+		return rows;
 	}
 }

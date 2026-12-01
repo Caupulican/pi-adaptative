@@ -419,17 +419,20 @@ export function buildOperatorPovSegments(
 	}
 
 	const rawCacheHit = source.getCacheHitPercent?.();
-	const cacheHitText =
+	const cacheHitPct =
 		rawCacheHit !== undefined && Number.isFinite(rawCacheHit)
-			? interfaceText().frame.footer.cacheHitRate(Math.max(0, Math.min(100, Math.round(rawCacheHit))))
+			? Math.max(0, Math.min(100, Math.round(rawCacheHit)))
 			: undefined;
+	const cacheHitText = cacheHitPct !== undefined ? interfaceText().frame.footer.cacheHitRate(cacheHitPct) : undefined;
 	const cacheRemainingMs = source.getCacheRemainingMs?.();
 	let cacheClockText: string | undefined;
+	let compactClockText: string | undefined;
 	if (cacheRemainingMs !== undefined && Number.isFinite(cacheRemainingMs)) {
 		const live = cacheRemainingMs > 0;
 		const seconds = Math.ceil(cacheRemainingMs / 1000);
 		const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 		cacheClockText = live ? `◷ ${clock}` : `◷ ${operator.cacheCold}`;
+		compactClockText = live ? `◷${clock}` : `◷${operator.cacheCold}`;
 	}
 	if (cacheHitText || cacheClockText) {
 		const cacheText = [cacheHitText, cacheClockText].filter(Boolean).join(" ");
@@ -441,11 +444,22 @@ export function buildOperatorPovSegments(
 		const coldWithoutHit =
 			!cacheHitText && cacheRemainingMs !== undefined && Number.isFinite(cacheRemainingMs) && cacheRemainingMs <= 0;
 		const cacheColor = warmWarning ? "warning" : coldWithoutHit ? "dim" : "muted";
+		const compactHitText = cacheHitPct !== undefined ? `${cacheHitPct}%` : undefined;
+		const compactCacheText =
+			compactHitText && compactClockText
+				? `${compactHitText} ${compactClockText}`
+				: !cacheHitText &&
+						compactClockText &&
+						cacheClockText &&
+						!coldWithoutHit &&
+						compactClockText.length < cacheClockText.length
+					? compactClockText
+					: undefined;
 		segments.push({
 			id: "cache",
 			label: operator.cache,
 			value: cacheText,
-			...(cacheHitText && cacheClockText ? { compact: cacheHitText } : {}),
+			...(compactCacheText ? { compact: compactCacheText } : {}),
 			dropOrder: 18,
 			...(warmWarning ? { tone: "warning" as const } : {}),
 			bare: true,
