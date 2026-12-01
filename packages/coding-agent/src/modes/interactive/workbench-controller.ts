@@ -9,7 +9,6 @@ import {
 } from "@caupulican/pi-tui";
 import type { LaneRecord } from "../../core/autonomy/lane-tracker.ts";
 import { backgroundToolInvocationObservations } from "../../core/background-tool-task-controller.ts";
-import { isReadOnlyCodeModeReport } from "../../core/codemode/receipt.ts";
 import type { TaskExecutionMetrics } from "../../core/cost/cost-summary.ts";
 import type { LeaderRow } from "../../core/delegation/leader-view.ts";
 import {
@@ -60,6 +59,7 @@ import {
 	type ExecutionEntry,
 	type ExecutionPreview,
 	isExecutionPreview,
+	isReadOnlyExecuteBatch,
 	type PreviewAttribution,
 	type RowRole,
 } from "./components/workbench-tool-preview.ts";
@@ -464,7 +464,12 @@ export class WorkbenchController {
 	recordBackground(message: AgentMessage): void {
 		if (message.role !== "custom") return;
 		const observations = backgroundToolInvocationObservations(message);
-		for (const observation of observations) this.invocations.record(observation, "background");
+		for (const observation of observations) {
+			this.invocations.record(observation, "background");
+			if (isRecordObject(observation.details) && typeof observation.details.toolName === "string") {
+				void this.afterTool(observation.details.toolName, observation.details, observation.toolCallId);
+			}
+		}
 		if (observations.length) this.refreshExecution();
 	}
 
@@ -939,20 +944,6 @@ export class WorkbenchController {
 const DEFAULT_PREVIEW_LIMIT = 24;
 /** The row headings that belong to the Team block rather than the plan's checklist. */
 const TEAM_SECTIONS: ReadonlySet<string> = new Set(["workers", "backgroundTools"]);
-
-function isReadOnlyExecuteBatch(details: unknown): boolean {
-	if (!isRecordObject(details)) return false;
-	if (isRecordObject(details.codeMode) && details.codeMode.readOnly === false) return false;
-	if (isRecordObject(details.codeMode) && details.codeMode.readOnly === true) {
-		return !(typeof details.codeMode.settledMutations === "number" && details.codeMode.settledMutations > 0);
-	}
-	if (details.kind === "codemode_execute" && details.readOnlyExecute === true && details.settledMutations === 0) {
-		return true;
-	}
-	if (!isRecordObject(details.codeMode)) return false;
-	const { settledMutations, tools } = details.codeMode;
-	return Array.isArray(tools) && isReadOnlyCodeModeReport(tools, settledMutations);
-}
 
 function rowsComponent(model: OrchestrationPanelModel): Component {
 	return { render: (width) => renderOrchestrationPanelRows(theme, model, width), invalidate() {} };

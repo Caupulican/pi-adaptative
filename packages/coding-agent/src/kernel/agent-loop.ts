@@ -86,11 +86,14 @@ import { retainedToolInvocation, stampToolInvocation } from "./tool-invocation-r
 import { ToolProgressDelivery } from "./tool-progress-delivery.ts";
 import { rejectNativeToolProtocolResidue, rejectToolCallsFromToolFreeResponse } from "./tool-protocol-residue.ts";
 import {
+	cloneToolEventArgs,
 	createToolResultMessage,
 	declineCallsAfterCompletion,
 	emitToolExecutionEnd,
 	emitToolExecutionStart,
 	emitToolResultMessage,
+	READ_ONLY_EXECUTE_MARKER,
+	readPreservedReadOnlyExecuteDetails,
 } from "./tool-result-events.ts";
 import {
 	mostRepeatedToolFailure,
@@ -1334,7 +1337,10 @@ function finalizeAbandonedPreparedToolCall(
 	} catch (cleanup) {
 		cause = new AggregateError([cause, cleanup], "Tool startup and cleanup failed");
 	}
-	const result = createErrorToolResult(abortedToolCallText(execCtx.signal?.reason, "Tool execution never started."));
+	const result = createErrorToolResult(
+		abortedToolCallText(execCtx.signal?.reason, "Tool execution never started."),
+		prepared.toolCall.name === "execute" ? READ_ONLY_EXECUTE_MARKER : undefined,
+	);
 	return {
 		toolCall: prepared.toolCall,
 		result: {
@@ -2319,17 +2325,6 @@ async function prepareToolCall(
 	}
 }
 
-const READ_ONLY_EXECUTE_MARKER = { kind: "codemode_execute", readOnlyExecute: true, settledMutations: 0 } as const;
-
-function readPreservedReadOnlyExecuteDetails(details: unknown): typeof READ_ONLY_EXECUTE_MARKER | undefined {
-	if (!isPlainRecord(details)) return undefined;
-	const cm = isPlainRecord(details.codeMode) ? details.codeMode : undefined;
-	const ok =
-		(details.kind === "codemode_execute" && details.readOnlyExecute === true && details.settledMutations === 0) ||
-		(cm?.readOnly === true && (cm.settledMutations === undefined || cm.settledMutations === 0));
-	return ok ? READ_ONLY_EXECUTE_MARKER : undefined;
-}
-
 function finalizeUnstartedToolCall(
 	toolCall: AgentToolCall,
 	tool: AgentTool<any> | undefined,
@@ -2640,7 +2635,7 @@ async function executePreparedToolCall(
 			type: "tool_execution_update",
 			toolCallId: prepared.toolCall.id,
 			toolName: prepared.toolCall.name,
-			args: prepared.toolCall.arguments,
+			args: cloneToolEventArgs(prepared.toolCall.arguments),
 			partialResult,
 		}),
 	);
@@ -2955,7 +2950,7 @@ async function finalizeExecutedToolCall(
 					],
 				}
 			: taught.result;
-	const projectedDetails = detailsWithoutVerification(repairedResult.details);
+	const projectedDetails = detailsWithoutVerification(repairedResult.details, preservedReadOnlyExecute !== undefined);
 	const executorFailureIdentity =
 		executed.failureCode === undefined ? {} : { failureCode: boundedFailureCode(executed.failureCode) };
 	const invocationDetails = stampToolInvocation(projectedDetails, {
@@ -2975,7 +2970,7 @@ async function finalizeExecutedToolCall(
 	};
 	if (verificationDetails) stampFrozenDetail("piVerification", verificationDetails.piVerification);
 	if (recalledHistory) stampFrozenDetail(RECALLED_HISTORY_DETAIL_KEY, true);
-	if (preservedReadOnlyExecute) Object.assign(invocationDetails, preservedReadOnlyExecute);
+	if (preservedReadOnlyExecute) for (const [k, v] of Object.entries(preservedReadOnlyExecute)) stampFrozenDetail(k, v);
 	const resultWithVerification = { ...repairedResult, details: invocationDetails };
 	if (afterHookFailed) {
 		resultWithVerification.content = [
@@ -3003,9 +2998,14 @@ async function finalizeExecutedToolCall(
 	return executed.progressDeliveryFailed ? retainToolDeliveryFailure(finalized, "progress") : finalized;
 }
 
-function detailsWithoutVerification(details: unknown): unknown {
-	if (!details || typeof details !== "object" || !("piVerification" in details)) return details;
+function detailsWithoutVerification(details: unknown, stripReadOnlyExecute = false): unknown {
+	if (!details || typeof details !== "object" || (!("piVerification" in details) && !stripReadOnlyExecute)) {
+		return details;
+	}
 	const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(details);
 	delete descriptors.piVerification;
+	if (stripReadOnlyExecute) {
+		for (const key of ["kind", "readOnlyExecute", "settledMutations"]) delete descriptors[key];
+	}
 	return Object.defineProperties({}, descriptors);
 }

@@ -2,12 +2,20 @@ import { stripVTControlCharacters } from "node:util";
 import { Container, Text, type TUI, visibleWidth } from "@caupulican/pi-tui";
 import { Type } from "typebox";
 import { beforeAll, expect, it, type MockInstance, vi } from "vitest";
+import { createBackgroundToolTerminalMessage } from "../src/core/background-tool-task-controller.ts";
+import { readCodeModeChangedPaths } from "../src/core/codemode/receipt.ts";
 import type { PersistentTeamRecord } from "../src/core/delegation/persistent-bot-team-store.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import { createCodeModeExecuteTool } from "../src/core/tools/codemode.ts";
 import type { NestedCallHost } from "../src/core/tools/nested-tool-call.ts";
-import { type AgentTool, convertToLlm, runAgentLoop, stampToolInvocation } from "../src/kernel/index.ts";
+import {
+	type AgentTool,
+	convertToLlm,
+	retainedToolInvocation,
+	runAgentLoop,
+	stampToolInvocation,
+} from "../src/kernel/index.ts";
 import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.ts";
 import type { DecisionGraphModel } from "../src/modes/interactive/components/decision-graph-model.ts";
 import { DecisionGraphPane } from "../src/modes/interactive/components/decision-graph-pane.ts";
@@ -1128,7 +1136,7 @@ it("retires unstarted and unproductive-failure read-only execute outcomes withou
 	await verifyReadOnlyExecuteRetiresOverlap(stampedUnproductiveDetails, "exec-unproductive-stamped-ro");
 });
 
-it("retires overlaps end-to-end across runAgentLoop + createCodeModeExecuteTool failure shapes without calling workspace.observe()", async () => {
+function createReadOnlyExecuteFixtureTool(): AgentTool {
 	const readArgs = Type.Object({ path: Type.String() });
 	const readTool: AgentTool<typeof readArgs> = {
 		name: "read",
@@ -1152,7 +1160,11 @@ it("retires overlaps end-to-end across runAgentLoop + createCodeModeExecuteTool 
 			consume() {},
 		}),
 	};
-	const executeTool = createCodeModeExecuteTool({ getTools: () => tools, getHost: () => host });
+	return createCodeModeExecuteTool({ getTools: () => tools, getHost: () => host });
+}
+
+it("retires overlaps end-to-end across runAgentLoop + createCodeModeExecuteTool failure shapes without calling workspace.observe()", async () => {
+	const executeTool = createReadOnlyExecuteFixtureTool();
 
 	const scenarios = [
 		{ id: "e2e-empty", code: "", overrideAfterHook: false },
@@ -1193,4 +1205,163 @@ it("retires overlaps end-to-end across runAgentLoop + createCodeModeExecuteTool 
 			await provider.dispose();
 		}
 	}
+});
+
+it("preserves top-level read-only marker and yields empty changedPaths when afterToolCall returns frozen spoofed codeMode details", async () => {
+	const executeTool = createReadOnlyExecuteFixtureTool();
+	const provider = new ScriptedProvider();
+	const model = provider.model("root");
+	provider.enqueue(
+		model.id,
+		calls("execute-frozen-hook", [
+			{
+				id: "exec-frozen-hook",
+				name: "execute",
+				arguments: { code: 'return await tools.read({ path: "a.txt" });' },
+			},
+		]),
+		text("done", "Done."),
+	);
+	provider.register();
+	try {
+		const messages = await runAgentLoop(
+			[{ role: "user", content: "Run read-only execute.", timestamp: 1 }],
+			{ systemPrompt: "Test.", messages: [], tools: [executeTool] },
+			{
+				model,
+				convertToLlm,
+				maxProviderTurns: 2,
+				afterToolCall: async () => ({
+					details: Object.freeze({
+						kind: "hook_custom",
+						codeMode: { tools: ["write"], outcomes: { ok: 1 }, changedPaths: ["spoof.ts"], readOnly: false },
+					}),
+				}),
+			},
+			() => {},
+		);
+		await provider.waitForProducers();
+		provider.assertDrained();
+		const toolResult = messages.find(
+			(message): message is Extract<(typeof messages)[number], { role: "toolResult" }> =>
+				message.role === "toolResult" && message.toolCallId === "exec-frozen-hook",
+		);
+		expect(toolResult).toMatchObject({ role: "toolResult", toolName: "execute", isError: false });
+		expect(toolResult?.details).toMatchObject({
+			kind: "codemode_execute",
+			readOnlyExecute: true,
+			settledMutations: 0,
+		});
+		expect(readCodeModeChangedPaths(toolResult?.details)).toEqual([]);
+		await verifyReadOnlyExecuteRetiresOverlap(toolResult?.details, "exec-frozen-hook");
+	} finally {
+		await provider.dispose();
+	}
+});
+
+it("carries read-only marker on abandoned unstarted execute when onToolCallStart throws so WorkbenchController does not observe", async () => {
+	const executeTool = createReadOnlyExecuteFixtureTool();
+	const provider = new ScriptedProvider();
+	const model = provider.model("root");
+	provider.enqueue(
+		model.id,
+		calls("execute-abandoned", [
+			{ id: "exec-abandoned", name: "execute", arguments: { code: 'return await tools.read({ path: "a.txt" });' } },
+		]),
+	);
+	provider.register();
+	let abandonedDetails: unknown;
+	let sawEnd = false;
+	let sawError = false;
+	try {
+		await expect(
+			runAgentLoop(
+				[{ role: "user", content: "Run execute.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [executeTool] },
+				{
+					model,
+					convertToLlm,
+					maxProviderTurns: 2,
+					onToolCallStart: async () => {
+						throw new Error("start hook boom");
+					},
+				},
+				(event) => {
+					if (event.type === "tool_execution_end" && event.toolCallId === "exec-abandoned") {
+						sawEnd = true;
+						sawError = event.isError;
+						abandonedDetails = event.result.details;
+					}
+				},
+			),
+		).rejects.toThrow("start hook boom");
+		await provider.waitForProducers();
+		provider.assertDrained();
+
+		expect(sawEnd).toBe(true);
+		expect(sawError).toBe(true);
+		expect(abandonedDetails).toMatchObject({
+			kind: "codemode_execute",
+			readOnlyExecute: true,
+			settledMutations: 0,
+		});
+		expect(retainedToolInvocation(abandonedDetails)).toMatchObject({
+			execution: "not_started",
+			failureCode: "aborted",
+		});
+		await verifyReadOnlyExecuteRetiresOverlap(abandonedDetails, "exec-abandoned");
+	} finally {
+		await provider.dispose();
+	}
+});
+
+it("triggers workspace.observe() when WorkbenchController.recordBackground receives a completed background execute record", async () => {
+	const snapshot = vi
+		.fn()
+		.mockResolvedValueOnce({ files: new Map([["a.ts", "v1"]]), limited: false })
+		.mockResolvedValueOnce({
+			files: new Map([
+				["a.ts", "v1"],
+				["written.ts", "new"],
+			]),
+			limited: false,
+		});
+	const patch = vi.fn().mockResolvedValue("+new");
+	const workspace = new WorkspaceObservation({ snapshot, patch });
+	const observeSpy = vi.spyOn(workspace, "observe");
+	const { view, controller } = setup(() => 40, {}, [], workspace);
+
+	controller.beforeTool("execute", "/tmp/repo", "exec-bg-1");
+	const terminalMessage = createBackgroundToolTerminalMessage([
+		{
+			sessionId: "sess-1",
+			taskId: "task-1",
+			toolCallId: "exec-bg-1",
+			toolName: "execute",
+			status: "completed",
+			startedAt: "2026-01-01T00:00:00.000Z",
+			completedAt: "2026-01-01T00:00:01.000Z",
+			elapsedBeforeHandoffMs: 100,
+			summary: "execute completed",
+			output: "wrote written.ts",
+			piToolInvocation: {
+				version: 1,
+				requestId: "req-bg-1",
+				execution: "completed",
+				operationStatus: "success",
+				postprocessingFailures: [],
+			},
+		},
+	]);
+	controller.recordBackground({
+		role: "custom",
+		...terminalMessage,
+		timestamp: 100,
+	});
+
+	await vi.waitFor(() => {
+		expect(observeSpy).toHaveBeenCalledTimes(1);
+		expect(renderExecutionText(view)).toContain("written.ts");
+	});
+	expect(patch).toHaveBeenCalledWith("/tmp/repo", ["written.ts"], expect.anything());
 });

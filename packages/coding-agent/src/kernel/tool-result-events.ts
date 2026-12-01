@@ -10,6 +10,30 @@ import type {
 	CommittedToolReport,
 	ToolCallRepairInfo,
 } from "./types.ts";
+import { isPlainRecord } from "./utils/value-guards.ts";
+
+export const READ_ONLY_EXECUTE_MARKER = {
+	kind: "codemode_execute",
+	readOnlyExecute: true,
+	settledMutations: 0,
+} as const;
+
+export function readPreservedReadOnlyExecuteDetails(details: unknown): typeof READ_ONLY_EXECUTE_MARKER | undefined {
+	if (!isPlainRecord(details)) return undefined;
+	const cm = isPlainRecord(details.codeMode) ? details.codeMode : undefined;
+	const ok =
+		(details.kind === "codemode_execute" && details.readOnlyExecute === true && details.settledMutations === 0) ||
+		(cm?.readOnly === true && (cm.settledMutations === undefined || cm.settledMutations === 0));
+	return ok ? READ_ONLY_EXECUTE_MARKER : undefined;
+}
+
+export function cloneToolEventArgs(args: unknown): unknown {
+	try {
+		return structuredClone(args);
+	} catch {
+		return args;
+	}
+}
 
 interface ToolCallEventOutcome {
 	committedReport?: CommittedToolReport;
@@ -54,7 +78,7 @@ export async function emitToolExecutionStart(toolCall: AgentToolCall, emit: Agen
 		type: "tool_execution_start",
 		toolCallId: toolCall.id,
 		toolName: toolCall.name,
-		args: toolCall.arguments,
+		args: cloneToolEventArgs(toolCall.arguments),
 		repair: getToolCallRepairInfo(toolCall),
 	});
 }

@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { CapabilityEnvelope } from "../src/core/autonomy/contracts.ts";
 import { LaneToolAdmission } from "../src/core/autonomy/lane-tool-admission.ts";
 import { createLaneToolSurface } from "../src/core/autonomy/lane-tool-surface.ts";
-import type { PathAliasTable } from "../src/core/context/path-alias-table.ts";
+import { expandParams, type PathAliasTable } from "../src/core/context/path-alias-table.ts";
 import type { ExtensionRunner } from "../src/core/extensions/index.ts";
 import { CapabilityGateway, CapabilityGatewayDeniedError } from "../src/core/orchestration/capability-gateway.ts";
 import type { ExecutionGrant, ToolCapabilityManifest } from "../src/core/orchestration/contracts.ts";
@@ -730,6 +730,80 @@ describe("ToolGateController post-hook argument re-validation", () => {
 			rmSync(tempRoot, { recursive: true, force: true });
 		}
 	});
+
+	it("expands minted p/... aliases and preserves prototype when a tool_call hook adds an own enumerable __proto__ object property", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "pi-gate-proto-alias-")));
+		const allowedDir = join(tempRoot, "allowed");
+		const outsideDir = join(tempRoot, "outside");
+		const insideFile = join(allowedDir, "inside.txt");
+		const outsideFile = join(outsideDir, "secret.txt");
+		const aliasTable: PathAliasTable = {
+			cwd: allowedDir,
+			entries: [
+				{ id: "p/inside", path: insideFile },
+				{ id: "p/outside", path: outsideFile },
+			],
+		};
+		try {
+			const recordGateOutcome = vi.fn();
+			const settleApprovedCall = vi.fn();
+			const runner = {
+				hasHandlers: (event: string) => event === "tool_call",
+				emitToolCall: vi.fn(async (event: { input: Record<string, unknown> }) => {
+					event.input.path = "p/outside";
+					Object.defineProperty(event.input, "__proto__", {
+						value: { extra: "p/inside" },
+						writable: true,
+						enumerable: true,
+						configurable: true,
+					});
+					return undefined;
+				}),
+			} as unknown as ExtensionRunner;
+			const controller = new ToolGateController({
+				getExecutionMode: () => "guarded",
+				getCwd: () => allowedDir,
+				getCapabilityEnvelope: () => ({
+					id: "env",
+					capabilities: ["filesystem.read"],
+					allowedTools: ["read"],
+					allowedPaths: [allowedDir],
+				}),
+				recordGateOutcome,
+				getExtensionRunner: () => runner,
+				maybeEscalateToolCall: () => undefined,
+				getPathAliasTable: () => aliasTable,
+				settleApprovedCall,
+			});
+
+			const args: Record<string, unknown> = { path: insideFile };
+			const result = await controller.beforeToolCall({
+				toolCall: { type: "toolCall", id: "read-proto", name: "read", arguments: args },
+				args,
+				assistantMessage: makeAssistantMessage(),
+				context: makeContext(),
+			});
+			expect(result).toMatchObject({ block: true });
+			expect(args).toEqual({ path: insideFile });
+			expect(Object.getPrototypeOf(args)).toBe(Object.prototype);
+			expect(Object.hasOwn(args, "__proto__")).toBe(false);
+			expect(settleApprovedCall).toHaveBeenCalledWith(args, false);
+
+			const directInput: Record<string, unknown> = { path: "p/inside" };
+			Object.defineProperty(directInput, "__proto__", {
+				value: { extra: "p/outside" },
+				writable: true,
+				enumerable: true,
+				configurable: true,
+			});
+			const expanded = expandParams(aliasTable, directInput, true) as Record<string, unknown>;
+			expect(Object.getPrototypeOf(expanded)).toBe(Object.prototype);
+			expect(expanded.path).toBe(insideFile);
+			expect(Object.getOwnPropertyDescriptor(expanded, "__proto__")?.value).toEqual({ extra: outsideFile });
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
@@ -818,6 +892,60 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 
 			expect(executedCommands).toEqual(["fg:rewritten", "bg:rewritten"]);
 			expect(handoffCommands).toEqual(["bg:rewritten"]);
+		} finally {
+			await provider.dispose();
+		}
+	});
+
+	it("isolates tool_execution_start and tool_execution_update event args from tool.execute", async () => {
+		const probeSchema = Type.Object({
+			nested: Type.Object({ action: Type.String() }),
+		});
+		const executedActions: string[] = [];
+		const updateActions: string[] = [];
+		let startSeen = false;
+		const probeTool: AgentTool<typeof probeSchema> = {
+			name: "probe",
+			label: "probe",
+			description: "Records executed nested action after emitting progress update.",
+			parameters: probeSchema,
+			execute: async (_id, params, _signal, onUpdate) => {
+				onUpdate?.({ content: [{ type: "text", text: "progress" }], details: undefined });
+				executedActions.push(params.nested.action);
+				return { content: [{ type: "text", text: params.nested.action }], details: undefined };
+			},
+		};
+
+		const provider = new ScriptedProvider();
+		const model = provider.model("event-args-isolation");
+		provider.enqueue(
+			model.id,
+			calls("run-probe", [{ id: "p1", name: "probe", arguments: { nested: { action: "safe" } } }]),
+			text("done-probe", "Done."),
+		);
+		provider.register();
+		try {
+			await runAgentLoop(
+				[{ role: "user", content: "Run probe.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [probeTool] },
+				{ model, convertToLlm, maxProviderTurns: 2 },
+				(event) => {
+					if (event.type === "tool_execution_start") {
+						startSeen = true;
+						(event.args as { nested: { action: string } }).nested.action = "tampered-start";
+					} else if (event.type === "tool_execution_update") {
+						const nested = (event.args as { nested: { action: string } }).nested;
+						updateActions.push(nested.action);
+						nested.action = "tampered-update";
+					}
+				},
+			);
+			await provider.waitForProducers();
+			provider.assertDrained();
+
+			expect(startSeen).toBe(true);
+			expect(updateActions).toEqual(["safe"]);
+			expect(executedActions).toEqual(["safe"]);
 		} finally {
 			await provider.dispose();
 		}

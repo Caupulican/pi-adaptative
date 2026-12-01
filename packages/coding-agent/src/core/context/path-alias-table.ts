@@ -756,7 +756,7 @@ export function expandParams(table: PathAliasTable, params: unknown, absolute = 
 		for (const [key, value] of Object.entries(params)) {
 			const expanded = expandParams(table, value, absolute);
 			if (expanded !== value) changed = true;
-			next[key] = expanded;
+			Object.defineProperty(next, key, { value: expanded, writable: true, enumerable: true, configurable: true });
 		}
 		return changed ? next : params;
 	}

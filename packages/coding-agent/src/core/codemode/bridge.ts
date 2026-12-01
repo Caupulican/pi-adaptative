@@ -2,7 +2,7 @@
  * In-process CodeMode tool bridge routing confined script `tools.*` calls through `startNestedCall`.
  */
 
-import { realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import type { ImageContent } from "@caupulican/pi-ai";
@@ -108,6 +108,7 @@ function canonicalizeMutationPath(normalized: string, isWin: boolean): string {
 	const api = isWin ? win32 : posix;
 	const missing: string[] = [];
 	let probe = normalized;
+	let hops = 0;
 	while (true) {
 		try {
 			const real = realpathSync(probe);
@@ -115,6 +116,17 @@ function canonicalizeMutationPath(normalized: string, isWin: boolean): string {
 		} catch (error) {
 			if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT") {
 				return foldNativeCase(normalized);
+			}
+			if (hops < 40) {
+				try {
+					if (lstatSync(probe).isSymbolicLink()) {
+						probe = api.resolve(api.dirname(probe), readlinkSync(probe));
+						hops++;
+						continue;
+					}
+				} catch {
+					// Probe is not a readable symlink; continue walking up to an existing parent.
+				}
 			}
 			const parent = api.dirname(probe);
 			if (parent === probe) return foldNativeCase(normalized);

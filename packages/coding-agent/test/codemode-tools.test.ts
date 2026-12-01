@@ -530,22 +530,21 @@ it("immediately rejects queued concurrency waiters on abort and abandons reserva
 	const gate = Promise.withResolvers<void>();
 	const slotsFull = Promise.withResolvers<void>();
 	const allAdmitted = Promise.withResolvers<void>();
+	const queuedAbandoned = Promise.withResolvers<void>();
 	let started = 0;
 	let active = 0;
 	let admitted = 0;
 	let abandoned = 0;
-	const slow = fixtureTool("read", async (path, signal) => {
+	const slow = fixtureTool("read", async (path) => {
 		started++;
 		active++;
 		if (active === MAX_CODEMODE_CONCURRENT_CALLS) slotsFull.resolve();
-		await Promise.race([
-			gate.promise,
-			new Promise<void>((_, reject) =>
-				signal?.addEventListener("abort", () => reject(signal.reason), { once: true }),
-			),
-		]);
-		active--;
-		return path;
+		try {
+			await gate.promise;
+			return path;
+		} finally {
+			active--;
+		}
 	});
 	const { execute } = surface([slow], async () => {
 		admitted++;
@@ -556,12 +555,12 @@ it("immediately rejects queued concurrency waiters on abort and abandons reserva
 			finish: async (result, isError) => ({ ...result, isError }),
 			abandon() {
 				abandoned++;
+				if (abandoned === total - started) queuedAbandoned.resolve();
 			},
 			consume() {},
 		};
 	});
 	const parentAbort = new AbortController();
-	let gateResolved = false;
 	const run = execute.execute(
 		"abort-queue",
 		{
@@ -578,14 +577,15 @@ it("immediately rejects queued concurrency waiters on abort and abandons reserva
 		expect(started).toBe(MAX_CODEMODE_CONCURRENT_CALLS);
 		expect(admitted).toBe(total);
 		parentAbort.abort(new Error("stop queue"));
-		await expect(run).rejects.toThrow(/aborted|cancel|stop queue/i);
-		expect(gateResolved).toBe(false);
+		await Promise.race([queuedAbandoned.promise, run]);
+		expect(active).toBe(MAX_CODEMODE_CONCURRENT_CALLS);
+		expect(started).toBe(MAX_CODEMODE_CONCURRENT_CALLS);
 		expect(abandoned).toBe(total - started);
 	} finally {
 		parentAbort.abort();
-		gateResolved = true;
 		gate.resolve();
 	}
+	await expect(run).rejects.toThrow(/aborted|cancel|stop queue/i);
 });
 
 it("preserves Windows backslash paths in execute scripts while still expanding nested tool path aliases", async () => {
@@ -1544,6 +1544,19 @@ it("accepts extension-only and hook-errored mutation receipts while rejecting un
 			},
 		}),
 	).toEqual([]);
+
+	expect(
+		readCodeModeChangedPaths({
+			kind: "codemode_execute",
+			readOnlyExecute: true,
+			settledMutations: 0,
+			codeMode: {
+				tools: ["write"],
+				outcomes: { ok: 1 },
+				changedPaths: ["spoof.ts"],
+			},
+		}),
+	).toEqual([]);
 });
 
 it("invalidates resolveCodeModeToolByName and searchCodeModeCatalog when a tool is renamed in place", () => {
@@ -1910,6 +1923,36 @@ it.skipIf(process.platform === "win32")(
 					],
 					expectedFirstOrder: ["custom_mutate:link/shared.txt"],
 					expectedFinalOrder: ["custom_mutate:link/shared.txt", "custom_mutate:real/shared.txt"],
+				},
+			);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+it.skipIf(process.platform === "win32")(
+	"serializes mutations targeting a dangling leaf symlink and its non-existent target",
+	async () => {
+		const dir = await mkdtemp(join(tmpdir(), "codemode-dangling-symlink-"));
+		const realDir = join(dir, "real");
+		const targetPath = join(realDir, "not-yet.txt");
+		const linkPath = join(dir, "dangling.txt");
+		await mkdir(realDir);
+		await symlink(targetPath, linkPath);
+		try {
+			await assertSerializedPairWithTools(
+				`return await Promise.all([tools.custom_mutate({ path: ${JSON.stringify(linkPath)} }), tools.custom_mutate({ path: ${JSON.stringify(targetPath)} })]);`,
+				{
+					cwd: dir,
+					createTools: (wrap) => [
+						wrap({
+							...fixtureTool("custom_mutate", (path) => `mutated:${path}`),
+							mutationTarget: (args: { path?: string }) => args?.path,
+						}),
+					],
+					expectedFirstOrder: [`custom_mutate:${linkPath}`],
+					expectedFinalOrder: [`custom_mutate:${linkPath}`, `custom_mutate:${targetPath}`],
 				},
 			);
 		} finally {

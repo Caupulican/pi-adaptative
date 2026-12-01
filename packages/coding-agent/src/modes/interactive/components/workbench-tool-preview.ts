@@ -1,6 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { type Component, visibleWidth, wrapTextWithAnsi } from "@caupulican/pi-tui";
+import { isReadOnlyCodeModeReport } from "../../../core/codemode/receipt.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { shortModelName } from "../../../core/route-text.ts";
 import type { SemanticEvaluationRecord } from "../../../core/system-one/semantic-evaluation-ledger.ts";
@@ -494,4 +495,19 @@ export function createWorkbenchToolPreview(
 		...(attribution ? { by: attribution } : {}),
 		...(styled.length ? { outputLabel, body: styled, numbered: !diff, summary } : {}),
 	});
+}
+
+/** Whether an `execute` batch touched zero mutations and ran only read-only tools. */
+export function isReadOnlyExecuteBatch(details: unknown): boolean {
+	if (!isRecordObject(details)) return false;
+	if (details.kind === "codemode_execute" && details.readOnlyExecute === true && details.settledMutations === 0) {
+		return true;
+	}
+	if (isRecordObject(details.codeMode) && details.codeMode.readOnly === false) return false;
+	if (isRecordObject(details.codeMode) && details.codeMode.readOnly === true) {
+		return !(typeof details.codeMode.settledMutations === "number" && details.codeMode.settledMutations > 0);
+	}
+	if (!isRecordObject(details.codeMode)) return false;
+	const { settledMutations, tools } = details.codeMode;
+	return Array.isArray(tools) && isReadOnlyCodeModeReport(tools, settledMutations);
 }
