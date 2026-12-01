@@ -143,7 +143,12 @@ export interface NestedCallOutcome extends NestedOutputEvidence {
 
 /** A sub-call that is admitted and waiting to run, or one already settled. */
 export type StartedNestedCall =
-	| { readonly args: Readonly<Record<string, unknown>>; run: () => Promise<NestedCallOutcome> }
+	| {
+			readonly args: Readonly<Record<string, unknown>>;
+			run: () => Promise<NestedCallOutcome>;
+			/** Release the pre-acquired admission and binding if `run()` will never execute. */
+			abandon: () => void;
+	  }
 	| { settled: NestedCallOutcome };
 
 export function refusedNestedOutcome(diagnostic: string, correction?: string): NestedCallOutcome {
@@ -288,9 +293,22 @@ export async function startNestedCall(
 		return { settled: refusedNestedOutcome(admission.reason, admission.correction) };
 	}
 	const executor = binding?.tool ?? tool;
+	let claimed = false;
+	const abandon = (): void => {
+		if (claimed) return;
+		claimed = true;
+		try {
+			admission.abandon();
+		} finally {
+			binding?.release();
+		}
+	};
 	return {
 		args,
+		abandon,
 		run: async () => {
+			if (claimed) return outcomeFromThrown(signal?.reason, signal);
+			claimed = true;
 			try {
 				if (signal?.aborted) {
 					admission.abandon();

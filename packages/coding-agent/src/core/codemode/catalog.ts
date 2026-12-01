@@ -265,11 +265,15 @@ function deduplicateTools(tools: readonly CodeModeSourceTool[]): CodeModeSourceT
 	return unique;
 }
 
+const bindingCache = new WeakMap<readonly CodeModeSourceTool[], CodeModeResolvedBinding[]>();
+
 /**
  * Resolve tool entries along with safe namespace/member aliases so `catalog.ts` and `bridge.ts`
  * expose identical call paths.
  */
 export function resolveCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeModeResolvedBinding[] {
+	const cached = bindingCache.get(tools);
+	if (cached) return cached;
 	const uniqueTools = deduplicateTools(tools);
 	const rawNamespaces = new Set<string>();
 	const rawTopLevelNames = new Set<string>();
@@ -298,7 +302,7 @@ export function resolveCodeModeToolBindings(tools: readonly CodeModeSourceTool[]
 		if (safeFlat) safeFlatCounts.set(safeFlat, (safeFlatCounts.get(safeFlat) ?? 0) + 1);
 	}
 
-	return uniqueTools.map((tool) => {
+	const resolved = uniqueTools.map((tool) => {
 		const { namespace, member } = splitNamespace(tool.name);
 		const category = inferCategory(tool.name, namespace);
 		const summary = summarizeDescription(tool.description);
@@ -377,6 +381,8 @@ export function resolveCodeModeToolBindings(tools: readonly CodeModeSourceTool[]
 			},
 		};
 	});
+	bindingCache.set(tools, resolved);
+	return resolved;
 }
 
 export function buildCodeModeCatalog(tools: readonly CodeModeSourceTool[]): CodeModeToolEntry[] {

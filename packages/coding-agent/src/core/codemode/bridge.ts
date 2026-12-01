@@ -57,20 +57,70 @@ function emptyOutcomes(): Record<CodeModeOutcome, number> {
 	return { ok: 0, refused: 0, error: 0, limit: 0, cancelled: 0 };
 }
 
-function createConcurrencyLimiter(limit: number): <T>(task: () => Promise<T>) => Promise<T> {
+type LimiterWaiter = {
+	readonly grant: () => void;
+};
+
+function abortError(signal: AbortSignal | undefined): Error {
+	return signal?.reason instanceof Error ? signal.reason : new Error("Operation aborted");
+}
+
+function createConcurrencyLimiter(limit: number): <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T> {
 	let active = 0;
-	const waiters: (() => void)[] = [];
-	return async (task) => {
-		if (active >= limit) await new Promise<void>((resolve) => waiters.push(resolve));
-		else active++;
+	const waiters: LimiterWaiter[] = [];
+	return async (task, signal) => {
+		if (signal?.aborted) throw abortError(signal);
+		if (active >= limit) {
+			await new Promise<void>((resolve, reject) => {
+				let settled = false;
+				const entry: LimiterWaiter = {
+					grant: () => {
+						if (settled) return;
+						settled = true;
+						signal?.removeEventListener("abort", onAbort);
+						resolve();
+					},
+				};
+				const onAbort = () => {
+					if (settled) return;
+					settled = true;
+					const idx = waiters.indexOf(entry);
+					if (idx !== -1) waiters.splice(idx, 1);
+					reject(abortError(signal));
+				};
+				waiters.push(entry);
+				signal?.addEventListener("abort", onAbort, { once: true });
+			});
+		} else {
+			active++;
+		}
 		try {
+			if (signal?.aborted) throw abortError(signal);
 			return await task();
 		} finally {
 			const next = waiters.shift();
-			if (next) next();
+			if (next) next.grant();
 			else active--;
 		}
 	};
+}
+
+function waitForSignalOrPromise(promise: Promise<unknown>, signal: AbortSignal): Promise<void> {
+	if (signal.aborted) return Promise.reject(abortError(signal));
+	return new Promise<void>((resolve, reject) => {
+		const onAbort = () => reject(abortError(signal));
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			() => {
+				signal.removeEventListener("abort", onAbort);
+				resolve();
+			},
+			() => {
+				signal.removeEventListener("abort", onAbort);
+				resolve();
+			},
+		);
+	});
 }
 
 function clipOneLine(text: string, maxChars: number): string {
@@ -124,6 +174,8 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 
 	let calls = 0;
 	let closed = false;
+	let reportFrozen = false;
+	let unsettledAfterAbort = 0;
 	const toolsUsed: string[] = [];
 	const byTool: Record<string, number> = Object.create(null);
 	const outcomes = emptyOutcomes();
@@ -146,9 +198,11 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 		ms: Date.now() - startedAt,
 		trace: [...trace],
 		...(settledMutations > 0 ? { settledMutations, changedPaths: [...changedPaths] } : {}),
+		...(unsettledAfterAbort > 0 ? { unsettledAfterAbort } : {}),
 	});
 
 	const recordToolUse = (toolName: string): void => {
+		if (reportFrozen) return;
 		if (!toolsUsed.includes(toolName)) toolsUsed.push(toolName);
 		byTool[toolName] = (byTool[toolName] ?? 0) + 1;
 	};
@@ -160,6 +214,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 		startedCallMs: number,
 		reason?: string,
 	): void => {
+		if (reportFrozen) return;
 		outcomes[outcome]++;
 		if (trace.length < MAX_CODEMODE_TRACE_LINES) {
 			trace.push({
@@ -195,7 +250,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 	};
 
 	const retainOutcomeImages = (images: readonly ImageContent[] | undefined): void => {
-		if (!images?.length) return;
+		if (reportFrozen || !images?.length) return;
 		for (const image of images) {
 			if (attachedImages.length >= MAX_CODEMODE_IMAGES) break;
 			const bytes = Buffer.byteLength(image.data, "utf8");
@@ -282,8 +337,10 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 			const callSignal = AbortSignal.any([runAbort.signal, callTimeout.signal]);
 			const id = `${options.parentToolCallId}#${n}`;
 			const mutation = isCodeModeMutationTool(toolName);
+			let abandonStarted: (() => void) | undefined;
 			try {
-				const admission = admissionTail.then(() =>
+				const prevAdmission = admissionTail;
+				const admission = waitForSignalOrPromise(prevAdmission, callSignal).then(() =>
 					startNestedCall(options.host, options.parentToolCallId, id, toolName, rawRecord, callSignal),
 				);
 				admissionTail = admission.catch(() => undefined);
@@ -291,13 +348,17 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 				if (!("run" in started)) {
 					return settleOutcome(n, toolName, startedCallMs, started.settled, callTimeout.signal.aborted);
 				}
-				const { args, run } = started;
+				const { args, run, abandon } = started;
+				abandonStarted = abandon;
 				const guardedRun = async (): Promise<NestedCallOutcome> => {
 					callSignal.throwIfAborted();
 					return run();
 				};
-				const outcome = await runBody(mutation ? () => runMutation(guardedRun) : guardedRun);
-				if (mutation && outcome.bodySucceeded) {
+				const outcome = await runBody(
+					mutation ? () => runMutation(guardedRun, callSignal) : guardedRun,
+					callSignal,
+				);
+				if (!reportFrozen && mutation && outcome.bodySucceeded) {
 					settledMutations++;
 					const path = args.path;
 					if (typeof path === "string" && path.length > 0 && !changedPaths.includes(path)) {
@@ -306,6 +367,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 				}
 				return settleOutcome(n, toolName, startedCallMs, outcome, callTimeout.signal.aborted);
 			} catch (error) {
+				abandonStarted?.();
 				if (
 					error instanceof ToolRefusedError ||
 					error instanceof ToolFailedError ||
@@ -441,6 +503,10 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 
 	const close = (): CodeModeReport => {
 		abort();
+		if (!reportFrozen) {
+			unsettledAfterAbort = inflight.size;
+			reportFrozen = true;
+		}
 		return snapshot();
 	};
 

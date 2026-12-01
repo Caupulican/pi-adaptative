@@ -140,3 +140,128 @@ it("layers Code Mode settings by scope and merges partial updates", () => {
 	settings.setCodeModeSettings({ enabled: true }, "project");
 	expect(settings.getCodeModeSettings()).toEqual({ enabled: true, surface: "hybrid" });
 });
+
+it("cuts prompt and wire tool bloat in Pure Code Mode while preserving prompt cache stability and full workflows", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-code-mode-bloat-"));
+	const makeSession = async (surface: "pure" | "hybrid") => {
+		const agentDir = join(root, `agent-${surface}`);
+		const settingsManager = SettingsManager.inMemory({
+			codeMode: { enabled: true, surface },
+			modelCapability: { mode: "full" },
+			systemOne: { enabled: false },
+			modelRouter: { enabled: false },
+			compaction: { enabled: false },
+			retry: { enabled: false },
+			memorySystem: "okf",
+			contextPolicy: { memory: { enabled: false, includeInPrompt: false } },
+			autoLearn: { enabled: false },
+			proactivity: { enabled: false },
+		});
+		const authStorage = AuthStorage.inMemory({ openai: { type: "api_key", key: "synthetic" } });
+		const modelRegistry = ModelRegistry.create(authStorage, join(root, `models-${surface}.json`));
+		const model = modelRegistry.find("openai", "gpt-4.1");
+		if (!model) throw new Error("Missing test model");
+		const resourceLoader = new DefaultResourceLoader({
+			cwd: root,
+			agentDir,
+			settingsManager,
+			installMissingPackages: false,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await resourceLoader.reload();
+		return createAgentSession({
+			cwd: root,
+			agentDir,
+			modelRegistry,
+			model,
+			authStorage,
+			settingsManager,
+			resourceLoader,
+			pinnedModel: true,
+			isExplicitModel: true,
+			systemOneEnabled: false,
+		});
+	};
+	try {
+		const { session: pure } = await makeSession("pure");
+		const { session: hybrid } = await makeSession("hybrid");
+		try {
+			const pureWire = projectToolsForProvider(pure.agent.state.tools);
+			const hybridWire = projectToolsForProvider(hybrid.agent.state.tools);
+			expect(pureWire.map((t) => t.name)).toEqual(["search", "execute"]);
+			expect(JSON.stringify(pureWire).length).toBeLessThan(JSON.stringify(hybridWire).length * 0.25);
+
+			const purePrompt = pure.agent.state.systemPrompt;
+			const hybridPrompt = hybrid.agent.state.systemPrompt;
+			expect(purePrompt.length).toBeLessThan(hybridPrompt.length);
+			expect(purePrompt).toContain("- search:");
+			expect(purePrompt).toContain("- execute:");
+			expect(purePrompt).not.toContain("- read: Read a file");
+			expect(purePrompt).not.toContain("- bash: Run shell commands");
+			expect(purePrompt).toContain("CODE MODE");
+			expect(hybridPrompt).toContain("- read: Read a file");
+
+			// System prompt remains byte-identical across same-day rebuilds for CacheCustody stability.
+			pure.setActiveToolsByName(pure.getActiveToolNames());
+			expect(pure.agent.state.systemPrompt).toBe(purePrompt);
+
+			// Real multi-file parallel read + regex + edit workflow under Pure Code Mode.
+			writeFileSync(join(root, "a.ts"), "export async function alpha() { return 1; }\n");
+			writeFileSync(join(root, "b.ts"), "export function beta() { return 2; }\n");
+			let step = 0;
+			pure.agent.streamFn = (usedModel) => {
+				step++;
+				const message: AssistantMessage = {
+					role: "assistant",
+					api: usedModel.api,
+					provider: usedModel.provider,
+					model: usedModel.id,
+					usage: createEmptyUsage(),
+					timestamp: Date.now(),
+					stopReason: step === 1 ? "toolUse" : "stop",
+					content:
+						step === 1
+							? [
+									{
+										type: "toolCall",
+										id: "batch-workflow",
+										name: "execute",
+										arguments: {
+											code: `
+												const [a, b] = await Promise.all([tools.read({path:"a.ts"}), tools.read({path:"b.ts"})]);
+												const fns = [...(a + "\\n" + b).matchAll(/export\\s+(?:async\\s+)?function\\s+(\\w+)/g)].map(m => m[1]);
+												await tools.edit({path:"b.ts", edits:[{oldText:"return 2;", newText:"return 42;"}]});
+												const cat = search({ query: "delegate" });
+												return { fns, delegated: cat.matches.map(m => m.name) };
+											`,
+										},
+									},
+								]
+							: [{ type: "text", text: "Workflow done." }],
+				};
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "done", reason: step === 1 ? "toolUse" : "stop", message });
+					stream.end();
+				});
+				return stream;
+			};
+			await pure.prompt("Extract functions and update b.ts.");
+			await pure.waitForForegroundIdle();
+			const res = pure.agent.state.messages.find((m) => m.role === "toolResult" && m.toolName === "execute");
+			expect(res).toMatchObject({ isError: false });
+			expect(JSON.stringify(res)).toContain("alpha");
+			expect(JSON.stringify(res)).toContain("beta");
+			expect(JSON.stringify(res)).toContain("delegate");
+		} finally {
+			await Promise.all([pure.disposeAndWait(), hybrid.disposeAndWait()]);
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

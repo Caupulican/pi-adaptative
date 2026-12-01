@@ -7,10 +7,15 @@ import { CodeModeLimitError, CodeModeRuntimeError, CodeModeSecurityError } from 
 import {
 	BoundedText,
 	boundedJoin,
-	chargeRegExp,
-	safeRegExp,
+	execSafeRegExp,
+	matchAllSafeString,
+	matchSafeString,
+	replaceSafeString,
 	scriptNumber,
 	scriptString,
+	searchSafeString,
+	splitSafeString,
+	testSafeRegExp,
 	transformBoundedString,
 	walkArray,
 } from "./native-bounds.ts";
@@ -428,71 +433,23 @@ function resolveStringMethod(str: string, method: string, args: readonly unknown
 			return budget.trackString(str.repeat(count));
 		}
 		case "split": {
-			const delimiter = args[0] as string | RegExp | undefined;
-			if (delimiter instanceof RegExp) chargeRegExp(delimiter, str, budget);
-			budget.trackWork(str.length + 1);
-			const limit = args[1] === undefined ? Infinity : scriptNumber(args[1], budget) >>> 0;
-			const parts =
-				delimiter === undefined
-					? limit
-						? [str]
-						: []
-					: str.split(delimiter, Math.min(limit, budget.maxAllocations + 1));
-			budget.trackAlloc(parts.length + 1);
-			return parts;
+			const limit = args[1] === undefined ? undefined : scriptNumber(args[1], budget);
+			return splitSafeString(str, args[0], limit, budget);
 		}
 		case "match":
+			return matchSafeString(str, args[0], budget);
 		case "matchAll":
-		case "search": {
-			const rx =
-				args[0] instanceof RegExp
-					? args[0]
-					: safeRegExp(scriptString(args[0] ?? "", budget), method === "matchAll" ? "g" : "");
-			chargeRegExp(rx, str, budget);
-			if (method === "search") return str.search(rx);
-			if (method === "matchAll") return str.matchAll(rx);
-			const matches = str.match(rx);
-			if (matches) budget.trackAlloc(matches.length + 1);
-			return matches;
-		}
+			return matchAllSafeString(str, args[0], budget);
+		case "search":
+			return searchSafeString(str, args[0], budget);
 		case "replace":
 		case "replaceAll": {
-			const search = args[0] instanceof RegExp ? args[0] : scriptString(args[0], budget);
-			if (search instanceof RegExp) chargeRegExp(search, str, budget);
-			budget.trackWork(str.length + 1);
 			const replacer = args[1];
-			const out = new BoundedText(budget.maxStringBytes);
-			let from = 0;
-			const replace = (match: string, offset: number) => {
-				out.append(str.slice(from, offset));
-				from = offset + match.length;
-				if (isVMClosure(replacer) || isVMHostFn(replacer) || typeof replacer === "function") {
-					out.append(scriptString(callCallableSync(replacer, undefined, [match, offset, str]), budget));
-				} else {
-					const template = scriptString(replacer, budget);
-					budget.trackWork(template.length + 1);
-					let at = 0;
-					for (const part of template.matchAll(/\$([$&`'])/g)) {
-						out.append(template.slice(at, part.index));
-						out.append(
-							part[1] === "$"
-								? "$"
-								: part[1] === "&"
-									? match
-									: part[1] === "`"
-										? str.slice(0, offset)
-										: str.slice(from),
-						);
-						at = part.index + 2;
-					}
-					out.append(template.slice(at));
-				}
-				return "";
-			};
-			if (method === "replace") str.replace(search, replace);
-			else str.replaceAll(search, replace);
-			out.append(str.slice(from));
-			return out.finish();
+			const invokeReplacer =
+				isVMClosure(replacer) || isVMHostFn(replacer) || typeof replacer === "function"
+					? (cbArgs: readonly unknown[]) => callCallableSync(replacer, undefined, cbArgs)
+					: undefined;
+			return replaceSafeString(str, args[0], replacer, method === "replaceAll", budget, invokeReplacer);
 		}
 		case "toString":
 		case "valueOf":
@@ -546,8 +503,10 @@ export function invokeBuiltinMethod(
 	if (target instanceof RegExp && (prop === "test" || prop === "exec" || prop === "toString")) {
 		if (prop === "toString") return { handled: true, value: target.toString() };
 		const input = scriptString(args[0] ?? "", budget);
-		chargeRegExp(target, input, budget);
-		return { handled: true, value: prop === "test" ? target.test(input) : target.exec(input) };
+		return {
+			handled: true,
+			value: prop === "test" ? testSafeRegExp(target, input, budget) : execSafeRegExp(target, input, budget),
+		};
 	}
 	if (
 		(target instanceof Map || target instanceof Set || target instanceof URLSearchParams) &&

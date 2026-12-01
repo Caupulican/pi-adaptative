@@ -55,8 +55,17 @@ export function codeModePrompt(
 		);
 		let index = "";
 		for (const line of buildCodeModePromptIndex(tools).split("\n")) {
-			if (index.length + line.length + 1 > indexBudget) continue;
-			index += `${line}\n`;
+			if (!line) continue;
+			const nextLen = index.length + line.length + 1;
+			if (nextLen <= indexBudget) {
+				index += `${line}\n`;
+				continue;
+			}
+			const remaining = indexBudget - index.length - 1;
+			if (remaining >= 24) {
+				index += `${line.slice(0, remaining - 1).trimEnd()}…\n`;
+			}
+			break;
 		}
 		if (index.trim()) sections.push(index.trimEnd());
 	}

@@ -53,6 +53,7 @@ export interface CodeModeReport {
 	readonly trace: readonly CodeModeTraceEntry[];
 	readonly changedPaths?: readonly string[];
 	readonly settledMutations?: number;
+	readonly unsettledAfterAbort?: number;
 }
 
 /**
@@ -141,7 +142,11 @@ export function summarizeCodeModeReport(report: CodeModeReport): string {
 	};
 	const failedSummary = renderCountList(failures);
 	const noun = report.calls === 1 ? "tool call" : "tool calls";
-	return failedSummary ? `${report.calls} ${noun}, ${failedSummary}` : `${report.calls} ${noun}`;
+	const unsettledPart =
+		report.unsettledAfterAbort && report.unsettledAfterAbort > 0 ? `, ${report.unsettledAfterAbort} unsettled` : "";
+	return failedSummary
+		? `${report.calls} ${noun}, ${failedSummary}${unsettledPart}`
+		: `${report.calls} ${noun}${unsettledPart}`;
 }
 
 function formatTraceEntry(entry: CodeModeTraceEntry): string {
@@ -152,11 +157,15 @@ function formatTraceEntry(entry: CodeModeTraceEntry): string {
 /** Bounded multi-line trace of the nested tool calls made during an `execute` run. */
 export function formatCodeModeReport(report: CodeModeReport): string {
 	const stepsPart = report.steps !== undefined ? `, ${report.steps} steps` : "";
+	const unsettledPart =
+		report.unsettledAfterAbort && report.unsettledAfterAbort > 0
+			? `; ${report.unsettledAfterAbort} unsettled after abort`
+			: "";
 	if (report.calls === 0) {
-		return `[execute: no tool calls; ${report.ms} ms${stepsPart}]`;
+		return `[execute: no tool calls; ${report.ms} ms${stepsPart}${unsettledPart}]`;
 	}
 	const rows = [
-		`[execute: ${report.calls} call${report.calls === 1 ? "" : "s"} (${renderCountList(report.byTool)}): ${renderCountList(report.outcomes)}; ${report.ms} ms${stepsPart}]`,
+		`[execute: ${report.calls} call${report.calls === 1 ? "" : "s"} (${renderCountList(report.byTool)}): ${renderCountList(report.outcomes)}; ${report.ms} ms${stepsPart}${unsettledPart}]`,
 	];
 	for (const entry of report.trace) {
 		rows.push(formatTraceEntry(entry));

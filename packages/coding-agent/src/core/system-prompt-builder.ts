@@ -19,7 +19,7 @@ import { resolvePath } from "../utils/paths.ts";
 import type { AgentIdentity } from "./agent-identity.ts";
 import type { SessionConfinement } from "./autonomy/session-confinement.ts";
 import type { CodeModeSourceTool } from "./codemode/catalog.ts";
-import { codeModePrompt } from "./codemode/wiring.ts";
+import { codeModePrompt, isCodeModeTool } from "./codemode/wiring.ts";
 import { estimateTokensFromChars } from "./context/context-item.ts";
 import { resolveMemoryPromptBudget } from "./context/memory-prompt-budget.ts";
 import { instructionFilePlaces } from "./delegation/worker-parent-ceiling.ts";
@@ -37,7 +37,12 @@ import { CHAT_WORK_LIFECYCLE_SYSTEM_RULE } from "./provider-prompt-contracts.ts"
 import { normalizeProviderPromptGuidelines, normalizeProviderPromptSnippet } from "./provider-tool-text.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import type { SessionCapabilities } from "./session-standing.ts";
-import type { AdvisorSettings, MemorySystem, ResolvedWorkerDelegationSettings } from "./settings/settings-schema.ts";
+import type {
+	AdvisorSettings,
+	CodeModeSettings,
+	MemorySystem,
+	ResolvedWorkerDelegationSettings,
+} from "./settings/settings-schema.ts";
 import { buildSystemPrompt, promptDate } from "./system-prompt.ts";
 import { formatToolSelectionHints, type ToolSelectionHint } from "./tool-selection/promotion.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "./util/timer-port.ts";
@@ -54,6 +59,7 @@ const MAX_WITHHELD_ENTRIES = 8;
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface SystemPromptBuilderSettingsSource {
 	getAdvisorSettings?(): AdvisorSettings;
+	getCodeModeSettings?(): CodeModeSettings;
 	getActiveProfileSoul(): string | undefined;
 	getMemorySystem(): MemorySystem;
 	getProjectContextFiles(): "on-demand" | "off";
@@ -397,12 +403,18 @@ export class SystemPromptBuilder {
 		const identity = this._agentIdentity;
 		const modelCapability = this.deps.getModelCapabilityProfile();
 		const validToolNames = toolNames.filter((name) => this.deps.hasTool(name));
+		const pureCodeMode =
+			this.deps.getSettingsManager().getCodeModeSettings?.().surface !== "hybrid" &&
+			validToolNames.includes("search") &&
+			validToolNames.includes("execute");
 		const toolSnippets: Record<string, string> = {};
 		const promptGuidelineGroups: string[][] = [];
 		for (const name of validToolNames) {
-			const snippet = this.deps.getToolPromptSnippet(name);
-			if (snippet) {
-				toolSnippets[name] = snippet;
+			if (!pureCodeMode || isCodeModeTool(name)) {
+				const snippet = this.deps.getToolPromptSnippet(name);
+				if (snippet) {
+					toolSnippets[name] = snippet;
+				}
 			}
 
 			const toolGuidelines = this.deps.getToolPromptGuidelines(name);

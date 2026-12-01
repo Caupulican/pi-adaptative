@@ -4,6 +4,7 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AgentTool } from "../../kernel/index.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
 import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
 import { collectUnknownAliasTokensInPathParams, expandParams, type PathAliasTable } from "./path-alias-table.ts";
 
@@ -38,7 +39,8 @@ export function wrapToolWithPathAliasExpansion(
 	wrapped: WeakSet<AgentTool>,
 	getCwd: () => string,
 ): AgentTool {
-	if (wrapped.has(tool)) return tool;
+	// Never text-expand path aliases inside JS `execute` code: nested tools already expand structured arguments.
+	if (wrapped.has(tool) || tool.name === CODEMODE_EXECUTE_TOOL_NAME) return tool;
 	const prepareArguments = tool.prepareArguments?.bind(tool);
 	const next = wrapToolExecution(tool, (executor, context) => ({
 		...executor,

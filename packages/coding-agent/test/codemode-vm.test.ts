@@ -127,15 +127,102 @@ it("charges array-like input and array growth against the same allocation budget
 	}
 });
 
-it("matches fixed-width and terminal-repeat patterns within the VM work budget", async () => {
-	const result = await runConfinedScript(
-		`return [ /^[A-Z]+$/.test("ABC"), "a11b22".match(/\\d+/g), "cat".replace(/at/, "[$&]") ];`,
+it("matches full JS regex groups, alternations, quantifiers and replacements safely without ReDoS", async () => {
+	const result = await runConfinedScript(`
+		const src = [
+			'import { foo } from "./foo.ts";',
+			'export async function handleRequest(id: string) {}',
+			'export function helper() {}',
+		].join("\\r\\n");
+		const lines = src.split(/\\r?\\n/);
+		const imports = [...src.matchAll(/^import\\s+.*from\\s+["']([^"']+)["']/gm)].map(m => m[1]);
+		const fns = [...src.matchAll(/export\\s+(?:async\\s+)?function\\s+(?<fn>\\w+)/g)].map(m => m.groups.fn);
+		const replaced = "alpha-12 beta-34".replaceAll(/(?<word>[a-z]+)-(?<num>\\d{2})/g, "$<num>:$1");
+		const cbReplaced = "a=1,b=2".replace(/([a-z])=(\\d)/g, (m, k, v) => k.toUpperCase() + ":" + v);
+		const lazy = "<a>1</a><a>2</a>".match(/<.*?>/g);
+		const alt = "red green blue".match(/red|blue/g);
+		const splitCap = "a,b;c".split(/([,;])/);
+		return { lineCount: lines.length, imports, fns, replaced, cbReplaced, lazy, alt, splitCap };
+	`);
+	expect(result.value).toEqual({
+		lineCount: 3,
+		imports: ["./foo.ts"],
+		fns: ["handleRequest", "helper"],
+		replaced: "12:alpha 34:beta",
+		cbReplaced: "A:1,B:2",
+		lazy: ["<a>", "</a>", "<a>", "</a>"],
+		alt: ["red", "blue"],
+		splitCap: ["a", ",", "b", ";", "c"],
+	});
+
+	// Multi-hundred-KB source scan succeeds well within MAX_VM_STEPS.
+	const bigSrc = `${Array.from({ length: 1200 }, (_, i) => `export function fn${i}() { return ${i}; }`).join("\n")}\n`;
+	const bigRes = await runConfinedScript(
+		`return input.match(/export\\s+(?:async\\s+)?function\\s+(\\w+)/g)?.length ?? 0;`,
+		{ globals: { input: bigSrc } },
 	);
-	expect(result.value).toEqual([true, ["11", "22"], "c[at]"]);
-	await expect(runConfinedScript('return /cat/.test("catalogue");', { maxSteps: 25 })).rejects.toThrow(/step limit/);
-	for (const pattern of ["(cat)", "red|blue", "(?=red)", "a{2}"]) {
-		await expect(runConfinedScript(`return new RegExp(${JSON.stringify(pattern)});`)).rejects.toThrow(/unsupported/i);
+	expect(bigSrc.length).toBeGreaterThan(45_000);
+	expect(bigRes.value).toBe(1200);
+
+	// Stateful exec / test / lastIndex across global and sticky flags plus Codex edge cases.
+	const execRes = await runConfinedScript(`
+		const rx = /(a|aa)+b/;
+		const g = /(a+)+/g;
+		const hits = [];
+		let m;
+		while ((m = g.exec("aa-a")) !== null) hits.push([m[0], m.index, g.lastIndex]);
+		const cleared = "ab".replace(/(?:(?<x>a)|b)+/, "[$1:$<x>]");
+		const folded = /(?:[É]x)+/i.test("éx");
+		const stickySplit = "xababz".split(/(?:ab)+/y);
+		const stickyMatch = (() => {
+			const s = /ab/y;
+			s.lastIndex = 2;
+			return ["xxab".match(s)?.[0], s.lastIndex];
+		})();
+		const unterminatedNamed = "x".replace(/(?<g>x)/, "$<".repeat(50));
+		let eagerMatchAllErr = false;
+		try { "abc".matchAll(/a/); } catch { eagerMatchAllErr = true; }
+		return {
+			matched: rx.test("aaab"),
+			hits,
+			cleared,
+			folded,
+			stickySplit,
+			stickyMatch,
+			unterminatedLen: unterminatedNamed.length,
+			eagerMatchAllErr,
+		};
+	`);
+	expect(execRes.value).toEqual({
+		matched: true,
+		hits: [
+			["aa", 0, 2],
+			["a", 3, 4],
+		],
+		cleared: "[:]",
+		folded: true,
+		stickySplit: ["x", "z"],
+		stickyMatch: ["ab", 4],
+		unterminatedLen: 100,
+		eagerMatchAllErr: true,
+	});
+
+	// ReDoS adversarial patterns run in linear time via PikeVM without hanging (deterministic step budget check).
+	for (const pattern of ["(a+)+$", "(\\w+\\s?)+b", "(a|aa)+b", "^(a*)*$"]) {
+		const adversarial = `${"a".repeat(2000)}!`;
+		const res = await runConfinedScript(
+			`return new RegExp(${JSON.stringify(pattern)}).test(${JSON.stringify(adversarial)});`,
+		);
+		expect(res.value).toBe(false);
+		expect(res.steps).toBeLessThan(50_000);
 	}
+
+	await expect(runConfinedScript('return /cat/.test("catalogue");', { maxSteps: 25 })).rejects.toThrow(/step limit/);
+	await expect(runConfinedScript('return new RegExp("(a)\\\\1");')).rejects.toThrow(/backreference|unsupported/i);
+	await expect(runConfinedScript('return new RegExp("(?=a+)");')).rejects.toThrow(
+		/quantified lookaround|unsupported/i,
+	);
+	await expect(runConfinedScript('return new RegExp("a{50000}");')).rejects.toThrow(/limit exceeded/i);
 });
 
 it("flattens repeated references in order, bounds visits, and rejects cyclic traversal", async () => {

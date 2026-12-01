@@ -7,6 +7,8 @@ import { expect, it, vi } from "vitest";
 import { searchCodeModeCatalog } from "../src/core/codemode/catalog.ts";
 import { MAX_OUTPUT_BYTES } from "../src/core/codemode/limits.ts";
 import { CacheCustody } from "../src/core/context/cache-custody.ts";
+import type { PathAliasTable } from "../src/core/context/path-alias-table.ts";
+import { wrapToolWithPathAliasExpansion } from "../src/core/context/path-alias-tool-wrap.ts";
 import {
 	compareRequestPrefix,
 	exactToolsFingerprint,
@@ -460,10 +462,16 @@ it("returns within bounded grace on deadline even if a hung child ignores AbortS
 	vi.useFakeTimers();
 	try {
 		const stuck = fixtureTool("wait", () => new Promise<string>(() => {}));
-		const run = surface([stuck]).execute.execute("hung", {
-			code: 'tools.wait({path:"f"}); return "done";',
-			timeout: 1,
-		});
+		const progress = vi.fn();
+		const run = surface([stuck]).execute.execute(
+			"hung",
+			{
+				code: 'tools.wait({path:"f"}); return "done";',
+				timeout: 1,
+			},
+			undefined,
+			progress,
+		);
 		const rejection = expect(run).rejects.toMatchObject({ failureCode: "codemode_limit" });
 		await vi.advanceTimersByTimeAsync(1500);
 		await rejection;
@@ -471,4 +479,140 @@ it("returns within bounded grace on deadline even if a hung child ignores AbortS
 	} finally {
 		vi.useRealTimers();
 	}
+});
+
+it("freezes CodeModeReport and emits zero unhandledRejections when uncooperative child settles after close", async () => {
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => {
+		unhandled.push(reason);
+	};
+	process.on("unhandledRejection", onUnhandled);
+	const release = Promise.withResolvers<string>();
+	const started = Promise.withResolvers<void>();
+	const parentAbort = new AbortController();
+	const progress = vi.fn();
+	const lateWrite = fixtureTool("write", () => {
+		started.resolve();
+		return release.promise;
+	});
+	try {
+		const { execute } = surface([lateWrite]);
+		const pending = execute.execute(
+			"uncoop-close",
+			{ code: 'return await tools.write({path:"late.txt"});' },
+			parentAbort.signal,
+			progress,
+		);
+		await started.promise;
+		parentAbort.abort(new Error("parent cancelled"));
+		await expect(pending).rejects.toThrow(/aborted|cancel/i);
+		const callsBeforeLate = progress.mock.calls.length;
+		release.resolve("late-ok");
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(progress.mock.calls.length).toBe(callsBeforeLate);
+		expect(unhandled).toEqual([]);
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+	}
+});
+
+it("immediately rejects queued concurrency waiters on abort and abandons reservations without waiting for active slots", async () => {
+	const gate = Promise.withResolvers<void>();
+	const eightRunning = Promise.withResolvers<void>();
+	let started = 0;
+	let active = 0;
+	let admitted = 0;
+	let abandoned = 0;
+	const slow = fixtureTool("read", async (path, signal) => {
+		started++;
+		active++;
+		if (active === 8) eightRunning.resolve();
+		await Promise.race([
+			gate.promise,
+			new Promise<void>((_, reject) =>
+				signal?.addEventListener("abort", () => reject(signal.reason), { once: true }),
+			),
+		]);
+		active--;
+		return path;
+	});
+	const { execute } = surface([slow], async () => {
+		admitted++;
+		return {
+			kind: "admitted",
+			start() {},
+			finish: async (result, isError) => ({ ...result, isError }),
+			abandon() {
+				abandoned++;
+			},
+			consume() {},
+		};
+	});
+	const parentAbort = new AbortController();
+	let settledWhileGateOpen = false;
+	const run = execute
+		.execute(
+			"abort-queue",
+			{
+				code: `
+				const calls = Array.from({length: 12}, (_, i) => tools.read({path: "f" + i}));
+				return await Promise.all(calls);
+			`,
+			},
+			parentAbort.signal,
+		)
+		.catch((err) => {
+			settledWhileGateOpen = true;
+			throw err;
+		});
+	await eightRunning.promise;
+	// Let queued calls 9..12 settle past async admit() into the concurrency limiter queue.
+	for (let i = 0; i < 16 && admitted < 12; i++) await Promise.resolve();
+	expect(started).toBe(8);
+	expect(admitted).toBe(12);
+	parentAbort.abort(new Error("stop queue"));
+	await expect(run).rejects.toThrow(/aborted|cancel|stop queue/i);
+	expect(settledWhileGateOpen).toBe(true);
+	expect(abandoned).toBe(admitted - started);
+	gate.resolve();
+});
+
+it("preserves Windows backslash paths in execute scripts while still expanding nested tool path aliases", async () => {
+	const table: PathAliasTable = {
+		cwd: "D:\\harness\\project",
+		entries: [{ id: "p/codemode-worker-target.ts", path: "src\\features\\nested\\codemode-worker-target.ts" }],
+	};
+	const seenPaths: string[] = [];
+	const wrappedSet = new WeakSet<AgentTool>();
+	const rawRead = fixtureTool("read", (path) => {
+		seenPaths.push(path);
+		return `read:${path}`;
+	});
+	const wrappedRead = wrapToolWithPathAliasExpansion(
+		rawRead,
+		() => table,
+		wrappedSet,
+		() => table.cwd,
+	);
+	const { execute: rawExecute } = surface([wrappedRead]);
+	const wrappedExecute = wrapToolWithPathAliasExpansion(
+		rawExecute,
+		() => table,
+		wrappedSet,
+		() => table.cwd,
+	);
+
+	expect(wrappedExecute).toBe(rawExecute);
+	const res = await wrappedExecute.execute("win-alias", {
+		code: 'return await tools.read({ path: "p/codemode-worker-target.ts" });',
+	});
+	// Must not mangle \f in \features or \n in \nested into JS escape control characters.
+	expect(seenPaths).toHaveLength(1);
+	expect(seenPaths[0]).not.toMatch(/[\f\n\t\r]/);
+	expect(seenPaths[0]).toContain("features");
+	expect(seenPaths[0]).toContain("nested");
+	expect(seenPaths[0]).toContain("codemode-worker-target.ts");
+	expect(JSON.stringify(res)).toContain("codemode-worker-target.ts");
+
+	expect(() => wrappedRead.execute("unminted", { path: "p/does-not-exist.ts" })).toThrow(/Unminted path alias/i);
 });

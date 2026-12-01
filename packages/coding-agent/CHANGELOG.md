@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- Native Pure Code Mode (`search` + `execute`) with a confined AST JavaScript/TypeScript VM, linear-time ReDoS-safe regex engine (`regex-parser` + `PikeVM`), in-process admitted tool bridge with abort-aware concurrency, compact system prompt without leaf-tool bloat, and peer/advisor model selection (`/peer`, `/advisor`, `AdvisorSettingsSubmenu`, status badge).
+
 ### Changed
 
 - The upper Workbench status row shows session tokens, prompt-cache hit rate and countdown, autonomy, and extension status. At 120 columns the lower row prioritizes context, five-hour and weekly quota gauges alongside branch, pull request, and model. Supported API-key accounts now show live quota, and usage updates appear mid-turn.
@@ -8,6 +12,7 @@
 ### Fixed
 
 - Stacked Workbench panes share one draggable divider even with different saved widths. It meets the horizontal divider at a `┼` and the input dock at a `┴`.
+- Prevent raw path-alias text expansion inside Code Mode `execute` JavaScript source strings (fixing Windows backslash escape corruption) while keeping structured nested tool alias expansion active.
 
 ## [0.105.8] - 2026-11-30
 
