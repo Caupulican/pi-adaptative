@@ -7,6 +7,7 @@ import { ActivityLaneComponent, RUNTIME_TURN_ACTIVITY_ID } from "../src/modes/in
 import { ACTIVITY_FRAME_MS } from "../src/modes/interactive/components/activity-status-animation.ts";
 import {
 	buildOperatorPovSegments,
+	layoutOperatorPovSegments,
 	OperatorPovBarComponent,
 	type OperatorPovSource,
 } from "../src/modes/interactive/components/operator-pov-bar.ts";
@@ -37,11 +38,11 @@ function startTurn(): void {
 	now += 3000;
 }
 
-function statusBar(
+function makePovSource(
 	override: Partial<ReturnType<OperatorPovSource["getProjection"]>> = {},
-	indicator?: (width: number) => readonly string[],
-): OperatorPovBarComponent {
-	const segments = buildOperatorPovSegments({
+	sourceOverrides: Partial<OperatorPovSource> = {},
+): OperatorPovSource {
+	return {
 		getProjection: () => ({
 			schema_version: "1.0",
 			objective_id: "session",
@@ -77,7 +78,16 @@ function statusBar(
 			historySummaryReports: 0,
 		}),
 		isUsingSubscription: () => false,
-	});
+		...sourceOverrides,
+	};
+}
+
+function statusBar(
+	override: Partial<ReturnType<OperatorPovSource["getProjection"]>> = {},
+	indicator?: (width: number) => readonly string[],
+	sourceOverrides: Partial<OperatorPovSource> = {},
+): OperatorPovBarComponent {
+	const segments = buildOperatorPovSegments(makePovSource(override, sourceOverrides));
 	return new OperatorPovBarComponent(
 		() => segments,
 		() => {},
@@ -103,6 +113,7 @@ it.each(["stacked", "columns"] as const)("uses one status row in the %s layout",
 	const editorIndex = rows.findIndex((line) => line.trim() === "Editor");
 	expect(rows).toHaveLength(20);
 	expect(rows.filter((line) => line.includes("Working"))).toHaveLength(1);
+	expect(rows[editorIndex - 1]).toBe(` ${stripVTControlCharacters(statusBar().render(98)[0]!)} `);
 	expect(rows[editorIndex - 1]).toContain("Working (3s)");
 	expect(rows[editorIndex - 1]).toContain("$1.230");
 	expect(rows[editorIndex - 2]).toMatch(/^[─┴]+$/);
@@ -208,4 +219,81 @@ it("shows the input wait only once and retains the queued-message hint", () => {
 	expect(row).toContain("Awaiting you (3s)");
 	expect(row).toContain("1 queued · send now");
 	expect(row).not.toContain("NEEDS INPUT");
+});
+
+it("renders session tokens, combined cache hit/countdown, autonomy, and extension chips without overflowing narrow widths", () => {
+	startTurn();
+	const sourceOverrides: Partial<OperatorPovSource> = {
+		getCostSummary: () => ({ ...makePovSource().getCostSummary(), sessionTokens: { input: 12_400, output: 3_200 } }),
+		getCacheHitPercent: () => 85,
+		getCacheRemainingMs: () => 270_000,
+		getAutonomyStatus: () => "  Goal:\tactive\n\x07 | Lanes: 1  ",
+		getExtensionStatuses: () =>
+			new Map([
+				["auto-learn", "(learning) scan"],
+				["mcp", "\x1b[31mmcp:2\x1b[0m"],
+				["empty", "   \n "],
+			]),
+	};
+	const segments = buildOperatorPovSegments(makePovSource({}, sourceOverrides), { omitContext: true });
+	expect(segments.find((segment) => segment.id === "ctx")).toBeUndefined();
+	expect(segments.find((segment) => segment.id === "tokens")).toMatchObject({
+		value: "↑12k ↓3.2k",
+		compact: "↑12k↓3.2k",
+		dropOrder: 22,
+	});
+	expect(segments.find((segment) => segment.id === "cache")).toMatchObject({
+		value: "cache 85% ◷ 4:30",
+		compact: "cache 85%",
+		dropOrder: 18,
+	});
+	expect(segments.find((segment) => segment.id === "autonomy")).toMatchObject({
+		value: "Goal: active | Lanes: 1",
+		dropOrder: 13,
+	});
+	expect(segments.find((segment) => segment.id === "extensions")).toMatchObject({
+		value: "learn:scan · mcp:2",
+		dropOrder: 12,
+	});
+
+	const widePlain = layoutOperatorPovSegments(segments, 160, { plain: true });
+	expect(widePlain).toContain("↑12k ↓3.2k");
+	expect(widePlain).toContain("cache 85% ◷ 4:30");
+	expect(widePlain).toContain("Goal: active | Lanes: 1");
+	expect(widePlain).toContain("learn:scan · mcp:2");
+
+	const bar = statusBar({}, undefined, sourceOverrides);
+	const [row120] = bar.render(120).map(stripVTControlCharacters);
+	expect(row120).toContain("↑12k ↓3.2k");
+	expect(row120).toContain("cache 85%");
+	for (const width of [20, 40, 60, 80, 120, 160]) {
+		const [row] = bar.render(width);
+		expect(visibleWidth(row!)).toBeLessThanOrEqual(width);
+	}
+});
+
+it("applies warning tone on expiring cache and omits zero session tokens", () => {
+	const warmWarning = buildOperatorPovSegments(
+		makePovSource(
+			{},
+			{
+				getCostSummary: () => ({ ...makePovSource().getCostSummary(), sessionTokens: { input: 0, output: 0 } }),
+				getCacheHitPercent: () => 85,
+				getCacheRemainingMs: () => 45_000,
+			},
+		),
+	);
+	expect(warmWarning.find((segment) => segment.id === "tokens")).toBeUndefined();
+	expect(warmWarning.find((segment) => segment.id === "cache")).toMatchObject({
+		value: "cache 85% ◷ 0:45",
+		compact: "cache 85%",
+		tone: "warning",
+		dropOrder: 18,
+	});
+
+	const coldOnly = buildOperatorPovSegments(makePovSource({}, { getCacheRemainingMs: () => 0 }));
+	expect(coldOnly.find((segment) => segment.id === "cache")).toMatchObject({
+		value: `◷ ${interfaceText().frame.operator.cacheCold}`,
+		dropOrder: 18,
+	});
 });

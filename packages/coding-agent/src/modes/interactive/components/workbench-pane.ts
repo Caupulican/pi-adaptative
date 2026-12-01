@@ -67,6 +67,11 @@ export function surfaceRow(content: string, width: number): string {
 	return toneRow("workbenchSurface", content, width);
 }
 
+/** Paint the subtle tonal header band under one pane title row. */
+export function paneHeaderRow(content: string, width: number): string {
+	return toneRow(theme.hasBg("codeBlockBg") ? "codeBlockBg" : "workbenchSurface", content, width);
+}
+
 /**
  * Pre-toned left content, pre-toned right content, exactly `width` cells; the right yields first.
  * `leftWidth` may be supplied by callers that already know it, since measuring is the per-frame cost.
@@ -121,10 +126,25 @@ export function titleChip(label: string, selected = false, interactive = true): 
 }
 
 /** Two cells at a pane boundary. Each cell continues the background of its adjoining pane. */
-export function paneJoinRule(surfaceRight: boolean, surfaceLeft = true): string {
+export function paneJoinRule(surfaceRight: boolean, surfaceLeft = true, header = false): string {
+	const paint = header ? paneHeaderRow : surfaceRow;
 	const rule = theme.fg("borderMuted", "│");
-	if (surfaceLeft && surfaceRight) return surfaceRow(`${rule} `, 2);
-	return (surfaceLeft ? surfaceRow(rule, 1) : rule) + (surfaceRight ? surfaceRow(" ", 1) : " ");
+	if (surfaceLeft && surfaceRight) return paint(`${rule} `, 2);
+	return (surfaceLeft ? paint(rule, 1) : rule) + (surfaceRight ? paint(" ", 1) : " ");
+}
+
+/** Join two rectangular panes, continuing the header band through both cells of their seam. */
+export function joinPaneRows(
+	left: string[],
+	right: string[],
+	surfaceRight: boolean,
+	surfaceLeft = true,
+	rightHeader = -1,
+): string[] {
+	const header = paneJoinRule(true, true, true);
+	const body = paneJoinRule(surfaceRight, surfaceLeft);
+	const secondary = rightHeader > 0 ? paneJoinRule(true, surfaceLeft, true) : body;
+	return left.map((line, row) => line + (row === 0 ? header : row === rightHeader ? secondary : body) + right[row]);
 }
 
 /** Dock rule with a junction for every visible vertical divider that reaches it. */
@@ -349,6 +369,6 @@ export class WorkbenchPane {
 			const index = row < this.pinnedCount ? row : this.offset + row;
 			rows.push(` ${fitRow(lines[index] ?? "", this.width)} `);
 		}
-		return rows.map((row) => surfaceRow(row, width));
+		return rows.map((row, index) => (index === 0 ? paneHeaderRow(row, width) : surfaceRow(row, width)));
 	}
 }

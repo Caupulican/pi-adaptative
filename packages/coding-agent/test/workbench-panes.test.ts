@@ -8,7 +8,7 @@ import { BashExecutionComponent } from "../src/modes/interactive/components/bash
 import type { DecisionGraphModel } from "../src/modes/interactive/components/decision-graph-model.ts";
 import { ViewportSelection } from "../src/modes/interactive/components/viewport-selection.ts";
 import { WorkbenchComponent, type WorkbenchGeometry } from "../src/modes/interactive/components/workbench.ts";
-import { surfaceRow } from "../src/modes/interactive/components/workbench-pane.ts";
+import { paneHeaderRow, surfaceRow } from "../src/modes/interactive/components/workbench-pane.ts";
 import { createExecutionPreview } from "../src/modes/interactive/components/workbench-tool-preview.ts";
 import { WorkbenchController } from "../src/modes/interactive/workbench-controller.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
@@ -225,12 +225,64 @@ it.each([91, 119, 163])("joins the default stacked dividers at %i columns", (col
 	const dock = view.conversationTop + view.conversationHeight;
 	expect(rows).toHaveLength(24);
 	expect(rows[upper]?.at(rule)).toBe("│");
-	expect(frame[upper]).toContain(surfaceRow(`${theme.fg("borderMuted", "│")} `, 2));
+	expect(frame[upper]).toContain(paneHeaderRow(`${theme.fg("borderMuted", "│")} `, 2));
+	expect(frame[lower]).toContain(paneHeaderRow(`${theme.fg("borderMuted", "│")} `, 2));
+	expect(frame[upper + 1]).toContain(surfaceRow(`${theme.fg("borderMuted", "│")} `, 2));
 	expect(rows[lower]).toContain("Chats");
 	expect(rows[lower]?.at(rule)).toBe("│");
 	expect(rows[view.dividerRow]?.at(rule)).toBe("┼");
 	expect(rows[dock]?.at(rule)).toBe("┴");
 	expect(view.hitTest(rule, dock)).toBe("other");
+});
+
+it("uses the sidebar width for both stacked dividers and retains the independent inspector setting", () => {
+	const { view, controller } = setup();
+	view.setMouseMode(true);
+	view.setInspector([{ id: "plan", body: ["Root"] }]);
+	view.setExecution(new Text("Log", 0, 0));
+	view.applyGeometry({ ...view.geometry(), inspectorFraction: 0.45, graphFraction: 0.25 });
+	const expectSpine = (column: number) => {
+		const rows = view.render(120).map(stripVTControlCharacters);
+		const upper = view.upperTop + 1;
+		expect(rows[upper]?.at(column)).toBe("│");
+		expect(rows[view.dividerRow]?.at(column)).toBe("┼");
+		expect(rows[view.conversationTop]?.at(column)).toBe("│");
+		expect(rows[view.conversationTop + view.conversationHeight]?.at(column)).toBe("┴");
+		return upper;
+	};
+	const upper = expectSpine(30);
+	controller.handleInput(mouse(0, 30, upper));
+	controller.handleInput(mouse(32, 38, upper));
+	expectSpine(38);
+	controller.handleInput(mouse(0, 30, upper, "m"));
+	expectSpine(30);
+	expect(view.geometry()).toMatchObject({ inspectorFraction: 0.45, graphFraction: 0.25 });
+	controller.handleInput("\x1b.");
+	expectSpine(34);
+	view.hideLeftPane();
+	expect(stripVTControlCharacters(view.render(120)[upper]!).at(54)).toBe("│");
+});
+
+it("keeps a centered shared divider visible beside its drag handle", () => {
+	const { view } = setup();
+	view.setInspector([{ id: "plan", body: ["Root"] }]);
+	view.setExecution(new Text("Log", 0, 0));
+	view.applyGeometry({ ...view.geometry(), graphFraction: 0.5 });
+	const rows = view.render(160).map(stripVTControlCharacters);
+	expect(rows[view.dividerRow]?.at(80)).toBe("┼");
+	expect(rows[view.dividerRow]).toContain(" ↕ ");
+	expect(rows[view.conversationTop + view.conversationHeight]?.at(80)).toBe("┴");
+});
+
+it("continues the secondary inspector title into its side of the columns seam", () => {
+	const { view } = setup();
+	view.setInspector([{ id: "plan", body: ["Root"] }]);
+	view.setExecution(new Text("Log", 0, 0));
+	view.toggleLayout();
+	const rows = view.render(120);
+	const title = rows.findIndex((row) => stripVTControlCharacters(row).includes("Plan"));
+	expect(title).toBeGreaterThan(1);
+	expect(rows[title]).toContain(theme.fg("borderMuted", "│") + paneHeaderRow(" ", 1));
 });
 
 it("terminates both side-by-side dividers above the dock", () => {

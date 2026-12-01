@@ -29,9 +29,11 @@ import {
 	dockSeparator,
 	fitRow,
 	gutter,
+	joinPaneRows,
 	labelRow,
-	paneJoinRule,
+	paneHeaderRow,
 	surfaceRow,
+	titleChip,
 	type WorkbenchDividerJunction,
 	type WorkbenchHit,
 	WorkbenchPane,
@@ -258,6 +260,7 @@ export class WorkbenchComponent extends Container {
 	private columns = false;
 	private lastColumns = 0;
 	private workLeft = 0;
+	private secondaryUpperHeader = -1;
 	private workWidth = 0;
 	private dismissedShell?: BashExecutionComponent;
 	private readonly frameExecutionLines = new Map<string, string[]>();
@@ -655,7 +658,8 @@ export class WorkbenchComponent extends Container {
 			column >= this.splitStart &&
 			column < this.splitEnd
 		) {
-			return "split";
+			// The gesture keeps the owner it hit, including when dragged back to its starting column.
+			return this.workLeft === 0 && this.graphRuleColumn >= 0 ? "graphSplit" : "split";
 		}
 		if (this.inspectorPane.containsTitle(column, row)) return "inspectorTitle";
 		if (this.executionPane.containsTitle(column, row)) return "executionTitle";
@@ -690,7 +694,7 @@ export class WorkbenchComponent extends Container {
 		const fallback = this.options.title?.() ?? "";
 		const title = this.headlineState.title || (fallback === this.options.brand ? "" : fallback);
 		// The application's own name is already on the terminal's title; the row names the work, or stays empty.
-		return fitRow(title ? ` ${truncateToWidth(theme.bold(theme.fg("text", title)), inner, "…")} ` : "", columns);
+		return surfaceRow(title ? ` ${truncateToWidth(theme.bold(theme.fg("text", title)), inner, "…")} ` : "", columns);
 	}
 
 	private conversationHeader(columns: number, originX = 0): string {
@@ -716,7 +720,6 @@ export class WorkbenchComponent extends Container {
 			...(this.columns ? [{ action: "layout" as const, label: text.stacked }] : []),
 			...(following ? [] : [{ action: "latest" as const, label: text.latest }]),
 		];
-		const chipTone = this.mouseMode ? "accent" : "muted";
 		for (let count = buttons.length; count >= 0; count--) {
 			const shown = buttons.slice(0, count);
 			const widths = shown.map((button) => visibleWidth(button.label) + 2);
@@ -726,7 +729,7 @@ export class WorkbenchComponent extends Container {
 			const parts: string[] = [];
 			shown.forEach((button, index) => {
 				this.headerButtons.push({ action: button.action, start: column, end: column + widths[index]! });
-				parts.push(theme.bg("workbenchSurface", theme.fg(chipTone, ` ${button.label} `)));
+				parts.push(titleChip(button.label, false, this.mouseMode));
 				column += widths[index]! + 2;
 			});
 			return ` ${heading}${" ".repeat(inner - headingWidth - total)}${parts.join("  ")} `;
@@ -754,9 +757,14 @@ export class WorkbenchComponent extends Container {
 		const summary = expanded ? "↕" : this.collapsedSummary(columns);
 		const label = summary ? truncateToWidth(` ${summary} `, Math.max(0, columns - 2), "…") : "";
 		const labelWidth = visibleWidth(label);
-		const left = Math.max(1, Math.floor((columns - labelWidth) / 2));
+		const center = Math.max(1, Math.floor((columns - labelWidth) / 2));
+		const fits = (start: number) =>
+			start >= 0 &&
+			start + labelWidth <= columns &&
+			junctions.every(({ column }) => column < start || column >= start + labelWidth);
+		const starts = [center, ...junctions.flatMap(({ column }) => [column + 1, column - labelWidth])];
+		const left = starts.filter(fits).sort((a, b) => Math.abs(a - center) - Math.abs(b - center))[0] ?? center;
 		const right = Math.max(0, columns - labelWidth - left);
-		// Junctions are composed into the rule runs; one that would land on the label is dropped.
 		const paint = (start: number, length: number): string => {
 			const cells = Array.from({ length }, () => "─");
 			for (const junction of junctions) {
@@ -856,6 +864,7 @@ export class WorkbenchComponent extends Container {
 	}
 
 	private renderUpper(columns: number, height: number, top: number, originX = 0): string[] {
+		this.secondaryUpperHeader = -1;
 		const executionTitle = interfaceText().panes.execution;
 		this.inspectorPane.hide();
 		this.executionPane.hide();
@@ -903,8 +912,7 @@ export class WorkbenchComponent extends Container {
 			);
 		}
 		if (columns >= SIDE_BY_SIDE_MIN_COLUMNS) {
-			const alignedWidth =
-				originX === 0 && this.inspectorFraction === this.graphFraction ? this.resolvedGraphWidth(columns) : 0;
+			const alignedWidth = originX === 0 ? this.resolvedGraphWidth(columns) : 0;
 			const leftWidth = alignedWidth || Math.max(MIN_INSPECTOR_WIDTH, Math.floor(columns * this.inspectorFraction));
 			const rightX = leftWidth + 2;
 			this.splitStart = originX + Math.max(0, leftWidth - 1);
@@ -937,8 +945,7 @@ export class WorkbenchComponent extends Container {
 			);
 			// One-column rule between the panes, on every row including the titles; then one space.
 			this.paneRuleColumn = originX + leftWidth;
-			const rule = paneJoinRule(true);
-			return left.map((line, row) => `${line}${rule}${right[row]}`);
+			return joinPaneRows(left, right, true);
 		}
 		const width = Math.max(1, columns - 2);
 		const inspector = this.inspectorContent(width);
@@ -965,6 +972,7 @@ export class WorkbenchComponent extends Container {
 		}
 		const executionHeight = Math.ceil((height - 1) / 2);
 		const inspectorHeight = height - 1 - executionHeight;
+		this.secondaryUpperHeader = executionHeight + 1;
 		return [
 			...this.executionPane.render(
 				executionTitle,
@@ -1003,7 +1011,10 @@ export class WorkbenchComponent extends Container {
 		const mode = this.effectiveLeftPaneMode(zoneWidth);
 		if (!mode) return 0;
 		const minWidth = mode === "chats" ? MIN_CHAT_ROSTER_WIDTH : MIN_GRAPH_WIDTH;
-		return Math.max(minWidth, Math.min(zoneWidth - 2 - MIN_CHAT_WIDTH, Math.floor(zoneWidth * this.graphFraction)));
+		return Math.max(
+			minWidth,
+			Math.min(zoneWidth - 2 - MIN_CHAT_WIDTH, Math.floor(zoneWidth * (this.graphFraction + Number.EPSILON))),
+		);
 	}
 
 	/** This frame's roster, composed on first use so a frame that draws no roster never asks the host for one. */
@@ -1087,7 +1098,7 @@ export class WorkbenchComponent extends Container {
 		this.conversationWidth = inner;
 		const body = this.conversation.render(inner, height).map((line) => fitRow(gutter(line, inner), width));
 		while (body.length < height) body.push(" ".repeat(width));
-		return [fitRow(this.conversationHeader(width, originX), width), ...body];
+		return [paneHeaderRow(this.conversationHeader(width, originX), width), ...body];
 	}
 
 	/**
@@ -1157,12 +1168,11 @@ export class WorkbenchComponent extends Container {
 			} else {
 				this.chatRosterPane.hide();
 				this.chatTargetsByRow = [];
-				left = Array.from({ length: height + 1 }, () => " ".repeat(graphWidth));
+				left = [paneHeaderRow("", graphWidth), ...Array<string>(height).fill(surfaceRow("", graphWidth))];
 			}
 		}
 		const right = this.conversationRows(rightWidth, originX + rightX, height);
-		const rule = paneJoinRule(false);
-		return right.map((line, row) => `${fitRow(left[row] ?? "", graphWidth)}${rule}${line}`);
+		return joinPaneRows(left, right, false);
 	}
 
 	private renderColumns(columns: number, leftWidth: number, available: number, top: number): string[] {
@@ -1177,8 +1187,7 @@ export class WorkbenchComponent extends Container {
 		this.dividerRow = -1;
 		const left = this.renderZone(0, leftWidth, top, Math.max(0, available - 1));
 		const right = this.renderUpper(rightWidth, available, top, rightX);
-		const rule = paneJoinRule(true, false);
-		return left.map((line, row) => `${line}${rule}${fitRow(right[row] ?? "", rightWidth)}`);
+		return joinPaneRows(left, right, true, false, this.secondaryUpperHeader);
 	}
 
 	override render(width: number): string[] {
@@ -1240,12 +1249,9 @@ export class WorkbenchComponent extends Container {
 		// The status band, the input and the status line are one panel on the surface tone, edge to edge and
 		// without gaps, so where the conversation ends is a change of tone and not a hole. The editor draws its
 		// own two rules (they carry its scroll indicators and mode colour).
-		const povRows = this.operatorStatus?.render(columns - 1) ?? [];
+		const povRows = this.operatorStatus?.render(inner) ?? [];
 		const dockRows = [
-			...povRows.map((line) => surfaceRow(line, columns)),
-			...above.map((line) => surfaceRow(gutter(line, inner), columns)),
-			...editor.map((line) => surfaceRow(gutter(line, inner), columns)),
-			...below.map((line) => surfaceRow(gutter(line, inner), columns)),
+			...[...povRows, ...above, ...editor, ...below].map((line) => surfaceRow(gutter(line, inner), columns)),
 			surfaceRow(this.statusLine(columns), columns),
 		];
 		const head = [this.headline(columns)];

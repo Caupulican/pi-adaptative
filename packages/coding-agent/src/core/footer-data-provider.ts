@@ -5,6 +5,8 @@ import { closeWatcher, FS_WATCH_RETRY_DELAY_MS, watchWithErrorHandler } from "..
 import { type AutonomyStatusSnapshot, formatAutonomyStatus } from "./autonomy/status.ts";
 import type { ReadonlyFooterDataProvider } from "./footer-data-contract.ts";
 
+import { IndependentObserverSet } from "./observer-dispatch.ts";
+
 type GitPaths = {
 	repoDir: string;
 	commonGitDir: string;
@@ -109,6 +111,7 @@ export class FooterDataProvider implements ReadonlyFooterDataProvider {
 	private cwd: string;
 	private static readonly WATCH_DEBOUNCE_MS = 500;
 
+	private readonly statusChanges = new IndependentObserverSet<() => void>();
 	private extensionStatuses = new Map<string, string>();
 	private cachedBranch: string | null | undefined = undefined;
 	private autonomyStatus: string | undefined;
@@ -135,11 +138,23 @@ export class FooterDataProvider implements ReadonlyFooterDataProvider {
 		this.setupGitWatcher();
 	}
 
+	onStatusChange(listener: () => void): () => void {
+		return this.statusChanges.subscribe(listener);
+	}
+
+	private statusChanged(): void {
+		this.statusChanges.notify(
+			(listener) => listener(),
+			() => {},
+		);
+	}
+
 	getAutonomyStatus(): string | undefined {
 		return this.autonomyStatus;
 	}
 
 	setAutonomyStatusSnapshot(snapshot: AutonomyStatusSnapshot | undefined): void {
+		const previous = this.autonomyStatus;
 		if (snapshot === undefined) {
 			this.autonomyStatus = undefined;
 		} else {
@@ -154,6 +169,7 @@ export class FooterDataProvider implements ReadonlyFooterDataProvider {
 				footerSnapshot.activeLaneCount !== undefined;
 			this.autonomyStatus = hasAutonomyStatus ? formatAutonomyStatus(footerSnapshot) : undefined;
 		}
+		if (previous !== this.autonomyStatus) this.statusChanged();
 	}
 
 	/** Current git branch, null if not in repo, "detached" if detached HEAD */
@@ -183,16 +199,20 @@ export class FooterDataProvider implements ReadonlyFooterDataProvider {
 
 	/** Internal: set extension status */
 	setExtensionStatus(key: string, text: string | undefined): void {
+		if (text === this.extensionStatuses.get(key)) return;
 		if (text === undefined) {
 			this.extensionStatuses.delete(key);
 		} else {
 			this.extensionStatuses.set(key, text);
 		}
+		this.statusChanged();
 	}
 
 	/** Internal: clear extension statuses */
 	clearExtensionStatuses(): void {
+		if (!this.extensionStatuses.size) return;
 		this.extensionStatuses.clear();
+		this.statusChanged();
 	}
 
 	/** Number of unique providers with available models (for footer display) */

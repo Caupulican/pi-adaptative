@@ -4,7 +4,7 @@
  * changes. A directory watch, held while anyone in this process listens, turns another process's change into the same
  * in-process notification, so a waiter never re-reads on a timer to discover it.
  *
- * Each watch is one per directory per process, reference-counted by its listeners and closed with the last of them. An
+ * Each watch is shared by subscribers to the same resource path and closed with its last listener. An
  * event is coalesced to one read per microtask and compared with the last digest of every relevant entry: a heartbeat
  * rewrite that changes nothing a reader cares about, or an event for an unrelated name, wakes no one (digest
  * suppression). A restart of the watch bumps its generation, so a late event from a closed watcher is ignored. A watch
@@ -41,7 +41,7 @@ interface ActiveWatch {
 const watches = new Map<string, ActiveWatch>();
 
 /**
- * Holds the watch named `key` (one per watched resource kind and directory) until the returned release; the first holder
+ * Holds the watch named `key` (a record or directory path) until the returned release; the first holder
  * builds the spec and starts the watch.
  */
 export function retainDirectoryWatch(key: string, spec: () => DirectoryWatchSpec): () => void {

@@ -1,16 +1,37 @@
 /** Exercises quota ownership through the mounted workbench, credential store and registry. */
+import * as childProcess from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import { CommandCodeAccountError, createEmptyUsage } from "@caupulican/pi-ai";
 import { Container } from "@caupulican/pi-tui";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../src/core/agent-session-contracts.ts";
 import { AuthStorage, InMemoryAuthStorageBackend, type OAuthCredential } from "../src/core/auth-storage.ts";
+import { CacheClock } from "../src/core/cache-clock.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
-import { effectiveAccountKey, providerAccountKey } from "../src/core/provider-admission/account-key.ts";
-import { AccountUsageMonitor } from "../src/core/provider-admission/account-usage-monitor.ts";
-import { listAuthenticatedAccounts } from "../src/core/provider-admission/usage-overview.ts";
+import {
+	effectiveAccountKey,
+	providerAccountKey,
+	resolveProviderAccountKey,
+} from "../src/core/provider-admission/account-key.ts";
+import {
+	AccountUsageMonitor,
+	getSharedAccountUsageMonitor,
+} from "../src/core/provider-admission/account-usage-monitor.ts";
+import * as admissionWatch from "../src/core/provider-admission/admission-watch.ts";
+import { observeProviderResult, ProviderLimitStore } from "../src/core/provider-admission/limit-state.ts";
+import {
+	type AccountUsageAdapter,
+	accountUsageApiKey,
+	listAuthenticatedAccounts,
+} from "../src/core/provider-admission/usage-overview.ts";
+import * as configValues from "../src/core/resolve-config-value.ts";
 import { MAX_QUOTA_WINDOW_AGE_WITHOUT_RESET_MS } from "../src/modes/interactive/components/usage-window-status.ts";
 import { InteractiveLayout, type InteractiveLayoutPort } from "../src/modes/interactive/interactive-layout.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
+import * as shell from "../src/utils/shell.ts";
 
 const gh = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", async (load) => ({
@@ -28,18 +49,223 @@ const credential = (accountId: string): OAuthCredential => ({
 });
 
 beforeAll(() => initTheme("dark"));
+const dirs: string[] = [];
 afterEach(() => {
+	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+	vi.unstubAllEnvs();
 	vi.restoreAllMocks();
 	vi.useRealTimers();
 });
 
-function accountFixture() {
-	const auth = AuthStorage.inMemory({ [provider]: credential("first") });
+function accountFixture(
+	activeProvider = provider,
+	auth = AuthStorage.inMemory({
+		[activeProvider]: activeProvider === provider ? credential("first") : { type: "api_key", key: "stored-key" },
+	}),
+) {
 	const registry = ModelRegistry.inMemory(auth);
-	const model = registry.getAll().find((candidate) => candidate.provider === provider)!;
-	vi.spyOn(registry, "getAuthenticatedProviders").mockReturnValue([provider]);
+	const model = registry.getAll().find((candidate) => candidate.provider === activeProvider)!;
+	vi.spyOn(registry, "getAuthenticatedProviders").mockReturnValue([activeProvider]);
 	return { auth, registry, model };
 }
+
+it("keeps the dashboard's other account readings and refresh deadlines during a focused refresh", async () => {
+	const { registry, auth } = accountFixture();
+	const other = "command-code";
+	auth.set(other, { type: "api_key", key: "other-key" });
+	vi.mocked(registry.getAuthenticatedProviders).mockReturnValue([provider, other]);
+	const accounts = listAuthenticatedAccounts(registry);
+	const run = vi.fn(async () => ({ windows: [] }));
+	const adapters: AccountUsageAdapter[] = [provider, other].map((id) => ({
+		provider: id,
+		request: (account) => ({ account, run }),
+	}));
+	let now = 1000;
+	const monitor = new AccountUsageMonitor({ adapters, now: () => now });
+	const currentAccountKey = (id: string) => effectiveAccountKey(auth, id);
+	await monitor.refresh(accounts, registry, { currentAccountKey, onlyAccountKey: accounts[1]!.accountKey });
+	now += 60_000;
+	run.mockRejectedValueOnce(new CommandCodeAccountError("slow down", 429, 120_000));
+	await monitor.refresh(accounts, registry, { currentAccountKey, onlyAccountKey: accounts[1]!.accountKey });
+	const otherReading = monitor.state(accounts[1]!, registry);
+	expect(otherReading).toMatchObject({ kind: "failed", last: { observedAt: 1000 }, nextRefreshAt: 181_000 });
+	now += 31_000;
+	await monitor.refresh(accounts, registry, { currentAccountKey, onlyAccountKey: accounts[0]!.accountKey });
+	expect(monitor.state(accounts[1]!, registry)).toEqual(otherReading);
+	await monitor.refresh(accounts, registry, { currentAccountKey, force: true });
+	expect(run).toHaveBeenCalledTimes(3);
+});
+
+it("records late 429 retry deadlines even after switching accounts mid-flight", async () => {
+	let now = 1_000;
+	let activeProvider = "command-code";
+	let rejectLate!: (error: unknown) => void;
+	const run = vi.fn(
+		() =>
+			new Promise<{ windows: [] }>((_, reject) => {
+				rejectLate = reject;
+			}),
+	);
+	const monitor = new AccountUsageMonitor({
+		adapters: [{ provider: "command-code", request: (account) => ({ account, run }) }],
+		now: () => now,
+	});
+	const auth = AuthStorage.inMemory({ "command-code": { type: "api_key", key: "k1" } });
+	const registry = ModelRegistry.inMemory(auth);
+	const acctA = {
+		provider: "command-code",
+		displayName: "Command Code",
+		accountKey: "command-code#a",
+		accountLabel: "a",
+		auth: "api_key" as const,
+	};
+	const pending = monitor.refresh([acctA], registry, {
+		currentAccountKey: () => (activeProvider === "command-code" ? "command-code#a" : "command-code#b"),
+	});
+	activeProvider = "other";
+	rejectLate(new CommandCodeAccountError("slow down", 429, 120_000));
+	await pending;
+	activeProvider = "command-code";
+	expect(monitor.canRefresh(acctA.accountKey, true)).toBe(false);
+	now += 35_000;
+	await monitor.refresh([acctA], registry, { currentAccountKey: () => acctA.accountKey, force: true });
+	expect(run).toHaveBeenCalledTimes(1);
+});
+
+it("falls back to models.json when an unset stored env ref resolves to undefined", async () => {
+	const id = "command-code";
+	const auth = AuthStorage.inMemory({ [id]: { type: "api_key", key: "$UNSET_QUOTA_KEY" } });
+	const registry = ModelRegistry.inMemory(auth);
+	vi.spyOn(registry, "getAuthenticatedProviders").mockReturnValue([id]);
+	vi.stubEnv("UNSET_QUOTA_KEY", undefined);
+	vi.stubEnv("COMMAND_CODE_API_KEY", undefined);
+	registry.registerProvider(id, { baseUrl: "https://example.test", apiKey: "models-json-key" });
+	const accounts = listAuthenticatedAccounts(registry, () => true);
+	expect(accounts[0]!.accountKey).toBe(providerAccountKey(id, { type: "api_key", key: "models-json-key" }));
+	expect(await accountUsageApiKey(accounts[0]!, registry)).toBe("models-json-key");
+});
+
+it.each(["environment", "models.json", "stored"] as const)(
+	"isolates readings and live retry deadlines across registries and rotating %s keys",
+	async (source) => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(1_000_000);
+		const id = "openrouter";
+		const auth = AuthStorage.inMemory();
+		const registry = ModelRegistry.inMemory(auth);
+		const other = ModelRegistry.inMemory(auth);
+		vi.spyOn(registry, "getAuthenticatedProviders").mockReturnValue([id]);
+		vi.spyOn(other, "getAuthenticatedProviders").mockReturnValue([]);
+		vi.stubEnv("OPENROUTER_API_KEY", undefined);
+		if (source === "models.json")
+			registry.registerProvider(id, { baseUrl: "https://example.test", apiKey: "$QUOTA_FIXTURE_KEY" });
+		if (source === "stored") auth.set(id, { type: "api_key", key: "$QUOTA_FIXTURE_KEY" });
+		const variable = source === "environment" ? "OPENROUTER_API_KEY" : "QUOTA_FIXTURE_KEY";
+		vi.stubEnv(variable, "first-key");
+		const monitor = getSharedAccountUsageMonitor(registry);
+		const isolated = getSharedAccountUsageMonitor(other);
+		expect(getSharedAccountUsageMonitor(registry)).toBe(monitor);
+		expect(isolated).not.toBe(monitor);
+		const currentAccountKey = (provider: string) => effectiveAccountKey(auth, provider, registry);
+		const first = listAuthenticatedAccounts(registry, () => true)[0]!;
+		const fetch = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async () => Response.json({ data: { total_credits: 10, total_usage: 2 } }));
+		await monitor.refresh([first], registry, { currentAccountKey });
+		expect(monitor.state(first, registry).kind).toBe("fetched");
+		vi.setSystemTime(1_060_000);
+		fetch.mockImplementation(async () => new Response(null, { status: 429, headers: { "retry-after": "120" } }));
+		await monitor.refresh([first], registry, { currentAccountKey });
+		const failure = monitor.state(first, registry);
+		expect(failure).toMatchObject({ kind: "failed", last: { observedAt: 1_000_000 }, nextRefreshAt: 1_180_000 });
+		await isolated.refresh(listAuthenticatedAccounts(other), other, { currentAccountKey });
+		expect(monitor.state(first, registry)).toEqual(failure);
+		await monitor.refresh([], registry, { currentAccountKey });
+		await monitor.refresh([first], registry, { currentAccountKey, force: true });
+		expect(monitor.state(first, registry)).toEqual(failure);
+		expect(monitor.canRefresh(first.accountKey, true)).toBe(false);
+		vi.stubEnv(variable, "second-key");
+		const second = listAuthenticatedAccounts(registry, () => true)[0]!;
+		const expected = providerAccountKey(id, { type: "api_key", key: "second-key" });
+		expect(second.accountKey).toBe(expected);
+		expect(second.accountKey).not.toBe(first.accountKey);
+		if (source === "stored") expect(resolveProviderAccountKey(auth, id)).toBe(expected);
+		expect(await accountUsageApiKey(second, registry)).toBe("second-key");
+		expect(monitor.state(second, registry).kind).toBe("idle");
+		fetch.mockClear();
+		await monitor.refresh([second], registry, { currentAccountKey });
+		expect(fetch).toHaveBeenCalledTimes(2);
+		expect(monitor.state(second, registry).kind).toBe("failed");
+		expect(monitor.state(second, registry)).not.toHaveProperty("last");
+	},
+);
+
+it.each(["stored", "models.json"])(
+	"binds each %s command result to its request without executing it on reads",
+	async (source) => {
+		const id = "command-code";
+		const auth = AuthStorage.inMemory();
+		const registry = ModelRegistry.inMemory(auth);
+		vi.stubEnv("COMMAND_CODE_API_KEY", undefined);
+		vi.spyOn(registry, "getAuthenticatedProviders").mockReturnValue([id]);
+		if (source === "stored") auth.set(id, { type: "api_key", key: "!fixture-credential" });
+		else registry.registerProvider(id, { baseUrl: "https://example.test", apiKey: "!fixture-credential" });
+		const resolve = vi
+			.spyOn(configValues, "resolveConfigValueUncached")
+			.mockReturnValueOnce("key-a")
+			.mockReturnValueOnce("key-b");
+		expect(effectiveAccountKey(auth, id, registry)).toBe(id);
+		const first = listAuthenticatedAccounts(registry, () => true)[0]!;
+		expect(effectiveAccountKey(auth, id, registry)).toBe(first.accountKey);
+		const second = listAuthenticatedAccounts(registry, () => true)[0]!;
+		expect(second.accountKey).not.toBe(first.accountKey);
+		expect(effectiveAccountKey(auth, id, registry)).toBe(second.accountKey);
+		expect(resolveProviderAccountKey(auth, id, "key-a")).toBe(first.accountKey);
+		expect(await accountUsageApiKey(first, registry)).toBe("key-a");
+		expect(await accountUsageApiKey(second, registry)).toBe("key-b");
+		expect(resolve).toHaveBeenCalledTimes(2);
+	},
+);
+
+it("keeps normal request authentication and quota on the same stored command result", async () => {
+	const id = "command-code";
+	const command = "!quota-cache-fixture";
+	vi.spyOn(shell, "getShellConfig").mockReturnValue({ shell: "fixture-shell", args: ["-c"] });
+	const auth = AuthStorage.inMemory({ [id]: { type: "api_key", key: command } });
+	const registry = ModelRegistry.inMemory(auth);
+	vi.spyOn(registry, "getAuthenticatedProviders").mockReturnValue([id]);
+	let result = "key-a";
+	const exec = vi.spyOn(childProcess, "execSync").mockImplementation(() => result);
+	const spawn = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => ({
+		pid: 1,
+		output: [null, result, ""],
+		status: 0,
+		signal: null,
+		stdout: result,
+		stderr: "",
+	}));
+	try {
+		expect(await auth.getApiKey(id)).toBe("key-a");
+		const first = listAuthenticatedAccounts(registry)[0]!;
+		expect(first.accountKey).toBe(providerAccountKey(id, { type: "api_key", key: "key-a" }));
+		result = "key-b";
+		const second = listAuthenticatedAccounts(registry, () => true)[0]!;
+		expect(second.accountKey).not.toBe(first.accountKey);
+		expect(await auth.getApiKey(id)).toBe("key-b");
+		expect(await accountUsageApiKey(second, registry)).toBe("key-b");
+		expect(effectiveAccountKey(auth, id, registry)).toBe(second.accountKey);
+		expect(exec.mock.calls.length + spawn.mock.calls.length).toBe(2);
+		expect(await accountUsageApiKey(first, registry)).toBeUndefined();
+		result = "";
+		const afterFailure = listAuthenticatedAccounts(registry, () => true)[0]!;
+		expect(afterFailure.accountKey).toBe(second.accountKey);
+		expect(effectiveAccountKey(auth, id, registry)).toBe(second.accountKey);
+		expect(await accountUsageApiKey(afterFailure, registry)).toBe("key-b");
+		expect(await auth.getApiKey(id)).toBe("key-b");
+	} finally {
+		configValues.clearConfigValueCache();
+	}
+});
 
 it("classifies runtime keys as metered even when their value matches a stored OAuth token", () => {
 	const { auth, registry, model } = accountFixture();
@@ -81,45 +307,104 @@ it("notifies after session-only credential changes and isolates observer failure
 	expect(changed).toHaveBeenCalledTimes(3);
 });
 
-function mountLayout(options: { override?: boolean; branch?: string; resetsAt?: number } = {}) {
-	const { auth, registry, model } = accountFixture();
-	const refresh = vi.spyOn(AccountUsageMonitor.prototype, "refresh").mockResolvedValue(undefined);
-	if (options.override) auth.setRuntimeApiKey(provider, "override");
+function mountLayout(
+	options: {
+		override?: boolean;
+		branch?: string;
+		resetsAt?: number;
+		activeProvider?: string;
+		monitor?: AccountUsageMonitor;
+		realLedger?: boolean;
+		useScopedMonitor?: boolean;
+	} = {},
+) {
+	const activeProvider = options.activeProvider ?? provider;
+	const { auth, registry, model } = accountFixture(activeProvider);
+	const usageMonitor =
+		options.monitor ??
+		(options.useScopedMonitor ? getSharedAccountUsageMonitor(registry) : new AccountUsageMonitor());
+	const refresh = vi.spyOn(usageMonitor, "refresh").mockResolvedValue(undefined);
+	if (options.override) auth.setRuntimeApiKey(activeProvider, "override");
 	const ledger = { auth, observedAt: Date.now(), usedPercent: 11, resetsAt: options.resetsAt };
-	const readLedger = vi.fn(() => ({
-		usage: [
-			{
-				provider: effectiveAccountKey(ledger.auth, provider),
-				at: ledger.observedAt,
-				rateLimits: [
-					{ limitName: "weekly", primary: { usedPercent: ledger.usedPercent, resetsAt: ledger.resetsAt } },
-				],
-			},
-		],
-	}));
+	const agentDir = mkdtempSync(join(tmpdir(), "quota-layout-"));
+	dirs.push(agentDir);
+	const store = new ProviderLimitStore(agentDir);
+	const readLedger = vi.spyOn(ProviderLimitStore.prototype, "readUsage");
+	if (!options.realLedger)
+		readLedger.mockImplementation(() => ({
+			provider: effectiveAccountKey(ledger.auth, activeProvider),
+			at: ledger.observedAt,
+			pid: 1,
+			rateLimits: [{ limitName: "weekly", primary: { usedPercent: ledger.usedPercent, resetsAt: ledger.resetsAt } }],
+		}));
 	const subscribe = () => () => {};
+	const tokens = { input: 1200, output: 340 };
+	const readStats = vi.fn();
+	let laneCount = 0;
+	let autonomy = "Goal active";
+	const laneListeners = new Set<(records: []) => void>();
 	const listeners = new Set<(event: AgentSessionEvent) => void>();
 	const session = {
 		model,
 		state: { model },
 		modelRegistry: registry,
-		operatorProjection: { getProjection: () => ({}), onStageChange: subscribe, subscribe },
+		operatorProjection: {
+			getProjection: () => ({
+				control: { owner: "root", state: "deciding" },
+				phase: "understand",
+				proof: { total: 0 },
+			}),
+			onStageChange: subscribe,
+			subscribe,
+		},
+		getSessionStats: readStats,
+		getCostSummary: () => ({
+			sessionTokens: tokens,
+			currentCost: 0,
+			ownCost: 0,
+			subagentCost: 0,
+			historySummaryCost: 0,
+		}),
+		getTaskAndModelMetrics: () => ({}),
+		getForegroundRouteSnapshot: () => ({ source: "direct" }),
+		getSessionWorkState: () => ({ phase: "idle" }),
+		getSemanticPlaneHealth: () => ({ state: "ok" }),
+		getSemanticVerificationObligations: () => [],
+		getRunningBackgroundToolCount: () => 0,
 		subscribe(listener: (event: AgentSessionEvent) => void) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
 		},
 		subscribeForegroundActivity: subscribe,
-		onLaneRecordsChanged: subscribe,
+		onLaneRecordsChanged(listener: (records: []) => void) {
+			laneListeners.add(listener);
+			return () => laneListeners.delete(listener);
+		},
+		getAutonomyStatusSnapshot: () => ({ activeLaneCount: laneCount }),
 		onSemanticEvaluation: subscribe,
 		getLaneRecords: () => [],
 		getSemanticEvaluations: () => [],
 		getGoalStateSnapshot: () => undefined,
-		getProviderLoadView: readLedger,
-		getSelfCompactionView: () => undefined,
-		backgroundLanes: { subscribeRoutineDefinitions: subscribe, ownWatches: () => ({ subscribe }) },
+		getSelfCompactionView: () => ({
+			phase: "clear",
+			contextWindow: 10000,
+			usedTokens: 2000,
+			hardTriggerTokens: null,
+			cycles: 0,
+		}),
+		backgroundLanes: {
+			subscribeRoutineDefinitions: subscribe,
+			getBotTeamStore: () => ({ listRoutines: () => [] }),
+			ownWatches: () => ({ subscribe, liveCount: () => 0 }),
+		},
 	};
 	let currentSession = session;
-	const manager = { getCwd: () => "/fixture", getSessionName: () => "Quota" };
+	const manager = {
+		getStorageRoots: () => ({ agentDir }),
+		getCwd: () => "/fixture",
+		getSessionName: () => "Quota",
+		getSessionId: () => "quota-session",
+	};
 	const redraw = vi.fn();
 	let branch: string | null = options.branch ?? null;
 	const branchListeners = new Set<() => void>();
@@ -127,7 +412,10 @@ function mountLayout(options: { override?: boolean; branch?: string; resetsAt?: 
 		branchListeners.add(listener);
 		return () => branchListeners.delete(listener);
 	};
+	let revision = 0;
+	const cacheHitPercent = vi.fn(() => 83);
 	const layout = new InteractiveLayout({
+		usageMonitor: options.useScopedMonitor ? undefined : usageMonitor,
 		hasHumanAudience: true,
 		getSession: () => currentSession,
 		getSessionManager: () => manager,
@@ -135,7 +423,12 @@ function mountLayout(options: { override?: boolean; branch?: string; resetsAt?: 
 		ui: {
 			terminal: { rows: 24 },
 			requestPresentationRender: redraw,
-			requestRender: vi.fn(),
+			get renderRequestRevision() {
+				return revision;
+			},
+			requestRender: () => {
+				revision++;
+			},
 			addInputListener: subscribe,
 			addChild: vi.fn(),
 		},
@@ -150,13 +443,24 @@ function mountLayout(options: { override?: boolean; branch?: string; resetsAt?: 
 			setCompact: vi.fn(),
 			setOperatorFooter: vi.fn(),
 			fastModeEnabled: () => false,
-			cacheHitPercent: () => undefined,
+			cacheHitPercent,
 		}),
-		footerDataProvider: { onBranchChange, getGitBranch: () => branch, getGitHeadRef: () => branch },
+		footerDataProvider: {
+			onBranchChange,
+			getGitBranch: () => branch,
+			getGitHeadRef: () => branch,
+			onStatusChange: subscribe,
+			getAutonomyStatus: () => autonomy,
+			setAutonomyStatusSnapshot: (snapshot: { activeLaneCount: number }) => {
+				autonomy = `Active lanes: ${snapshot.activeLaneCount}`;
+			},
+			getExtensionStatuses: () => new Map([["example", "Extension ready"]]),
+		},
 		extensionUiHost: { renderWidgets: vi.fn() },
 	} as unknown as InteractiveLayoutPort);
 	layout.mount();
-	const bottom = () => stripVTControlCharacters(layout.workbench!.view.render(160).at(-1)!);
+	const frame = (columns = 160) => layout.workbench!.view.render(columns).map(stripVTControlCharacters);
+	const bottom = () => frame().at(-1)!;
 	return {
 		layout,
 		auth,
@@ -167,6 +471,27 @@ function mountLayout(options: { override?: boolean; branch?: string; resetsAt?: 
 		redraw,
 		bottom,
 		branchListeners,
+		usageMonitor,
+		frame,
+		readStats,
+		tokens,
+		cacheHitPercent,
+		store,
+		changeLanes() {
+			laneCount++;
+			for (const listener of laneListeners) listener([]);
+		},
+		usageUpdated() {
+			for (const listener of listeners) listener({ type: "usage_updated" });
+		},
+		turnEnd() {
+			for (const listener of listeners)
+				listener({
+					type: "turn_end",
+					message: { role: "user", content: "done", timestamp: Date.now() },
+					toolResults: [],
+				});
+		},
 		agentEnd() {
 			for (const listener of listeners) listener({ type: "agent_end", messages: [], willRetry: false });
 		},
@@ -174,8 +499,10 @@ function mountLayout(options: { override?: boolean; branch?: string; resetsAt?: 
 			branch = next;
 			for (const listener of branchListeners) listener();
 		},
-		rebind() {
-			const replacement = accountFixture();
+		rebind(sharedAuth?: AuthStorage) {
+			const replacement = accountFixture(activeProvider, sharedAuth);
+			if (options.useScopedMonitor)
+				vi.spyOn(getSharedAccountUsageMonitor(replacement.registry), "refresh").mockResolvedValue(undefined);
 			ledger.auth = replacement.auth;
 			currentSession = {
 				...session,
@@ -189,6 +516,39 @@ function mountLayout(options: { override?: boolean; branch?: string; resetsAt?: 
 		},
 	};
 }
+
+it("moves the mounted settlement listener to the rebound registry sharing the same storage", async () => {
+	const {
+		usageMonitor: original,
+		refresh,
+		registry,
+		layout,
+		rebind,
+		readLedger,
+	} = mountLayout({ useScopedMonitor: true });
+	try {
+		const next = rebind(registry.authStorage);
+		expect(next.authStorage).toBe(registry.authStorage);
+		const replacement = getSharedAccountUsageMonitor(next);
+		expect(replacement).not.toBe(original);
+		expect(replacement.refresh).toHaveBeenCalledOnce();
+		refresh.mockRestore();
+		vi.mocked(replacement.refresh).mockRestore();
+		// Both real monitors settle a request locally against a fake endpoint.
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 429 }));
+		const settle = (monitor: AccountUsageMonitor, registry: ModelRegistry) =>
+			monitor.refresh(listAuthenticatedAccounts(registry), registry, {
+				currentAccountKey: (id) => effectiveAccountKey(registry.authStorage, id, registry),
+			});
+		readLedger.mockClear();
+		await settle(original, registry);
+		expect(readLedger).not.toHaveBeenCalled();
+		await settle(replacement, next);
+		expect(readLedger).toHaveBeenCalledOnce();
+	} finally {
+		layout.dispose();
+	}
+});
 
 it("switches quota on the same model, redraws at expiry and releases its subscriptions", async () => {
 	vi.useFakeTimers();
@@ -246,6 +606,226 @@ it("switches quota on the same model, redraws at expiry and releases its subscri
 	await vi.advanceTimersByTimeAsync(MAX_QUOTA_WINDOW_AGE_WITHOUT_RESET_MS * 2);
 	expect(refresh).not.toHaveBeenCalled();
 	expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each([false, true])("shows Command Code quota for its effective API key (runtime override %s)", (override) => {
+	vi.useFakeTimers();
+	const activeProvider = "command-code";
+	const { auth, registry, usageMonitor, layout, usageUpdated, bottom, ledger, refresh, redraw } = mountLayout({
+		activeProvider,
+		override,
+	});
+	try {
+		const account = listAuthenticatedAccounts(registry)[0]!;
+		expect(usageMonitor.supports(account, registry)).toBe(true);
+		expect(account.auth).toBe(override ? "environment" : "api_key");
+		expect(refresh.mock.lastCall?.[2].onlyAccountKey).toBe(effectiveAccountKey(auth, activeProvider));
+		vi.spyOn(usageMonitor, "state").mockReturnValue({
+			kind: "fetched",
+			snapshot: {
+				source: "account_api",
+				observedAt: ledger.observedAt - 100,
+				windows: [{ label: "5h", usedPercent: 23 }],
+			},
+		});
+		ledger.usedPercent = 62;
+		redraw.mockClear();
+		usageUpdated();
+		expect(redraw).toHaveBeenCalled();
+		expect(bottom()).toMatch(/5h.*23%.*7d.*62%/);
+	} finally {
+		layout.dispose();
+	}
+});
+
+it("refreshes the upper dock telemetry mid-turn and reserves the lower dock for context and quota", async () => {
+	vi.useFakeTimers();
+	vi.spyOn(CacheClock.prototype, "remainingMs").mockReturnValue(270_000);
+	const { layout, usageMonitor, frame, tokens, cacheHitPercent, ledger, usageUpdated, readStats, changeLanes } =
+		mountLayout();
+	try {
+		frame();
+		await vi.advanceTimersByTimeAsync(55);
+		expect(frame().at(-2)).toContain("↑1.2k ↓340");
+		vi.spyOn(usageMonitor, "state").mockReturnValue({
+			kind: "fetched",
+			snapshot: {
+				source: "account_api",
+				observedAt: ledger.observedAt - 100,
+				windows: [{ label: "5h", usedPercent: 37 }],
+			},
+		});
+		tokens.output = 455;
+		usageUpdated();
+		frame();
+		await vi.advanceTimersByTimeAsync(55);
+		const upper = frame().at(-2)!;
+		expect(upper).toContain("↑1.2k ↓455");
+		expect(upper).toContain("cache 83% ◷ 4:30");
+		expect(upper).toContain("Goal active");
+		expect(upper).toContain("Extension ready");
+		expect(cacheHitPercent).toHaveBeenCalledWith(true);
+		expect(readStats).not.toHaveBeenCalled();
+		changeLanes();
+		frame();
+		await vi.advanceTimersByTimeAsync(55);
+		expect(frame().at(-2)).toContain("Active lanes: 1");
+		const lower = frame(120).at(-1)!;
+		expect(lower).toContain("20.0%");
+		expect(lower).toMatch(/5h [█░]{6} 37%.*7d [█░]{6} 11%/);
+		expect(lower).not.toMatch(/cache|◷/);
+	} finally {
+		layout.dispose();
+	}
+});
+
+it("updates passive quota at turn end without a usage notification", () => {
+	const { layout, ledger, bottom, turnEnd } = mountLayout();
+	try {
+		expect(bottom()).toMatch(/7d.*11%/);
+		ledger.usedPercent = 73;
+		turnEnd();
+		expect(bottom()).toMatch(/7d.*73%/);
+	} finally {
+		layout.dispose();
+	}
+});
+
+it("skips the credential command on session events while inflight, fresh or in backoff", async () => {
+	const id = "command-code";
+	let now = 1000;
+	let finish!: () => void;
+	const run = vi.fn(async () => {
+		await new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		return { windows: [{ label: "5h", usedPercent: 22 }] };
+	});
+	const monitor = new AccountUsageMonitor({
+		now: () => now,
+		adapters: [{ provider: id, request: (account) => ({ account, run }) }],
+	});
+	const { layout, auth, refresh, agentEnd, turnEnd, usageUpdated } = mountLayout({ activeProvider: id, monitor });
+	const events = () => {
+		usageUpdated();
+		turnEnd();
+		agentEnd();
+	};
+	try {
+		const resolve = vi.spyOn(configValues, "resolveConfigValueUncached").mockReturnValue("admitted-key");
+		refresh.mockRestore();
+		const settled = () =>
+			new Promise<void>((done) => {
+				const unsubscribe = monitor.subscribe(() => {
+					unsubscribe();
+					done();
+				});
+			});
+		const first = settled();
+		auth.set(id, { type: "api_key", key: "!fixture-credential" });
+		events();
+		expect(run).toHaveBeenCalledTimes(1);
+		expect(resolve).toHaveBeenCalledTimes(1);
+		finish();
+		await first;
+		now += 31_000;
+		events();
+		expect(resolve).toHaveBeenCalledTimes(1);
+		now += 30_000;
+		const second = settled();
+		run.mockRejectedValueOnce(new CommandCodeAccountError("slow down", 429, 120_000));
+		turnEnd();
+		await second;
+		now += 61_000;
+		events();
+		expect(resolve).toHaveBeenCalledTimes(2);
+		expect(run).toHaveBeenCalledTimes(2);
+	} finally {
+		layout.dispose();
+	}
+});
+
+it("scopes a usage watch to one account file and keeps its content digest", () => {
+	const dir = mkdtempSync(join(tmpdir(), "usage-watch-"));
+	dirs.push(dir);
+	const store = new ProviderLimitStore(dir);
+	const release = vi.fn();
+	const watch = vi.spyOn(admissionWatch, "retainDirectoryWatch").mockReturnValue(release);
+	const changed = vi.fn();
+	const unsubscribe = store.subscribeUsage("account-a", changed);
+	try {
+		const [path, createSpec] = watch.mock.calls[0]!;
+		const name = basename(path);
+		const spec = createSpec();
+		expect(spec.relevant(name)).toBe(true);
+		expect(spec.relevant("account-b.json")).toBe(false);
+		store.recordUsage("account-b", []);
+		expect(spec.read().size).toBe(0);
+		expect(changed).not.toHaveBeenCalled();
+		store.recordUsage("account-a", []);
+		const before = spec.read();
+		expect([...before]).toEqual([[name, expect.stringMatching(/^[a-f0-9]{64}$/)]]);
+		store.recordUsage("account-a", [{ limitName: "weekly" }]);
+		expect(spec.read().get(name)).not.toBe(before.get(name));
+		rmSync(path);
+		expect(spec.read().size).toBe(0);
+	} finally {
+		unsubscribe();
+	}
+	expect(release).toHaveBeenCalledOnce();
+});
+
+it("publishes committed response headers and a manual monitor refresh without another turn event", async () => {
+	const activeProvider = "openai-codex";
+	const run = vi.fn(async () => ({ windows: [{ label: "5h", usedPercent: 28 }] }));
+	const monitor = new AccountUsageMonitor({
+		adapters: [{ provider: activeProvider, request: (account) => ({ account, run }) }],
+	});
+	const { bottom, layout, auth, registry, store, refresh } = mountLayout({
+		activeProvider,
+		realLedger: true,
+		monitor,
+	});
+	try {
+		const key = effectiveAccountKey(auth, activeProvider);
+		const model = registry.getAll().find((model) => model.provider === activeProvider)!;
+		const timestamp = Date.now();
+		observeProviderResult(
+			store,
+			{
+				role: "assistant",
+				content: [],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: createEmptyUsage(),
+				timestamp,
+				stopReason: "stop",
+				diagnostics: [
+					{
+						type: "openai_codex_subscription_rate_limits",
+						timestamp,
+						details: {
+							rateLimits: [{ limitName: "weekly", primary: { usedPercent: 67 } }],
+						},
+					},
+				],
+			},
+			timestamp,
+			key,
+		);
+		expect(bottom()).toMatch(/7d.*67%/);
+		expect(refresh).toHaveBeenCalledTimes(1);
+		refresh.mockRestore();
+		await monitor.refresh(listAuthenticatedAccounts(registry), registry, {
+			force: true,
+			currentAccountKey: () => key,
+		});
+		expect(bottom()).toMatch(/5h.*28%.*7d.*67%/);
+		expect(run).toHaveBeenCalledTimes(1);
+	} finally {
+		layout.dispose();
+	}
 });
 
 it("repaints an expired quota when a registry refresh beats its timer", async () => {

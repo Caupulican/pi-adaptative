@@ -4,7 +4,7 @@ import { getSessionEntryUsageComponents } from "../../kernel/usage.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { ChargedRanges } from "./charged-ranges.ts";
 import type { DailyUsageTotals, DailyUsageWindow } from "./daily-usage.ts";
-import { chargedRangeOf } from "./session-usage.ts";
+import { chargedRangeOf, directSessionUsage } from "./session-usage.ts";
 import { usageReceiptOf } from "./usage-receipt.ts";
 import {
 	hasUnknownUsageModel,
@@ -35,6 +35,8 @@ export interface CurrentSessionCostTotals {
 }
 
 export interface CurrentSessionCostAccumulator extends CurrentSessionCostTotals {
+	directTokens: Pick<Usage, "input" | "output">;
+	seenDirectReportIds: Set<string>;
 	seenSubagentReportIds: Set<string>;
 	seenSemanticReportIds: Set<string>;
 	/** The ranges spawned reports that charge one have taken: each counts as the union of them (`ChargedRanges`). */
@@ -42,6 +44,7 @@ export interface CurrentSessionCostAccumulator extends CurrentSessionCostTotals 
 }
 
 export interface SessionCostSummary extends CurrentSessionCostTotals {
+	sessionTokens?: Readonly<Pick<Usage, "input" | "output">>;
 	unresolvedUsageRequests?: number;
 	usageAccountingIncomplete?: true;
 	todayApiEquivalentPartial?: boolean;
@@ -92,6 +95,8 @@ export function createCurrentSessionCostAccumulator(): CurrentSessionCostAccumul
 		historySummaryCost: 0,
 		historySummaryReports: 0,
 		currentCost: 0,
+		directTokens: { input: 0, output: 0 },
+		seenDirectReportIds: new Set(),
 		seenSubagentReportIds: new Set<string>(),
 		seenSemanticReportIds: new Set<string>(),
 		chargedRanges: new ChargedRanges(),
@@ -103,6 +108,11 @@ export function accumulateCurrentSessionCostsFromEntries(
 	entries: readonly SessionEntry[],
 ): CurrentSessionCostAccumulator {
 	for (const entry of entries) {
+		const direct = directSessionUsage(entry, accumulator.seenDirectReportIds);
+		if (direct) {
+			accumulator.directTokens.input += direct.input;
+			accumulator.directTokens.output += direct.output;
+		}
 		const parts = getSessionEntryUsageComponents(entry);
 		if (parts.length > 0) {
 			for (const part of parts) {
@@ -186,6 +196,8 @@ export function accumulateCurrentSessionCostsFromEntries(
 
 export function aggregateCurrentSessionCostsFromEntries(entries: readonly SessionEntry[]): CurrentSessionCostTotals {
 	const {
+		directTokens: _directTokens,
+		seenDirectReportIds: _seenDirectReportIds,
 		seenSubagentReportIds: _seenSubagentReportIds,
 		seenSemanticReportIds: _seenSemanticReportIds,
 		chargedRanges: _chargedRanges,

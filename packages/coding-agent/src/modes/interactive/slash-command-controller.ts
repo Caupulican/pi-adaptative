@@ -23,7 +23,7 @@ import type { AppKeybinding, KeybindingsManager } from "../../core/keybindings.t
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ManagedMemoryTarget } from "../../core/memory/providers/file-store.ts";
 import { recordLessonCandidate } from "../../core/proof/lesson-candidates.ts";
-import { AccountUsageMonitor } from "../../core/provider-admission/account-usage-monitor.ts";
+import { getSharedAccountUsageMonitor } from "../../core/provider-admission/account-usage-monitor.ts";
 import type { MissingSessionCwdError } from "../../core/session-cwd.ts";
 import type { AutoLearnSettings, MemorySystem } from "../../core/settings/settings-schema.ts";
 import type { SessionManager } from "../../kernel/node.ts";
@@ -98,7 +98,6 @@ export interface SlashCommandHost {
 
 export class SlashCommandController {
 	private readonly host: SlashCommandHost;
-	private usageMonitor: AccountUsageMonitor | undefined;
 	private shortcutsHandle: OverlayHandle | undefined;
 
 	constructor(host: SlashCommandHost) {
@@ -626,12 +625,12 @@ export class SlashCommandController {
 	}
 
 	handleUsageMenuCommand(text: string): void {
-		this.usageMonitor ??= new AccountUsageMonitor();
+		const registry = this.host.modelRegistry;
 		usageCommands.handleUsageMenuCommand(
 			{
-				modelRegistry: this.host.modelRegistry,
+				modelRegistry: registry,
 				session: this.host.session,
-				usageMonitor: this.usageMonitor,
+				usageMonitor: getSharedAccountUsageMonitor(registry),
 				showSelector: (create) => this.host.showSelector(create),
 				showStatus: (message) => this.host.showStatus(message),
 				showError: (message) => this.host.showError(message),

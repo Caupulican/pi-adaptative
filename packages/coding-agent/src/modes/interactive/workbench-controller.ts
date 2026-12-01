@@ -1094,7 +1094,7 @@ export function buildWorkbenchSections(
 		const executorRows = (width: number): string[] =>
 			shown.length ? renderOrchestrationPanelRows(theme, lanePanel, width) : idle;
 		const hasSpecialists = shown.length > 0 || specialists.length > 0;
-		const group = (label: string) => `  ${theme.fg("dim", label)}`;
+		const group = (label: string) => `  ${theme.fg("dim", label.toUpperCase())}`;
 		const clampLines = (lines: string[], width: number): string[] =>
 			lines.map((line) => truncateToWidth(line, Math.max(1, width), ""));
 		if (!team) {

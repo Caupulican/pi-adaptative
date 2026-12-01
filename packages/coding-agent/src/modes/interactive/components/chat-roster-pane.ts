@@ -80,6 +80,7 @@ export function drawChatRosterPane(input: ChatRosterPaneInput): ChatRosterPaneDr
 		rows.push(row);
 		targets.push(target);
 	};
+	const sectionHeading = (label: string): string => `  ${theme.fg("dim", label.trimStart())}`;
 	const isRoot = active.kind === "root";
 	// The roster is the directory of chats: the root chat is the first of them, by name only. Its model and state are the
 	// Orchestration panel's business, so they are not repeated here.
@@ -89,7 +90,7 @@ export function drawChatRosterPane(input: ChatRosterPaneInput): ChatRosterPaneDr
 		{ kind: "root" },
 	);
 	// An empty group is its header with the way to fill it, not a header and a row saying it is empty.
-	add(theme.fg("muted", text.panes.roster.teams(roster.teams.length)));
+	add(sectionHeading(text.panes.roster.teams(roster.teams.length)));
 	for (const team of roster.teams) {
 		const isSelected = active.kind === "team" && active.teamId === team.teamId;
 		const target: ActiveChatTarget = { kind: "team", teamId: team.teamId };
@@ -102,7 +103,7 @@ export function drawChatRosterPane(input: ChatRosterPaneInput): ChatRosterPaneDr
 		const detail = team.description || team.memberAgentIds.join(", ") || text.common.noMembers;
 		add(`    ${theme.fg("muted", detail)}`, target);
 	}
-	add(theme.fg("muted", text.panes.roster.bots(roster.bots.length)));
+	add(sectionHeading(text.panes.roster.bots(roster.bots.length)));
 	for (const { bot, owned } of rosterBotOrder(roster.bots)) {
 		const isSelected = active.kind === "bot" && active.agentId === bot.agentId;
 		// A bot a leader owns sits under that leader; its detail line keeps the same indent.
@@ -143,7 +144,7 @@ export function drawChatRosterPane(input: ChatRosterPaneInput): ChatRosterPaneDr
 	if (roster.lanes.length > 0) {
 		const running = roster.lanes.filter((lane) => lane.state === "running").length;
 		const waiting = roster.lanes.filter((lane) => lane.state === "queued").length;
-		add(theme.fg("muted", text.panes.roster.workers(running, waiting, roster.lanes.length)));
+		add(sectionHeading(text.panes.roster.workers(running, waiting, roster.lanes.length)));
 		for (const lane of roster.lanes) {
 			add(
 				`  ${botStateGlyph(lane.state)} ${theme.fg("text", lane.label)}${lane.modelRef ? ` ${theme.fg("muted", lane.modelRef)}` : ""}`,

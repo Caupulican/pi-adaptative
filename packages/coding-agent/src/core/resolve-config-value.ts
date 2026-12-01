@@ -3,11 +3,12 @@
  * Used by auth-storage.ts and model-registry.ts.
  */
 
-import { execSync, spawnSync } from "child_process";
+import { execSync, spawnSync } from "node:child_process";
 import { getShellConfig } from "../utils/shell.ts";
 
 // Cache for shell command results (persists for process lifetime)
-const commandResultCache = new Map<string, string | undefined>();
+type CommandResult = { readonly value: string | undefined; readonly generation: symbol };
+const commandResultCache = new Map<string, CommandResult>();
 const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ENV_VAR_NAME_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_]*/;
 const LEGACY_ENV_VAR_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
@@ -231,23 +232,30 @@ function executeCommandUncached(commandConfig: string): string | undefined {
 		: executeWithDefaultShell(command);
 }
 
-function executeCommand(commandConfig: string): string | undefined {
-	if (commandResultCache.has(commandConfig)) {
-		return commandResultCache.get(commandConfig);
-	}
+function executeCommand(commandConfig: string, refresh = false, preserveCachedOnFailure = false): string | undefined {
+	const cached = commandResultCache.get(commandConfig);
+	if (!refresh && cached) return cached.value;
 
 	const result = executeCommandUncached(commandConfig);
-	commandResultCache.set(commandConfig, result);
+	if (preserveCachedOnFailure && result === undefined && cached?.value !== undefined) {
+		return undefined;
+	}
+	commandResultCache.set(commandConfig, { value: result, generation: Symbol() });
 	return result;
 }
 
 /**
- * Resolve all header values using the same resolution logic as API keys.
+ * Resolve the current value. A stored credential refresh updates request auth only when a non-empty value resolves.
  */
-export function resolveConfigValueUncached(config: string): string | undefined {
+export function resolveConfigValueUncached(
+	config: string,
+	options?: { updateCommandCache: boolean },
+): string | undefined {
 	const reference = parseConfigValueReference(config);
 	if (reference.type === "command") {
-		return executeCommandUncached(reference.config);
+		return options?.updateCommandCache
+			? executeCommand(reference.config, true, true)
+			: executeCommandUncached(reference.config);
 	}
 	return resolveTemplate(reference.parts);
 }
@@ -277,7 +285,7 @@ export function resolveConfigValueOrThrow(config: string, description: string): 
 }
 
 /**
- * Resolve all header values using the same resolution logic as API keys.
+ * Resolve the current value. A stored credential refresh also updates the cache used by request auth.
  */
 export function resolveHeaders(headers: Record<string, string> | undefined): Record<string, string> | undefined {
 	if (!headers) return undefined;
@@ -310,6 +318,6 @@ export function clearConfigValueCache(): void {
 }
 
 /** A value already produced for this exact credential reference; never runs a command. */
-export function getCachedConfigValue(config: string): string | undefined {
+export function getCachedCommandResult(config: string): CommandResult | undefined {
 	return commandResultCache.get(config);
 }

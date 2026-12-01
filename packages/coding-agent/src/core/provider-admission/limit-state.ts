@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { type AssistantMessage, getProviderRetryDirective } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { classifyFailure } from "../../kernel/reliability/index.ts";
@@ -128,26 +129,15 @@ export class ProviderLimitedError extends ProviderAdmissionRefusedError {
 }
 
 /** A limit recorded or cleared, keyed by the limit file: by any store of this process, or seen by the directory watch. */
-const changedLimits = new KeyedSignal();
+const changedRecords = new KeyedSignal();
 
-/** Every limit file's raw text; a rewrite with the same text is no change. */
-function readLimitDigests(limitsDir: string): Map<string, string> {
-	const digests = new Map<string, string>();
-	let names: string[];
+/** Read the subscribed record only. Identical rewrites retain the same digest. */
+function recordDigest(path: string, name: string): ReadonlyMap<string, string> {
 	try {
-		names = readdirSync(limitsDir);
+		return new Map([[name, createHash("sha256").update(readFileSync(path)).digest("hex")]]);
 	} catch {
-		return digests;
+		return new Map();
 	}
-	for (const name of names) {
-		if (!name.endsWith(".json")) continue;
-		try {
-			digests.set(name, readFileSync(join(limitsDir, name), "utf-8"));
-		} catch {
-			// Removed between the listing and the read: absent.
-		}
-	}
-	return digests;
 }
 
 export class ProviderLimitStore {
@@ -201,7 +191,7 @@ export class ProviderLimitStore {
 				reason: input.reason,
 				retryAfterMs: input.limitedUntil - nowMs,
 			}));
-			changedLimits.notify(path);
+			changedRecords.notify(path);
 			return record;
 		});
 	}
@@ -211,15 +201,29 @@ export class ProviderLimitStore {
 	 * by another process through a watch of the limits directory held while anyone listens.
 	 */
 	subscribe(provider: string, onChange: () => void): () => void {
-		const unsubscribe = changedLimits.subscribe(this.limitPath(provider), onChange);
-		const limitsDir = this.limitsDir;
-		const release = retainDirectoryWatch(`limits:${limitsDir}`, () => ({
-			dir: limitsDir,
-			relevant: (name) => name.endsWith(".json"),
-			read: () => readLimitDigests(limitsDir),
-			changed: (names, removed) => {
-				for (const name of [...names, ...removed]) changedLimits.notify(join(limitsDir, name));
-			},
+		return this.subscribeRecord(this.limitsDir, this.limitPath(provider), onChange);
+	}
+
+	subscribeUsage(provider: string, onChange: () => void): () => void {
+		return this.subscribeRecord(this.usageDir, this.usagePath(provider), () => {
+			try {
+				onChange();
+			} catch (error) {
+				harnessLog.warn("provider", "a usage observer failed", () => ({
+					error: error instanceof Error ? error.name : "unknown",
+				}));
+			}
+		});
+	}
+
+	private subscribeRecord(dir: string, path: string, onChange: () => void): () => void {
+		const unsubscribe = changedRecords.subscribe(path, onChange);
+		const fileName = basename(path);
+		const release = retainDirectoryWatch(path, () => ({
+			dir,
+			relevant: (name) => name === fileName,
+			read: () => recordDigest(path, fileName),
+			changed: () => changedRecords.notify(path),
 		}));
 		return () => {
 			unsubscribe();
@@ -268,7 +272,7 @@ export class ProviderLimitStore {
 			if (existing.recordedAt >= recordedBefore) return false;
 			if (reasons && !reasons.includes(existing.reason)) return false;
 			rmSync(path, { force: true });
-			changedLimits.notify(path);
+			changedRecords.notify(path);
 			harnessLog.info("provider", "a provider limit was cleared", () => ({
 				provider: describeProviderAccountKey(provider),
 				reason: existing.reason,
@@ -298,7 +302,9 @@ export class ProviderLimitStore {
 			...(credits ? { credits } : {}),
 		};
 		mkdirSync(this.usageDir, { recursive: true });
-		writeFileAtomicSync(this.usagePath(provider), `${JSON.stringify(record)}\n`, { mode: 0o600 });
+		const path = this.usagePath(provider);
+		writeFileAtomicSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+		changedRecords.notify(path);
 		return record;
 	}
 

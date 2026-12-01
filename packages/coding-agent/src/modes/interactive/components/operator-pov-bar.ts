@@ -20,6 +20,8 @@ import type { SessionWorkState } from "../../../core/session-work-state.ts";
 import { type SemanticPlaneHealth, semanticPlaneHealthValue } from "../../../core/system-one/semantic-plane-health.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import type { ActivityStatusRow } from "./activity-lane.ts";
+import { formatTokens } from "./footer.ts";
+import { formatExtensionStatuses, sanitizeStatusText } from "./footer-status-text.ts";
 import { paintGauge, selfCompactionGauge } from "./self-compaction-gauge.ts";
 
 /**
@@ -36,6 +38,7 @@ export interface OperatorPovSource {
 		| "currentCost"
 		| "ownCost"
 		| "costEstimate"
+		| "sessionTokens"
 		| "subagentCost"
 		| "subagentReports"
 		| "historySummaryCost"
@@ -63,6 +66,12 @@ export interface OperatorPovSource {
 	getTokensPerSecond?(): number | undefined;
 	/** Conservative warm-bound countdown; 0 after the cold bound, undefined between bounds or without captured timing. */
 	getCacheRemainingMs?(): number | undefined;
+	/** Latest turn prompt cache hit percentage (0..100). */
+	getCacheHitPercent?(): number | undefined;
+	/** Compact single-line autonomy status summary when active. */
+	getAutonomyStatus?(): string | undefined;
+	/** Extension status entries keyed by extension id. */
+	getExtensionStatuses?(): ReadonlyMap<string, string> | undefined;
 }
 
 export type OperatorPovSegmentId =
@@ -76,12 +85,15 @@ export type OperatorPovSegmentId =
 	| "background-tools"
 	| "tps"
 	| "task"
+	| "tokens"
 	| "cache"
 	| "cost"
 	| "proof"
 	| "ci"
 	| "goal"
 	| "watch"
+	| "autonomy"
+	| "extensions"
 	| "ctx";
 
 export interface OperatorPovSegment {
@@ -383,6 +395,64 @@ export function buildOperatorPovSegments(
 		});
 	}
 
+	const sessionTokens = cost.sessionTokens;
+	if (
+		sessionTokens &&
+		Number.isFinite(sessionTokens.input) &&
+		Number.isFinite(sessionTokens.output) &&
+		sessionTokens.input + sessionTokens.output > 0
+	) {
+		const input = Math.max(0, sessionTokens.input);
+		const output = Math.max(0, sessionTokens.output);
+		if (input + output > 0) {
+			const tokenText = `↑${formatTokens(input)} ↓${formatTokens(output)}`;
+			segments.push({
+				id: "tokens",
+				label: "TOKENS",
+				value: tokenText,
+				compact: `↑${formatTokens(input)}↓${formatTokens(output)}`,
+				dropOrder: 22,
+				bare: true,
+				styled: theme.fg("muted", tokenText),
+			});
+		}
+	}
+
+	const rawCacheHit = source.getCacheHitPercent?.();
+	const cacheHitText =
+		rawCacheHit !== undefined && Number.isFinite(rawCacheHit)
+			? interfaceText().frame.footer.cacheHitRate(Math.max(0, Math.min(100, Math.round(rawCacheHit))))
+			: undefined;
+	const cacheRemainingMs = source.getCacheRemainingMs?.();
+	let cacheClockText: string | undefined;
+	if (cacheRemainingMs !== undefined && Number.isFinite(cacheRemainingMs)) {
+		const live = cacheRemainingMs > 0;
+		const seconds = Math.ceil(cacheRemainingMs / 1000);
+		const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+		cacheClockText = live ? `◷ ${clock}` : `◷ ${operator.cacheCold}`;
+	}
+	if (cacheHitText || cacheClockText) {
+		const cacheText = [cacheHitText, cacheClockText].filter(Boolean).join(" ");
+		const warmWarning =
+			cacheRemainingMs !== undefined &&
+			Number.isFinite(cacheRemainingMs) &&
+			cacheRemainingMs > 0 &&
+			cacheRemainingMs < 60_000;
+		const coldWithoutHit =
+			!cacheHitText && cacheRemainingMs !== undefined && Number.isFinite(cacheRemainingMs) && cacheRemainingMs <= 0;
+		const cacheColor = warmWarning ? "warning" : coldWithoutHit ? "dim" : "muted";
+		segments.push({
+			id: "cache",
+			label: operator.cache,
+			value: cacheText,
+			...(cacheHitText && cacheClockText ? { compact: cacheHitText } : {}),
+			dropOrder: 18,
+			...(warmWarning ? { tone: "warning" as const } : {}),
+			bare: true,
+			styled: theme.fg(cacheColor, cacheText),
+		});
+	}
+
 	const { agentCost, icmCost, icmReports } = backgroundCostBreakdown(cost);
 	const prefix = cost.costEstimate ? "~" : "";
 	const fullBreakdown = [
@@ -417,19 +487,31 @@ export function buildOperatorPovSegments(
 		});
 	}
 
-	const cacheRemainingMs = source.getCacheRemainingMs?.();
-	if (cacheRemainingMs !== undefined) {
-		const live = cacheRemainingMs > 0;
-		const seconds = Math.ceil(cacheRemainingMs / 1000);
-		const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-		const text = live ? `◷ ${clock}` : `◷ ${operator.cacheCold}`;
+	const rawAutonomy = source.getAutonomyStatus?.();
+	const autonomy = rawAutonomy ? stripVTControlCharacters(sanitizeStatusText(rawAutonomy)).trim() : "";
+	if (autonomy) {
 		segments.push({
-			id: "cache",
-			label: operator.cache,
-			value: text,
-			dropOrder: 16,
+			id: "autonomy",
+			label: "AUTONOMY",
+			value: autonomy,
+			dropOrder: 13,
 			bare: true,
-			styled: theme.fg(!live ? "dim" : cacheRemainingMs < 60_000 ? "warning" : "muted", text),
+			styled: theme.fg("muted", autonomy),
+		});
+	}
+
+	const extensionStatuses = source.getExtensionStatuses?.();
+	const extensionChips = extensionStatuses?.size ? formatExtensionStatuses(extensionStatuses) : [];
+	if (extensionChips.length) {
+		segments.push({
+			id: "extensions",
+			label: "EXTENSIONS",
+			value: stripVTControlCharacters(extensionChips.join(" · ")),
+			dropOrder: 12,
+			bare: true,
+			styled: extensionChips
+				.map((chip) => (chip === stripVTControlCharacters(chip) ? theme.fg("muted", chip) : chip))
+				.join(theme.fg("dim", " · ")),
 		});
 	}
 
@@ -546,7 +628,9 @@ export function layoutOperatorPovSegments(
 	}
 	const rightText = renderBlock(kept);
 	const leftText = renderLead(room, activity);
-	return `${leftText}${" ".repeat(width - visibleWidth(leftText) - visibleWidth(rightText))}${rightText}`;
+	const gap = Math.max(0, width - visibleWidth(leftText) - visibleWidth(rightText));
+	const row = `${leftText}${" ".repeat(gap)}${rightText}`;
+	return visibleWidth(row) <= width ? row : truncateToWidth(row, width, "");
 }
 
 /**
@@ -570,10 +654,10 @@ export class OperatorPovBarComponent implements Component {
 	}
 
 	render(width: number): string[] {
-		const row = layoutOperatorPovSegments(this.readSegments() ?? [], Math.max(0, width - 1), {
+		const row = layoutOperatorPovSegments(this.readSegments() ?? [], Math.max(0, width), {
 			activity: this.readActivity(),
 		});
-		return [` ${row}`];
+		return [row];
 	}
 
 	invalidate(): void {

@@ -180,6 +180,27 @@ describe("selectQuotaWindows", () => {
 });
 
 describe("mergeUsageSnapshots", () => {
+	it("borrows the weekly headers and their age without duplicating differently named five-hour readings", () => {
+		const api: AccountUsageSnapshot = {
+			observedAt: 2000,
+			source: "account_api",
+			plan: "Plus",
+			windows: [{ label: "Codex 5h", usedPercent: 14 }],
+		};
+		const passive: AccountUsageSnapshot = {
+			observedAt: 1000,
+			source: "response_headers",
+			windows: [
+				{ label: "five_hour", usedPercent: 92 },
+				{ label: "weekly", usedPercent: 36 },
+			],
+		};
+		expect(mergeUsageSnapshots(api, passive)).toEqual({
+			...api,
+			windows: [...api.windows, { label: "weekly", usedPercent: 36, observedAt: 1000 }],
+		});
+	});
+
 	it("prefers the newer timestamp and falls back to older valid snapshot", () => {
 		const fetched: AccountUsageSnapshot = {
 			observedAt: 2_000,
@@ -353,6 +374,72 @@ describe("renderWorkbenchStatusLine", () => {
 			expect(urls.length % 2).toBe(0);
 			for (let i = 0; i < urls.length; i += 2) expect(urls.slice(i, i + 2)).toEqual([input.pullRequest.url, ""]);
 			expect(rendered.replace(osc, "").replace(new RegExp(`${esc}\\[[0-9;:]*m`, "g"), "")).not.toContain(esc);
+		}
+	});
+
+	it("reserves the PR width while choosing cache-free telemetry", () => {
+		const input = {
+			contextView: makeContextView(),
+			quota: {
+				fiveHour: { label: "5h" as const, usedPercent: 11 },
+				weekly: { label: "7d" as const, usedPercent: 33 },
+			},
+			model: { name: "claude-sonnet-4-6" },
+			pullRequest: { state: "open" as const, number: 1234, url: "https://example.test/pr/1234" },
+			branch: "main",
+			mouseMode: true,
+			now,
+		};
+		for (const width of [75, 85, 95]) {
+			const row = stripVTControlCharacters(renderWorkbenchStatusLine(input, width));
+			expect(row).toContain("PR #1234");
+			expect(row).toContain("claude-sonnet-4-6");
+			expect(row).toContain("42.0%");
+		}
+	});
+
+	it("keeps branch, full context gauge, both full visual quota bars, model, and thinking at 120 columns even with cache", () => {
+		const contextView = makeContextView({
+			usedTokens: 115_056,
+			cachedTokens: 68_000,
+			usedPercent: 42.3,
+			contextWindow: 272_000,
+			thresholds: {
+				contextWindow: 272_000,
+				noticeTokens: 163_200,
+				warningTokens: 204_000,
+				forcedTokens: 238_000,
+				hardTokens: 258_400,
+				earlyTokens: null,
+			},
+			hardTriggerTokens: 258_400,
+		});
+		const quota = {
+			fiveHour: { label: "5h" as const, usedPercent: 32, resetsAt: now + 2 * 3_600_000 + 15 * 60_000 },
+			weekly: { label: "7d" as const, usedPercent: 64, resetsAt: now + 3 * 24 * 3_600_000 },
+		};
+		for (const cacheFields of [{}, { cacheHitPercent: 85, cacheRemainingMs: 270_000 }]) {
+			const raw = renderWorkbenchStatusLine(
+				{
+					branch: "main",
+					contextView,
+					quota,
+					...cacheFields,
+					model: { name: "claude-sonnet-4-6", thinking: "medium" },
+					mouseMode: true,
+					now,
+				},
+				120,
+			);
+			expect(visibleWidth(raw)).toBeLessThanOrEqual(120);
+			const rendered = surfaceRow(raw, 120);
+			expect(visibleWidth(rendered)).toBe(120);
+			const plain = stripVTControlCharacters(rendered);
+			expect(plain).toContain("main");
+			expect(plain).toMatch(/\[[█▓░+!|]{12}\]\s+42\.3%\/272k/);
+			expect(plain).toMatch(/5h\s+[█░]{6}\s+32%\s+\(2h15m\)\s+·\s+7d\s+[█░]{6}\s+64%\s+\(3d\)/);
+			expect(plain).toContain("claude-sonnet-4-6");
+			expect(plain).toMatch(/[█░]{5}\s+medium/);
 		}
 	});
 });

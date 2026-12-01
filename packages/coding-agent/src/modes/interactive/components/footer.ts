@@ -9,79 +9,8 @@ import type { ModelRegistry } from "../../../core/model-registry.ts";
 import type { SettingsManager } from "../../../core/settings-manager.ts";
 import type { SessionManager } from "../../../kernel/node.ts";
 import { theme } from "../../../presentation/theme-model.ts";
-import { stripAnsi, stripAnsiExceptSgr } from "../../../utils/ansi.ts";
+import { formatExtensionStatuses, sanitizeStatusText } from "./footer-status-text.ts";
 import { type SelfCompactionGauge, selfCompactionGauge } from "./self-compaction-gauge.ts";
-
-/**
- * Sanitize text for display in a single-line status.
- * Removes newlines, tabs, carriage returns, and other control characters.
- */
-function sanitizeStatusText(text: string): string {
-	// Replace newlines, tabs, carriage returns with space, then collapse multiple spaces
-	return text
-		.replace(/[\r\n\t]/g, " ")
-		.replace(/ +/g, " ")
-		.trim();
-}
-
-function normalizeLearningPhase(phase: string): string {
-	const normalized = phase
-		.toLowerCase()
-		.replace(/[^a-z0-9_-]+/g, "")
-		.replace(/[_-]+/g, " ")
-		.trim();
-	if (!normalized) return "active";
-	if (normalized === "starting") return "start";
-	if (normalized === "mapping") return "map";
-	if (normalized === "scanning") return "scan";
-	if (normalized === "auditing") return "audit";
-	if (normalized === "learning") return "run";
-	if (normalized === "pruning") return "prune";
-	return normalized.slice(0, 16);
-}
-
-function formatExtensionStatuses(statuses: ReadonlyMap<string, string>): string[] {
-	const regularStatuses: string[] = [];
-	const learningPhases = new Set<string>();
-	let sawLearningStatus = false;
-
-	for (const [key, rawText] of Array.from(statuses.entries()).sort(([a], [b]) => a.localeCompare(b))) {
-		const text = sanitizeStatusText(rawText);
-		const plain = stripAnsi(text).trim();
-		const plainLower = plain.toLowerCase();
-		let phase: string | undefined;
-
-		if (plainLower.startsWith("(learning)")) {
-			phase = plain.slice("(learning)".length).trim();
-		} else if (plainLower === "learning") {
-			phase = "active";
-		} else if (/^learn(?:ing)?\s*[: ]/.test(plainLower)) {
-			phase = plain.replace(/^learn(?:ing)?\s*[: ]/i, "").trim();
-		}
-
-		if (phase !== undefined) {
-			sawLearningStatus = true;
-			learningPhases.add(normalizeLearningPhase(phase));
-			continue;
-		}
-
-		if (key === "auto-learn" || key === "continuous-learning") {
-			sawLearningStatus = true;
-			learningPhases.add("active");
-			continue;
-		}
-
-		regularStatuses.push(stripAnsiExceptSgr(text));
-	}
-
-	if (!sawLearningStatus) return regularStatuses;
-	const phases = Array.from(learningPhases).filter((phase) => phase !== "active");
-	const phaseText = phases.length > 0 ? phases.join("/") : "active";
-	return [
-		theme.fg("warning", interfaceText().frame.footer.learning) + theme.fg("dim", `:${phaseText}`),
-		...regularStatuses,
-	];
-}
 
 /**
  * Format token counts for compact footer display.

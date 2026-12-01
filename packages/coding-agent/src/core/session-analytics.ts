@@ -21,7 +21,7 @@ import {
 } from "../kernel/session/session-manager.ts";
 import { FileSnapshotChangedError } from "../kernel/storage/bounded-file.ts";
 import type { AgentMessage, AgentState } from "../kernel/types.ts";
-import { addUsage, createEmptyUsage, getSessionEntryUsage } from "../kernel/usage.ts";
+import { addUsage, createEmptyUsage } from "../kernel/usage.ts";
 import { theme } from "../presentation/theme-model.ts";
 import { resolvePath } from "../utils/paths.ts";
 import type { CompactionGateCheckStats, SessionStats } from "./agent-session-contracts.ts";
@@ -53,6 +53,7 @@ import type { SemanticUsageProjection } from "./cost/semantic-usage-delivery.ts"
 import { SessionAccountingHistory } from "./cost/session-accounting-history.ts";
 import {
 	aggregateCumulativeUsageFromSessionEntries,
+	directSessionUsage,
 	isBackgroundShare,
 	type MeteredUsageShare,
 	meteredCumulativeUsd,
@@ -66,14 +67,7 @@ import {
 	type SpawnedUsageReceiptDisposition,
 	type SpawnedUsageReceiptOptions,
 } from "./cost/spawned-usage-receipt.ts";
-import {
-	isMaintenanceUsageRoute,
-	SEMANTIC_USAGE_CUSTOM_TYPE,
-	type SemanticAccountingReport,
-	SPAWNED_USAGE_CUSTOM_TYPE,
-	type SpawnedUsageReport,
-	type SpawnedUsageTotals,
-} from "./cost/usage-records.ts";
+import { SPAWNED_USAGE_CUSTOM_TYPE, type SpawnedUsageReport, type SpawnedUsageTotals } from "./cost/usage-records.ts";
 import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
 import type { ContextUsage, ToolDefinition } from "./extensions/index.ts";
@@ -259,19 +253,8 @@ export class SessionAnalytics {
 		const toolReportIds = new Set<string>();
 
 		for (const entry of this.getAccountingEntries()) {
-			const entryUsage = getSessionEntryUsage(entry);
+			const entryUsage = directSessionUsage(entry, toolReportIds);
 			if (entryUsage) addUsage(usage, entryUsage);
-			if (entry.type === "custom" && entry.customType === SEMANTIC_USAGE_CUSTOM_TYPE) {
-				const report = entry.data as SemanticAccountingReport | undefined;
-				if (
-					report &&
-					(report.route === "system_one_tool" || isMaintenanceUsageRoute(report.route)) &&
-					!toolReportIds.has(report.reportId)
-				) {
-					toolReportIds.add(report.reportId);
-					addUsage(usage, report.usage);
-				}
-			}
 			if (entry.type !== "message") continue;
 			totalMessages++;
 			const message = entry.message;
@@ -672,17 +655,15 @@ export class SessionAnalytics {
 		) {
 			return cached.summary;
 		}
+		const totals = this.getCurrentSessionCostTotals();
 		const summary = createSessionCostSummary({
-			currentTotals: projectPendingSemanticCost(
-				this.getCurrentSessionCostTotals(),
-				pending.reports,
-				pending.overflow,
-			),
+			currentTotals: projectPendingSemanticCost(totals, pending.reports, pending.overflow),
 			dailyTotals,
 			todayWindow: window,
 		});
 		if (pending.unresolved) summary.unresolvedUsageRequests = pending.unresolved;
 		if (pending.uncertain) summary.usageAccountingIncomplete = true;
+		summary.sessionTokens = { ...totals.directTokens };
 		summary.accountingStatus = accountingStatus;
 		this._costSummaryCache = {
 			entryCount,

@@ -1,5 +1,9 @@
 /** Selects and formats active 5-hour and weekly provider quota windows for interactive status display. */
-import type { AccountUsageSnapshot, UsageWindow } from "../../../core/provider-admission/usage-overview.ts";
+import {
+	type AccountUsageSnapshot,
+	quotaWindowSlot,
+	type UsageWindow,
+} from "../../../core/provider-admission/usage-overview.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 
 interface ObservedUsageWindow extends UsageWindow {
@@ -23,39 +27,65 @@ export interface ActiveQuotaWindows {
 
 export const MAX_QUOTA_WINDOW_AGE_WITHOUT_RESET_MS = 15 * 60_000;
 const RECENT_LIMIT_MS = 15 * 60_000;
-const FIVE_HOUR_PATTERN = /\b5h\b|5[- ]?hour|five_hour/i;
-const WEEKLY_PATTERN = /\bweekly\b|\b7d\b|7[- ]?day|seven_day/i;
-const FAMILY_TOKENS = ["opus", "sonnet", "haiku", "spark", "oauth"] as const;
+const AUXILIARY_WINDOW_PATTERN = /code[-_ ]?review|oauth[-_ ]?apps/i;
+const FAMILY_TOKENS = ["opus", "sonnet", "haiku", "spark", "gemini", "claude", "gpt", "pro", "flash", "oauth"] as const;
 const QUOTA_BAR_CELLS = 6;
 
+function words(text: string): string[] {
+	return text.toLowerCase().split(/[^a-z0-9]+/);
+}
+
+function familyClauses(window: UsageWindow): string[][] {
+	const names = (window.modelFamilies ?? [window.label]).flatMap((name) => name.split("/"));
+	const ids = (window.id ?? "").split("/");
+	const clauses: string[][] = [];
+	for (const name of names) {
+		for (const id of ids) {
+			const terms = words(`${name} ${id}`);
+			const family = FAMILY_TOKENS.filter((token) => terms.includes(token));
+			if (family.length) clauses.push(family);
+		}
+	}
+	return clauses;
+}
+
+function windowSlot(window: UsageWindow): "5h" | "7d" | undefined {
+	return quotaWindowSlot(window.id ?? "") ?? quotaWindowSlot(window.label);
+}
+
 function windowKey(window: UsageWindow): string {
-	return (window.id ?? window.label).trim().toLowerCase();
+	const text = `${window.label} ${window.id ?? ""}`;
+	const slot = windowSlot(window);
+	if (!slot) return (window.id ?? window.label).trim().toLowerCase();
+	return JSON.stringify([
+		slot,
+		AUXILIARY_WINDOW_PATTERN.exec(text)?.[0].toLowerCase(),
+		familyClauses(window)
+			.map((tokens) => tokens.join(" "))
+			.sort(),
+	]);
 }
 
-function hasToken(text: string, token: string): boolean {
-	return new RegExp(`(?:^|[^a-z0-9])${token}(?:[^a-z0-9]|$)`, "i").test(text);
-}
-
-function candidateTier(window: UsageWindow, modelId?: string): number {
-	const haystack = `${window.label} ${window.id ?? ""}`;
-	const mentioned = FAMILY_TOKENS.filter((token) => hasToken(haystack, token));
-	if (mentioned.length === 0) return 1;
-	if (!modelId) return 0;
-	return mentioned.some((token) => hasToken(modelId, token)) ? 1 : 0;
+function candidateTier(window: UsageWindow, model?: readonly string[]): number {
+	const auxiliary = AUXILIARY_WINDOW_PATTERN.test(`${window.label} ${window.id ?? ""}`);
+	const clauses = familyClauses(window);
+	if (!clauses.length) return auxiliary ? 0 : 2;
+	if (!model) return 0;
+	if (auxiliary && clauses.every((tokens) => tokens.every((token) => token === "oauth"))) return 0;
+	return clauses.some((tokens) => tokens.every((token) => model.includes(token))) ? (auxiliary ? 0 : 2) : -1;
 }
 
 function pickWindow(
 	windows: readonly ObservedUsageWindow[],
-	pattern: RegExp,
 	slot: "5h" | "7d",
-	modelId?: string,
+	model?: readonly string[],
 ): QuotaWindowReading | undefined {
 	let best: ObservedUsageWindow | undefined;
 	let bestTier = -1;
 	for (const candidate of windows) {
-		if (!pattern.test(candidate.label) && !(candidate.id && pattern.test(candidate.id))) continue;
-		const tier = candidateTier(candidate, modelId);
-		if (modelId && tier === 0) continue;
+		if (windowSlot(candidate) !== slot) continue;
+		const tier = candidateTier(candidate, model);
+		if (tier < 0) continue;
 		if (tier > bestTier || (tier === bestTier && (!best || candidate.usedPercent > best.usedPercent))) {
 			best = candidate;
 			bestTier = tier;
@@ -86,12 +116,25 @@ export function mergeUsageSnapshots(
 	const passiveNewer =
 		Number.isFinite(passive.observedAt) &&
 		(!Number.isFinite(fetched.observedAt) || passive.observedAt > fetched.observedAt);
-	if (!passiveNewer) {
-		if (fetched.windows.length > 0 || passive.windows.length === 0) return fetched;
-		return { ...fetched, windows: olderWindows(passive) };
+	const [newer, older] = passiveNewer ? [passive, fetched] : [fetched, passive];
+	const newerKeys = new Set(newer.windows.map(windowKey));
+	const windowExpiry = (window: ObservedUsageWindow): number =>
+		window.resetsAt ??
+		(window.observedAt !== undefined && Number.isFinite(window.observedAt)
+			? window.observedAt + MAX_QUOTA_WINDOW_AGE_WITHOUT_RESET_MS
+			: -Infinity);
+	const borrowedByKey = new Map<string, ObservedUsageWindow>();
+	for (const window of olderWindows(older)) {
+		const key = windowKey(window);
+		if (newerKeys.has(key)) continue;
+		const previous = borrowedByKey.get(key);
+		if (!previous || windowExpiry(window) > windowExpiry(previous)) {
+			borrowedByKey.set(key, window);
+		}
 	}
-	const seen = new Set(passive.windows.map(windowKey));
-	const windows = [...passive.windows, ...olderWindows(fetched).filter((window) => !seen.has(windowKey(window)))];
+	const extras = [...borrowedByKey.values()];
+	const windows = extras.length ? [...newer.windows, ...extras] : newer.windows;
+	if (!passiveNewer) return extras.length ? { ...fetched, windows } : fetched;
 	const recentLimit = passive.observedAt - fetched.observedAt <= RECENT_LIMIT_MS ? fetched.limitReached : undefined;
 	const limitReached = passive.limitReached ?? recentLimit;
 	const plan = passive.plan ?? fetched.plan;
@@ -138,8 +181,9 @@ export function selectQuotaWindows(
 					now - (window.observedAt ?? snapshot.observedAt) <= MAX_QUOTA_WINDOW_AGE_WITHOUT_RESET_MS
 				: Number.isFinite(window.resetsAt) && window.resetsAt > now),
 	);
-	const fiveHour = pickWindow(valid, FIVE_HOUR_PATTERN, "5h", modelId);
-	const weekly = pickWindow(valid, WEEKLY_PATTERN, "7d", modelId);
+	const model = modelId ? words(modelId) : undefined;
+	const fiveHour = pickWindow(valid, "5h", model);
+	const weekly = pickWindow(valid, "7d", model);
 	if (!fiveHour && !weekly) return undefined;
 	return {
 		...(fiveHour ? { fiveHour } : {}),

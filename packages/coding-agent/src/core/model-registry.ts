@@ -45,13 +45,17 @@ import {
 	type ProviderRequestConfig,
 } from "./models-config-schema.ts";
 import { IndependentObserverSet } from "./observer-dispatch.ts";
-import { fenceRecoveredProviderApiKey, resolveProviderAccountKey } from "./provider-admission/account-key.ts";
+import {
+	configuredUsageAccount,
+	fenceRecoveredProviderApiKey,
+	resolveProviderAccountKey,
+} from "./provider-admission/account-key.ts";
 import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "./provider-display-names.ts";
 import { bindRegistryRequestHeaders, hasAuthenticationHeaders, hasUsableRequestAuth } from "./request-auth.ts";
 import { applyOAuthModelModifier, RequestModelSnapshots } from "./request-model-snapshots.ts";
 import {
 	clearConfigValueCache,
-	getCachedConfigValue,
+	getCachedCommandResult,
 	getConfigValueEnvVarNames,
 	isCommandConfigValue,
 	isConfigValueConfigured,
@@ -722,7 +726,7 @@ export class ModelRegistry implements ModelRegistryContract {
 		const addConfigValue = (configured: string | undefined): string | undefined => {
 			if (!configured) return undefined;
 			const resolved = isCommandConfigValue(configured)
-				? getCachedConfigValue(configured)
+				? getCachedCommandResult(configured)?.value
 				: resolveConfigValue(configured);
 			if (resolved) values.add(resolved);
 			return resolved;
@@ -1028,6 +1032,11 @@ export class ModelRegistry implements ModelRegistryContract {
 			BUILT_IN_PROVIDER_DISPLAY_NAMES[provider] ??
 			provider
 		);
+	}
+
+	/** Configured request credential, consulted for account identity after storage and environment credentials. */
+	getConfiguredUsageAccount(provider: string, prepare: boolean): ReturnType<typeof configuredUsageAccount> {
+		return configuredUsageAccount(provider, this.providerRequestConfigs.get(provider), prepare);
 	}
 
 	/**

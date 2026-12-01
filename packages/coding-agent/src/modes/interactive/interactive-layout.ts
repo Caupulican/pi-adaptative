@@ -17,13 +17,18 @@ import { subscribeHumanInputActivity } from "../../core/human-input-activity.ts"
 import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { FlowTrace } from "../../core/operator-projection/flow-trace.ts";
-import { effectiveAccountKey } from "../../core/provider-admission/account-key.ts";
-import { AccountUsageMonitor } from "../../core/provider-admission/account-usage-monitor.ts";
+import { effectiveAccountKey, splitProviderAccountKey } from "../../core/provider-admission/account-key.ts";
+import {
+	type AccountUsageMonitor,
+	getSharedAccountUsageMonitor,
+} from "../../core/provider-admission/account-usage-monitor.ts";
+import { ProviderLimitStore } from "../../core/provider-admission/limit-state.ts";
 import {
 	type AccountUsageSnapshot,
 	latestUsageSnapshot,
 	listAuthenticatedAccounts,
 	passiveSnapshot,
+	type UsageOverviewRegistry,
 } from "../../core/provider-admission/usage-overview.ts";
 import { onPullRequestChange, peekPullRequestView, refreshPullRequestView } from "../../core/pull-request-view.ts";
 import { SessionWatchCount } from "../../core/routines/routine-watch-arming.ts";
@@ -71,6 +76,7 @@ export interface InteractiveLayoutSettingsSource {
 export interface InteractiveLayoutPort {
 	readonly hasHumanAudience: boolean;
 	readonly ciStatus?: CiStatusSource;
+	readonly usageMonitor?: AccountUsageMonitor;
 	readonly ui: TUI;
 	readonly headerContainer: Container;
 	readonly chatContainer: Container;
@@ -81,7 +87,16 @@ export interface InteractiveLayoutPort {
 	readonly widgetContainerBelow: Container;
 	readonly footer: FooterComponent;
 	/** Branch and location for the title strip; the footer reads the same provider. */
-	readonly footerDataProvider: Pick<FooterDataProvider, "onBranchChange" | "getGitBranch" | "getGitHeadRef">;
+	readonly footerDataProvider: Pick<
+		FooterDataProvider,
+		| "onBranchChange"
+		| "getGitBranch"
+		| "getGitHeadRef"
+		| "getAutonomyStatus"
+		| "getExtensionStatuses"
+		| "setAutonomyStatusSnapshot"
+		| "onStatusChange"
+	>;
 	readonly activityLane: ActivityLaneComponent | undefined;
 	readonly keybindings: KeybindingsManager;
 	readonly extensionUiHost: Pick<ExtensionUiHost, "renderWidgets">;
@@ -111,6 +126,11 @@ export interface InteractiveLayoutPort {
 	getPersistentBots?: () => readonly PersistentBotView[];
 	/** Resumes the chat the operator clicked on the Chats & Teams roster. */
 	onSelectChatTarget?: (target: ActiveChatTarget) => void;
+}
+
+function overridesStoredOAuth(registry: UsageOverviewRegistry, provider: string): boolean {
+	const auth = registry.authStorage;
+	return Boolean(auth.getRuntimeApiKey?.(provider)) && auth.get(provider)?.type === "oauth";
 }
 
 /** Active obligations are unresolved open work, not a failed requirement branch. */
@@ -166,7 +186,12 @@ export class InteractiveLayout {
 	private generationRate = new GenerationRate();
 	/** Conservative retention bounds for the last cached request; uncertain intervals have no countdown. */
 	private cacheClock = new CacheClock();
-	private readonly usageMonitor = new AccountUsageMonitor();
+	private quotaStore?: ProviderLimitStore;
+	private unsubscribeUsage?: () => void;
+	private watchedAccountKey?: string;
+	private get usageMonitor(): AccountUsageMonitor {
+		return this.port.usageMonitor ?? getSharedAccountUsageMonitor(this.port.getSession().modelRegistry);
+	}
 	private activeQuota?: { accountKey: string; modelKey: string; snapshot?: AccountUsageSnapshot };
 	/** Last quota projection sent to the UI, retained across refreshes that read the same raw snapshot. */
 	private publishedQuotaWindows?: ActiveQuotaWindows;
@@ -386,6 +411,14 @@ export class InteractiveLayout {
 		const refreshPr = () =>
 			refreshPullRequestView(port.getSessionManager().getCwd(), port.footerDataProvider.getGitHeadRef());
 		const unsubscribeBranch = port.footerDataProvider.onBranchChange(refreshPr);
+		const unsubscribeStatus = port.footerDataProvider.onStatusChange(() => {
+			this.statusProjection?.reset();
+			port.ui.requestRender();
+		});
+		this.quotaStore = new ProviderLimitStore(port.getSessionManager().getStorageRoots().agentDir);
+		const unsubscribeMonitor = this.usageMonitor.subscribe((key) => {
+			if (splitProviderAccountKey(key).provider === session.model?.provider) this.refreshActiveQuota(false);
+		});
 		const unsubscribeRegistry = session.modelRegistry.subscribeRefresh?.(() => this.refreshActiveQuota());
 		const unsubscribeAuth = session.modelRegistry.authStorage.onDidChange?.((provider) => {
 			if (!provider || provider === session.model?.provider) this.refreshActiveQuota();
@@ -410,9 +443,17 @@ export class InteractiveLayout {
 				flow.observe(event);
 				rate.observe(event);
 				this.cacheClock.observe(event);
-				if (event.type === "model_select") port.ui.requestPresentationRender();
+				if (
+					event.type === "usage_updated" ||
+					event.type === "agent_end" ||
+					event.type === "turn_end" ||
+					event.type === "model_select"
+				) {
+					this.statusProjection?.reset();
+					port.ui.requestRender();
+					this.refreshActiveQuota();
+				}
 				if (event.type === "agent_end") refreshPr();
-				if (event.type === "agent_end" || event.type === "model_select") this.refreshActiveQuota();
 				this.syncCacheTicker();
 				this.settleCompletedGoal();
 			},
@@ -444,6 +485,8 @@ export class InteractiveLayout {
 		this.watchCount = watchCount;
 		const unsubscribeLanes = session.onLaneRecordsChanged((records) => {
 			flow.observeLanes(records);
+			port.footerDataProvider.setAutonomyStatusSnapshot(session.getAutonomyStatusSnapshot());
+			this.statusProjection?.reset();
 			this.settleCompletedGoal();
 			port.refreshActivityLane?.();
 			port.ui.requestRender();
@@ -488,8 +531,12 @@ export class InteractiveLayout {
 			unsubscribeLanes();
 			unsubscribePullRequest();
 			unsubscribeBranch();
+			unsubscribeStatus();
 			unsubscribeAuth?.();
 			unsubscribeRegistry?.();
+			unsubscribeMonitor();
+			this.watchUsage(undefined);
+			this.quotaStore = undefined;
 			this.stopQuotaExpiryTimer();
 			unsubscribeCiStatus?.();
 			watchCount.dispose();
@@ -559,57 +606,53 @@ export class InteractiveLayout {
 		const { model, modelRegistry } = this.port.getSession();
 		const quota = this.activeQuota;
 		if (!model || !quota?.snapshot || quota.modelKey !== `${model.provider}/${model.id}`) return undefined;
-		if (modelRegistry.authStorage.getRuntimeApiKey?.(model.provider)) return undefined;
-		if (effectiveAccountKey(modelRegistry.authStorage, model.provider) !== quota.accountKey) return undefined;
+		if (overridesStoredOAuth(modelRegistry, model.provider)) return undefined;
+		if (effectiveAccountKey(modelRegistry.authStorage, model.provider, modelRegistry) !== quota.accountKey)
+			return undefined;
 		return selectQuotaWindows(quota.snapshot, now, model.id);
 	}
 
-	/** Discover accounts and sample the machine ledger outside render. A newer refresh owns its own reading. */
-	private refreshActiveQuota(): void {
-		const session = this.port.getSession();
-		const { model, modelRegistry: registry } = session;
+	private watchUsage(key: string | undefined): void {
+		if (this.watchedAccountKey === key) return;
+		this.unsubscribeUsage?.();
+		this.watchedAccountKey = key;
+		this.unsubscribeUsage =
+			key === undefined ? undefined : this.quotaStore?.subscribeUsage(key, () => this.refreshActiveQuota(false));
+	}
+
+	/** Store writes and completed requests only resample; session events may also request a refresh. */
+	private refreshActiveQuota(fetch = true): void {
 		if (this.disposed) return;
+		const { model, modelRegistry: registry } = this.port.getSession();
+		const monitor = this.usageMonitor;
+		const accounts =
+			model && !overridesStoredOAuth(registry, model.provider)
+				? listAuthenticatedAccounts(
+						registry,
+						(provider, key) => fetch && provider === model.provider && monitor.canRefresh(key),
+					)
+				: [];
+		const account = accounts.find(
+			(candidate) => candidate.provider === model?.provider && monitor.supports(candidate, registry),
+		);
+		this.watchUsage(account?.accountKey);
 		this.activeQuota = undefined;
-		if (!model || registry.authStorage.getRuntimeApiKey?.(model.provider)) {
-			this.publishQuotaWindows();
-			return;
-		}
-		const refresh = async (): Promise<void> => {
-			const account = listAuthenticatedAccounts(registry).find(
-				(candidate) =>
-					candidate.provider === model.provider &&
-					(candidate.auth === "subscription" || candidate.auth === "oauth"),
+		if (model && account) {
+			const record = this.quotaStore?.readUsage(account.accountKey);
+			const snapshot = mergeUsageSnapshots(
+				latestUsageSnapshot(monitor.state(account, registry)),
+				record && passiveSnapshot(record),
 			);
-			if (!account) {
-				this.publishQuotaWindows();
-				return;
-			}
-			const modelKey = `${model.provider}/${model.id}`;
-			const currentAccountKey = (provider: string) => effectiveAccountKey(registry.authStorage, provider);
-			const fetched = () => latestUsageSnapshot(this.usageMonitor.state(account, registry));
-			const record = session.getProviderLoadView().usage.find((entry) => entry.provider === account.accountKey);
-			const passive = record && passiveSnapshot(record);
-			const before = fetched();
-			const reading = { modelKey, accountKey: account.accountKey, snapshot: mergeUsageSnapshots(before, passive) };
-			this.activeQuota = reading;
-			this.publishQuotaWindows();
-			await this.usageMonitor.refresh([account], registry, { currentAccountKey });
-			if (
-				this.disposed ||
-				this.activeQuota !== reading ||
-				this.port.getSession() !== session ||
-				currentAccountKey(account.provider) !== account.accountKey
-			)
-				return;
-			const after = fetched();
-			if (after?.observedAt !== before?.observedAt) {
-				reading.snapshot = mergeUsageSnapshots(after, passive);
-				this.publishQuotaWindows();
-			}
-		};
-		void refresh().catch(() => {
-			if (!this.disposed && !this.activeQuota) this.publishQuotaWindows();
-		});
+			this.activeQuota = { modelKey: `${model.provider}/${model.id}`, accountKey: account.accountKey, snapshot };
+		}
+		this.publishQuotaWindows();
+		if (fetch && account)
+			void monitor
+				.refresh(accounts, registry, {
+					currentAccountKey: (provider) => effectiveAccountKey(registry.authStorage, provider, registry),
+					onlyAccountKey: account.accountKey,
+				})
+				.catch(() => undefined);
 	}
 
 	/** Rebinds the layout's session listeners to the host's current session; a layout that never mounted has none. */
@@ -671,6 +714,10 @@ export class InteractiveLayout {
 			getGoalState: () => port.getSession().getGoalStateSnapshot(),
 			getWatchCount: () => this.watchCount?.read() ?? 0,
 			getTokensPerSecond: () => this.generationRate.tokensPerSecond,
+			getCacheHitPercent: () => port.footer.cacheHitPercent(true),
+			getCacheRemainingMs: () => this.cacheClock.remainingMs(),
+			getAutonomyStatus: () => port.footerDataProvider.getAutonomyStatus(),
+			getExtensionStatuses: () => port.footerDataProvider.getExtensionStatuses(),
 			getPeerFindingCount: () => port.getSession().getSemanticVerificationObligations().length,
 		};
 		const statusProjection = this.projectView(() =>
@@ -706,8 +753,6 @@ export class InteractiveLayout {
 			branch: () => port.footerDataProvider.getGitBranch(),
 			contextView: () => port.getSession().getSelfCompactionView(),
 			quotaWindows: () => this.readActiveQuotaWindows(),
-			cacheHitPercent: () => port.footer.cacheHitPercent(),
-			cacheRemainingMs: () => this.cacheClock.remainingMs(),
 			model: () => {
 				const { model, thinkingLevel } = port.getSession().state;
 				if (!model) return undefined;

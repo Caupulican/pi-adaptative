@@ -32,7 +32,7 @@ import {
 	type ProviderRefreshLease,
 } from "./auth-storage-backend.ts";
 import { IndependentObserverSet } from "./observer-dispatch.ts";
-import { getCachedConfigValue, isCommandConfigValue, resolveConfigValue } from "./resolve-config-value.ts";
+import { getCachedCommandResult, isCommandConfigValue, resolveConfigValue } from "./resolve-config-value.ts";
 import { isCredentialSecretKey } from "./secrets/credential-content-mock.ts";
 
 export {
@@ -448,7 +448,7 @@ export class AuthStorage {
 			if (credential.type === "api_key") {
 				add(
 					isCommandConfigValue(credential.key)
-						? getCachedConfigValue(credential.key)
+						? getCachedCommandResult(credential.key)?.value
 						: resolveConfigValue(credential.key),
 				);
 				continue;

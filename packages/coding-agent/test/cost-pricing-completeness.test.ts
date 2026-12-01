@@ -59,6 +59,35 @@ function semantic(id: string, cost: number, priced = false): SessionEntry {
 	};
 }
 
+it("extends direct token totals on append and counts a replayed maintenance charge only once", () => {
+	const usage = { ...createEmptyUsage(), input: 4, output: 3, totalTokens: 7 };
+	const response: SessionEntry = {
+		type: "message",
+		id: "response",
+		parentId: null,
+		timestamp: "2026-11-20T00:00:00.000Z",
+		message: {
+			role: "assistant",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "fixture",
+			content: [],
+			timestamp: 1,
+			stopReason: "stop",
+			usage,
+		},
+	};
+	const receipt = semantic("receipt", 1) as Extract<SessionEntry, { type: "custom" }>;
+	receipt.data = { ...(receipt.data as SemanticUsageReport), route: "compaction" };
+	const totals = createCurrentSessionCostAccumulator();
+	accumulateCurrentSessionCostsFromEntries(totals, [response]);
+	expect(totals.directTokens).toEqual({ input: 4, output: 3 });
+	accumulateCurrentSessionCostsFromEntries(totals, [receipt, { ...receipt, id: "replay" }, semantic("background", 1)]);
+	expect(totals.directTokens).toEqual({ input: 14, output: 3 });
+	accumulateCurrentSessionCostsFromEntries(totals, []);
+	expect(totals.directTokens).toEqual({ input: 14, output: 3 });
+});
+
 it("keeps an unpriced call visible when another call on the same model has a recorded charge", () => {
 	const entries = [semantic("priced", 1), semantic("unpriced", 0)];
 	const metrics = computeSessionTaskAndModelMetrics({ entries });

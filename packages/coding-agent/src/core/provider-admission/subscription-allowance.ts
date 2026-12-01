@@ -252,7 +252,10 @@ export function createSubscriptionAllowanceReader(
 	return new SubscriptionAllowanceReader({
 		...deps,
 		monitor: new AccountUsageMonitor({ now }),
-		currentAccountKey: (provider) => effectiveAccountKey(deps.getRegistry().authStorage, provider),
+		currentAccountKey: (provider) => {
+			const registry = deps.getRegistry();
+			return effectiveAccountKey(registry.authStorage, provider, registry);
+		},
 		now,
 	});
 }

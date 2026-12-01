@@ -46,9 +46,8 @@ const PR_STATE_TONES: Readonly<Record<string, ThemeColor>> = {
 const WIDE_LADDER: readonly TelemetryStep[] = [
 	{ ctx: "full", quota: "full", cache: "full" },
 	{ ctx: "full", quota: "full", cache: "short" },
-	{ ctx: "full", quota: "compact", cache: "full" },
-	{ ctx: "full", quota: "compact", cache: "short" },
-	{ ctx: "medium", quota: "compact", cache: "short" },
+	{ ctx: "full", quota: "full", cache: "none" },
+	{ ctx: "medium", quota: "full", cache: "none" },
 	{ ctx: "full", quota: "compact", cache: "none" },
 	{ ctx: "medium", quota: "compact", cache: "none" },
 	{ ctx: "medium", quota: "minimal", cache: "none" },
@@ -174,6 +173,10 @@ export function renderWorkbenchStatusLine(input: Omit<WorkbenchStatusLineInput, 
 	let rightText = rightInfo.text;
 	let rightWidth = rightInfo.width;
 
+	const branch = input.branch?.trim() ?? "";
+	const pr = input.pullRequest ? pullRequestLabel(input.pullRequest) : undefined;
+	const minGitReserved = pr ? pr.width : branch ? Math.min(visibleWidth(branch), 8) : 0;
+
 	const ladder = columns >= 60 ? WIDE_LADDER : NARROW_LADDER;
 	let telemetryParts: string[] = [];
 	let telemetryText = "";
@@ -185,6 +188,10 @@ export function renderWorkbenchStatusLine(input: Omit<WorkbenchStatusLineInput, 
 		const joined = parts.join("  ");
 		const width = visibleWidth(joined);
 		const needed = width + (width > 0 && rightWidth > 0 ? 2 : 0) + rightWidth;
+		const gitRoom = inner - rightWidth - (rightWidth > 0 ? 2 : 0) - width - (width > 0 ? 2 : 0);
+		if (minGitReserved > 0 && gitRoom < minGitReserved) {
+			continue;
+		}
 		if (needed <= inner) {
 			telemetryParts = parts;
 			telemetryText = joined;
@@ -210,8 +217,6 @@ export function renderWorkbenchStatusLine(input: Omit<WorkbenchStatusLineInput, 
 		}
 	}
 
-	const branch = input.branch?.trim() ?? "";
-	const pr = input.pullRequest ? pullRequestLabel(input.pullRequest) : undefined;
 	const gitBudget = inner - rightWidth - (rightWidth > 0 ? 2 : 0) - telemetryWidth - (telemetryWidth > 0 ? 2 : 0);
 	const gitParts = fitGitPrefix(branch, pr, gitBudget);
 	const leftText = [...gitParts, ...telemetryParts].join("  ");

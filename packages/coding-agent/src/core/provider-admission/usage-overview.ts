@@ -16,12 +16,14 @@ import {
 	type SessionTaskAndModelSummary,
 } from "../cost/cost-summary.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
-import { describeProviderAccountKey, effectiveAccountKey } from "./account-key.ts";
+import { describeProviderAccountKey, type UsageKeyConfigSource, usageAccountBinding } from "./account-key.ts";
 import { entryKey } from "./ledger.ts";
 import type { ProviderLimitReason, ProviderUsageRecord } from "./limit-state.ts";
 import type { ProviderLoadView } from "./load-view.ts";
 
 export interface UsageWindow {
+	/** Full family names when a grouped display label needs clipping. */
+	modelFamilies?: readonly string[];
 	id?: string;
 	label: string;
 	usedPercent: number;
@@ -116,7 +118,7 @@ export interface UsageOverview {
 	accounts: AccountOverview[];
 }
 
-export interface UsageOverviewRegistry {
+export interface UsageOverviewRegistry extends UsageKeyConfigSource {
 	getAll(): Model<Api>[];
 	getAuthenticatedProviders(): string[];
 	getProviderDisplayName(provider: string): string;
@@ -177,16 +179,41 @@ function authKind(registry: UsageOverviewRegistry, provider: string): AccountAut
 	return "headers";
 }
 
-export function listAuthenticatedAccounts(registry: UsageOverviewRegistry): AuthenticatedAccount[] {
+// Keep resolved command material off the public dashboard model; only its admitted request can consume it.
+const preparedKeys = new WeakMap<AuthenticatedAccount, string | undefined>();
+export async function accountUsageApiKey(
+	account: AuthenticatedAccount,
+	registry: UsageOverviewRegistry,
+): Promise<string | undefined> {
+	if (preparedKeys.has(account)) return preparedKeys.get(account);
+	// A deadline may expire between inventory discovery and request admission.
+	const binding = usageAccountBinding(registry.authStorage, account.provider, registry, true);
+	if ("apiKey" in binding) return binding.accountKey === account.accountKey ? binding.apiKey : undefined;
+	return registry.getApiKeyForProvider(account.provider);
+}
+
+export function listAuthenticatedAccounts(
+	registry: UsageOverviewRegistry,
+	shouldPrepare?: (provider: string, accountKey: string) => boolean,
+): AuthenticatedAccount[] {
 	return registry.getAuthenticatedProviders().map((provider) => {
-		const accountKey = effectiveAccountKey(registry.authStorage, provider);
-		return {
+		let binding = usageAccountBinding(registry.authStorage, provider, registry);
+		if (
+			(provider === COMMAND_CODE_PROVIDER || provider === OPENROUTER_PROVIDER) &&
+			shouldPrepare?.(provider, binding.accountKey)
+		) {
+			binding = usageAccountBinding(registry.authStorage, provider, registry, true);
+		}
+		const { accountKey } = binding;
+		const account = {
 			provider,
 			displayName: registry.getProviderDisplayName(provider),
 			accountKey,
 			accountLabel: describeProviderAccountKey(accountKey).slice(provider.length).trim(),
 			auth: authKind(registry, provider),
 		};
+		if ("apiKey" in binding) preparedKeys.set(account, binding.apiKey);
+		return account;
 	});
 }
 
@@ -353,6 +380,22 @@ export function anthropicUsageSnapshot(
 	};
 }
 
+/** Normalizes provider duration tokens in both display names and machine-readable bucket IDs. */
+export function quotaWindowSlot(text: string): "5h" | "7d" | undefined {
+	if (/(?:^|[^a-z0-9])(?:5h|5[-_ ]?hours?|five_hour)(?=$|[^a-z0-9])/i.test(text)) return "5h";
+	if (/(?:^|[^a-z0-9])(?:weekly|7d|7[-_ ]?days?|seven_day)(?=$|[^a-z0-9])/i.test(text)) return "7d";
+	return undefined;
+}
+
+type AntigravityBucket = AntigravityAccountUsage["groups"][number]["buckets"][number];
+
+function antigravityBucketWindow(bucket: AntigravityBucket): string | undefined {
+	const explicit = bucket.window?.trim();
+	if (explicit) return explicit;
+	const slot = quotaWindowSlot(bucket.name) ?? quotaWindowSlot(bucket.id);
+	return slot === "7d" ? "weekly" : slot;
+}
+
 export function antigravityUsageSnapshot(
 	usage: AntigravityAccountUsage,
 ): Omit<AccountUsageSnapshot, "observedAt" | "source"> {
@@ -362,7 +405,8 @@ export function antigravityUsageSnapshot(
 
 	interface FractionBucketEntry {
 		groupName: string;
-		bucket: AntigravityAccountUsage["groups"][number]["buckets"][number];
+		bucket: AntigravityBucket;
+		duration?: string;
 		usedPercent: number;
 		cleanLabel: string;
 	}
@@ -372,20 +416,26 @@ export function antigravityUsageSnapshot(
 	for (const group of usage.groups) {
 		const name = providerText(group.name, 80);
 		for (const bucket of group.buckets) {
-			const cleanLabel = `${name} ${providerText(bucket.window || bucket.name, 40)}`;
+			const duration = antigravityBucketWindow(bucket);
+			const cleanLabel = `${name} ${providerText(bucket.window?.trim() || bucket.name, 40)}`;
 			if (bucket.disabled) limits.push(`${cleanLabel} disabled`);
 			if (bucket.description && bucket.remaining.kind !== "fraction")
 				details.push(`${cleanLabel}: ${providerText(bucket.description, 300)}`);
 			switch (bucket.remaining.kind) {
 				case "fraction": {
 					const usedPercent = (1 - bucket.remaining.fraction) * 100;
-					const key = `${Math.round(usedPercent)}:${bucket.resetsAt ?? "none"}`;
+					const key = JSON.stringify([
+						duration !== undefined,
+						duration ?? bucket.name,
+						usedPercent,
+						bucket.resetsAt,
+					]);
 					let list = fractionGroups.get(key);
 					if (!list) {
 						list = [];
 						fractionGroups.set(key, list);
 					}
-					list.push({ groupName: name, bucket, usedPercent, cleanLabel });
+					list.push({ groupName: name, bucket, duration, usedPercent, cleanLabel });
 					if (bucket.remaining.fraction === 0 && !bucket.disabled) limits.push(`${cleanLabel} exhausted`);
 					break;
 				}
@@ -418,9 +468,10 @@ export function antigravityUsageSnapshot(
 
 	for (const entries of fractionGroups.values()) {
 		if (entries.length === 1) {
-			const { bucket, usedPercent, cleanLabel } = entries[0];
+			const { bucket, duration, usedPercent, cleanLabel } = entries[0];
 			windows.push({
 				label: cleanLabel,
+				...(duration ? { id: duration } : {}),
 				usedPercent,
 				...(bucket.resetsAt !== undefined ? { resetsAt: bucket.resetsAt } : {}),
 				...(bucket.description ? { detail: providerText(bucket.description, 300) } : {}),
@@ -428,16 +479,25 @@ export function antigravityUsageSnapshot(
 		} else {
 			const first = entries[0];
 			const count = entries.length;
-			const windowSuffix = (first.bucket.window || "").trim();
-			const sameSuffix =
-				windowSuffix.length > 0 && entries.every((e) => (e.bucket.window || "").trim() === windowSuffix);
 			const groupNames = [...new Set(entries.map((e) => e.groupName))];
-			const candidate = sameSuffix
-				? `${groupNames.join(" / ")} ${windowSuffix}`
-				: `${first.cleanLabel} (+${count - 1})`;
-			const label = providerText(candidate, 32);
+			const modelFamilies = [
+				...new Set(
+					entries.flatMap((e) => {
+						const bucketName = providerText(e.bucket.name, 40);
+						return e.groupName === "Quota" && bucketName
+							? [bucketName]
+							: [bucketName, e.groupName].filter(Boolean);
+					}),
+				),
+			];
+			const suffix = first.duration ? providerText(first.duration, 20) : "";
+			const label = suffix
+				? `${providerText(groupNames.join(" / "), 31 - suffix.length)} ${suffix}`
+				: providerText(`${first.cleanLabel} (+${count - 1})`, 32);
 			windows.push({
 				label,
+				modelFamilies,
+				...(suffix ? { id: suffix } : {}),
 				usedPercent: first.usedPercent,
 				...(first.bucket.resetsAt !== undefined ? { resetsAt: first.bucket.resetsAt } : {}),
 				detail: `${count} model buckets grouped`,

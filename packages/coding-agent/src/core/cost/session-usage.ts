@@ -9,12 +9,27 @@ import { type ChargedRange, ChargedRanges, chargedRangeSource, legacyChargedRang
 import { type UsageReceiptReport, usageOfReceipt, usageReceiptOf } from "./usage-receipt.ts";
 import {
 	BOT_SESSION_USAGE_LABEL,
+	isMaintenanceUsageRoute,
 	SEMANTIC_USAGE_CUSTOM_TYPE,
 	type SemanticAccountingReport,
 	type SemanticUsageReport,
 	SPAWNED_USAGE_CUSTOM_TYPE,
 	type SpawnedUsageReport,
 } from "./usage-records.ts";
+
+/** Durable direct usage for the session token counter, including each separately billed tool or maintenance receipt once. */
+export function directSessionUsage(entry: SessionEntry, seen: Set<string>): Usage | undefined {
+	if (entry.type !== "custom" || entry.customType !== SEMANTIC_USAGE_CUSTOM_TYPE) return getSessionEntryUsage(entry);
+	const report = entry.data as SemanticAccountingReport | undefined;
+	if (
+		!report ||
+		(report.route !== "system_one_tool" && !isMaintenanceUsageRoute(report.route)) ||
+		seen.has(report.reportId)
+	)
+		return undefined;
+	seen.add(report.reportId);
+	return report.usage;
+}
 
 /** Whether a persisted value is a whole `Usage` record: every token count and every cost field a number. */
 export function isUsage(value: unknown): value is Usage {

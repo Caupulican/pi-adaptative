@@ -1,7 +1,13 @@
 import { createHash } from "node:crypto";
+import { getEnvApiKey } from "@caupulican/pi-ai/env-api-keys";
 import { getOAuthProvider } from "@caupulican/pi-ai/oauth";
 import type { AuthCredential } from "../auth-storage.ts";
-import { resolveConfigValue } from "../resolve-config-value.ts";
+import {
+	getCachedCommandResult,
+	isCommandConfigValue,
+	resolveConfigValue,
+	resolveConfigValueUncached,
+} from "../resolve-config-value.ts";
 
 /**
  * The identity a machine-wide provider limit or in-flight count is keyed on: the provider id plus
@@ -75,34 +81,109 @@ interface AccountKeySource {
 	getRuntimeApiKey?(provider: string): string | undefined;
 }
 
-export function effectiveAccountKey(auth: AccountKeySource, provider: string): string {
-	return resolveProviderAccountKey(auth, provider, auth.getRuntimeApiKey?.(provider) || undefined);
+interface UsageAccountBinding {
+	readonly accountKey: string;
+	/** Present only when a refresh prepared this key, even if resolution failed. */
+	readonly apiKey?: string;
+}
+export interface UsageKeyConfigSource {
+	getConfiguredUsageAccount?(provider: string, prepare: boolean): UsageAccountBinding | undefined;
 }
 
-export function resolveProviderAccountKey(auth: AccountKeySource, provider: string, apiKey?: string): string {
-	if (apiKey && apiKey === auth.getRuntimeApiKey?.(provider))
-		return providerAccountKey(provider, { type: "api_key", key: apiKey });
+/** Commands may rotate their result. Rendering reads the last fingerprint for this exact config generation. */
+const commandAccountKeys = new WeakMap<object, { accountKey: string; generation?: symbol }>();
+function bindApiKey(provider: string, key: string | undefined, prepare: boolean): UsageAccountBinding {
+	const accountKey = providerAccountKey(provider, key ? { type: "api_key", key } : undefined);
+	return prepare ? { accountKey, apiKey: key } : { accountKey };
+}
+
+export function configuredUsageAccount(
+	provider: string,
+	config: { readonly apiKey?: string } | undefined,
+	prepare: boolean,
+): UsageAccountBinding | undefined {
+	return config?.apiKey ? bindConfigKey(provider, config, config.apiKey, prepare) : undefined;
+}
+
+function bindConfigKey(
+	provider: string,
+	owner: object,
+	value: string,
+	prepare: boolean,
+	stored = false,
+): UsageAccountBinding | undefined {
+	if (!isCommandConfigValue(value)) {
+		const resolved = resolveConfigValue(value);
+		return resolved ? bindApiKey(provider, resolved, prepare) : undefined;
+	}
+	const cachedResult = () => (stored ? getCachedCommandResult(value) : undefined);
+	if (!prepare) {
+		const result = cachedResult();
+		if (result && result.value === undefined) return undefined;
+		const previous = commandAccountKeys.get(owner);
+		if (previous && previous.generation === result?.generation) return { accountKey: previous.accountKey };
+		const binding = bindApiKey(provider, result?.value, false);
+		commandAccountKeys.set(owner, { accountKey: binding.accountKey, generation: result?.generation });
+		return binding;
+	}
+	const resolvedKey = resolveConfigValueUncached(value, { updateCommandCache: stored });
+	const key = resolvedKey ?? cachedResult()?.value;
+	if (!key) {
+		commandAccountKeys.delete(owner);
+		return undefined;
+	}
+	const binding = bindApiKey(provider, key, true);
+	commandAccountKeys.set(owner, { accountKey: binding.accountKey, generation: cachedResult()?.generation });
+	return binding;
+}
+
+function storedBinding(
+	auth: AccountKeySource,
+	provider: string,
+	apiKey: string | undefined,
+	prepare: boolean,
+): UsageAccountBinding | undefined {
 	let credential: AuthCredential | undefined;
 	try {
 		credential = auth.get(provider);
 	} catch {
-		credential = undefined;
+		// An explicitly supplied request key still identifies its account.
 	}
 	if (apiKey !== undefined) {
-		let credentialApiKey: string | undefined;
-		try {
-			credentialApiKey =
-				credential?.type === "oauth"
-					? getOAuthProvider(provider)?.getApiKey(credential)
-					: credential?.type === "api_key"
-						? resolveConfigValue(credential.key)
-						: undefined;
-		} catch {
-			credentialApiKey = undefined;
+		if (credential?.type === "oauth" && apiKey !== auth.getRuntimeApiKey?.(provider)) {
+			try {
+				if (getOAuthProvider(provider)?.getApiKey(credential) === apiKey)
+					return { accountKey: providerAccountKey(provider, credential) };
+			} catch {
+				// Malformed OAuth data cannot identify the supplied request key.
+			}
 		}
-		if (credentialApiKey !== apiKey) return providerAccountKey(provider, { type: "api_key", key: apiKey });
+		return bindApiKey(provider, apiKey, prepare);
 	}
-	return providerAccountKey(provider, credential);
+	if (credential?.type === "api_key") return bindConfigKey(provider, credential, credential.key, prepare, true);
+	return credential ? { accountKey: providerAccountKey(provider, credential) } : undefined;
+}
+
+export function usageAccountBinding(
+	auth: AccountKeySource,
+	provider: string,
+	registry?: UsageKeyConfigSource,
+	prepare = false,
+): UsageAccountBinding {
+	const stored = storedBinding(auth, provider, auth.getRuntimeApiKey?.(provider) || undefined, prepare);
+	if (stored) return stored;
+	const env = getEnvApiKey(provider);
+	return env
+		? bindApiKey(provider, env, prepare)
+		: (registry?.getConfiguredUsageAccount?.(provider, prepare) ?? { accountKey: provider });
+}
+
+export function effectiveAccountKey(auth: AccountKeySource, provider: string, registry?: UsageKeyConfigSource): string {
+	return usageAccountBinding(auth, provider, registry).accountKey;
+}
+
+export function resolveProviderAccountKey(auth: AccountKeySource, provider: string, apiKey?: string): string {
+	return storedBinding(auth, provider, apiKey, false)?.accountKey ?? provider;
 }
 
 /** Keep an in-flight OAuth recovery inside the credential scope admitted for the request. */

@@ -15,6 +15,7 @@ import {
 } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { OAuthCredential } from "../auth-storage.ts";
+import { IndependentObserverSet } from "../observer-dispatch.ts";
 import {
 	type AccountUsageAdapter,
 	type AccountUsageFetchState,
@@ -23,6 +24,7 @@ import {
 	ANTHROPIC_PROVIDER,
 	ANTIGRAVITY_PROVIDER,
 	type AuthenticatedAccount,
+	accountUsageApiKey,
 	anthropicUsageSnapshot,
 	antigravityUsageSnapshot,
 	COMMAND_CODE_PROVIDER,
@@ -149,7 +151,7 @@ export function createCommandCodeUsageAdapter(fetchImpl?: typeof fetch): Account
 			return {
 				account,
 				run: async (signal, isCurrent) => {
-					const apiKey = await registry.getApiKeyForProvider(COMMAND_CODE_PROVIDER);
+					const apiKey = await accountUsageApiKey(account, registry);
 					if (!apiKey) throw new AccountCredentialsUnavailableError();
 					if (!isCurrent()) return undefined;
 					return commandCodeUsageSnapshot(
@@ -173,7 +175,7 @@ export function createOpenRouterUsageAdapter(fetchImpl?: typeof fetch): AccountU
 			return {
 				account,
 				run: async (signal, isCurrent) => {
-					const apiKey = await registry.getApiKeyForProvider(OPENROUTER_PROVIDER);
+					const apiKey = await accountUsageApiKey(account, registry);
 					if (!apiKey) throw new AccountCredentialsUnavailableError();
 					if (!isCurrent()) return undefined;
 					return openRouterUsageSnapshot(
@@ -289,6 +291,10 @@ export class AccountUsageMonitor {
 	private readonly inflight = new Map<string, Promise<void>>();
 	private readonly waiting: Array<() => void> = [];
 	private active = 0;
+	private readonly updates = new IndependentObserverSet<(accountKey: string) => void>();
+	subscribe(listener: (accountKey: string) => void): () => void {
+		return this.updates.subscribe(listener);
+	}
 
 	constructor(options: AccountUsageMonitorOptions = {}) {
 		this.adapters = options.adapters ?? createDefaultAccountUsageAdapters();
@@ -331,33 +337,50 @@ export class AccountUsageMonitor {
 		return this.inflight.size > 0;
 	}
 
+	canRefresh(key: string, force = false): boolean {
+		const now = this.now();
+		if (this.inflight.has(key) || now < (this.notBefore.get(key) ?? 0)) return false;
+		const cached = this.cache.get(key);
+		const at = cached?.failure?.at ?? cached?.snapshot?.observedAt;
+		return force || at === undefined || now - at >= this.freshMs;
+	}
+
 	async refresh(
 		accounts: readonly AuthenticatedAccount[],
 		registry: UsageOverviewRegistry,
-		options: { force?: boolean; currentAccountKey(provider: string): string },
+		options: { force?: boolean; onlyAccountKey?: string; currentAccountKey(provider: string): string },
 	): Promise<void> {
 		const keys = new Set(accounts.map((account) => account.accountKey));
-		for (const key of [...this.cache.keys()]) if (!keys.has(key)) this.cache.delete(key);
-		for (const key of [...this.notBefore.keys()]) if (!keys.has(key)) this.notBefore.delete(key);
+		const now = this.now();
+		for (const [key, deadline] of this.notBefore) {
+			if (!keys.has(key) && deadline <= now && !this.inflight.has(key)) {
+				this.notBefore.delete(key);
+				this.cache.delete(key);
+			}
+		}
 		const pending: Promise<void>[] = [];
 		const queue: AccountUsageRequest[] = [];
 		for (const account of accounts) {
+			// A focused refresh still receives the full inventory for pruning disconnected accounts.
+			if (options.onlyAccountKey !== undefined && account.accountKey !== options.onlyAccountKey) continue;
 			const running = this.inflight.get(account.accountKey);
 			if (running) {
 				pending.push(running);
 				continue;
 			}
+			if (!this.canRefresh(account.accountKey, options.force)) continue;
 			const request = this.requestFor(account, registry);
-			if (!request) continue;
-			if (this.now() < (this.notBefore.get(account.accountKey) ?? 0)) continue;
-			const cached = this.cache.get(account.accountKey);
-			const at = cached?.failure?.at ?? cached?.snapshot?.observedAt;
-			if (!options.force && at !== undefined && this.now() - at < this.freshMs) continue;
-			queue.push(request);
+			if (request) queue.push(request);
 		}
 		for (const request of queue) {
 			this.notBefore.set(request.account.accountKey, this.now() + this.minIntervalMs);
-			const run = this.queued(request, options.currentAccountKey);
+			const run = this.queued(request, options.currentAccountKey).finally(() => {
+				this.inflight.delete(request.account.accountKey);
+				this.updates.notify(
+					(listener) => listener(request.account.accountKey),
+					() => {},
+				);
+			});
 			this.inflight.set(request.account.accountKey, run);
 			pending.push(run);
 		}
@@ -386,8 +409,11 @@ export class AccountUsageMonitor {
 			if (currentAccountKey(request.account.provider) !== key) return;
 			this.cache.set(key, { snapshot: { ...result, observedAt: this.now(), source: "account_api" } });
 		} catch (error) {
-			if (currentAccountKey(request.account.provider) !== key) return;
 			const retryAfter = retryAfterOf(error);
+			if (retryAfter !== undefined) {
+				this.notBefore.set(key, Math.max(this.notBefore.get(key) ?? 0, this.now() + retryAfter));
+			}
+			if (currentAccountKey(request.account.provider) !== key) return;
 			const failure = describeAccountFailure(error);
 			harnessLog.log(
 				this.cache.get(key)?.failure ? "debug" : "warn",
@@ -399,15 +425,23 @@ export class AccountUsageMonitor {
 					retryAfterMs: retryAfter,
 				}),
 			);
-			if (retryAfter !== undefined) {
-				this.notBefore.set(key, Math.max(this.notBefore.get(key) ?? 0, this.now() + retryAfter));
-			}
 			this.cache.set(key, {
 				...(previous ? { snapshot: previous } : {}),
 				failure: { at: this.now(), error: failure },
 			});
-		} finally {
-			this.inflight.delete(key);
 		}
 	}
+}
+
+const defaultScope = {};
+const sharedMonitors = new WeakMap<object, AccountUsageMonitor>();
+
+export function getSharedAccountUsageMonitor(registry?: UsageOverviewRegistry): AccountUsageMonitor {
+	const scope = registry ?? defaultScope;
+	let monitor = sharedMonitors.get(scope);
+	if (!monitor) {
+		monitor = new AccountUsageMonitor();
+		sharedMonitors.set(scope, monitor);
+	}
+	return monitor;
 }

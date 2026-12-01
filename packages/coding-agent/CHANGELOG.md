@@ -2,12 +2,12 @@
 
 ### Changed
 
-- The Workbench bottom bar shows the context-window gauge, prompt-cache hit rate and countdown alongside the branch, pull request, model and thinking level. Supported subscription and OAuth accounts also show live five-hour and weekly quota usage, including weekly-only plans. On narrower terminals the readings shorten to fit.
-- Pane header controls now use text color and weight to indicate selection.
+- The upper Workbench status row shows session tokens, prompt-cache hit rate and countdown, autonomy, and extension status. At 120 columns the lower row prioritizes context, five-hour and weekly quota gauges alongside branch, pull request, and model. Supported API-key accounts now show live quota, and usage updates appear mid-turn.
+- Pane titles share a continuous tonal band and the upper status row has matching left and right margins.
 
 ### Fixed
 
-- The upper and lower Workbench dividers align at the default 30% split and meet at a `┼`. Pane backgrounds continue through their seams, and visible dividers end at a `┴` above the input dock when there is room.
+- Stacked Workbench panes share one draggable divider even with different saved widths. It meets the horizontal divider at a `┼` and the input dock at a `┴`.
 
 ## [0.105.8] - 2026-11-30
 

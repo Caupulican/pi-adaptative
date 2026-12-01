@@ -214,7 +214,7 @@ function buildOverview(host: UsageCommandHost, accounts: readonly AuthenticatedA
 
 function openUsageDashboard(host: UsageCommandHost, client: OpenAICodexUsageResetClient): void {
 	const registry = host.modelRegistry;
-	const currentAccountKey = (provider: string) => effectiveAccountKey(registry.authStorage, provider);
+	const currentAccountKey = (provider: string) => effectiveAccountKey(registry.authStorage, provider, registry);
 	host.showSelector((done) => {
 		let open = true;
 		const session = host.session;
@@ -244,7 +244,9 @@ function openUsageDashboard(host: UsageCommandHost, client: OpenAICodexUsageRese
 		const refresh = (force: boolean) => {
 			if (!isCurrent()) return;
 			const generation = ++refreshGeneration;
-			const accounts = listAuthenticatedAccounts(registry);
+			const accounts = listAuthenticatedAccounts(registry, (_provider, key) =>
+				host.usageMonitor.canRefresh(key, force),
+			);
 			const running = host.usageMonitor.refresh(accounts, registry, { force, currentAccountKey });
 			if (generation === refreshGeneration && isCurrent()) update(accounts);
 			const settled = () => {
