@@ -18,8 +18,13 @@ import {
 	surfaceRow,
 	WorkbenchPane,
 } from "../src/modes/interactive/components/workbench-pane.ts";
-import { createExecutionPreview } from "../src/modes/interactive/components/workbench-tool-preview.ts";
+import {
+	createExecutionPreview,
+	createRunningWorkbenchToolPreview,
+	createWorkbenchToolPreview,
+} from "../src/modes/interactive/components/workbench-tool-preview.ts";
 import { WorkbenchController } from "../src/modes/interactive/workbench-controller.ts";
+import { WorkspaceObservation } from "../src/modes/interactive/workbench-workspace.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 import { theme } from "../src/presentation/theme-model.ts";
 
@@ -32,6 +37,7 @@ function setup(
 	viewportRows = () => 24,
 	ports: Partial<ConstructorParameters<typeof WorkbenchController>[1]> = {},
 	teams: readonly PersistentTeamRecord[] = [],
+	workspace?: WorkspaceObservation,
 ) {
 	const editor = new Container();
 	editor.addChild(new Text("Editor", 0, 0));
@@ -52,17 +58,21 @@ function setup(
 		}),
 	});
 	const saved: WorkbenchGeometry[] = [];
-	const controller = new WorkbenchController(view, {
-		keybindings: new KeybindingsManager(),
-		isInteractive: () => true,
-		requestRender: () => {},
-		requestPresentationRender: () => {},
-		messages: () => [],
-		copy: async () => {},
-		notice: () => {},
-		geometry: { save: (state) => saved.push(state) },
-		...ports,
-	});
+	const controller = new WorkbenchController(
+		view,
+		{
+			keybindings: new KeybindingsManager(),
+			isInteractive: () => true,
+			requestRender: () => {},
+			requestPresentationRender: () => {},
+			messages: () => [],
+			copy: async () => {},
+			notice: () => {},
+			geometry: { save: (state) => saved.push(state) },
+			...ports,
+		},
+		workspace,
+	);
 	return { view, controller, saved, conversation };
 }
 
@@ -711,4 +721,126 @@ it("reuses execution pane rows across Workbench frames and rebuilds on invalidat
 	} finally {
 		spy.mockRestore();
 	}
+});
+
+const renderExecutionText = (view: WorkbenchComponent) => view.render(140).map(stripVTControlCharacters).join("\n");
+
+it("keeps the Execution pane visible with a receipt for successful execute calls", () => {
+	const { view, controller } = setup(() => 40);
+	const preview = createWorkbenchToolPreview(
+		"execute",
+		{ code: "await tools.read({ path: 'a.ts' });\nawait tools.edit({ path: 'b.ts' });" },
+		{
+			isError: false,
+			content: [{ type: "text", text: "updated b.ts" }],
+			details: {
+				kind: "codemode_execute",
+				codeMode: {
+					tools: ["read", "edit"],
+					calls: 3,
+					byTool: { read: 2, edit: 1 },
+					outcomes: { ok: 3 },
+					ms: 12,
+					trace: [],
+					changedPaths: ["src/b.ts", "src/c.ts"],
+				},
+			},
+		},
+	);
+	expect(preview).toBeDefined();
+	controller.record(preview, { toolCallId: "exec-1", isError: false, details: { kind: "codemode_execute" } });
+	const rendered = renderExecutionText(view);
+	expect(rendered).toContain("Execution");
+	expect(rendered).toContain("execute");
+	expect(rendered).toContain("read×2, edit · src/b.ts, src/c.ts");
+	expect(rendered).toContain("updated b.ts");
+});
+
+it("tracks live running execute rows in-place and clears stale running rows on complete or empty record", () => {
+	const { view, controller } = setup(() => 40);
+	const running = createRunningWorkbenchToolPreview(
+		"execute",
+		{ code: "const x = await tools.read({ path: 'a.ts' });\nreturn x;" },
+		{
+			isError: false,
+			content: [{ type: "text", text: "Running execute (1 tool call)..." }],
+			details: {
+				kind: "codemode_execute",
+				codeMode: { tools: ["read"], calls: 1, byTool: { read: 1 }, outcomes: { ok: 1 }, ms: 5, trace: [] },
+			},
+		},
+	);
+	expect(running).toBeDefined();
+	controller.trackRunning("exec-live", running);
+	const liveText = renderExecutionText(view);
+	expect(liveText).toContain("●");
+	expect(liveText).toContain("execute");
+	expect(liveText).toContain("read");
+	expect(liveText).toContain("Running execute (1 tool call)...");
+
+	const done = createWorkbenchToolPreview(
+		"execute",
+		{ code: "const x = await tools.read({ path: 'a.ts' });\nreturn x;" },
+		{
+			isError: false,
+			content: [{ type: "text", text: "final output" }],
+			details: {
+				kind: "codemode_execute",
+				codeMode: {
+					tools: ["read", "edit"],
+					calls: 2,
+					byTool: { read: 1, edit: 1 },
+					outcomes: { ok: 2 },
+					ms: 15,
+					trace: [],
+					changedPaths: ["src/a.ts"],
+				},
+			},
+		},
+	);
+	controller.record(done, { toolCallId: "exec-live", isError: false, details: undefined });
+	const doneText = renderExecutionText(view);
+	expect(doneText).toContain("✓");
+	expect(doneText).toContain("read, edit · src/a.ts");
+	expect(doneText).toContain("final output");
+	expect(doneText).not.toContain("●");
+	expect(doneText).not.toContain("Running execute");
+
+	const dismissed = createRunningWorkbenchToolPreview("execute", { code: "await tools.read({ path: 'x.ts' });" });
+	controller.trackRunning("exec-empty-end", dismissed);
+	expect(renderExecutionText(view)).toContain("await tools.read({ path: 'x.ts' });");
+	controller.record(undefined, { toolCallId: "exec-empty-end", isError: false, details: undefined });
+	expect(renderExecutionText(view)).not.toContain("await tools.read({ path: 'x.ts' });");
+	expect(renderExecutionText(view)).not.toContain("●");
+
+	const stale = createRunningWorkbenchToolPreview("execute", { code: "await tools.bash({ command: 'pwd' });" });
+	controller.trackRunning("exec-stale", stale);
+	expect(renderExecutionText(view)).toContain("●");
+	expect(renderExecutionText(view)).toContain("await tools.bash({ command: 'pwd' });");
+	controller.complete();
+	const settledText = renderExecutionText(view);
+	expect(settledText).not.toContain("●");
+	expect(settledText).not.toContain("await tools.bash({ command: 'pwd' });");
+	expect(settledText).toContain("final output");
+});
+
+it("skips workspace observation for read-only execute batches and observes mutating ones", async () => {
+	const snapshot = vi
+		.fn()
+		.mockResolvedValueOnce({ files: new Map([["a.ts", "v1"]]), limited: false })
+		.mockResolvedValueOnce({ files: new Map([["a.ts", "v2"]]), limited: false });
+	const patch = vi.fn().mockResolvedValue("+updated\n-old");
+	const workspace = new WorkspaceObservation({ snapshot, patch });
+	const { view, controller } = setup(() => 40, {}, [], workspace);
+
+	controller.beforeTool("execute", "/tmp/repo");
+	await controller.afterTool("execute", { codeMode: { tools: ["read"] } });
+	expect(snapshot).toHaveBeenCalledTimes(1);
+	expect(patch).not.toHaveBeenCalled();
+
+	controller.beforeTool("execute", "/tmp/repo");
+	await controller.afterTool("execute", { codeMode: { tools: ["bash"] } });
+	expect(snapshot).toHaveBeenCalledTimes(2);
+	expect(patch).toHaveBeenCalledTimes(1);
+	expect(renderExecutionText(view)).toContain("a.ts");
 });

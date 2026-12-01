@@ -30,6 +30,7 @@ import {
 import { type SemanticPlaneHealth, semanticPlaneHealthValue } from "../../core/system-one/semantic-plane-health.ts";
 import { type OrchestrationPanelModel, renderOrchestrationPanelRows } from "../../core/tools/orchestration-panel.ts";
 import { formatCompactDuration } from "../../core/util/format-duration.ts";
+import { isRecordObject } from "../../core/util/value-guards.ts";
 import { type AgentMessage, type ToolInvocationObservation, ToolInvocationReport } from "../../kernel/index.ts";
 import { sanitizeBinaryOutput } from "../../kernel/utils/shell-output.ts";
 import { theme } from "../../presentation/theme-model.ts";
@@ -172,6 +173,8 @@ export class WorkbenchController {
 	private readonly drawnViews = new Map<string, EntryView>();
 	/** A failed evaluation keeps its own row: it needs attention, unlike a routine judgment. */
 	private readonly systemOneFailures = new Map<string, Component>();
+	private readonly runningPreviews = new Map<string, Component>();
+	private runningEvidence?: { id: string; token: Component };
 	/** Evidence of the previous cycle stays on screen until the new cycle produces its own. */
 	private staleEvidence = false;
 	private selecting = false;
@@ -223,6 +226,8 @@ export class WorkbenchController {
 		this.submissionEpoch = undefined;
 		this.previews = [];
 		this.executionLayouts.clear();
+		this.runningPreviews.clear();
+		this.runningEvidence = undefined;
 		this.resetSystemOneEvidence();
 		this.invocations.reset();
 		this.fileEffects = 0;
@@ -248,23 +253,23 @@ export class WorkbenchController {
 
 	beginCycle(cwd?: string, epoch?: number): void {
 		this.view.dismissUserShell();
-		if (epoch !== undefined && epoch === this.submissionEpoch) {
-			this.refreshExecution();
-			return;
+		this.clearRunning();
+		if (epoch === undefined || epoch !== this.submissionEpoch) {
+			if (epoch !== undefined) this.submissionEpoch = epoch;
+			this.workspace.dispose();
+			this.observationReady = undefined;
+			this.observationTurn++;
+			if (cwd) this.observationReady = this.workspace.begin(cwd);
+			this.staleEvidence = true;
+			this.lastObservationNote = undefined;
+			this.invocations.beginCycle();
 		}
-		if (epoch !== undefined) this.submissionEpoch = epoch;
-		this.workspace.dispose();
-		this.observationReady = undefined;
-		this.observationTurn++;
-		if (cwd) this.observationReady = this.workspace.begin(cwd);
-		this.staleEvidence = true;
-		this.lastObservationNote = undefined;
-		this.invocations.beginCycle();
 		this.refreshExecution();
 	}
 
 	complete(): void {
-		this.refreshExecution();
+		if (this.runningPreviews.size) this.clearRunning();
+		else this.refreshExecution();
 	}
 
 	private previewLimit(): number {
@@ -277,6 +282,8 @@ export class WorkbenchController {
 		if (!this.staleEvidence) return;
 		this.staleEvidence = false;
 		this.previews = [];
+		this.runningPreviews.clear();
+		this.runningEvidence = undefined;
 		this.resetSystemOneEvidence();
 		this.fileEffects = 0;
 	}
@@ -296,11 +303,46 @@ export class WorkbenchController {
 		this.systemOneFailures.clear();
 	}
 
-	/** Replace `previous` with `next` where it stands, or append `next` when it is not shown. */
+	/** Replace `previous` with `next` where it stands, or append `next` when it is not shown, and enforce `previewLimit()`. */
 	private placePreview(previous: Component | undefined, next: Component): void {
 		const index = previous ? this.previews.indexOf(previous) : -1;
 		if (index >= 0) this.previews[index] = next;
 		else this.previews.push(next);
+		this.trimPreviews();
+	}
+
+	private removePreview(target: Component): void {
+		const index = this.previews.indexOf(target);
+		if (index >= 0) this.previews.splice(index, 1);
+	}
+
+	private trimPreviews(): void {
+		for (const limit = this.previewLimit(); this.previews.length > limit; ) {
+			const dropped = this.previews.shift();
+			for (const tracked of [this.systemOneFailures, this.runningPreviews])
+				for (const [id, candidate] of tracked) if (candidate === dropped) tracked.delete(id);
+		}
+	}
+
+	trackRunning(toolCallId: string, preview: Component | undefined): void {
+		if (this.disposed || !preview) return;
+		this.view.dismissUserShell();
+		this.beginEvidence();
+		const previous = this.runningPreviews.get(toolCallId);
+		this.runningPreviews.set(toolCallId, preview);
+		this.placePreview(previous, preview);
+		if (this.previews.at(-1) === preview && this.runningEvidence?.id !== toolCallId)
+			this.runningEvidence = { id: toolCallId, token: preview };
+		this.refreshExecution();
+	}
+
+	clearRunning(id?: string): void {
+		if (id === undefined || this.runningEvidence?.id === id) this.runningEvidence = undefined;
+		const targets = id !== undefined ? [this.runningPreviews.get(id)] : [...this.runningPreviews.values()];
+		if (id !== undefined) this.runningPreviews.delete(id);
+		else this.runningPreviews.clear();
+		for (const target of targets) if (target) this.removePreview(target);
+		if (targets.some(Boolean)) this.refreshExecution();
 	}
 
 	/**
@@ -311,13 +353,9 @@ export class WorkbenchController {
 		if (this.disposed || record.outcome !== "failed") return;
 		this.beginEvidence();
 		const failure = createSystemOneEvaluationPreview(record);
-		this.placePreview(this.systemOneFailures.get(record.evaluationId), failure);
+		const previous = this.systemOneFailures.get(record.evaluationId);
 		this.systemOneFailures.set(record.evaluationId, failure);
-		while (this.previews.length > this.previewLimit()) {
-			const dropped = this.previews.shift();
-			for (const [id, candidate] of this.systemOneFailures)
-				if (candidate === dropped) this.systemOneFailures.delete(id);
-		}
+		this.placePreview(previous, failure);
 		this.refreshExecution();
 	}
 
@@ -326,13 +364,14 @@ export class WorkbenchController {
 	}
 
 	beforeTool(name: string, cwd: string): void {
-		if (name !== "python" && name !== "bash") return;
+		if (name !== "python" && name !== "bash" && name !== "execute") return;
 		this.observationReady ??= this.workspace.begin(cwd);
 		this.workspace.noteExecution();
 	}
 
-	async afterTool(name: string): Promise<void> {
-		if (!this.observationReady || (name !== "python" && name !== "bash")) return;
+	async afterTool(name: string, details?: unknown): Promise<void> {
+		if (!this.observationReady || (name !== "python" && name !== "bash" && name !== "execute")) return;
+		if (name === "execute" && isReadOnlyExecuteBatch(details)) return;
 		const turn = this.observationTurn;
 		await this.observationReady;
 		if (turn !== this.observationTurn || this.disposed) return;
@@ -371,8 +410,7 @@ export class WorkbenchController {
 			outputLabel: interfaceText().panes.executionPane.filesAndDiff,
 			body,
 		};
-		this.previews.push(createExecutionPreview(entry));
-		if (this.previews.length > this.previewLimit()) this.previews.shift();
+		this.placePreview(undefined, createExecutionPreview(entry));
 		this.refreshExecution();
 	}
 
@@ -380,10 +418,11 @@ export class WorkbenchController {
 		this.view.dismissUserShell();
 		this.beginEvidence();
 		this.invocations.record(observation);
-		if (preview) {
-			this.previews.push(preview);
-			if (this.previews.length > this.previewLimit()) this.previews.shift();
-		}
+		if (this.runningEvidence?.id === observation.toolCallId) this.runningEvidence = undefined;
+		const existing = this.runningPreviews.get(observation.toolCallId);
+		this.runningPreviews.delete(observation.toolCallId);
+		if (preview) this.placePreview(existing, preview);
+		else if (existing) this.removePreview(existing);
 		this.refreshExecution();
 	}
 
@@ -431,6 +470,9 @@ export class WorkbenchController {
 			...(background ? [`${background} in background`] : []),
 			...(this.fileEffects ? [`${this.fileEffects} file ${this.fileEffects === 1 ? "change" : "changes"}`] : []),
 		].join(" · ");
+		const tail = this.previews.at(-1);
+		const running = this.runningEvidence;
+		const evidence = tail && running && tail === this.runningPreviews.get(running.id) ? running.token : tail;
 		this.view.setExecution(
 			{
 				render: (width) => this.renderExecution(width, summary),
@@ -440,7 +482,7 @@ export class WorkbenchController {
 				},
 			},
 			false,
-			this.previews.at(-1),
+			evidence,
 			theme.fg("muted", accounting),
 		);
 		this.ports.requestRender();
@@ -891,6 +933,17 @@ export class WorkbenchController {
 const DEFAULT_PREVIEW_LIMIT = 24;
 /** The row headings that belong to the Team block rather than the plan's checklist. */
 const TEAM_SECTIONS: ReadonlySet<string> = new Set(["workers", "backgroundTools"]);
+const READ_ONLY_CODEMODE_TOOLS: ReadonlySet<string> = new Set([
+	..."read grep find ls repo_read webfetch websearch search".split(" "),
+	..."artifact_retrieve decision_ledger_read memory_read skill_audit".split(" "),
+]);
+
+function isReadOnlyExecuteBatch(details: unknown): boolean {
+	if (!isRecordObject(details) || !isRecordObject(details.codeMode)) return false;
+	const { settledMutations, tools } = details.codeMode;
+	if (typeof settledMutations === "number" && settledMutations > 0) return false;
+	return Array.isArray(tools) && tools.every((tool) => typeof tool === "string" && READ_ONLY_CODEMODE_TOOLS.has(tool));
+}
 
 function rowsComponent(model: OrchestrationPanelModel): Component {
 	return { render: (width) => renderOrchestrationPanelRows(theme, model, width), invalidate() {} };

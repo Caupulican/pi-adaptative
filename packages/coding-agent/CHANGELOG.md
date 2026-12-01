@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Show successful, live-running, and mutating Code Mode `execute` calls in the Workbench Execution pane, with nested-tool summaries, workspace diff observation, and mid-turn inspector updates instead of displaying only failures.
+
 ## [0.105.9] - 2026-12-01
 
 ### Added

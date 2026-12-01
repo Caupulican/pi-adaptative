@@ -32,6 +32,7 @@ import type { FooterComponent } from "./components/footer.ts";
 import type { MarkdownTransformFn } from "./components/markdown-transform.ts";
 import { type ReplyBylineTracker, replyByline, replyModelRef } from "./components/reply-byline.ts";
 import type { ToolExecutionState } from "./components/tool-execution.ts";
+import { createRunningWorkbenchToolPreview } from "./components/workbench-tool-preview.ts";
 import { type MisalignmentBlock, misalignmentBlock } from "./misalignment-continuation.ts";
 import type { RuntimeStatusController } from "./runtime-status-controller.ts";
 import type { WorkbenchController } from "./workbench-controller.ts";
@@ -147,6 +148,7 @@ export interface InteractiveEventPort {
 
 const STREAMING_UI_UPDATE_INTERVAL_MS = 32;
 const TOOL_PROGRESS_INTERVAL_MS = 16;
+const LANE_REFRESH_TOOLS: ReadonlySet<string> = new Set(["task_steps", "goal", "delegate", "assign", "plan", "peer"]);
 
 type ToolProgress = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
 
@@ -201,10 +203,16 @@ export class InteractiveEventController {
 			this.toolProgressTimer = undefined;
 			const updates = [...this.toolProgress];
 			this.toolProgress.clear();
+			const workbench = this.port.getWorkbench();
 			let changed = false;
 			for (const [id, { component, event }] of updates) {
 				if (this.port.activeToolCalls.getActive(id) !== component) continue;
-				component.updateResult({ ...event.partialResult, isError: false }, true, event);
+				const partialResult = { ...event.partialResult, isError: false };
+				component.updateResult(partialResult, true, event);
+				workbench?.trackRunning(
+					id,
+					createRunningWorkbenchToolPreview(event.toolName, event.args, partialResult, workbench.attribution()),
+				);
 				changed = true;
 			}
 			if (changed) this.port.ui.requestRender();
@@ -354,6 +362,7 @@ export class InteractiveEventController {
 				this.port.activityLane?.syncForegroundActivity({ ...activity, sessionId: activity.sessionId ?? "unknown" });
 				this.port.activityLane?.update(RUNTIME_TURN_ACTIVITY_ID, this.port.runtimeStatus.getWorkingLoaderMessage());
 				this.port.clearActiveToolCalls();
+				this.port.getWorkbench()?.clearRunning();
 				if (this.port.getSettings().getShowTerminalProgress()) this.port.ui.terminal.setProgress(true);
 				this.clearRetryControls();
 				this.port.activityLane?.remove("runtime:retry");
@@ -537,11 +546,22 @@ export class InteractiveEventController {
 					this.discardStreaming();
 					this.port.footer.invalidate();
 				}
+				if (
+					event.message.role === "assistant" &&
+					(event.message.stopReason === "aborted" || event.message.stopReason === "error")
+				) {
+					this.port.getWorkbench()?.clearRunning();
+				}
 				this.port.ui.requestRender();
 				break;
 
 			case "tool_execution_start": {
-				this.port.getWorkbench()?.beforeTool(event.toolName, this.port.getSessionManager().getCwd());
+				const workbench = this.port.getWorkbench();
+				workbench?.beforeTool(event.toolName, this.port.getSessionManager().getCwd());
+				workbench?.trackRunning(
+					event.toolCallId,
+					createRunningWorkbenchToolPreview(event.toolName, event.args, undefined, workbench.attribution()),
+				);
 				this.port.runtimeStatus.updateRuntimeStatus();
 				this.port.activityLane?.start({
 					id: `tool:${event.toolCallId}`,
@@ -605,8 +625,16 @@ export class InteractiveEventController {
 				const details = event.result.details;
 				const carriesVerification =
 					!!details && typeof details === "object" && "piVerification" in (details as Record<string, unknown>);
+				const codeModeTools =
+					event.toolName === "execute" &&
+					isRecordObject(details) &&
+					isRecordObject(details.codeMode) &&
+					Array.isArray(details.codeMode.tools)
+						? details.codeMode.tools
+						: [];
 				if (
-					["task_steps", "goal", "delegate", "assign", "plan", "peer"].includes(event.toolName) ||
+					LANE_REFRESH_TOOLS.has(event.toolName) ||
+					codeModeTools.some((tool) => typeof tool === "string" && LANE_REFRESH_TOOLS.has(tool)) ||
 					carriesVerification
 				) {
 					this.port.refreshActivityLane();
@@ -617,7 +645,7 @@ export class InteractiveEventController {
 					isError: event.isError,
 					details: event.result.details,
 				});
-				void workbench?.afterTool(event.toolName);
+				void workbench?.afterTool(event.toolName, event.result.details);
 				break;
 			}
 
@@ -651,6 +679,7 @@ export class InteractiveEventController {
 					this.discardStreaming();
 				}
 				this.port.clearActiveToolCalls({ keepPendingResults: true });
+				this.port.getWorkbench()?.clearRunning();
 				this.port.trimLiveTuiHistory();
 				this.port.activityLane?.removeByPrefix("tool:");
 				await this.port.checkShutdownRequested();

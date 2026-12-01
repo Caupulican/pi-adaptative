@@ -177,8 +177,8 @@ export function createExecutionPreview(entry: ExecutionEntry): ExecutionPreview 
 	};
 }
 
-interface PreviewResult {
-	isError: boolean;
+export interface PreviewResult {
+	isError?: boolean;
 	content: readonly { type: string; text?: string }[];
 	details?: unknown;
 }
@@ -276,6 +276,154 @@ function styleOutputLine(line: string, paths: OutputPaths | undefined): string {
 		.join("");
 }
 
+const PREVIEW_TOOLS = new Set(["edit", "write", "bash", "python", "shell", "execute"]);
+const DELEGATE_DISPATCH_ACTIONS = new Set(["start", "follow_up", "send", "race", "slices"]);
+const MAX_PREVIEW_BYTES = 16_384;
+const MAX_PREVIEW_LINES = 40;
+const MAX_SUBJECT_CHARS = 512;
+
+function isDelegateDispatch(name: string, parameters: Record<string, unknown>): boolean {
+	return (
+		name === "delegate" &&
+		(parameters.action === undefined || DELEGATE_DISPATCH_ACTIONS.has(String(parameters.action)))
+	);
+}
+
+function codePreviewLine(parameters: Record<string, unknown>): string {
+	if (typeof parameters.code !== "string") return "";
+	const cleaned = sanitizeBinaryOutput(stripAnsi(parameters.code.slice(0, 2048))).replace(/\r/g, "");
+	for (const rawLine of cleaned.split("\n")) {
+		const trimmed = rawLine.trim();
+		if (trimmed) return trimmed.slice(0, MAX_SUBJECT_CHARS);
+	}
+	return "";
+}
+
+function codeModeSubject(details: Record<string, unknown>, parameters: Record<string, unknown>): string {
+	const codeMode = isRecordObject(details.codeMode) ? details.codeMode : undefined;
+	const byTool = codeMode && isRecordObject(codeMode.byTool) ? codeMode.byTool : undefined;
+	if (codeMode && byTool) {
+		const orderedNames: string[] = [];
+		const seen = new Set<string>();
+		const pushName = (toolName: unknown): void => {
+			if (typeof toolName !== "string" || !toolName || seen.has(toolName)) return;
+			seen.add(toolName);
+			orderedNames.push(toolName);
+		};
+		if (Array.isArray(codeMode.tools)) {
+			for (const toolName of codeMode.tools) pushName(toolName);
+		}
+		for (const toolName of Object.keys(byTool)) pushName(toolName);
+
+		const counts: string[] = [];
+		for (const toolName of orderedNames) {
+			const count = byTool[toolName];
+			if (typeof count === "number" && Number.isFinite(count) && count > 0) {
+				counts.push(count === 1 ? toolName : `${toolName}×${count}`);
+			}
+		}
+		if (counts.length > 0) {
+			const changedPaths = Array.isArray(codeMode.changedPaths)
+				? codeMode.changedPaths.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
+				: [];
+			const suffix = changedPaths.length
+				? ` · ${changedPaths.slice(0, 3).join(", ")}${changedPaths.length > 3 ? ` +${changedPaths.length - 3}` : ""}`
+				: "";
+			return `${counts.join(", ")}${suffix}`;
+		}
+	}
+	return codePreviewLine(parameters);
+}
+
+function extractCommandLine(parameters: Record<string, unknown>): string {
+	return typeof parameters.command === "string" ? (parameters.command.split("\n", 1)[0] ?? "").trim() : "";
+}
+
+function previewSubject(
+	name: string,
+	parameters: Record<string, unknown>,
+	details: Record<string, unknown>,
+	path: string,
+	command: string,
+): string {
+	const delegateSubject = name === "delegate" ? String(parameters.agentId ?? parameters.action ?? "start") : "";
+	const raw =
+		name === "execute"
+			? codeModeSubject(details, parameters)
+			: path || command || (name === "python" ? codePreviewLine(parameters) : "") || delegateSubject;
+	return sanitizeBinaryOutput(stripAnsi(raw)).slice(0, MAX_SUBJECT_CHARS);
+}
+
+function collectTextBody(
+	content: readonly { type: string; text?: string }[],
+	mapText?: (text: string) => string | undefined,
+): string {
+	let body = "";
+	for (const block of content) {
+		if (body.length >= MAX_PREVIEW_BYTES) break;
+		if (block.type === "text" && block.text) {
+			const mapped = mapText?.(block.text);
+			body += `${mapped ?? block.text.slice(0, MAX_PREVIEW_BYTES - body.length)}\n`;
+		}
+	}
+	return body;
+}
+
+function boundPreviewBody(body: string): {
+	readonly bounded: string;
+	readonly sourceLines: readonly string[];
+	readonly lineCount: number;
+	readonly truncated: boolean;
+} {
+	const bounded = sanitizeBinaryOutput(stripAnsi(body.slice(0, MAX_PREVIEW_BYTES)))
+		.replace(/\r/g, "")
+		.split("\n", MAX_PREVIEW_LINES)
+		.join("\n");
+	const trimmedEnd = bounded.trim() ? bounded.trimEnd() : "";
+	const sourceLines = trimmedEnd ? trimmedEnd.split("\n") : [];
+	return {
+		bounded,
+		sourceLines,
+		lineCount: sourceLines.length,
+		truncated: body.length > bounded.length + 1,
+	};
+}
+
+/** Live running preview shown in the Execution pane while a tool is still executing. */
+export function createRunningWorkbenchToolPreview(
+	name: string,
+	args: unknown,
+	partialResult?: PreviewResult,
+	by?: PreviewAttribution,
+): ExecutionPreview | undefined {
+	const parameters = isRecordObject(args) ? args : {};
+	if (!PREVIEW_TOOLS.has(name) && !isDelegateDispatch(name, parameters)) return undefined;
+	const text = interfaceText().conversation;
+	const details = isRecordObject(partialResult?.details) ? partialResult.details : {};
+	const path = typeof parameters.path === "string" ? parameters.path : "";
+	const command = extractCommandLine(parameters);
+	const subject = previewSubject(name, parameters, details, path, command);
+	const attribution = by ? attributionText(by) : undefined;
+	const { sourceLines, lineCount } = partialResult?.content?.length
+		? boundPreviewBody(collectTextBody(partialResult.content))
+		: { sourceLines: [], lineCount: 0 };
+	const styled = sourceLines.map((line) => theme.fg("text", line));
+	return createExecutionPreview({
+		state: "running",
+		name,
+		...(subject ? { subject } : {}),
+		...(attribution ? { by: attribution } : {}),
+		...(styled.length
+			? {
+					outputLabel: text.outputLabel(lineCount),
+					body: styled,
+					numbered: true,
+					summary: text.lineCount(lineCount),
+				}
+			: {}),
+	});
+}
+
 /** Text-only effect projection; never expands the canonical action or hydrates routine read payloads. */
 export function createWorkbenchToolPreview(
 	name: string,
@@ -286,42 +434,31 @@ export function createWorkbenchToolPreview(
 ): ExecutionPreview | undefined {
 	const text = interfaceText().conversation;
 	const parameters = isRecordObject(args) ? args : {};
+	const failed = Boolean(result.isError);
 	// A delegation dispatch is a receipt for the Execution pane; its reads and waits are not.
-	const delegateDispatch =
-		name === "delegate" &&
-		(result.isError ||
-			parameters.action === undefined ||
-			["start", "follow_up", "send", "race", "slices"].includes(String(parameters.action)));
-	if (!result.isError && !delegateDispatch && !["edit", "write", "bash", "python", "shell"].includes(name))
-		return undefined;
+	const delegateDispatch = isDelegateDispatch(name, parameters);
+	if (!failed && !delegateDispatch && !PREVIEW_TOOLS.has(name)) return undefined;
 	const details = isRecordObject(result.details) ? result.details : {};
 	const path = typeof parameters.path === "string" ? parameters.path : "";
+	const command = extractCommandLine(parameters);
 	let body = "";
 	let diff = false;
-	if (!result.isError && ["edit", "write"].includes(name) && typeof details.diff === "string") {
+	if (!failed && ["edit", "write"].includes(name) && typeof details.diff === "string") {
 		body = details.diff;
 		diff = true;
-	} else if (!result.isError && name === "write" && typeof parameters.content === "string") {
+	} else if (!failed && name === "write" && typeof parameters.content === "string") {
 		body = parameters.content
-			.slice(0, 16_384)
-			.split("\n", 40)
+			.slice(0, MAX_PREVIEW_BYTES)
+			.split("\n", MAX_PREVIEW_LINES)
 			.map((line, index) => `+${index + 1} ${line}`)
 			.join("\n");
 		diff = true;
 	} else {
 		// A bounced call reads as the owner's sentence, never the JSON record written for the model.
-		const bounced = result.isError ? toolFailureText(result.details) : undefined;
-		if (bounced) body = `${bounced}\n`;
-		for (const block of bounced ? [] : result.content) {
-			if (body.length >= 16_384) break;
-			if (block.type === "text" && block.text)
-				body += `${(result.isError ? harnessRecordText(block.text) : undefined) ?? block.text.slice(0, 16_384 - body.length)}\n`;
-		}
+		const bounced = failed ? toolFailureText(result.details) : undefined;
+		body = bounced ? `${bounced}\n` : collectTextBody(result.content, failed ? harnessRecordText : undefined);
 	}
-	const bounded = sanitizeBinaryOutput(stripAnsi(body.slice(0, 16_384)))
-		.replace(/\r/g, "")
-		.split("\n", 40)
-		.join("\n");
+	const { bounded, sourceLines, lineCount, truncated } = boundPreviewBody(body);
 	let added = 0;
 	let removed = 0;
 	if (diff) {
@@ -331,13 +468,8 @@ export function createWorkbenchToolPreview(
 		}
 	}
 	// What the receipt is about: the file for an edit, the command for a shell, so the bar says what ran.
-	const command = typeof parameters.command === "string" ? (parameters.command.split("\n", 1)[0] ?? "").trim() : "";
-	const delegateSubject = name === "delegate" ? String(parameters.agentId ?? parameters.action ?? "start") : "";
-	const subject = sanitizeBinaryOutput(stripAnsi(path || command || delegateSubject)).slice(0, 512);
-	const truncated = body.length > bounded.length + 1;
-	const lines = bounded.trim() ? bounded.trimEnd().split("\n").length : 0;
-	const sourceLines = bounded.trim() ? bounded.trimEnd().split("\n") : [];
-	const paths = diff || !cwd ? undefined : outputPaths(cwd, command);
+	const subject = previewSubject(name, parameters, details, path, command);
+	const paths = diff || !cwd || name === "execute" ? undefined : outputPaths(cwd, command);
 	const styledLines = diff
 		? renderDiff(bounded, {
 				highlightContent: (content) =>
@@ -348,14 +480,18 @@ export function createWorkbenchToolPreview(
 		...(sourceLines.length ? styledLines : []),
 		...(truncated ? [theme.fg("dim", text.fullResultInTranscript)] : []),
 	];
-	const failed = result.isError;
-	const summary = failed ? text.errorCount(lines) : diff ? text.diffSummary(added, removed) : text.lineCount(lines);
-	const outputLabel = failed ? text.errorLabel : diff ? text.diffLabel(added, removed) : text.outputLabel(lines);
+	const attribution = by ? attributionText(by) : undefined;
+	const summary = failed
+		? text.errorCount(lineCount)
+		: diff
+			? text.diffSummary(added, removed)
+			: text.lineCount(lineCount);
+	const outputLabel = failed ? text.errorLabel : diff ? text.diffLabel(added, removed) : text.outputLabel(lineCount);
 	return createExecutionPreview({
 		state: failed ? "failed" : "done",
 		name,
 		...(subject ? { subject } : {}),
-		...(by && attributionText(by) ? { by: attributionText(by) as string } : {}),
+		...(attribution ? { by: attribution } : {}),
 		...(styled.length ? { outputLabel, body: styled, numbered: !diff, summary } : {}),
 	});
 }
