@@ -52,6 +52,8 @@ export const COMMANDS = {
 		"Listar os achados de verificação abertos, ou dispensá-los com um motivo quando só você pode responder (/verification [list|waive <id|all> <reason>])",
 	model: "Selecionar o modelo (abre o seletor)",
 	thinking: "Selecionar o nível de raciocínio (/thinking [level])",
+	peer: "Configurar ou inspecionar o modelo peer/advisor (/peer [auto|off|clear|status|<provider/model> [effort]])",
+	advisor: "Apelido de /peer",
 	fast: "Ligar ou desligar o nível Fast (prioritário) do modelo (/fast [on|off|priority|ultrafast|status])",
 	ultrafast: "Ligar ou desligar o nível Ultrafast do modelo (/ultrafast [on|off|status])",
 	profiles: "Selecionar um perfil de runtime para esta sessão",

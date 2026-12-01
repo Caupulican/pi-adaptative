@@ -13,7 +13,11 @@ interface ContextOwner {
 }
 
 /** Exact root, branch, objective and repository lifetime, independent of any evaluator. */
-export async function capturePeerReviewContext(owner: ContextOwner, signal?: AbortSignal) {
+export async function capturePeerReviewContext(
+	owner: ContextOwner,
+	signal?: AbortSignal,
+	options?: { skipDeliveryFingerprint?: boolean },
+) {
 	const manager = owner.getSessionManager();
 	const assertBranch = manager.captureBranchContext();
 	const cwd = owner.getCwd();
@@ -49,6 +53,7 @@ export async function capturePeerReviewContext(owner: ContextOwner, signal?: Abo
 	};
 	assertOwner();
 	const capture = async () => {
+		if (options?.skipDeliveryFingerprint) return undefined;
 		const discovery = await discoverWorkRepositoryAsync(cwd, { signal });
 		if (discovery.diagnostic) throw new Error(`Advisor repository discovery failed: ${discovery.diagnostic}`);
 		if (!discovery.root) return undefined;

@@ -40,6 +40,7 @@ export async function awayScheduledJob(world: HarnessWorld): Promise<void> {
 	const peerId = renameIdentity(peerDir, peerName).machineId;
 	renameIdentity(hubDir, hubName);
 	const settings = {
+		codeMode: world.settingsManager.getCodeModeSettings(),
 		memorySystem: "okf" as const,
 		autoLearn: { enabled: false },
 		proactivity: { enabled: false },

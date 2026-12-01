@@ -16,6 +16,7 @@ import {
 } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { DEFAULT_AUTO_LEARN_SETTINGS } from "../../../core/learning/auto-learn-settings.ts";
+import type { SettingsScope } from "../../../core/settings/settings-schema.ts";
 import { getSelectListTheme, getSettingsListTheme, theme } from "../../../presentation/theme-model.ts";
 import { COMPACT_SELECTOR_LIST_LAYOUT, SelectorHeading } from "./selector-list.ts";
 import { normalizeOptionalString } from "./settings-value-text.ts";
@@ -28,6 +29,11 @@ export const AUTO_LEARN_CUSTOM_MODEL_VALUE = "__custom_auto_learn_model__";
  */
 export function screenText() {
 	return interfaceText().settingsScreen;
+}
+
+/** Operator-facing name of a persistence scope. */
+export function scopeLabel(scope: SettingsScope | undefined): string {
+	return screenText().scopes[scope ?? "global"];
 }
 
 export class TextInputSubmenu extends Container {

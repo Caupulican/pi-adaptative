@@ -1,10 +1,12 @@
 import { statSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
+import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
 import type { ReadOnlyShellLaneScope } from "../model-router/read-only-shell-policy.ts";
 import { type CapabilityGateway, CapabilityGatewayDeniedError } from "../orchestration/capability-gateway.ts";
 import type { ToolCapabilityManifest } from "../orchestration/contracts.ts";
 import { requiredEnvelopeCapabilities, type ToolCallFacts } from "../tool-capability-policy.ts";
+import { LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
 import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
 import type { CapabilityEnvelope } from "./contracts.ts";
 import { classifyYoloBoundary } from "./edge-policy.ts";
@@ -235,7 +237,10 @@ export class LaneToolAdmission {
 			gateway.checkToolCallEligibility(manifest, toolName, args, facts);
 			gateway.assertBudgetAvailable(toolName);
 		}
-		const edge = await checkEdge?.(toolName, args, cwd, purpose);
+		const isMetaCarrier =
+			CODEMODE_PROMPT_TOOL_NAMES.some((name) => name === toolName) || toolName === LOOKUP_TOOL_NAME;
+		// Carriers hold no direct edge authority; each nested leaf call inside them runs checkEdge on its own admission.
+		const edge = isMetaCarrier ? undefined : await checkEdge?.(toolName, args, cwd, purpose);
 		signal?.throwIfAborted();
 		this.assertHealthy();
 		this.options.assertOpen();

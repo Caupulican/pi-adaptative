@@ -163,6 +163,13 @@ export const BUILTIN_SLASH_COMMANDS = [
 	},
 	{ name: "model", description: "Select model (opens selector UI)" },
 	{ name: "thinking", description: "Select thinking level (/thinking [level])" },
+	{
+		name: "peer",
+		description:
+			"Configure or inspect the peer/advisor model (/peer [auto|off|clear|status|<provider/model> [effort]])",
+		duringWork: "local",
+	},
+	{ name: "advisor", description: "Alias for /peer", duringWork: "local" },
 	{ name: "fast", description: "Toggle the model's Fast (priority) tier (/fast [on|off|priority|ultrafast|status])" },
 	{ name: "ultrafast", description: "Toggle the model's Ultrafast tier (/ultrafast [on|off|status])" },
 	{ name: "profiles", description: "Select a runtime profile for this session" },

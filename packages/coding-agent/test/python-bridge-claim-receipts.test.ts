@@ -1,15 +1,11 @@
-import { readFile } from "node:fs/promises";
-import { connect } from "node:net";
 import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { type AssistantMessage, AssistantMessageEventStream, createEmptyUsage, type Model } from "@caupulican/pi-ai";
 import { Type } from "typebox";
 import { expect, it } from "vitest";
+import { MAX_CODEMODE_CALLS } from "../src/core/codemode/limits.ts";
+import { codeModeFailureReceipt } from "../src/core/codemode/receipt.ts";
 import { WorkerMutationEvidence } from "../src/core/delegation/worker-mutation-evidence.ts";
 import { collectClaimReceipts } from "../src/core/system-one/claim-delivery.ts";
-import type { NestedCallHost } from "../src/core/tools/nested-tool-call.ts";
-import { openToolBridge, toolBridgeFailureReceipt } from "../src/core/tools/tool-bridge.ts";
-import { MAX_TOOL_BRIDGE_CALLS } from "../src/core/tools/tool-bridge-policy.ts";
 import {
 	type AgentTool,
 	compactRetainedDetails,
@@ -18,7 +14,7 @@ import {
 	stampToolInvocation,
 } from "../src/kernel/index.ts";
 
-function pythonReceipt(args: Record<string, unknown>, details: Record<string, unknown> | undefined, isError = false) {
+function executeReceipt(args: Record<string, unknown>, details: Record<string, unknown> | undefined, isError = false) {
 	return collectClaimReceipts([
 		{
 			role: "assistant",
@@ -28,12 +24,12 @@ function pythonReceipt(args: Record<string, unknown>, details: Record<string, un
 			usage: createEmptyUsage(),
 			timestamp: 1,
 			stopReason: "toolUse",
-			content: [{ type: "toolCall", name: "python", id: "call-py", arguments: args }],
+			content: [{ type: "toolCall", name: "execute", id: "call-execute", arguments: args }],
 		},
 		{
 			role: "toolResult",
-			toolName: "python",
-			toolCallId: "call-py",
+			toolName: "execute",
+			toolCallId: "call-execute",
 			timestamp: 2,
 			content: [{ type: "text", text: "done" }],
 			details,
@@ -48,19 +44,15 @@ it("collects host-observed paths even if the parent script fails and rejects unb
 		calls: 4,
 		byTool: { read: 1, edit: 2, write: 1 },
 		outcomes: { ok: 4, refused: 0, error: 0, limit: 0, cancelled: 0 },
-		authFailures: 0,
+
 		ms: 12,
 		trace: [],
 		changedPaths: ["a.ts", "b.ts", "a.ts"],
 	};
-	expect(
-		pythonReceipt({ code: "import pi_tools", tools: ["read", "edit", "write"] }, { toolBridge: validBridge })
-			.filesChanged,
-	).toEqual(["a.ts", "b.ts"]);
-
-	const args = { code: "import pi_tools", tools: ["edit", "write"] };
+	const args = { code: "await tools.write({path: 'a.ts', content: 'updated'});" };
+	expect(executeReceipt(args, { codeMode: validBridge }).filesChanged).toEqual(["a.ts", "b.ts"]);
 	const scriptStakes = { status: "unread", reason: "outside read scope" };
-	const failure = toolBridgeFailureReceipt(validBridge, { scriptStakes });
+	const failure = codeModeFailureReceipt(validBridge, { scriptStakes });
 	expect(failure?.scriptStakes).toEqual(scriptStakes);
 	for (const execution of ["completed", "unknown"] as const) {
 		const reply = {
@@ -72,102 +64,29 @@ it("collects host-observed paths even if the parent script fails and rejects unb
 			}),
 		};
 		compactRetainedDetails(reply, 1);
-		const receipts = pythonReceipt(args, reply.details, true);
+		const receipts = executeReceipt(args, reply.details, true);
 		expect(receipts.filesChanged).toEqual(["a.ts", "b.ts"]);
 		expect(receipts.succeededToolCalls).toBe(0);
 	}
-	expect(toolBridgeFailureReceipt({ ...validBridge, changedPaths: ["x".repeat(1_000)] }, undefined)).toMatchObject({
-		toolBridge: { changedPaths: [], omittedChangedPaths: 1 },
+	expect(
+		codeModeFailureReceipt({ ...validBridge, changedPaths: ["x".repeat(1_000), "b.ts"] }, undefined),
+	).toMatchObject({
+		codeMode: { changedPaths: ["b.ts"], omittedChangedPaths: 1 },
 	});
+	expect(executeReceipt(args, { codeMode: { ...validBridge, tools: ["read"] } }).filesChanged).toEqual([]);
+	expect(executeReceipt(args, { changedPaths: ["claimed.ts"] }).filesChanged).toEqual([]);
 	expect(
-		pythonReceipt({ code: "import pi_tools", tools: ["read"] }, { toolBridge: validBridge }).filesChanged,
-	).toEqual([]);
-	expect(pythonReceipt({ code: 'Path("a.ts").write_text("x")' }, { toolBridge: validBridge }).filesChanged).toEqual(
-		[],
-	);
-	expect(
-		pythonReceipt(
-			{ code: "import pi_tools", tools: ["edit"] },
-			{ toolBridge: { ...validBridge, outcomes: { ...validBridge.outcomes, ok: 1 } } },
-		).filesChanged,
+		executeReceipt(args, { codeMode: { ...validBridge, outcomes: { ...validBridge.outcomes, ok: 1 } } }).filesChanged,
 	).toEqual([]);
 	expect(
-		pythonReceipt(
-			{ code: "import pi_tools", tools: ["edit"] },
-			{
-				toolBridge: {
-					...validBridge,
-					outcomes: { ...validBridge.outcomes, ok: MAX_TOOL_BRIDGE_CALLS + 1 },
-					changedPaths: Array.from({ length: MAX_TOOL_BRIDGE_CALLS + 1 }, (_, i) => `f-${i}.ts`),
-				},
+		executeReceipt(args, {
+			codeMode: {
+				...validBridge,
+				outcomes: { ...validBridge.outcomes, ok: MAX_CODEMODE_CALLS + 1 },
+				changedPaths: Array.from({ length: MAX_CODEMODE_CALLS + 1 }, (_, i) => `f-${i}.ts`),
 			},
-		).filesChanged,
+		}).filesChanged,
 	).toEqual([]);
-});
-
-it("records deduplicated changedPaths in openToolBridge only for admitted, succeeded edit/write calls", async () => {
-	const pathSchema = Type.Object({ path: Type.String({ minLength: 1 }) }, { additionalProperties: true });
-	const makeTool = (name: string, failPath?: string): AgentTool<typeof pathSchema> => ({
-		name,
-		label: name,
-		description: name,
-		parameters: pathSchema,
-		async execute(_id, args) {
-			if (failPath && args.path === failPath) throw new Error("write failed");
-			return { content: [{ type: "text", text: `${name}:${args.path}` }], details: {} };
-		},
-	});
-	const tools = new Map<string, AgentTool>([
-		["read", makeTool("read")],
-		["edit", makeTool("edit", "fail.ts")],
-		["write", makeTool("write")],
-	]);
-	const host: NestedCallHost = {
-		resolveTool: (name) => tools.get(name),
-		admit: async (_parentId, call) => {
-			if (call.args.path === "blocked.ts") return { kind: "refused", reason: "blocked" };
-			return {
-				kind: "admitted",
-				start() {},
-				finish: async (result, isError) => ({ content: result.content, details: result.details, isError }),
-				abandon() {},
-				consume() {},
-			};
-		},
-	};
-
-	const bridge = await openToolBridge({
-		host,
-		parentToolCallId: "parent-1",
-		tools: ["read", "edit", "write"],
-		maxCalls: 10,
-	});
-	try {
-		const token = await readFile(bridge.environment.PI_TOOL_BRIDGE_TOKEN_FILE!, "utf8");
-		const socket = connect(bridge.environment.PI_TOOL_BRIDGE!);
-		const lines = createInterface({ input: socket });
-		const iter = lines[Symbol.asyncIterator]();
-		const send = async (frame: Record<string, unknown>) => {
-			socket.write(`${JSON.stringify(frame)}\n`);
-			const next = await iter.next();
-			return JSON.parse(next.value ?? "{}") as Record<string, unknown>;
-		};
-		try {
-			expect(await send({ t: "hello", token })).toEqual({ t: "ready" });
-			expect((await send({ t: "call", id: 1, tool: "read", args: { path: "only-read.ts" } })).ok).toBe(true);
-			expect((await send({ t: "call", id: 2, tool: "edit", args: { path: "first.ts" } })).ok).toBe(true);
-			expect((await send({ t: "call", id: 3, tool: "edit", args: { path: "blocked.ts" } })).ok).toBe(false);
-			expect((await send({ t: "call", id: 4, tool: "edit", args: { path: "fail.ts" } })).ok).toBe(false);
-			expect((await send({ t: "call", id: 5, tool: "write", args: { path: "second.ts" } })).ok).toBe(true);
-			expect((await send({ t: "call", id: 6, tool: "edit", args: { path: "first.ts" } })).ok).toBe(true);
-		} finally {
-			lines.close();
-			socket.destroy();
-		}
-	} finally {
-		const report = await bridge.close();
-		expect(report.changedPaths).toEqual(["first.ts", "second.ts"]);
-	}
 });
 
 it("keeps a settled child write when an after-tool hook rejects its parent's result", async () => {
@@ -183,12 +102,12 @@ it("keeps a settled child write when an after-tool hook rejects its parent's res
 		maxTokens: 1_000,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	};
-	const args = { tools: ["write"] };
-	const python: AgentTool = {
-		name: "python",
-		label: "Python",
+	const args = { code: "await tools.write({path: 'written.ts', content: 'done'});" };
+	const execute: AgentTool = {
+		name: "execute",
+		label: "Execute",
 		description: "Run a script",
-		parameters: Type.Object({ tools: Type.Array(Type.String()) }),
+		parameters: Type.Object({ code: Type.String() }),
 		async execute() {
 			const bridge = {
 				tools: ["write"] as const,
@@ -196,18 +115,18 @@ it("keeps a settled child write when an after-tool hook rejects its parent's res
 				byTool: { write: 1 },
 				outcomes: { ok: 1, refused: 0, error: 0, limit: 0, cancelled: 0 },
 				ms: 1,
-				authFailures: 0,
+
 				trace: [],
 				changedPaths: ["written.ts"],
 			};
-			const failureReceipt = toolBridgeFailureReceipt(bridge, undefined);
-			return { content: [{ type: "text", text: "Finished" }], details: { toolBridge: bridge }, failureReceipt };
+			const failureReceipt = codeModeFailureReceipt(bridge, undefined);
+			return { content: [{ type: "text", text: "Finished" }], details: { codeMode: bridge }, failureReceipt };
 		},
 	};
 	let first = true;
 	const messages = await runAgentLoop(
 		[{ role: "user", content: "Write the fixture file.", timestamp: 1 }],
-		{ systemPrompt: "Follow the owner.", messages: [], tools: [python] },
+		{ systemPrompt: "Follow the owner.", messages: [], tools: [execute] },
 		{ model, convertToLlm, afterToolCall: async () => ({ isError: true, details: {} }) },
 		() => {},
 		undefined,
@@ -219,7 +138,7 @@ it("keeps a settled child write when an after-tool hook rejects its parent's res
 				provider: model.provider,
 				model: model.id,
 				content: first
-					? [{ type: "toolCall", id: "bridge-call", name: "python", arguments: args }]
+					? [{ type: "toolCall", id: "bridge-call", name: "execute", arguments: args }]
 					: [{ type: "text", text: "The file was written." }],
 				stopReason: reason,
 				usage: createEmptyUsage(),
@@ -236,7 +155,7 @@ it("keeps a settled child write when an after-tool hook rejects its parent's res
 	expect(messages.find((message) => message.role === "toolResult")).toMatchObject({ isError: true });
 });
 
-it("records settled worker bridge writes after a failed parent while keeping process uncertainty", () => {
+it("records settled worker bridge writes after a failed parent without attributing process uncertainty to the carrier", () => {
 	const repoRoot = resolve("fixture-repo");
 	const persisted: string[] = [];
 	const owned: string[] = [];
@@ -255,17 +174,17 @@ it("records settled worker bridge writes after a failed parent while keeping pro
 			throw new Error(message);
 		},
 	});
-	const args = { code: "import pi_tools", tools: ["edit", "write"] };
-	evidence.start("call-1", "python", args);
+	const args = { code: "await tools.edit({path: 'src/a.ts'});" };
+	evidence.start("call-1", "execute", args);
 	evidence.end("call-1", {
 		isError: true,
 		details: {
-			toolBridge: {
+			codeMode: {
 				tools: ["edit", "write"],
 				calls: 2,
 				byTool: { edit: 1, write: 1 },
 				outcomes: { ok: 2, refused: 0, error: 0, limit: 0, cancelled: 0 },
-				authFailures: 0,
+
 				ms: 5,
 				trace: [],
 				changedPaths: ["src/a.ts", join(repoRoot, "src", "b.ts")],
@@ -275,5 +194,45 @@ it("records settled worker bridge writes after a failed parent while keeping pro
 	expect([...evidence.changedFiles]).toEqual(["src/a.ts", "src/b.ts"]);
 	expect(persisted).toEqual(["src/a.ts", "src/b.ts"]);
 	expect(owned).toEqual(["src/a.ts", "src/b.ts"]);
+	expect(evidence.finding()).toBeUndefined();
+	evidence.start("process", "python", { code: "print(1)" });
 	expect(evidence.finding()).toBeDefined();
+});
+
+it("preserves read-only legacy python toolBridge changedPaths receipts across session resume", () => {
+	const messages = collectClaimReceipts([
+		{
+			role: "assistant",
+			api: "openai-completions",
+			provider: "fixture",
+			model: "fixture",
+			usage: createEmptyUsage(),
+			timestamp: 1,
+			stopReason: "toolUse",
+			content: [
+				{
+					type: "toolCall",
+					name: "python",
+					id: "call-py-1",
+					arguments: { code: "pi_tools.write(path='legacy.ts', content='ok')", tools: ["write"] },
+				},
+			],
+		},
+		{
+			role: "toolResult",
+			toolName: "python",
+			toolCallId: "call-py-1",
+			timestamp: 2,
+			content: [{ type: "text", text: "failed after write" }],
+			details: {
+				toolBridge: {
+					tools: ["write"],
+					outcomes: { ok: 1 },
+					changedPaths: ["legacy.ts"],
+				},
+			},
+			isError: true,
+		},
+	]);
+	expect(messages.filesChanged).toEqual(["legacy.ts"]);
 });

@@ -212,7 +212,18 @@ export function resolveAdvisorSettings(
 		return { enabled: false, error: "Peer model must be an exact nonempty provider/model reference." };
 	if (configured.thinkingLevel !== undefined && !isThinkingLevel(configured.thinkingLevel))
 		return { enabled: false, error: "Peer thinkingLevel is unsupported." };
-	return { enabled: configured.enabled ?? true, model: configured.model, thinkingLevel: configured.thinkingLevel };
+	return {
+		enabled: configured.enabled ?? true,
+		model: configured.model?.trim(),
+		thinkingLevel: configured.thinkingLevel,
+	};
+}
+
+/** Delete any `advisor` override from a persisted settings record; returns whether a key existed. */
+export function clearAdvisorSettingFromRecord(settings: Pick<Settings, "advisor">): boolean {
+	if (!Object.hasOwn(settings, "advisor")) return false;
+	delete settings.advisor;
+	return true;
 }
 
 /** The model favorites, deduplicated and trimmed; malformed entries are skipped. */

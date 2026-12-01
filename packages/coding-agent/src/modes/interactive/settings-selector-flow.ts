@@ -70,17 +70,16 @@ import { ActionTranscriptComponent } from "./components/action-transcript.ts";
 import type { CustomEditor } from "./components/custom-editor.ts";
 import type { FooterComponent } from "./components/footer.ts";
 import { type ModelRouterPoolView, SettingsSelectorComponent } from "./components/settings-selector.ts";
+import { scopeLabel } from "./components/settings-submenu-primitives.ts";
 import type { WorkerDelegationEditableView } from "./components/worker-delegation-settings-submenu.ts";
-
-/** The words for the scope a setting was saved to; the scope value itself stays the code's own word. */
-function scopeLabel(scope: SettingsScope | undefined): string {
-	return interfaceText().settingsScreen.scopes[scope ?? "global"];
-}
+import { clearAdvisorOverride } from "./peer-command.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface SettingsSelectorFlowSettingsSource {
 	getAdvisorSettings(): AdvisorSettings & { enabled: boolean; error?: string };
 	getAdvisorSettingsScope(): SettingsScope | undefined;
+	getAdvisorSettingsForScope(scope: SettingsScope): AdvisorSettings;
+	clearAdvisorSettings(scope?: SettingsScope): void;
 	setAdvisorSettings(settings: AdvisorSettings, scope?: SettingsScope): void;
 	getActiveResourceProfileNames(): string[];
 	getAutoLearnSettings(): AutoLearnSettings;
@@ -429,6 +428,7 @@ export function showSettingsSelector(host: SettingsSelectorHost, initialItemId?:
 				learningPolicyScope: projectSettings.learningPolicy ? "project" : "global",
 				advisor: host.settingsManager.getAdvisorSettings(),
 				advisorScope: host.settingsManager.getAdvisorSettingsScope() ?? "global",
+				readAdvisorScopeSettings: (scope) => host.settingsManager.getAdvisorSettingsForScope(scope),
 				getAdvisorSettingsScope: () => host.settingsManager.getAdvisorSettingsScope(),
 				modelCapability: host.settingsManager.getModelCapabilitySettings(),
 				modelCapabilityScope: projectSettings.modelCapability ? "project" : "global",
@@ -644,6 +644,8 @@ export function showSettingsSelector(host: SettingsSelectorHost, initialItemId?:
 					host.settingsManager.setSystemOneProvider(choice);
 					host.showStatus(interfaceText().settingsScreen.statuses.systemOneProviderSaved(choice));
 				},
+				onAdvisorClear: (scope) =>
+					clearAdvisorOverride(host.settingsManager, scope, (message) => host.showStatus(message)),
 				onAdvisorChange: (settings, scope) => {
 					host.settingsManager.setAdvisorSettings(settings, scope);
 					const activeScope = host.settingsManager.getAdvisorSettingsScope();

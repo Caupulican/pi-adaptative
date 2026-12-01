@@ -141,7 +141,7 @@ export async function runJourney1(
 			// The pi-chat phase runs the real mesh over an in-memory unix-socket network; no other phase opens a socket.
 			virtualNetwork: true,
 			// Guarded edge: no standing grant for destructive filesystem operations, so the operator is asked.
-			settings: { edge: { allow: [] } },
+			settings: { codeMode: { surface: "hybrid" }, edge: { allow: [] } },
 		},
 		async (world) => {
 			await runSummaryAccountingJourney(world);

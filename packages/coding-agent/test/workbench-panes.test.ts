@@ -3,7 +3,7 @@ import { Container, Text, type TUI, visibleWidth } from "@caupulican/pi-tui";
 import { beforeAll, expect, it, type MockInstance, vi } from "vitest";
 import type { PersistentTeamRecord } from "../src/core/delegation/persistent-bot-team-store.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
-import { setInterfaceLanguage } from "../src/core/language/interface-text.ts";
+import { interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.ts";
 import type { DecisionGraphModel } from "../src/modes/interactive/components/decision-graph-model.ts";
 import { DecisionGraphPane } from "../src/modes/interactive/components/decision-graph-pane.ts";
@@ -289,7 +289,7 @@ it("continues the secondary inspector title into its side of the columns seam", 
 	view.setExecution(new Text("Log", 0, 0));
 	view.toggleLayout();
 	const rows = view.render(120);
-	const title = rows.findIndex((row) => stripVTControlCharacters(row).includes("Plan"));
+	const title = rows.findIndex((row) => stripVTControlCharacters(row).includes(interfaceText().panes.sections.plan));
 	expect(title).toBeGreaterThan(1);
 	expect(rows[title]).toContain(theme.fg("borderMuted", "│") + paneHeaderRow(" ", 1));
 });

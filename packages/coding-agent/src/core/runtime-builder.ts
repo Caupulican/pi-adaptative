@@ -81,6 +81,8 @@ import { buildSessionPathEnvelopes, type SessionPathEnvelopes } from "./autonomy
 import type { SessionPrivatePathScope } from "./autonomy/worker-session-private-scope.ts";
 import type { ToolDecision } from "./autonomy-status/tool-manifest.ts";
 import type { CapabilityTierPolicy } from "./capability-tier.ts";
+import { CODEMODE_PROMPT_TOOL_NAMES } from "./codemode/receipt.ts";
+import { codeModeOptions, isCodeModeTool } from "./codemode/wiring.ts";
 import { SELF_COMPACT_TOOL_NAME } from "./compaction/self-compaction.ts";
 import type { SelfCompactionView } from "./compaction/self-compaction-controller.ts";
 import { readScoutCitedFile } from "./context/cited-file-reader.ts";
@@ -102,6 +104,7 @@ import { captureWorkerReceiptAnchor } from "./delegation/worker-receipt-origin.t
 import { execCommand } from "./exec.ts";
 import { PeerReviewController } from "./expert-routing/peer-review.ts";
 import { capturePeerReviewContext } from "./expert-routing/peer-review-context.ts";
+import { peerReportFindingGroups } from "./expert-routing/peer-review-contract.ts";
 import { PeerReviewJournal } from "./expert-routing/peer-review-journal.ts";
 import type { ExtensionImportAuthority } from "./extension-import-authority.ts";
 import { type ContinuousChatAudit, createCoreDiagnosticsToolDefinitions } from "./extensions/builtin.ts";
@@ -139,6 +142,7 @@ import type { MemoryManager } from "./memory/memory-manager.ts";
 import type { MemoryControllerReloadSnapshot } from "./memory-controller.ts";
 import type { LaneWorkerRefusal } from "./model-capability.ts";
 import type { ModelRegistry } from "./model-registry.ts";
+import type { AdvisorPoolOptions } from "./model-router/candidate-pool.ts";
 import type { DecisionLedgerStore } from "./operator-projection/decision-ledger-store.ts";
 import type { OrchestrationProfile, WorkerResultContract } from "./orchestration/contracts.ts";
 import type { TaskProfileWriterPort } from "./orchestration/task-profile-writer.ts";
@@ -214,7 +218,6 @@ import {
 	wrapToolWithVerification,
 } from "./system-one/session-verification-host.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "./system-one/tool-names.ts";
-import { PEER_REVIEW_EVIDENCE_SOURCE } from "./system-one/verification-coordinator.ts";
 import { TaskDirectoryRuntime } from "./tasks/task-directory-runtime.ts";
 import { deriveOpenTaskStepRefs } from "./tasks/task-projection.ts";
 import type { TaskStepsState } from "./tasks/task-state.ts";
@@ -244,7 +247,7 @@ import { createImageGenerateToolDefinition } from "./tools/image-generate.ts";
 import { createLookupToolDefinition } from "./tools/lookup.ts";
 import { LOOKUP_SUB_TOOL_NAMES, LOOKUP_TOOL_NAME } from "./tools/lookup-tool-name.ts";
 import { createModelFitnessToolDefinition } from "./tools/model-fitness.ts";
-import type { NestedCallAdmitter, NestedCallHost } from "./tools/nested-tool-call.ts";
+import type { NestedCallAdmitter } from "./tools/nested-tool-call.ts";
 import type { OutputReductionToolOptions } from "./tools/output-reduction.ts";
 import { resolveToCwd } from "./tools/path-utils.ts";
 import { createPeerReviewToolDefinition } from "./tools/peer-review.ts";
@@ -260,7 +263,6 @@ import { createSkillVaultToolDefinition, createWorkerSkillVaultToolDefinition } 
 import { createSystemOneToolDefinition } from "./tools/systemone.ts";
 import { createTaskDirectoryToolDefinition } from "./tools/task-directory.ts";
 import { createTaskStepsToolDefinition } from "./tools/task-steps.ts";
-import { isToolBridgeMutation } from "./tools/tool-bridge-policy.ts";
 import {
 	allToolNames,
 	createToolDefinitionWithRuntime,
@@ -282,6 +284,7 @@ import { buildWorktreeSyncEngineDeps, type WorktreeSyncEnginePorts } from "./wor
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface RuntimeBuilderSettingsSource {
+	getCodeModeSettings(): Required<NonNullable<Settings["codeMode"]>>;
 	createReloadSnapshot(): SettingsReloadSnapshot;
 	getAdvisorSettings(): { enabled: boolean; model?: string; thinkingLevel?: ThinkingLevel; error?: string };
 	getAdvisorSettingsRevision(): number;
@@ -382,7 +385,7 @@ export interface RuntimeBuilderDeps {
 	/** Model registry, passed to the extension runner and profile model re-resolution. */
 	getModelRegistry(): ModelRegistry;
 	/** Host routing pool for explicit stronger-peer reviews. */
-	getScopedModelCandidates?(selectedRef?: string): readonly Model<Api>[];
+	getScopedModelCandidates?(selectedRef?: string, options?: AdvisorPoolOptions): readonly Model<Api>[];
 	/** Session-scoped provider/model quota exhaustion guard. */
 	isModelExhausted(model: Model<Api>): boolean;
 	/** Extension/skill/prompt/theme discovery + the reload/commit/rollback generation swap. */
@@ -469,7 +472,7 @@ export interface RuntimeBuilderDeps {
 	/** Session-owned slow-tool registry. Optional only for narrow RuntimeBuilder test/embedding seams. */
 	getToolTaskDependencies?(): ToolTaskDependencies;
 	/**
-	 * Admission of a sub-call of an admitted `lookup` or `python` call, through the session's own tool gate. Absent,
+	 * Admission of a sub-call of an admitted `lookup` or `execute` call, through the session's own tool gate. Absent,
 	 * the lookup tool is not registered (a tool that would refuse everything is not offered) and scripts get no tools.
 	 */
 	admitNestedToolCall?: NestedCallAdmitter;
@@ -1488,21 +1491,8 @@ export class RuntimeBuilder {
 		this.deps.getContextUsage();
 	}
 
-	/**
-	 * The surface a `python` script's `pi_tools` calls are admitted through: the registry's own executors and the
-	 * session gate's nested admission. A file mutation resolves only while that tool is active for the model itself,
-	 * so a script never reaches a mutation the model could not call directly; reads resolve as `lookup` requests do.
-	 */
-	private _scriptToolBridge(): NestedCallHost | undefined {
-		const admit = this.deps.admitNestedToolCall;
-		if (!admit) return undefined;
-		return {
-			resolveTool: (name) =>
-				isToolBridgeMutation(name) && !this.deps.getActiveToolNames().includes(name)
-					? undefined
-					: this._toolRegistry.get(name),
-			admit,
-		};
+	private getActiveToolsForCodeMode(): readonly AgentTool[] {
+		return this.deps.getAgent().state.tools;
 	}
 
 	/** Bind native factories before decorators, so reload snapshots and guards own the same executor. */
@@ -1563,8 +1553,9 @@ export class RuntimeBuilder {
 			agentDir: this.deps.getAgentDir(),
 		};
 		const shellOperations = this.deps.getShellOperations();
-		const scriptToolBridge = this._scriptToolBridge();
+		const codeMode = settingsManager.getCodeModeSettings();
 		const toolOptions: ToolDefinitionOptions = {
+			codemode: codeModeOptions(codeMode, () => this.getActiveToolsForCodeMode(), this.deps.admitNestedToolCall),
 			read: { autoResizeImages, fileEncodings },
 			bash: {
 				outputReduction,
@@ -1587,7 +1578,6 @@ export class RuntimeBuilder {
 				...this._commandEnvironment.python,
 				mutationScope: mutationScopeForWorktree(this.deps.getCwd()),
 				mutationAnnouncer: this.deps.getShellSessionKey(),
-				...(scriptToolBridge ? { toolBridge: scriptToolBridge } : {}),
 			},
 			write: { intentController: this._fileMutationIntents },
 			edit: { intentController: this._fileMutationIntents, fileEncodings },
@@ -1616,6 +1606,7 @@ export class RuntimeBuilder {
 			},
 		};
 		this._sharedLaneToolOptions = {
+			codeMode,
 			getVerification: () => this.deps.getSystemOneController?.()?.verification,
 			bash: {
 				outputReduction,
@@ -1639,6 +1630,7 @@ export class RuntimeBuilder {
 				)
 			: new Map(
 					[...allToolNames]
+						.filter((name) => codeMode.enabled || !isCodeModeTool(name))
 						.filter((name) => toolAccess.allows(name))
 						.map((name) => [
 							name,
@@ -1665,12 +1657,26 @@ export class RuntimeBuilder {
 						)
 					: undefined;
 			if (this.deps.getScopedModelCandidates && toolAccess.allows("peer")) {
+				const withVerification = (
+					fn: (
+						v: NonNullable<ReturnType<NonNullable<typeof this.deps.getSystemOneController>>>["verification"],
+					) => void,
+				) => {
+					if (!this.isSystemOneEnabled()) return;
+					const v = this.deps.getSystemOneController?.()?.verification;
+					if (!v) throw new Error("System One verification is unavailable.");
+					fn(v);
+				};
 				this._peerReviewController ??= new PeerReviewController({
 					getLead: () => {
 						const state = this.deps.getAgent().state;
 						return state.model ? { model: state.model, thinkingLevel: state.thinkingLevel } : undefined;
 					},
-					getModels: (selectedRef) => this.deps.getScopedModelCandidates?.(selectedRef) ?? [],
+					getModels: (selectedRef) =>
+						this.deps.getScopedModelCandidates?.(selectedRef, {
+							includeAllAuthenticatedWhenNoFavorites: true,
+							bypassScopedModelsForSelectedAdvisor: true,
+						}) ?? [],
 					getAdvisorSettings: () => ({
 						...this.deps.getSettingsManager().getAdvisorSettings(),
 						revision: this.deps.getSettingsManager().getAdvisorSettingsRevision(),
@@ -1695,7 +1701,7 @@ export class RuntimeBuilder {
 								? this.deps.getSystemOneController?.()?.verification.status().obligations.length
 								: 0,
 						journal: new PeerReviewJournal(() => this.deps.getSessionManager()),
-						captureContext: (signal) =>
+						captureContext: (signal, options) =>
 							capturePeerReviewContext(
 								{
 									getSessionManager: () => this.deps.getSessionManager(),
@@ -1707,37 +1713,18 @@ export class RuntimeBuilder {
 									isSystemOneEnabled: () => this.isSystemOneEnabled(),
 								},
 								signal,
+								options,
 							),
 					},
-					requestVerification: (reportId, findings, evidenceGaps) => {
-						if (!this.isSystemOneEnabled()) return;
-						const verification = this.deps.getSystemOneController?.()?.verification;
-						if (!verification) throw new Error("System One verification is unavailable.");
-						const groups = [
-							{ source: "peer_review", findings },
-							{ source: PEER_REVIEW_EVIDENCE_SOURCE, findings: evidenceGaps },
-						]
-							.filter((group) => group.findings.length > 0)
-							.map((group) => ({
-								source: group.source,
-								reasons: group.findings.map(
-									(finding) => `${finding.summary}: ${finding.requiredCheck}. Evidence: ${finding.evidence}`,
-								),
-							}));
-						if (groups.length > 0) verification.requireReport(reportId, groups);
-					},
-					releaseVerification: (reportId) => {
-						if (!this.isSystemOneEnabled()) return;
-						const verification = this.deps.getSystemOneController?.()?.verification;
-						if (!verification) throw new Error("System One verification is unavailable.");
-						verification.releaseReport(reportId);
-					},
-					reconcileVerification: (retainedReportIds, inconsistentReportIds) => {
-						if (!this.isSystemOneEnabled()) return;
-						const verification = this.deps.getSystemOneController?.()?.verification;
-						if (!verification) throw new Error("System One verification is unavailable.");
-						verification.reconcileReports("peer_review:", retainedReportIds, inconsistentReportIds);
-					},
+					requestVerification: (reportId, findings, evidenceGaps) =>
+						withVerification((verification) => {
+							const groups = peerReportFindingGroups(findings, evidenceGaps);
+							if (groups.length > 0) verification.requireReport(reportId, groups);
+						}),
+					releaseVerification: (reportId) => withVerification((v) => v.releaseReport(reportId)),
+					reconcileVerification: (retainedReportIds, inconsistentReportIds) =>
+						withVerification((v) => v.reconcileReports("peer_review:", retainedReportIds, inconsistentReportIds)),
+					adoptLegacyVerification: (owners) => withVerification((v) => v.adoptLegacyPeerReportIds(owners)),
 				});
 				this._baseToolDefinitions.set(
 					"peer",
@@ -2379,7 +2366,12 @@ export class RuntimeBuilder {
 				? Object.keys(baseToolsOverride)
 				: [...DEFAULT_ACTIVE_TOOL_NAMES, ...(settingsManager.getScoutSettings().enabled ? ["context_scout"] : [])],
 		);
-		const baseActiveToolNames = mapToolNamesForPlatform(options.activeToolNames ?? defaultActiveToolNames);
+		const baseActiveToolNames = mapToolNamesForPlatform([
+			...(options.activeToolNames ?? defaultActiveToolNames),
+			...(!baseToolsOverride && codeMode.enabled && options.activeToolNames?.length !== 0
+				? CODEMODE_PROMPT_TOOL_NAMES
+				: []),
+		]);
 		if (
 			laneWorker &&
 			settingsManager.getWorktreeSyncSettings().enabled &&

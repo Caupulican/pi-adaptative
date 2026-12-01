@@ -1,5 +1,6 @@
 import type { TSchema } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
+import { pureWireMetadata } from "../../kernel/provider-tool-projection.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 
 /** Wrap a ToolDefinition into an AgentTool for the core runtime. */
@@ -8,6 +9,7 @@ export function wrapToolDefinition<TParameters extends TSchema, TDetails = unkno
 	ctxFactory?: () => ExtensionContext,
 ): AgentTool<TParameters, TDetails> {
 	return {
+		...pureWireMetadata(definition),
 		name: definition.name,
 		label: definition.label,
 		description: definition.description,
@@ -45,6 +47,7 @@ export function createToolDefinitionFromAgentTool<TParameters extends TSchema, T
 	tool: AgentTool<TParameters, TDetails>,
 ): ToolDefinition<TParameters, TDetails> {
 	return {
+		...pureWireMetadata(tool),
 		name: tool.name,
 		label: tool.label,
 		description: tool.description,

@@ -9,13 +9,19 @@ import { choiceProbability } from "../decision/thresholds.ts";
 import { ORCHESTRATION_THINKING_LEVELS } from "../orchestration/contracts.ts";
 import { ORCHESTRATION_THINKING_LEVEL_SCHEMA } from "../orchestration/thinking-level-schema.ts";
 import { buildCapabilityCard, describeModelCard } from "./capability-card.ts";
-import { peerFindingsSchema } from "./peer-review-contract.ts";
+import {
+	buildPeerEvidenceGaps,
+	peerFindingsSchema,
+	peerReportId,
+	peerReportObligationGroups,
+} from "./peer-review-contract.ts";
 import {
 	type PeerReviewJournal,
 	type PeerReviewReceipt,
 	type PeerReviewScope,
 	peerReviewDigest,
 } from "./peer-review-journal.ts";
+import { parsePeerReviewReport } from "./peer-review-parse.ts";
 import {
 	MAX_ROUTE_CHOICE_REQUEST_CHARACTERS,
 	ROUTE_CHOICE_QUESTION_ID,
@@ -86,7 +92,7 @@ export interface PeerAdvisorConfiguration {
 }
 export interface PeerReviewDependencies {
 	getLead(): LeadSnapshot | undefined;
-	/** An explicitly selected advisor may be outside router favorites, but never outside the operator's model scope. */
+	/** Peer selection may include a pinned advisor outside the lead's cycling scope; runtime access policy still applies. */
 	getModels(selectedRef?: string): readonly Model<Api>[];
 	getAdvisorSettings(): PeerAdvisorConfiguration;
 	subscribeAdvisorSettings(listener: () => void): () => void;
@@ -100,6 +106,10 @@ export interface PeerReviewDependencies {
 	releaseVerification(reportId: string): void;
 	/** Remove obsolete peer registration identities while preserving incomplete current-branch reports. */
 	reconcileVerification(retainedReportIds: readonly string[], inconsistentReportIds: readonly string[]): void;
+	/** Recover ownership of historical `reportId`-less peer obligations from reviewed journal records. */
+	adoptLegacyVerification?(
+		owners: readonly { reportId: string; entries: readonly { source: string; reason: string }[] }[],
+	): void;
 	/** Root-owned lifetime and journal; independent review does not require a semantic evaluator. */
 	runtime?: {
 		isRoot(): boolean;
@@ -109,6 +119,7 @@ export interface PeerReviewDependencies {
 		hasBranchEntry(entryId: string): boolean;
 		captureContext(
 			signal?: AbortSignal,
+			options?: { skipDeliveryFingerprint?: boolean },
 		): Promise<{ scope: PeerReviewScope; objective: unknown; assertCurrent(): Promise<void> }>;
 	};
 }
@@ -157,7 +168,6 @@ export type PeerReviewResult = (
 ) & { reviewKey?: string; replayed?: true };
 
 const modelRef = (model: Model<Api>): string => `${model.provider}/${model.id}`;
-const peerReportId = (key: string): string => `peer_review:${key}`;
 
 /** Paid usage and the exact admitted peer remain paired even when parsing or publication fails. */
 function retainedPeerUsage(result: Pick<PeerReviewResult, "usage" | "peer">): Pick<PeerReviewResult, "usage" | "peer"> {
@@ -266,10 +276,29 @@ export class PeerReviewController {
 		return runtime.journal.record(receipt, protectedKeys);
 	}
 
+	private buildLegacyVerificationOwners(reviews: readonly PeerReviewReceipt[]) {
+		return reviews
+			.filter(
+				(review) =>
+					review.outcome === "reviewed" &&
+					review.stage !== "plan" &&
+					!review.attemptDisposition &&
+					!review.acknowledgement &&
+					!review.settled,
+			)
+			.map((review) => ({
+				reportId: peerReportId(review.key),
+				entries: peerReportObligationGroups(review.findings, review.limitations, review.stage, review.key).flatMap(
+					(group) => group.reasons.map((reason) => ({ source: group.source, reason })),
+				),
+			}));
+	}
+
 	/** A durable report owns its marker until registration is acknowledged or its receipt is evicted. */
 	private reconcileVerification(runtime: NonNullable<PeerReviewDependencies["runtime"]>): void {
 		if (!runtime.isSystemOneEnabled()) return;
 		const reviews = runtime.journal.read();
+		this.deps.adoptLegacyVerification?.(this.buildLegacyVerificationOwners(reviews));
 		this.deps.reconcileVerification(
 			reviews
 				.filter((review) => review.outcome === "reviewed" && !review.verificationRecorded)
@@ -412,11 +441,15 @@ export class PeerReviewController {
 				? { reason: `Invalid peer settings: ${configuration.error}` }
 				: !configuration.enabled
 					? { reason: "Peer is disabled. Enable it in /settings > Peer." }
-					: configuration.model && peers.length === 0
-						? {
-								reason: `Configured peer ${configuration.model} is not currently eligible; check scope, policy, quota, authentication, lead model and effort.`,
-							}
-						: {}),
+					: !lead
+						? { reason: "No foreground model is available for an independent review." }
+						: peers.length === 0
+							? {
+									reason: configuration.model
+										? `Configured peer ${configuration.model} is not currently eligible; check scope, policy, quota, authentication, lead model and effort.`
+										: "No distinct authenticated peer model is currently eligible; check model scope, provider credentials, quota, or lead model.",
+								}
+							: {}),
 		};
 	}
 
@@ -455,7 +488,9 @@ export class PeerReviewController {
 			return { status: "unavailable", reason: "This peer attempt is still active." };
 		const recovery = (async (): Promise<PeerReviewResult> => {
 			try {
-				const context = await runtime.captureContext(signal);
+				const context = await runtime.captureContext(signal, {
+					skipDeliveryFingerprint: held.receipt.stage === "plan",
+				});
 				const receipt = runtime.journal.read().find((item) => item.key === reviewKey);
 				if (
 					!receipt ||
@@ -507,8 +542,8 @@ export class PeerReviewController {
 		const runtime = this.deps.runtime;
 		if (!runtime?.isRoot()) throw new Error("Only the root may dispose a peer attempt.");
 		if (!reason.trim() || reason.length > 4000) throw new Error("Attempt disposition requires a bounded reason.");
-		const context = await runtime.captureContext(signal);
 		const record = runtime.journal.read().find((item) => item.key === reviewKey);
+		const context = await runtime.captureContext(signal, { skipDeliveryFingerprint: record?.stage === "plan" });
 		if (!record || record.outcome === "reviewed" || record.findings.length > 0 || record.limitations.length > 0)
 			throw new Error("Only pending or unavailable attempts without reviewed findings can be disposed.");
 		if (record.scope.sessionId !== context.scope.sessionId || record.scope.objectiveId !== context.scope.objectiveId)
@@ -542,8 +577,8 @@ export class PeerReviewController {
 		if (!runtime?.isRoot()) throw new Error("Only the root may disposition peer findings.");
 		if (!evidence.trim() || evidence.length > 4000)
 			throw new Error("Root disposition requires bounded concrete evidence.");
-		const context = await runtime.captureContext();
 		const record = runtime.journal.read().find((item) => item.key === reviewKey);
+		const context = await runtime.captureContext(undefined, { skipDeliveryFingerprint: record?.stage === "plan" });
 		if (
 			record &&
 			record.outcome === "reviewed" &&
@@ -551,6 +586,16 @@ export class PeerReviewController {
 			record.scope.objectiveId === context.scope.objectiveId
 		) {
 			await context.assertCurrent();
+			if (runtime.isSystemOneEnabled()) {
+				const objectiveReviews = runtime.journal
+					.read()
+					.filter(
+						(item) =>
+							item.scope.sessionId === context.scope.sessionId &&
+							item.scope.objectiveId === context.scope.objectiveId,
+					);
+				this.deps.adoptLegacyVerification?.(this.buildLegacyVerificationOwners(objectiveReviews));
+			}
 			this.recordReceipt(runtime, {
 				...record,
 				acknowledgement: evidence,
@@ -562,7 +607,7 @@ export class PeerReviewController {
 			} catch {
 				// Best-effort release when verification report registration was already released.
 			}
-		}
+		} else throw new Error("No reviewed peer report matches this key on the active branch and objective.");
 		return { status: "acknowledged", validation: "root_decision_only" };
 	}
 
@@ -695,7 +740,10 @@ export class PeerReviewController {
 		const settings = { ...this.deps.getAdvisorSettings() };
 		const admission = this.bindRequest(requested, settings);
 		if (!admission.ok) return { status: "unavailable", reason: admission.reason };
-		const context = await runtime.captureContext(signal);
+		const context =
+			requested.stage === "plan"
+				? await runtime.captureContext(signal, { skipDeliveryFingerprint: true })
+				: await runtime.captureContext(signal);
 		await context.assertCurrent();
 		try {
 			this.assertAdvisorSettings(settings);
@@ -794,8 +842,29 @@ export class PeerReviewController {
 		const reviewSignal = signal ? AbortSignal.any([signal, settingsAbort.signal]) : settingsAbort.signal;
 		const reservation = Promise.withResolvers<PeerReviewResult>();
 		this.running.set(pendingEntryId, { key, promise: reservation.promise });
+		const retainUnavailable = (
+			reason: string,
+			result: PeerReviewResult,
+			paidReviewed?: Extract<PeerReviewResult, { status: "reviewed" }>,
+		): PeerReviewResult => {
+			if (paidReviewed) {
+				this.unpublished.set(pendingEntryId, {
+					pendingEntryId,
+					receipt: pending,
+					result: { ...paidReviewed, usage: undefined },
+					staleReason: reason,
+				});
+			}
+			return {
+				status: "unavailable",
+				reviewKey: key,
+				reason,
+				...(paidReviewed ? { retainedReview: paidReviewed.review } : {}),
+				...retainedPeerUsage(result),
+			};
+		};
 		const execute = async (): Promise<PeerReviewResult> => {
-			const result = await this.executeReview(
+			const { result, paidReviewed } = await this.executeReview(
 				bound,
 				settings,
 				context.assertCurrent,
@@ -805,38 +874,28 @@ export class PeerReviewController {
 			try {
 				await context.assertCurrent();
 			} catch (error) {
-				// Paid usage still belongs to this invocation, even when its result cannot enter the new branch.
-				return {
-					status: "unavailable",
-					reviewKey: key,
-					reason: error instanceof Error ? error.message.slice(0, 1000) : "Peer result is stale",
-					...retainedPeerUsage(result),
-				};
+				// Paid usage and any grounded review belong to this invocation even if the branch or candidate drifted.
+				const reason = error instanceof Error ? error.message.slice(0, 1000) : "Peer result is stale";
+				return retainUnavailable(reason, result, paidReviewed);
 			}
 			const failure = this.currentReviewFailure(requested, bound, settings, leadIdentity, modelIdentity);
 			if (failure) {
-				if (result.status === "reviewed")
-					return this.publishResult(key, pending, result, runtime, pendingEntryId, failure);
+				if (paidReviewed) return this.publishResult(key, pending, paidReviewed, runtime, pendingEntryId, failure);
 				try {
 					this.recordReceipt(runtime, { ...pending, outcome: "unavailable", summary: failure.slice(0, 2000) });
 				} catch (error) {
-					return {
-						status: "unavailable",
-						reviewKey: key,
-						reason:
-							`${failure} Could not record the attempt: ${error instanceof Error ? error.message : String(error)}`.slice(
-								0,
-								1000,
-							),
-						...retainedPeerUsage(result),
-					};
+					return retainUnavailable(
+						`${failure} Could not record the attempt: ${error instanceof Error ? error.message : String(error)}`.slice(
+							0,
+							1000,
+						),
+						result,
+					);
 				}
-				return {
-					status: "unavailable",
-					reviewKey: key,
-					reason: failure,
-					...retainedPeerUsage(result),
-				};
+				return retainUnavailable(failure, result);
+			}
+			if (result.status === "unavailable" && paidReviewed) {
+				return retainUnavailable(result.reason, result, paidReviewed);
 			}
 			return this.publishResult(key, pending, result, runtime, pendingEntryId);
 		};
@@ -861,12 +920,7 @@ export class PeerReviewController {
 		// Plan-stage reviews happen before implementation; registering them as mandatory verification
 		// obligations deadlocks pre-implementation edits before the planned code exists.
 		if (stage === "plan") return;
-		const evidenceGaps = limitations.map((limitation) => ({
-			summary: `Peer review evidence gap (${stage}, ${identity})`,
-			evidence: limitation,
-			requiredCheck:
-				"Resolve this missing proof with current-candidate source or permitted check evidence in this receiving lane, or establish the stated review scope with its limitation retained. A limitation is not a defect allegation. Optional runtime checks remain limitations when not authorized; this finding does not authorize tests. A successful tool exit or another clean review alone cannot resolve the gap.",
-		}));
+		const evidenceGaps = buildPeerEvidenceGaps(limitations, stage, identity);
 		if (findings.length || evidenceGaps.length)
 			this.deps.requestVerification(peerReportId(identity), findings, evidenceGaps);
 	}
@@ -966,9 +1020,10 @@ export class PeerReviewController {
 		verificationFence: () => Promise<void>,
 		objective: unknown,
 		signal?: AbortSignal,
-	): Promise<PeerReviewResult> {
+	): Promise<{ result: PeerReviewResult; paidReviewed?: Extract<PeerReviewResult, { status: "reviewed" }> }> {
 		let usage: Usage | undefined;
 		let paidPeer: ReviewedPeerResult["peer"] | undefined;
+		let paidReviewed: Extract<PeerReviewResult, { status: "reviewed" }> | undefined;
 		try {
 			signal?.throwIfAborted();
 			this.assertAdvisorSettings(settings);
@@ -1058,7 +1113,7 @@ export class PeerReviewController {
 			const completion = await this.deps.runCompletion({
 				model: peer,
 				thinkingLevel: input.thinkingLevel,
-				tools: [],
+				tools: undefined,
 				// The model's own output limit, as for a worker turn: a reviewer's reasoning tokens share the cap with its JSON,
 				// so a fixed 4000 cut a high-effort review off before its report closed. The report is bounded after the fact.
 				maxTokens: peer.maxTokens,
@@ -1073,22 +1128,19 @@ export class PeerReviewController {
 				messages: [{ role: "user", content: [{ type: "text", text: payload }], timestamp: Date.now() }],
 			});
 			usage = completion.usage;
-			await recheck();
 			if (completion.stopReason !== "stop" || completion.errorMessage)
 				throw new Error(
 					`Peer review incomplete (${completion.stopReason})${completion.errorMessage ? `: ${completion.errorMessage.slice(0, 1000)}` : ""}`,
 				);
 			if (completion.text.length > 24_000) throw new Error("Peer review exceeds the bounded response limit");
-			const report: unknown = JSON.parse(completion.text);
-			if (!Value.Check(reportSchema, report))
-				throw new Error("Peer review response does not match the evidence contract");
-			if (
-				(report.verdict === "findings" && report.findings.length === 0) ||
-				(report.verdict === "no_findings" && report.findings.length !== 0) ||
-				(report.verdict === "insufficient_evidence" && report.limitations.length === 0)
-			)
-				throw new Error("Peer review verdict contradicts its evidence");
-			const grounded = groundFindings(report, [input.objective, input.artifact, input.evidence]);
+			const report = parsePeerReviewReport(completion.text, reportSchema);
+			const rootObjective =
+				typeof objective === "string"
+					? objective
+					: objective !== undefined
+						? (JSON.stringify(objective) ?? "")
+						: "";
+			const grounded = groundFindings(report, [input.objective, rootObjective, input.artifact, input.evidence]);
 			const requestSha256 = createHash("sha256").update(payload).digest("hex");
 			const reviewed: ReviewedPeerResult = {
 				status: "reviewed",
@@ -1104,18 +1156,25 @@ export class PeerReviewController {
 			};
 			if (selection === "stronger") {
 				if (!strength) throw new Error("Stronger review completed without its strength judgment");
-				return { ...reviewed, selection, strength };
+				paidReviewed = { ...reviewed, selection, strength };
+			} else {
+				paidReviewed = { ...reviewed, selection };
 			}
-			return { ...reviewed, selection };
+			await recheck();
+			return { result: paidReviewed, paidReviewed };
 		} catch (error) {
 			return {
-				status: "unavailable",
-				reason: signal?.aborted
-					? "Peer review cancelled"
-					: error instanceof Error
-						? error.message.slice(0, 1000)
-						: "Peer review failed",
-				...retainedPeerUsage({ usage, peer: paidPeer }),
+				result: {
+					status: "unavailable",
+					reason: signal?.aborted
+						? "Peer review cancelled"
+						: error instanceof Error
+							? error.message.slice(0, 1000)
+							: "Peer review failed",
+					...(paidReviewed ? { retainedReview: paidReviewed.review } : {}),
+					...retainedPeerUsage({ usage, peer: paidPeer }),
+				},
+				...(paidReviewed ? { paidReviewed } : {}),
 			};
 		}
 	}

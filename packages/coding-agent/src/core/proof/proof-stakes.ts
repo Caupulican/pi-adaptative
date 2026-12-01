@@ -32,7 +32,7 @@ export interface ProofStakesFacts {
 	readonly scripts?: readonly string[];
 	/** Facts a caller already scanned from the full text (a worker receipt's `stakesFacts`): read as they are, never re-scanned. */
 	readonly scannedFacts?: readonly string[];
-	/** The `pi_tools` file writes those scans counted, added to the changed-file count as {@link PythonCodeFacts.fileWrites} is. */
+	/** The file writes retained by historical scans, added to the changed-file count as {@link PythonCodeFacts.fileWrites} is. */
 	readonly scannedFileWrites?: number;
 	/** Python files the host did not read for their stakes: outside the read scope, over the cap, or not scanned when they ran. */
 	readonly unreadScripts?: number;
@@ -249,12 +249,11 @@ const URLLIB_DATA = /\burlopen\s*\([^()]*\bdata\s*=/u;
 const SOCKET_OPEN = /\bsocket\.socket\s*\(/u;
 const SOCKET_CONNECT = /\.connect\s*\(/u;
 const SOCKET_SEND = /\.(?:send|sendall|sendto)\s*\(/u;
-const PI_TOOLS_WRITE = /\bpi_tools\.(?:edit|write)\s*\(/gu;
 
-/** What the closed scan reads from one python source: the dangerous operations it names, and its `pi_tools` writes. */
+/** Host-observed operations in Python source. */
 export interface PythonCodeFacts {
 	readonly operations: readonly string[];
-	/** Calls to `pi_tools.edit` and `pi_tools.write`: each one is a changed-file fact, as the edit and write tools are. */
+	/** Historical scan count. New scripts establish file changes through host receipts. */
 	readonly fileWrites: number;
 }
 
@@ -403,7 +402,7 @@ export function pythonCodeFacts(code: string): PythonCodeFacts {
 	if (URLLIB_DATA.test(code)) operations.push("a python script sent data over the network (urllib with data)");
 	if (SOCKET_OPEN.test(code) && SOCKET_CONNECT.test(code) && SOCKET_SEND.test(code))
 		operations.push("a python script opened a socket and sent data");
-	return { operations: [...new Set(operations)], fileWrites: [...code.matchAll(PI_TOOLS_WRITE)].length };
+	return { operations: [...new Set(operations)], fileWrites: 0 };
 }
 
 /**
@@ -457,8 +456,7 @@ export function readProofStakes(facts: ProofStakesFacts): ProofStakes {
 	for (const edge of commandEdges(facts).slice(0, 3)) high.push(edge);
 	if ((facts.outboundActions ?? 0) > 0)
 		high.push(`${facts.outboundActions} message(s) or action(s) reached people outside the session`);
-	const scriptWrites = (facts.scripts ?? []).reduce((total, code) => total + pythonCodeFacts(code).fileWrites, 0);
-	const changed = facts.changedFiles.length + scriptWrites + (facts.scannedFileWrites ?? 0);
+	const changed = facts.changedFiles.length + (facts.scannedFileWrites ?? 0);
 	if (changed > PROOF_STAKES_WIDE_CHANGE_FILES) elevated.push(`${changed} files changed`);
 	if ((facts.spendUsd ?? 0) >= PROOF_STAKES_SPEND_USD) elevated.push(`$${(facts.spendUsd ?? 0).toFixed(2)} spent`);
 	if (facts.failedChecks > 0) elevated.push(`${facts.failedChecks} check(s) failed`);

@@ -1,5 +1,7 @@
+import { codeModeDefinition } from "../codemode/wiring.ts";
 import { type ArtifactRetrieveToolOptions, createArtifactRetrieveToolDefinition } from "./artifact-retrieve.ts";
 import { type BashToolOptions, createBashToolDefinition } from "./bash.ts";
+import type { CodeModeExecuteToolOptions } from "./codemode.ts";
 import { createDecisionLedgerReadToolDefinition, type DecisionLedgerReadToolOptions } from "./decision-ledger-read.ts";
 import { createEditToolDefinition, type EditToolOptions } from "./edit.ts";
 import {
@@ -22,6 +24,8 @@ import { createWriteToolDefinition, type WriteToolOptions } from "./write.ts";
 // intentionally stores heterogeneous schemas, so this boundary must erase those two type axes.
 export type ToolDef = ToolDefinition<any, any>;
 export type ToolName =
+	| "search"
+	| "execute"
 	| "read"
 	| "bash"
 	| "python"
@@ -40,6 +44,8 @@ export type ToolName =
 	| "webfetch";
 
 export const allToolNames: ReadonlySet<ToolName> = new Set([
+	"search",
+	"execute",
 	"read",
 	"bash",
 	"python",
@@ -59,6 +65,7 @@ export const allToolNames: ReadonlySet<ToolName> = new Set([
 ]);
 
 export interface ToolDefinitionOptions {
+	codemode?: CodeModeExecuteToolOptions;
 	read?: ReadToolOptions;
 	bash?: BashToolOptions;
 	python?: PythonToolOptions;
@@ -82,6 +89,9 @@ export function createToolDefinitionWithRuntime(
 	options: ToolDefinitionOptions,
 ): ToolDef {
 	switch (toolName) {
+		case "search":
+		case "execute":
+			return codeModeDefinition(toolName, options.codemode);
 		case "read":
 			return createReadToolDefinition(cwd, options.read);
 		case "bash":

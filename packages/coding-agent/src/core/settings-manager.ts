@@ -45,6 +45,7 @@ import {
 	resolveWorktreeSyncSettings,
 } from "./settings/fleet-capacity-settings.ts";
 import {
+	clearAdvisorSettingFromRecord,
 	normalizeModelRouterSettings,
 	resolveAdvisorSettings,
 	resolveBedrockScopeSettings,
@@ -114,6 +115,7 @@ import type {
 	AutoLearnSettings,
 	AutonomySettings,
 	BedrockScopeSettings,
+	CodeModeSettings,
 	ContextCurationSettings,
 	ContextPromptEnforcementSettings,
 	DirectoryResourceProfileInfo,
@@ -180,6 +182,7 @@ import type {
 import { FileSettingsStorage, InMemorySettingsStorage, type SettingsStorage } from "./settings/settings-storage.ts";
 import {
 	resolveBackgroundToolSettings,
+	resolveCodeModeSettings,
 	resolveFileEncodingRules,
 	resolveToolExecutionSettings,
 	resolveToolkitScripts,
@@ -975,7 +978,7 @@ export class SettingsManager {
 		this.recomputeSettings();
 	}
 
-	private persistDirectoryProfiles(update: (settings: Settings) => void): void {
+	private persistDirectoryProfiles(update: (settings: Settings) => void, section?: keyof Settings): void {
 		const next = structuredClone(this.directoryProfileSettings);
 		update(next);
 		this.directoryProfileSettings = next;
@@ -986,6 +989,11 @@ export class SettingsManager {
 				const currentSettings = current
 					? migrateSettings(JSON.parse(stripBom(current)) as Record<string, unknown>)
 					: {};
+				if (section) {
+					if (Object.hasOwn(next, section)) Object.assign(currentSettings, { [section]: next[section] });
+					else delete currentSettings[section];
+					return JSON.stringify(currentSettings, null, 2);
+				}
 				const merged: Settings = {
 					...currentSettings,
 					...next,
@@ -2000,16 +2008,7 @@ export class SettingsManager {
 	}
 
 	setScoutSettings(settings: ScoutSettings, scope: SettingsScope = "global"): void {
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.scout = { ...settings };
-			this.markProjectModified("scout");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-		this.globalSettings.scout = { ...settings };
-		this.markModified("scout");
-		this.save();
+		this.replaceGlobalOrProjectSection(scope, "scout", { ...settings });
 	}
 
 	getSystemOneSettings(): {
@@ -2029,16 +2028,7 @@ export class SettingsManager {
 	}
 
 	setSystemOneSettings(settings: SystemOneSettings, scope: SettingsScope = "global"): void {
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.systemOne = { ...settings };
-			this.markProjectModified("systemOne");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-		this.globalSettings.systemOne = { ...settings };
-		this.markModified("systemOne");
-		this.save();
+		this.replaceGlobalOrProjectSection(scope, "systemOne", { ...settings });
 	}
 
 	getContextGcSettings(): {
@@ -2776,17 +2766,7 @@ export class SettingsManager {
 	}
 
 	setAutonomySettings(settings: AutonomySettings, scope: SettingsScope = "global"): void {
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.autonomy = { ...settings };
-			this.markProjectModified("autonomy");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		this.globalSettings.autonomy = { ...settings };
-		this.markModified("autonomy");
-		this.save();
+		this.replaceGlobalOrProjectSection(scope, "autonomy", { ...settings });
 	}
 
 	/** Results waiting for the owner's review at which the one review-backlog notice is raised; 0 means never. */
@@ -2887,17 +2867,7 @@ export class SettingsManager {
 	}
 
 	setResearchLaneSettings(settings: ResearchLaneSettings, scope: SettingsScope = "global"): void {
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.researchLane = { ...settings };
-			this.markProjectModified("researchLane");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		this.globalSettings.researchLane = { ...settings };
-		this.markModified("researchLane");
-		this.save();
+		this.replaceGlobalOrProjectSection(scope, "researchLane", { ...settings });
 	}
 
 	getToolOutputSettings(): ResolvedToolOutputSettings {
@@ -3038,17 +3008,7 @@ export class SettingsManager {
 	}
 
 	setToolkitSettings(settings: ToolkitSettings, scope: SettingsScope = "global"): void {
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.toolkit = { ...settings };
-			this.markProjectModified("toolkit");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		this.globalSettings.toolkit = { ...settings };
-		this.markModified("toolkit");
-		this.save();
+		this.replaceGlobalOrProjectSection(scope, "toolkit", { ...settings });
 	}
 
 	getAdvisorSettings(): AdvisorSettings & { enabled: boolean; error?: string } {
@@ -3065,28 +3025,67 @@ export class SettingsManager {
 		return this.advisorSettingsRevision;
 	}
 
-	setAdvisorSettings(settings: AdvisorSettings, scope: SettingsScope = "global"): void {
-		if (scope !== "global" && scope !== "project" && scope !== "directoryProfile")
-			throw new Error("Unknown peer settings scope.");
-		if (scope === "directoryProfile") {
-			this.persistDirectoryProfiles((current) => {
-				current.advisor = {
-					...(current.advisor ?? this.projectSettings.advisor ?? this.globalSettings.advisor),
-					...settings,
-				};
+	private scopeRecord(scope: SettingsScope): Settings {
+		switch (scope) {
+			case "global":
+				return this.globalSettings;
+			case "project":
+				return this.projectSettings;
+			case "directoryProfile":
+				return this.directoryProfileSettings;
+			default:
+				throw new Error("Unknown settings scope.");
+		}
+	}
+
+	private replaceGlobalOrProjectSection<K extends keyof Settings>(
+		scope: SettingsScope,
+		key: K,
+		value: Settings[K],
+	): void {
+		this.updateScopedSection(scope === "project" ? scope : "global", key, (record) => {
+			record[key] = value;
+		});
+	}
+
+	private updateScopedSection(scope: SettingsScope, key: keyof Settings, update: (record: Settings) => void): void {
+		if (scope === "directoryProfile") this.persistDirectoryProfiles(update, key);
+		else if (scope === "project") this.updateProjectSettings(key, update);
+		else {
+			update(this.scopeRecord(scope));
+			this.markModified(key);
+			this.save();
+		}
+	}
+
+	getAdvisorSettingsForScope(scope: SettingsScope): AdvisorSettings {
+		return { ...this.scopeRecord(scope).advisor };
+	}
+
+	clearAdvisorSettings(scope: SettingsScope = this.getAdvisorSettingsScope() ?? "global"): void {
+		if (Object.hasOwn(this.scopeRecord(scope), "advisor")) {
+			this.updateScopedSection(scope, "advisor", (record) => {
+				clearAdvisorSettingFromRecord(record);
+				this.observedAdvisorSettings = "";
 			});
-			return;
 		}
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.advisor = { ...(projectSettings.advisor ?? this.globalSettings.advisor), ...settings };
-			this.markProjectModified("advisor");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-		this.globalSettings.advisor = { ...this.globalSettings.advisor, ...settings };
-		this.markModified("advisor");
-		this.save();
+	}
+
+	setAdvisorSettings(settings: AdvisorSettings, scope: SettingsScope = "global"): void {
+		this.updateScopedSection(scope, "advisor", (current) => {
+			const inherited = scope === "directoryProfile" ? this.projectSettings.advisor : undefined;
+			current.advisor = { ...(current.advisor ?? inherited ?? this.globalSettings.advisor), ...settings };
+		});
+	}
+
+	getCodeModeSettings(): Required<CodeModeSettings> {
+		return resolveCodeModeSettings(this.settings);
+	}
+
+	setCodeModeSettings(settings: CodeModeSettings, scope: SettingsScope = "global"): void {
+		this.updateScopedSection(scope, "codeMode", (record) => {
+			record.codeMode = { ...record.codeMode, ...settings };
+		});
 	}
 
 	getModelCapabilitySettings(): Required<ModelCapabilitySettings> {
@@ -3094,17 +3093,7 @@ export class SettingsManager {
 	}
 
 	setModelCapabilitySettings(settings: ModelCapabilitySettings, scope: SettingsScope = "global"): void {
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.modelCapability = { ...settings };
-			this.markProjectModified("modelCapability");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		this.globalSettings.modelCapability = { ...settings };
-		this.markModified("modelCapability");
-		this.save();
+		this.replaceGlobalOrProjectSection(scope, "modelCapability", { ...settings });
 	}
 
 	getBedrockScopeSettings(): BedrockScopeSettings | undefined {
@@ -3126,17 +3115,7 @@ export class SettingsManager {
 	}
 
 	setLearningPolicySettings(settings: LearningPolicySettings, scope: SettingsScope = "global"): void {
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.learningPolicy = { ...settings };
-			this.markProjectModified("learningPolicy");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		this.globalSettings.learningPolicy = { ...settings };
-		this.markModified("learningPolicy");
-		this.save();
+		this.replaceGlobalOrProjectSection(scope, "learningPolicy", { ...settings });
 	}
 
 	getAutoLearnSettings(): AutoLearnSettings {
@@ -3150,17 +3129,7 @@ export class SettingsManager {
 	}
 
 	setAutoLearnSettings(settings: AutoLearnSettings, scope: SettingsScope = "global"): void {
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.autoLearn = { ...settings };
-			this.markProjectModified("autoLearn");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		this.globalSettings.autoLearn = { ...settings };
-		this.markModified("autoLearn");
-		this.save();
+		this.replaceGlobalOrProjectSection(scope, "autoLearn", { ...settings });
 	}
 
 	getExternalResourceRoots(): string[] {

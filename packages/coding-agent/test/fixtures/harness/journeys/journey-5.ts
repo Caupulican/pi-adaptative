@@ -32,6 +32,7 @@ export async function runJourney5(): Promise<void> {
 		{
 			name: "journey-5",
 			journey: 5,
+			settings: { codeMode: { surface: "hybrid" } },
 			files: { [LIMITS_PATH]: "export const MAX_RETRIES = 3;\n", [TIMEOUTS_PATH]: ORIGINAL_TIMEOUTS },
 		},
 		async (world) => {

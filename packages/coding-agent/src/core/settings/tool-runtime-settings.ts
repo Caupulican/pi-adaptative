@@ -17,12 +17,20 @@ import {
 	sanitizeIntegerSetting,
 } from "./settings-rules.ts";
 import type {
+	CodeModeSettings,
 	ResolvedBackgroundToolSettings,
 	ResolvedToolExecutionSettings,
 	ResolvedToolOutputSettings,
 	ResolvedWindowsShellSettings,
 	Settings,
 } from "./settings-schema.ts";
+
+export function resolveCodeModeSettings(settings: Pick<Settings, "codeMode">): Required<CodeModeSettings> {
+	return {
+		enabled: settings.codeMode?.enabled !== false,
+		surface: settings.codeMode?.surface === "hybrid" ? "hybrid" : "pure",
+	};
+}
 
 /** Tool output reduction and the output level, with the default for each unset or invalid value. */
 export function resolveToolOutputSettings(settings: Pick<Settings, "toolOutput">): ResolvedToolOutputSettings {

@@ -27,7 +27,6 @@ import type { TaskWatchPort } from "../routines/task-watch-tool.ts";
 import { assistantOutputTail, ProgressObservationWindow } from "../supervision/progress-observation-window.ts";
 import type { WorkerProgressObservation } from "../supervision/worker-supervision-coordinator.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
-import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { WorkerActionJournal } from "./worker-action-journal.ts";
 import type { AppliedActionsReport, WorkerAction } from "./worker-actions.ts";
@@ -35,6 +34,7 @@ import type {
 	WorkerAgentControlCoordinator,
 	WorkerMailboxConversationMessage,
 } from "./worker-agent-control-coordinator.ts";
+import { bindWorkerAttemptTools, workerExecutionEvidence } from "./worker-attempt-tools.ts";
 import { WorkerConversationOwnershipError } from "./worker-conversation-revision.ts";
 import type {
 	WorkerConversation,
@@ -57,7 +57,6 @@ import { appendCommandReceipt, commandReceiptFor, workerCommandCheckCitation } f
 import {
 	buildNeedsMoreRequest,
 	buildReportRequest,
-	createSubmitReportTool,
 	EMPTY_REPLY_REQUEST,
 	judgeSubmittedReport,
 	MAX_NEEDS_MORE_ROUNDS,
@@ -385,17 +384,18 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		writeCapable: options.executionPlan.writeEnabled,
 		verifier: options.verificationSubjectTaskId !== undefined,
 	};
-	const submitReportTool = wrapToolExecution(
-		createSubmitReportTool(reportCapture, options.reportCapabilities, commandReceipts),
-		(executor) => ({
-			...executor,
-			execute: (...args) => {
-				options.toolSurface.assertHealthy();
-				return executor.execute(...args);
-			},
-		}),
-	);
 	const hostTools = createWorkerHostTools(options, () => physicalAdmissionClosed);
+	const attemptTools = bindWorkerAttemptTools(
+		options.toolSurface,
+		hostTools.tools,
+		reportHandshake
+			? { capture: reportCapture, capabilities: options.reportCapabilities, receipts: commandReceipts }
+			: undefined,
+		() => {
+			options.toolSurface.assertHealthy();
+			if (physicalAdmissionClosed) throw new WorkerCompletionProtocolError("Worker report admission is closed.");
+		},
+	);
 	let reportRequests = 0;
 	let emptyReplyRequests = 0;
 	let needsMoreRounds = 0;
@@ -1015,15 +1015,16 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 									if (options.toolSelection) admittedToolSelectionIds.add(toolCallId);
 									admittedCalls.add(toolCallId);
 								});
-								stopExecution = options.toolSurface.onToolExecution({
-									start: (id, name, args) => {
-										if (admittedCalls.has(id)) mutations.start(id, name, args);
-									},
-									end: (id, result) => {
-										const completion = mutations.end(id, result);
-										if (completion) successfulMutations.set(id, completion);
-									},
-								});
+								stopExecution = options.toolSurface.onToolExecution(
+									workerExecutionEvidence({
+										admittedCalls,
+										mutations,
+										successfulMutations,
+										commandReceipts,
+										reportCapture,
+										requestId: () => requireRequest(currentRequest?.requestId).requestId,
+									}),
+								);
 								let result: IsolatedCompletionResult;
 								// The conversation's sent-prefix marks, carried across its runs like root's.
 								const requestPrefix = options.conversation.requestPrefix(history, transcriptCursor);
@@ -1034,6 +1035,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 										returnMessageSuffix: true,
 										systemPrompt: buildWorkerSystemPrompt({
 											soul: options.soul,
+											tools: attemptTools,
 											rolePrompt: systemPrompt,
 											workerResourceSystemPrompt: options.workerResourceSystemPrompt,
 											contextFiles: options.workerContextFiles,
@@ -1053,9 +1055,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 											workerOutputTokenCeiling,
 											availableTokens ?? Number.POSITIVE_INFINITY,
 										),
-										tools: reportHandshake
-											? [...options.toolSurface.tools, submitReportTool, ...hostTools.tools]
-											: [...options.toolSurface.tools, ...hostTools.tools],
+										tools: attemptTools,
 										requestPreflight: (request) => providerTurn.requestPreflight(request),
 										// One durable request_snapshot per accepted provider request, so the worker's
 										// request start and reasoning level survive in its own conversation.
@@ -1487,6 +1487,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 									historyLength,
 									durableCallbackMessages,
 									reportHandshake ? SUBMIT_REPORT_TOOL_NAME : undefined,
+									reportCapture.endCarrierCallId,
 								);
 								signal.throwIfAborted();
 								const appended = options.conversation.commitTranscript(transcriptCursor, evidenced.suffix, {

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isNoulProbability } from "../decision/noul.ts";
 import { choiceProbability } from "../decision/thresholds.ts";
+import { PEER_REVIEW_EVIDENCE_SOURCE, peerReportId } from "../expert-routing/peer-review-contract.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES } from "../goals/goal-tool-names.ts";
 import { isProvablyObservationalToolCall } from "../model-router/tool-escalation.ts";
 import { toolCallPushesGitAtCwd } from "../objective-execution/local-commit-delivery.ts";
@@ -19,7 +20,8 @@ import {
 
 /** The source of findings a completion evaluation opens: a later completion evaluation of the same questions replaces them. */
 export const COMPLETION_FINDING_SOURCE = "completion";
-export const PEER_REVIEW_EVIDENCE_SOURCE = "peer_review_evidence";
+export { PEER_REVIEW_EVIDENCE_SOURCE };
+
 /**
  * A rejected peer-review evidence gap counts as closed at P(closes_gap) 0.65 with the resolution's own P(valid) at
  * 0.6, which lifts the resolution to the resolution floor. Unmeasured; kept as live.
@@ -333,6 +335,13 @@ export class VerificationCoordinator {
 		);
 	}
 
+	/** Backfill `reportId` on historical peer obligations before acknowledgement or completion reconciliation. */
+	adoptLegacyPeerReportIds(
+		owners: readonly { reportId: string; entries: readonly { source: string; reason: string }[] }[],
+	): number {
+		return this.tracker.adoptLegacyReportIds(this.host.getReceiverId(), owners);
+	}
+
 	/** Only release after the peer report journal durably records verification registration. */
 	releaseReport(reportId: string): void {
 		this.tracker.releaseReport(reportId, this.host.getReceiverId());
@@ -384,24 +393,19 @@ export class VerificationCoordinator {
 		});
 	}
 
-	/**
-	 * Root self-release for peer review obligations via `peer` `acknowledge` with concrete evidence.
-	 * Closes matching obligations (`"all"`, exact obligation ID, or obligations whose reason/report references `idOrKey`)
-	 * as `superseded` with the recorded root disposition note so the root agent never deadlocks on `/verification waive`.
-	 */
-	acknowledgePeerFindings(idOrKey: string, note: string): readonly SemanticVerificationObligationView[] {
-		const trimmedKey = idOrKey.trim();
-		const boundedNote = note.trim().slice(0, 500) || "Root acknowledged peer findings with concrete evidence.";
+	/** A lead disposition closes only findings registered by its acknowledged review on this receiving lane. */
+	acknowledgePeerFindings(key: string, note: string): readonly SemanticVerificationObligationView[] {
+		const reportId = peerReportId(key);
+		const receiverId = this.host.getReceiverId();
 		return this.tracker.close({
 			kind: "superseded",
 			candidateId: this.host.getCandidate().id,
 			reference: `root-peer-ack-${randomUUID()}`,
-			note: boundedNote,
-			select: (item) =>
-				trimmedKey === "all" ||
-				item.id === trimmedKey ||
-				item.reason.includes(trimmedKey) ||
-				item.source === PEER_REVIEW_EVIDENCE_SOURCE,
+			note: note
+				.replace(/\p{Cc}+/gu, " ")
+				.trim()
+				.slice(0, 500),
+			select: (item) => item.receiverId === receiverId && item.reportId === reportId,
 		});
 	}
 

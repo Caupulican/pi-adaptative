@@ -31,7 +31,7 @@ beforeEach(() => {
 	agent = join(root, "agent");
 	cwd = join(root, "project");
 	mkdirSync(agent);
-	mkdirSync(cwd);
+	mkdirSync(join(cwd, ".git"), { recursive: true });
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -69,7 +69,7 @@ it("reuses exact project, model and revision evidence and makes an identical stu
 	expect(lookupSkillComparison(agent, cwd, { ...input, baselineDigest: skillBodyDigest("stale") })).toBeUndefined();
 	expect(lookupSkillComparison(agent, cwd, { ...input, thinkingLevel: "high" })).toBeUndefined();
 	const otherProject = join(root, "other");
-	mkdirSync(otherProject);
+	mkdirSync(join(otherProject, ".git"), { recursive: true });
 	expect(lookupSkillComparison(agent, otherProject, input)).toBeUndefined();
 	expect(() => recordSkillComparison(agent, cwd, { ...input, pairs: input.pairs.slice(1) })).toThrow(/Conflicting/);
 });

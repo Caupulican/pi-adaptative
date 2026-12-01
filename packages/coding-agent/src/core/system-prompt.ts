@@ -4,6 +4,7 @@
 
 import { CONFIG_DIR_NAME } from "../config.ts";
 import { TOOL_FAILURE_RETRY_MODEL_RULE } from "../kernel/index.ts";
+import { codeModePrompt } from "./codemode/wiring.ts";
 import { getExtensionDescription, getExtensionDisplayName } from "./extension-metadata.ts";
 import type { BuildSystemPromptOptions, Extension } from "./extensions/types.ts";
 import { enforceModelCapabilitySystemPromptBudget } from "./model-capability.ts";
@@ -16,7 +17,6 @@ import {
 } from "./provider-prompt-contracts.ts";
 import { LOOKUP_TOOL_NAME } from "./tools/lookup-tool-name.ts";
 import { PLAN_TOOL_NAME } from "./tools/plan-tool-name.ts";
-import { TOOL_BRIDGE_CLIENT_MODULE } from "./tools/tool-bridge-policy.ts";
 import { workspaceSnapshotLine } from "./workspace-snapshot.ts";
 
 export { OWNER_AUTHORIZATION_RULE };
@@ -81,8 +81,6 @@ REFERENCE POINTS
 D decisions. O options. F findings. R risks. Q questions. A actions. Invent letters only for missing sections; keep codes; do not code short answers.`;
 
 const LOOKUP_BATCH_RULE = `Batch independent reads, searches or listings with \`${LOOKUP_TOOL_NAME}\`. Reuse current results. Once they settle the decision, act or report. Read more only for a specific unresolved question.`;
-const SCRIPT_TOOLS_RULE = `For dependent or bulk tool calls, pass the tool names in \`python.tools\` and start the script with \`import ${TOOL_BRIDGE_CLIENT_MODULE}\`. Use typed edit/write for file mutations, including memory updates, so Pi records the changed files. Python and shell stdout alone cannot prove writes.`;
-
 const DEFERRED_CONTEXT_PATH_BUDGET_CHARS = 512;
 const EXTENSION_DESCRIPTION_BUDGET_CHARS = 180;
 
@@ -243,7 +241,7 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 	const fullPrompt = capabilityClass === "full";
 	const leanPrompt = capabilityClass === "lean";
 
-	const activeTools = selectedTools || ["read", "bash", "python", "edit", "write"];
+	const activeTools = selectedTools || ["search", "execute", "read", "bash", "python", "edit", "write"];
 	const visibleTools = activeTools.filter((name) => !!toolSnippets?.[name]);
 	const hasRead = activeTools.includes("read");
 	const coreSection = fullPrompt
@@ -264,9 +262,15 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 	// Told only where the tool is active: the host rejects a call to a tool that is not.
 	const lookupRule =
 		capabilityClass !== "chat" && activeTools.includes(LOOKUP_TOOL_NAME) ? `\n- ${LOOKUP_BATCH_RULE}` : "";
-	const scriptToolsRule =
-		capabilityClass !== "chat" && activeTools.includes("python") ? `\n- ${SCRIPT_TOOLS_RULE}` : "";
-	const operatingContract = `${coreSection}${lookupRule}${scriptToolsRule}${scopeContract}${styleContract}`;
+	const nativeTools =
+		capabilityClass === "chat" ? "" : (options.nativeToolGuidance ?? codeModePrompt(activeTools, []));
+	const operatingContract = [
+		coreSection + (activeTools.includes("execute") ? "" : lookupRule),
+		nativeTools,
+		scopeContract + styleContract,
+	]
+		.filter(Boolean)
+		.join("\n");
 
 	if (customPrompt) {
 		let prompt = customPrompt;

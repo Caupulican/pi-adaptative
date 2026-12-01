@@ -275,7 +275,7 @@ test("the normal command grades both SDK arms using an in-memory transport and r
 		["accepted", "accepted"],
 		JSON.stringify(report.trials),
 	);
-	assert.equal(run.code, undefined);
+	assert.equal(run.code, undefined, run.stderr);
 	assert.equal(report.trials[0].activeTools.includes("delegate"), false);
 	assert.equal(report.trials[1].activeTools.includes("delegate"), true);
 	const auto = report.trials[1];

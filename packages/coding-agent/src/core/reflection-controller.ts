@@ -16,6 +16,7 @@ import { sealSystemPrompt } from "../kernel/sealed-directives.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentMessage, ThinkingLevel } from "../kernel/types.ts";
 import { combineUsage } from "../kernel/usage.ts";
+import { isolatedReviewReasoning } from "./agent-session-agent-hooks.ts";
 import {
 	computeLaneAffinityKey,
 	DEFAULT_ISOLATED_LANE_KIND,
@@ -1563,8 +1564,9 @@ export class ReflectionController {
 						temperature: textToolCallProtocol ? 0 : undefined,
 					};
 				},
-				// The host's reasoning policy, applied to this conversation's own state (the planner keys it by `conversationId`).
-				resolveRequestReasoning: agent.resolveRequestReasoning,
+				// An advisor owns its requested effort. Other lanes use the host policy for their conversation.
+				resolveRequestReasoning:
+					opts.laneKind === "peer-review" ? isolatedReviewReasoning : agent.resolveRequestReasoning,
 				onTextToolProtocolParse: usesForegroundModel ? agent.onTextToolProtocolParse : undefined,
 				transport: agent.transport,
 				thinkingBudgets: agent.thinkingBudgets,

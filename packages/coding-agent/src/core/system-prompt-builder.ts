@@ -18,6 +18,8 @@ import { CONFIG_DIR_NAME } from "../config.ts";
 import { resolvePath } from "../utils/paths.ts";
 import type { AgentIdentity } from "./agent-identity.ts";
 import type { SessionConfinement } from "./autonomy/session-confinement.ts";
+import type { CodeModeSourceTool } from "./codemode/catalog.ts";
+import { codeModePrompt } from "./codemode/wiring.ts";
 import { estimateTokensFromChars } from "./context/context-item.ts";
 import { resolveMemoryPromptBudget } from "./context/memory-prompt-budget.ts";
 import { instructionFilePlaces } from "./delegation/worker-parent-ceiling.ts";
@@ -35,7 +37,7 @@ import { CHAT_WORK_LIFECYCLE_SYSTEM_RULE } from "./provider-prompt-contracts.ts"
 import { normalizeProviderPromptGuidelines, normalizeProviderPromptSnippet } from "./provider-tool-text.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import type { SessionCapabilities } from "./session-standing.ts";
-import type { MemorySystem, ResolvedWorkerDelegationSettings } from "./settings/settings-schema.ts";
+import type { AdvisorSettings, MemorySystem, ResolvedWorkerDelegationSettings } from "./settings/settings-schema.ts";
 import { buildSystemPrompt, promptDate } from "./system-prompt.ts";
 import { formatToolSelectionHints, type ToolSelectionHint } from "./tool-selection/promotion.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "./util/timer-port.ts";
@@ -51,6 +53,7 @@ const MAX_WITHHELD_ENTRIES = 8;
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface SystemPromptBuilderSettingsSource {
+	getAdvisorSettings?(): AdvisorSettings;
 	getActiveProfileSoul(): string | undefined;
 	getMemorySystem(): MemorySystem;
 	getProjectContextFiles(): "on-demand" | "off";
@@ -70,6 +73,7 @@ export interface SystemPromptBuilderDeps {
 	/** The session's memory manager — the static, frozen-per-session memory system-prompt block. */
 	getMemoryManager(): MemoryManager;
 	/** Whether a tool name is currently registered on the session. */
+	getTool?(name: string): CodeModeSourceTool | undefined;
 	hasTool(name: string): boolean;
 	/** The one-line prompt snippet registered for a tool, if any. */
 	getToolPromptSnippet(name: string): string | undefined;
@@ -453,6 +457,12 @@ export class SystemPromptBuilder {
 			appendSystemPrompt:
 				[...appendSystemPromptParts, ...(loaderAppendSystemPrompt ?? [])].join("\n\n") || undefined,
 			selectedTools: validToolNames,
+			nativeToolGuidance: codeModePrompt(
+				validToolNames,
+				validToolNames.flatMap((name) => this.deps.getTool?.(name) ?? []),
+				this.deps.getSettingsManager().getAdvisorSettings?.(),
+				modelCapability.class === "full" ? 900 : 180,
+			),
 			toolSnippets,
 			promptGuidelines,
 			extensions: [...activeExtensions],

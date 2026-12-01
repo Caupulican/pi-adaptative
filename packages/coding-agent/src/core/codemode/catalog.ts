@@ -1,0 +1,525 @@
+/**
+ * Tool catalog, compact TypeScript signature rendering, namespace resolution, and deterministic prompt indexing for CodeMode.
+ */
+
+import type { AgentTool } from "../../kernel/index.ts";
+import type { ToolDefinition } from "../extensions/types.ts";
+import { isPlainRecord } from "../util/value-guards.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME, CODEMODE_SEARCH_TOOL_NAME, isCodeModeMutationTool } from "./receipt.ts";
+
+export const CODEMODE_EXCLUDED_META_TOOLS: ReadonlySet<string> = new Set([
+	CODEMODE_SEARCH_TOOL_NAME,
+	CODEMODE_EXECUTE_TOOL_NAME,
+	"tool_search",
+	"lookup",
+]);
+
+const RESERVED_TOOL_SURFACE_KEYS: ReadonlySet<string> = new Set([
+	"call",
+	"search",
+	"execute",
+	"__proto__",
+	"prototype",
+	"constructor",
+	"__defineGetter__",
+	"__defineSetter__",
+	"__lookupGetter__",
+	"__lookupSetter__",
+]);
+
+const JS_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const NAMESPACE_SEPARATORS = ["__", ":", ".", "/"] as const;
+const MAX_SCHEMA_DEPTH = 3;
+const MAX_OBJECT_FIELDS = 20;
+const MAX_UNION_MEMBERS = 12;
+const MAX_SUMMARY_CHARS = 140;
+const DEFAULT_SEARCH_LIMIT = 20;
+const MAX_SEARCH_LIMIT = 50;
+
+const CORE_TOOL_CATEGORIES: Readonly<Record<string, string>> = {
+	read: "files",
+	grep: "files",
+	find: "files",
+	ls: "files",
+	edit: "files",
+	write: "files",
+	repo_read: "git",
+	bash: "shell",
+	python: "shell",
+	webfetch: "web",
+	websearch: "web",
+	skill: "skills",
+	skill_audit: "skills",
+	skillify: "skills",
+	extensionify: "skills",
+	artifact_retrieve: "memory",
+	decision_ledger_read: "memory",
+	memory_read: "memory",
+	memory_write: "memory",
+	delegate: "orchestration",
+	assign: "orchestration",
+	goal: "orchestration",
+	plan: "orchestration",
+	ask_question: "orchestration",
+	tool_task: "orchestration",
+	bot: "orchestration",
+	bot_mail: "orchestration",
+	bot_message: "orchestration",
+	peer: "orchestration",
+};
+
+export type CodeModeSourceTool = AgentTool<any, any> | ToolDefinition<any, any, any>;
+
+export interface CodeModeToolEntry {
+	readonly name: string;
+	readonly callPath: string;
+	readonly namespace: string;
+	readonly category: string;
+	readonly summary: string;
+	readonly signature: string;
+	readonly readOnly: boolean;
+	readonly parameters: unknown;
+	readonly mutation: boolean;
+	readonly deferred: boolean;
+}
+
+export interface CodeModeResolvedBinding {
+	readonly tool: CodeModeSourceTool;
+	readonly entry: CodeModeToolEntry;
+	readonly namespace: string;
+	readonly member: string;
+	readonly safeNamespace?: string;
+	readonly safeMember?: string;
+	readonly safeFlatName?: string;
+}
+
+export interface CodeModeSearchInput {
+	readonly query?: string;
+	readonly category?: string;
+	readonly namespace?: string;
+	readonly limit?: number;
+	readonly detail?: "compact" | "full";
+}
+
+export interface CodeModeSearchMatch {
+	readonly name: string;
+	readonly callPath: string;
+	readonly namespace: string;
+	readonly category: string;
+	readonly summary: string;
+	readonly signature: string;
+	readonly readOnly: boolean;
+	readonly mutation: boolean;
+	readonly deferred: boolean;
+	readonly parameters?: unknown;
+}
+
+export interface CodeModeSearchResult {
+	readonly total: number;
+	readonly matches: readonly CodeModeSearchMatch[];
+	readonly text: string;
+}
+
+function toSafeIdentifier(raw: string): string | undefined {
+	if (JS_IDENTIFIER_RE.test(raw)) {
+		return RESERVED_TOOL_SURFACE_KEYS.has(raw) ? undefined : raw;
+	}
+	let cleaned = raw.replace(/[^A-Za-z0-9_$]+/g, "_");
+	if (/^[0-9]/.test(cleaned)) cleaned = `_${cleaned}`;
+	if (!JS_IDENTIFIER_RE.test(cleaned) || RESERVED_TOOL_SURFACE_KEYS.has(cleaned)) return undefined;
+	return cleaned;
+}
+
+function splitNamespace(name: string): { namespace: string; member: string } {
+	for (const separator of NAMESPACE_SEPARATORS) {
+		const index = name.indexOf(separator);
+		if (index > 0 && index + separator.length < name.length) {
+			return {
+				namespace: name.slice(0, index),
+				member: name.slice(index + separator.length),
+			};
+		}
+	}
+	return { namespace: "core", member: name };
+}
+
+function inferCategory(name: string, namespace: string): string {
+	if (namespace === "core") return CORE_TOOL_CATEGORIES[name] ?? "core";
+	if (namespace.startsWith("mcp_") || namespace.startsWith("mcp-")) return "mcp";
+	return namespace;
+}
+
+function summarizeDescription(description: string | undefined): string {
+	const normalized = (description ?? "").replace(/\s+/g, " ").trim();
+	if (!normalized) return "No description.";
+	const sentenceEnd = normalized.indexOf(". ");
+	const firstSentence =
+		sentenceEnd > 0 && sentenceEnd <= MAX_SUMMARY_CHARS ? normalized.slice(0, sentenceEnd + 1) : normalized;
+	return firstSentence.length <= MAX_SUMMARY_CHARS
+		? firstSentence
+		: `${firstSentence.slice(0, MAX_SUMMARY_CHARS - 1).trimEnd()}…`;
+}
+
+function primitiveTsType(kind: string): string {
+	switch (kind) {
+		case "string":
+			return "string";
+		case "number":
+		case "integer":
+			return "number";
+		case "boolean":
+			return "boolean";
+		case "null":
+			return "null";
+		case "object":
+			return "Record<string, unknown>";
+		case "array":
+			return "unknown[]";
+		default:
+			return "unknown";
+	}
+}
+
+function formatPropertyKey(key: string): string {
+	return JS_IDENTIFIER_RE.test(key) ? key : JSON.stringify(key);
+}
+
+/** Render a compact TypeScript type expression from a TypeBox/JSON schema up to depth 3. */
+export function renderTsType(schema: unknown, depth = 0): string {
+	if (!isPlainRecord(schema)) return "unknown";
+	if ("const" in schema) return JSON.stringify(schema.const) ?? "unknown";
+	if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+		const parts = schema.enum.slice(0, MAX_UNION_MEMBERS).map((item) => JSON.stringify(item) ?? "unknown");
+		if (schema.enum.length > MAX_UNION_MEMBERS) parts.push("...");
+		return parts.join(" | ");
+	}
+	const variants = Array.isArray(schema.anyOf) ? schema.anyOf : Array.isArray(schema.oneOf) ? schema.oneOf : undefined;
+	if (variants && variants.length > 0) {
+		if (depth >= MAX_SCHEMA_DEPTH) return "unknown";
+		const rendered: string[] = [];
+		for (const variant of variants.slice(0, MAX_UNION_MEMBERS)) {
+			const typeStr = renderTsType(variant, depth + 1);
+			if (!rendered.includes(typeStr)) rendered.push(typeStr);
+		}
+		if (variants.length > MAX_UNION_MEMBERS) rendered.push("...");
+		return rendered.join(" | ");
+	}
+	if (schema.type === "object" || isPlainRecord(schema.properties)) {
+		if (depth >= MAX_SCHEMA_DEPTH) return "Record<string, unknown>";
+		const properties = isPlainRecord(schema.properties) ? schema.properties : undefined;
+		if (!properties) {
+			if (isPlainRecord(schema.additionalProperties)) {
+				return `Record<string, ${renderTsType(schema.additionalProperties, depth + 1)}>`;
+			}
+			return "Record<string, unknown>";
+		}
+		const required = new Set(
+			Array.isArray(schema.required) ? schema.required.filter((k): k is string => typeof k === "string") : [],
+		);
+		const keys = Object.keys(properties);
+		if (keys.length === 0) return "{}";
+		const fields = keys.slice(0, MAX_OBJECT_FIELDS).map((key) => {
+			const optionalMark = required.has(key) ? "" : "?";
+			return `${formatPropertyKey(key)}${optionalMark}: ${renderTsType(properties[key], depth + 1)}`;
+		});
+		if (keys.length > MAX_OBJECT_FIELDS) fields.push("...");
+		return `{ ${fields.join("; ")} }`;
+	}
+	if (schema.type === "array") {
+		if (depth >= MAX_SCHEMA_DEPTH) return "unknown[]";
+		const itemType = schema.items !== undefined ? renderTsType(schema.items, depth + 1) : "unknown";
+		return itemType.includes("|") || itemType.includes(" ") ? `Array<${itemType}>` : `${itemType}[]`;
+	}
+	if (Array.isArray(schema.type)) {
+		const kinds = [...new Set(schema.type.filter((t): t is string => typeof t === "string").map(primitiveTsType))];
+		return kinds.length > 0 ? kinds.join(" | ") : "unknown";
+	}
+	if (typeof schema.type === "string") return primitiveTsType(schema.type);
+	return "unknown";
+}
+
+function isEmptyObjectParameters(schema: unknown): boolean {
+	if (!isPlainRecord(schema)) return false;
+	return schema.type === "object" && isPlainRecord(schema.properties) && Object.keys(schema.properties).length === 0;
+}
+
+function isDeferredTool(tool: CodeModeSourceTool): boolean {
+	const explicit = Reflect.get(tool, "deferred");
+	if (typeof explicit === "boolean") return explicit;
+	return tool.neverDefer !== true;
+}
+
+function isMutationTool(tool: CodeModeSourceTool): boolean {
+	if (isCodeModeMutationTool(tool.name)) return true;
+	return tool.readOnly !== true && typeof tool.mutationTarget === "function";
+}
+
+function deduplicateTools(tools: readonly CodeModeSourceTool[]): CodeModeSourceTool[] {
+	const seen = new Set<string>();
+	const unique: CodeModeSourceTool[] = [];
+	for (const tool of tools) {
+		if (!tool?.name || CODEMODE_EXCLUDED_META_TOOLS.has(tool.name) || seen.has(tool.name)) continue;
+		seen.add(tool.name);
+		unique.push(tool);
+	}
+	return unique;
+}
+
+/**
+ * Resolve tool entries along with safe namespace/member aliases so `catalog.ts` and `bridge.ts`
+ * expose identical call paths.
+ */
+export function resolveCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeModeResolvedBinding[] {
+	const uniqueTools = deduplicateTools(tools);
+	const rawNamespaces = new Set<string>();
+	const rawTopLevelNames = new Set<string>();
+	const memberCounts = new Map<string, Map<string, number>>();
+	for (const tool of uniqueTools) {
+		rawTopLevelNames.add(tool.name);
+		const { namespace, member } = splitNamespace(tool.name);
+		if (namespace === "core") continue;
+		rawNamespaces.add(namespace);
+		const counts = memberCounts.get(namespace) ?? new Map<string, number>();
+		memberCounts.set(namespace, counts);
+		for (const key of new Set([member, toSafeIdentifier(member)])) {
+			if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+		}
+	}
+
+	const safeNamespaceCounts = new Map<string, number>();
+	for (const ns of rawNamespaces) {
+		const safeNs = toSafeIdentifier(ns);
+		if (safeNs) safeNamespaceCounts.set(safeNs, (safeNamespaceCounts.get(safeNs) ?? 0) + 1);
+	}
+
+	const safeFlatCounts = new Map<string, number>();
+	for (const tool of uniqueTools) {
+		const safeFlat = toSafeIdentifier(tool.name);
+		if (safeFlat) safeFlatCounts.set(safeFlat, (safeFlatCounts.get(safeFlat) ?? 0) + 1);
+	}
+
+	return uniqueTools.map((tool) => {
+		const { namespace, member } = splitNamespace(tool.name);
+		const category = inferCategory(tool.name, namespace);
+		const summary = summarizeDescription(tool.description);
+		const readOnly = tool.readOnly === true;
+		const mutation = isMutationTool(tool);
+		const deferred = isDeferredTool(tool);
+
+		const exactName = JSON.stringify(tool.name);
+		const needsDispatcher = RESERVED_TOOL_SURFACE_KEYS.has(tool.name);
+		let callPath = needsDispatcher ? "tools.call" : `tools[${exactName}]`;
+		let safeNamespace: string | undefined;
+		let safeMember: string | undefined;
+		let safeFlatName: string | undefined;
+
+		if (namespace === "core") {
+			const candidate = toSafeIdentifier(tool.name);
+			if (candidate && candidate === tool.name && !rawNamespaces.has(candidate)) {
+				callPath = `tools.${candidate}`;
+			} else if (
+				candidate &&
+				safeFlatCounts.get(candidate) === 1 &&
+				!rawTopLevelNames.has(candidate) &&
+				!rawNamespaces.has(candidate)
+			) {
+				safeFlatName = candidate;
+				callPath = `tools.${candidate}`;
+			}
+		} else {
+			const candidateNs = toSafeIdentifier(namespace);
+			const candidateMember = toSafeIdentifier(member);
+			if (
+				candidateNs &&
+				(candidateNs === namespace ||
+					(safeNamespaceCounts.get(candidateNs) === 1 && !rawNamespaces.has(candidateNs)))
+			) {
+				if (!rawTopLevelNames.has(candidateNs)) safeNamespace = candidateNs;
+			}
+			const counts = memberCounts.get(namespace);
+			if (candidateMember && counts?.get(candidateMember) === 1) safeMember = candidateMember;
+			const resolvedNs =
+				JS_IDENTIFIER_RE.test(namespace) &&
+				!RESERVED_TOOL_SURFACE_KEYS.has(namespace) &&
+				!rawTopLevelNames.has(namespace)
+					? namespace
+					: safeNamespace;
+			if (resolvedNs && safeMember) {
+				callPath = `tools.${resolvedNs}.${safeMember}`;
+			} else if (resolvedNs && counts?.get(member) === 1 && !RESERVED_TOOL_SURFACE_KEYS.has(member)) {
+				callPath = `tools.${resolvedNs}[${JSON.stringify(member)}]`;
+			}
+		}
+
+		const paramType = isEmptyObjectParameters(tool.parameters)
+			? "args?: {}"
+			: `args: ${renderTsType(tool.parameters, 0)}`;
+		const signature = `async ${callPath}(${needsDispatcher ? `name: ${exactName}, ` : ""}${paramType}): Promise<string>`;
+
+		return {
+			tool,
+			namespace,
+			member,
+			...(safeNamespace ? { safeNamespace } : {}),
+			...(safeMember ? { safeMember } : {}),
+			...(safeFlatName ? { safeFlatName } : {}),
+			entry: {
+				name: tool.name,
+				callPath,
+				namespace,
+				category,
+				summary,
+				signature,
+				readOnly,
+				parameters: tool.parameters,
+				mutation,
+				deferred,
+			},
+		};
+	});
+}
+
+export function buildCodeModeCatalog(tools: readonly CodeModeSourceTool[]): CodeModeToolEntry[] {
+	return resolveCodeModeToolBindings(tools).map((binding) => binding.entry);
+}
+
+function parseSelectNames(query: string): readonly string[] | undefined {
+	const trimmed = query.trim();
+	if (!trimmed.toLowerCase().startsWith("select:")) return undefined;
+	const names = trimmed
+		.slice("select:".length)
+		.split(",")
+		.map((part) => part.trim())
+		.filter((part) => part.length > 0);
+	return names.length > 0 ? names : [];
+}
+
+function scoreEntry(entry: CodeModeToolEntry, queryLower: string, tokens: readonly string[]): number {
+	const nameLower = entry.name.toLowerCase();
+	const callLower = entry.callPath.toLowerCase();
+	const nsLower = entry.namespace.toLowerCase();
+	const catLower = entry.category.toLowerCase();
+	const summaryLower = entry.summary.toLowerCase();
+	const sigLower = entry.signature.toLowerCase();
+	const combined = `${nameLower} ${callLower} ${nsLower} ${catLower} ${summaryLower} ${sigLower}`;
+
+	for (const token of tokens) {
+		if (!combined.includes(token)) return 0;
+	}
+
+	let score = 1;
+	if (nameLower === queryLower || callLower === queryLower) score += 100;
+	else if (nameLower.startsWith(queryLower)) score += 50;
+	else if (nameLower.includes(queryLower)) score += 30;
+
+	for (const token of tokens) {
+		if (nameLower.includes(token)) score += 20;
+		if (nsLower.includes(token) || catLower.includes(token)) score += 12;
+		if (summaryLower.includes(token)) score += 8;
+		if (sigLower.includes(token)) score += 4;
+	}
+	return score;
+}
+
+function toSearchMatch(entry: CodeModeToolEntry, detail: "compact" | "full"): CodeModeSearchMatch {
+	return {
+		name: entry.name,
+		callPath: entry.callPath,
+		namespace: entry.namespace,
+		category: entry.category,
+		summary: entry.summary,
+		signature: entry.signature,
+		readOnly: entry.readOnly,
+		mutation: entry.mutation,
+		deferred: entry.deferred,
+		...(detail === "full" ? { parameters: JSON.parse(JSON.stringify(entry.parameters)) } : {}),
+	};
+}
+
+function formatSearchText(total: number, matches: readonly CodeModeSearchMatch[], detail: "compact" | "full"): string {
+	if (total === 0) return "No matching tools found.";
+	const shownNote = matches.length < total ? ` (showing ${matches.length})` : "";
+	const lines = [`Found ${total} tool${total === 1 ? "" : "s"}${shownNote}:`];
+	for (const match of matches) {
+		const tags = match.readOnly ? " [read-only]" : match.mutation ? " [mutates]" : "";
+		lines.push(`- ${match.signature}${tags} — ${match.summary}`);
+		if (detail === "full") {
+			const schemaJson = JSON.stringify(match.parameters);
+			lines.push(
+				`  name=${match.name} namespace=${match.namespace} category=${match.category} schema=${schemaJson}`,
+			);
+		}
+	}
+	return lines.join("\n");
+}
+
+export function searchCodeModeCatalog(
+	tools: readonly CodeModeSourceTool[],
+	input: CodeModeSearchInput = {},
+): CodeModeSearchResult {
+	const catalog = buildCodeModeCatalog(tools);
+	const namespaceFilter = input.namespace?.trim().toLowerCase();
+	const categoryFilter = input.category?.trim().toLowerCase();
+	const detail: "compact" | "full" = input.detail === "full" ? "full" : "compact";
+	const rawLimit =
+		typeof input.limit === "number" && Number.isFinite(input.limit) ? Math.trunc(input.limit) : DEFAULT_SEARCH_LIMIT;
+	const limit = Math.max(1, Math.min(MAX_SEARCH_LIMIT, rawLimit));
+
+	let filtered = catalog.filter((entry) => {
+		if (namespaceFilter && entry.namespace.toLowerCase() !== namespaceFilter) return false;
+		if (
+			categoryFilter &&
+			entry.category.toLowerCase() !== categoryFilter &&
+			entry.namespace.toLowerCase() !== categoryFilter
+		) {
+			return false;
+		}
+		return true;
+	});
+
+	const query = input.query?.trim() ?? "";
+	if (query.length > 0) {
+		const selectNames = parseSelectNames(query);
+		if (selectNames) {
+			const wanted = new Set(selectNames.map((name) => name.toLowerCase()));
+			filtered = filtered.filter((entry) => wanted.has(entry.name.toLowerCase()));
+		} else {
+			const queryLower = query.toLowerCase();
+			const tokens = queryLower.split(/[\s,;:./_-]+/).filter((token) => token.length > 0);
+			const scored = filtered
+				.map((entry) => ({ entry, score: scoreEntry(entry, queryLower, tokens) }))
+				.filter((item) => item.score > 0)
+				.sort((left, right) => right.score - left.score || left.entry.name.localeCompare(right.entry.name));
+			filtered = scored.map((item) => item.entry);
+		}
+	} else {
+		filtered = [...filtered].sort(
+			(left, right) => left.namespace.localeCompare(right.namespace) || left.name.localeCompare(right.name),
+		);
+	}
+
+	const total = filtered.length;
+	const matches = filtered.slice(0, limit).map((entry) => toSearchMatch(entry, detail));
+	return { total, matches, text: formatSearchText(total, matches, detail) };
+}
+
+/**
+ * Deterministic, sorted, 1-line-per-namespace/category tool index suitable for stable system prompts.
+ */
+export function buildCodeModePromptIndex(tools: readonly CodeModeSourceTool[]): string {
+	const bindings = resolveCodeModeToolBindings(tools);
+	if (bindings.length === 0) return "";
+	const groups = new Map<string, string[]>();
+	for (const binding of bindings) {
+		const { entry, member } = binding;
+		const groupKey = entry.namespace === "core" ? entry.category : entry.namespace;
+		const displayName = entry.namespace === "core" ? entry.name : member;
+		const list = groups.get(groupKey);
+		if (list) list.push(displayName);
+		else groups.set(groupKey, [displayName]);
+	}
+	return [...groups.entries()]
+		.sort(([left], [right]) => left.localeCompare(right))
+		.map(([group, names]) => `${group}: ${[...new Set(names)].sort((a, b) => a.localeCompare(b)).join(", ")}`)
+		.join("\n");
+}

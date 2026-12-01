@@ -62,6 +62,7 @@ export interface OperatorPovSource {
 	getWatchCount?(): number;
 	/** Mandatory peer findings, separate from advisory System One doubts. */
 	getPeerFindingCount?(): number;
+	getAdvisorBadge?(): { value: string; tone: "warning" | "muted" } | undefined;
 	/** Output tokens per second of the latest run that generated any; undefined before the first. */
 	getTokensPerSecond?(): number | undefined;
 	/** Conservative warm-bound countdown; 0 after the cold bound, undefined between bounds or without captured timing. */
@@ -80,6 +81,7 @@ export type OperatorPovSegmentId =
 	| "next"
 	| "route"
 	| "system-one"
+	| "advisor"
 	| "peer-findings"
 	| "workers"
 	| "background-tools"
@@ -106,7 +108,7 @@ export interface OperatorPovSegment {
 	readonly compact?: string;
 	/** Lower drops first; 0 is never dropped. */
 	readonly dropOrder: number;
-	readonly tone?: "accent" | "warning" | "error" | "success";
+	readonly tone?: "muted" | "accent" | "warning" | "error" | "success";
 	/** The value says what it is on its own (`$0.012`, `42%`, a symbol): the row draws it without its label. */
 	readonly bare?: boolean;
 	/** The value as drawn, with its own colors (a gauge, a status symbol). Plain mode and compact use `value`. */
@@ -260,6 +262,8 @@ export function buildOperatorPovSegments(
 		});
 	}
 
+	const badge = source.getAdvisorBadge?.();
+	if (badge) segments.push({ id: "advisor", label: "", ...badge, bare: true, dropOrder: 5 });
 	const peerFindingCount = source.getPeerFindingCount?.() ?? 0;
 	if (peerFindingCount > 0) {
 		segments.push({

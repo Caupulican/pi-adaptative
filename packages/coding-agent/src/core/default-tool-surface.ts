@@ -13,6 +13,7 @@
 
 import { TOOL_SCHEMA_SEARCH_NAME } from "@caupulican/pi-ai";
 import { CHANNEL_REPLY_TOOL_NAME } from "./channels/channel-tool-names.ts";
+import { CODEMODE_PROMPT_TOOL_NAMES } from "./codemode/receipt.ts";
 import { BOT_TOOL_NAME } from "./delegation/bot-creation.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "./goals/goal-tool-names.ts";
 import { KNOWLEDGE_TOOL_NAME } from "./memory/knowledge-tool.ts";
@@ -28,6 +29,7 @@ export const STABLE_SHELL_TOOL_NAME = "bash" as const;
 export function getDefaultActiveToolNames(_platform: NodeJS.Platform = process.platform): readonly string[] {
 	return [
 		"read",
+		...CODEMODE_PROMPT_TOOL_NAMES,
 		TOOL_SCHEMA_SEARCH_NAME,
 		"webfetch",
 		"decision_ledger_read",

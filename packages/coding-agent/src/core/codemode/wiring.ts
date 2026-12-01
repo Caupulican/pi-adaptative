@@ -1,0 +1,79 @@
+/** Composes Code Mode tool surfaces, nested admission, and the operator-facing discovery contract. */
+import type { AgentTool } from "../../kernel/types.ts";
+import type { AdvisorSettings, CodeModeSettings } from "../settings/settings-schema.ts";
+import {
+	type CodeModeExecuteToolOptions,
+	createCodeModeExecuteToolDefinition,
+	createCodeModeSearchToolDefinition,
+} from "../tools/codemode.ts";
+import type { NestedCallAdmitter } from "../tools/nested-tool-call.ts";
+import { buildCodeModePromptIndex, CODEMODE_EXCLUDED_META_TOOLS, type CodeModeSourceTool } from "./catalog.ts";
+import { CODEMODE_PROMPT_TOOL_NAMES } from "./receipt.ts";
+
+export function codeModeOptions(
+	settings: CodeModeSettings,
+	getTools: () => readonly AgentTool[],
+	admit?: NestedCallAdmitter,
+): CodeModeExecuteToolOptions {
+	return {
+		getTools,
+		pureSurface: settings.surface !== "hybrid",
+		getHost: () =>
+			admit && {
+				resolveTool: (name) => getTools().find((tool) => tool.name === name),
+				admit,
+			},
+	};
+}
+
+export function codeModeDefinition(name: "search" | "execute", options?: CodeModeExecuteToolOptions) {
+	const input = options ?? { getTools: () => [], pureSurface: false };
+	return name === "search"
+		? createCodeModeSearchToolDefinition(input.getTools)
+		: createCodeModeExecuteToolDefinition(input);
+}
+
+export function isCodeModeTool(name: string) {
+	return CODEMODE_PROMPT_TOOL_NAMES.some((candidate) => candidate === name);
+}
+
+/** Worker scripts may compose granted leaf tools and attempt controls. Python is a direct-only worker tool. */
+export function isWorkerCodeModeChild(name: string): boolean {
+	return name !== "python" && !CODEMODE_EXCLUDED_META_TOOLS.has(name);
+}
+
+export function codeModePrompt(
+	names: readonly string[],
+	tools: readonly CodeModeSourceTool[],
+	advisor?: AdvisorSettings,
+	indexBudget = 700,
+): string {
+	const sections: string[] = [];
+	if (CODEMODE_PROMPT_TOOL_NAMES.every((name) => names.includes(name))) {
+		sections.push(
+			"CODE MODE is your primary native tool interface. Use search by query, category or namespace for exact TypeScript signatures. Use execute for async JS/TS calling tools.name(args) or tools.ns.name(args). Batch independent calls with Promise.all. Return a concise value or log the values you need. Catch ToolRefused, ToolFailed and ToolLimit.",
+		);
+		let index = "";
+		for (const line of buildCodeModePromptIndex(tools).split("\n")) {
+			if (index.length + line.length + 1 > indexBudget) continue;
+			index += `${line}\n`;
+		}
+		if (index.trim()) sections.push(index.trimEnd());
+	}
+	if (names.includes("peer") && advisor?.enabled !== false) {
+		sections.push(
+			`Advisor/peer configured: ${advisor?.model ?? "Agent chooses"}${advisor?.thinkingLevel ? ` [${advisor.thinkingLevel}]` : ""}. Consult peer before committing to a difficult plan or complex delivery.`,
+		);
+	}
+	return sections.join("\n");
+}
+
+export function advisorBadge(advisor: AdvisorSettings | undefined, lead?: { id: string }) {
+	if (!advisor?.model || advisor.enabled === false) return undefined;
+	// Match peer-review independence rules: identical model IDs across providers are still ineligible.
+	const modelId = advisor.model.slice(advisor.model.indexOf("/") + 1);
+	return {
+		value: "peer",
+		tone: modelId === lead?.id ? ("warning" as const) : ("muted" as const),
+	};
+}

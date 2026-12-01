@@ -68,6 +68,7 @@ export async function runJourney2(): Promise<void> {
 			// obligation must outlive the receipt that created it. The checkpoint asserts the receipt is absent from the provider
 			// context while the obligation's trusted identity stays in the compaction details.
 			settings: {
+				codeMode: { surface: "hybrid" },
 				defaultTools: [...DEFAULT_ACTIVE_TOOL_NAMES, "worktree_sync"],
 				edge: { allow: [] },
 				compaction: { keepRecentTokens: 1_000 },

@@ -4,6 +4,7 @@ import { privateMemoryPaths } from "../autonomy/lane-private-paths.ts";
 import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import { readScopeRefusal } from "../autonomy/session-read-scope.ts";
 import { HARNESS_CAPABILITIES } from "../capability-contract.ts";
+import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
 import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import {
 	WORKER_MEMORY_BROKER_TOOL_NAME_SET,
@@ -260,6 +261,7 @@ function yoloCapabilities(readOnly: boolean, ceiling: WorkerParentCeiling | unde
 }
 
 export function buildWorkerExecutionPlan(args: {
+	codeModeEnabled?: boolean;
 	yolo?: boolean;
 	profile: OrchestrationProfile;
 	settings: ResolvedWorkerDelegationSettings;
@@ -374,7 +376,9 @@ export function buildWorkerExecutionPlan(args: {
 	const enabledZeroAuthorityToolNames = profileToolNames.has(TOOL_SCHEMA_SEARCH_NAME) ? [TOOL_SCHEMA_SEARCH_NAME] : [];
 	// The batch lookup holds no authority of its own; it is enabled beside the read tools it runs requests through, and
 	// each request still needs the grant of its own tool.
+	const carriers = args.codeModeEnabled === false ? [] : CODEMODE_PROMPT_TOOL_NAMES;
 	const enabledToolNames = [
+		...carriers,
 		...(grantsRead ? READ_TOOL_NAMES : []),
 		...(grantsRepoRead ? [REPO_READ_TOOL_NAME] : []),
 		...((grantsRead || grantsRepoRead) && profileToolNames.has(LOOKUP_TOOL_NAME) ? [LOOKUP_TOOL_NAME] : []),
@@ -391,7 +395,7 @@ export function buildWorkerExecutionPlan(args: {
 					toolNames: [...new Set([...profile.toolNames, ...enabledToolNames])],
 					capabilityCeiling: yoloCapabilities(readOnly, ceiling),
 				}
-			: profile,
+			: { ...profile, toolNames: [...new Set([...profile.toolNames, ...carriers])] },
 		enabledToolNames,
 	);
 	const grantedTools = new Set(toolManifests.map((manifest) => manifest.toolName));

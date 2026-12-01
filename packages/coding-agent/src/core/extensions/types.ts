@@ -1868,6 +1868,8 @@ export interface ExtensionCommandContextActions {
 export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions {}
 
 export interface BuildSystemPromptOptions {
+	/** Stable Code Mode index and advisor guidance for this logical tool surface. */
+	nativeToolGuidance?: string;
 	/** Capability profile that selects the stable prompt shape. Missing means full/legacy behavior. */
 	modelCapability?: Pick<ModelCapabilityProfile, "class" | "contextWindow" | "reasonCode" | "systemPromptMaxChars">;
 	/** Custom system prompt (replaces default). */

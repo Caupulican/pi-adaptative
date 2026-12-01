@@ -76,6 +76,8 @@ const TOOL_CAPABILITY_POLICIES = new Map<string, ToolCapabilityPolicy>([
 	["webfetch", policy([["network.http"]], "service-proxy")],
 	[SYSTEM_ONE_TOOL_NAME, policy([["semantic.judge"]], "service-proxy")],
 	["peer", policy([["workflow.delegate"]], ["service-proxy", "control-plane"])],
+	["search", TOOL_SCHEMA_SEARCH_POLICY],
+	["execute", policy([], "control-plane")],
 	[TOOL_SCHEMA_SEARCH_NAME, TOOL_SCHEMA_SEARCH_POLICY],
 	[
 		"image_generate",

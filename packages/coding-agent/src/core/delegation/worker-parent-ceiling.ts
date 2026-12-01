@@ -292,6 +292,7 @@ export function capabilitiesUnderCeiling(
  * the owner's history or memory).
  */
 export interface WorkerHostScope {
+	readonly codeModeEnabled: boolean;
 	readonly deniedPaths: readonly string[];
 	readonly readRoot?: string;
 	readonly parentCeiling: WorkerCeiling;
@@ -306,6 +307,7 @@ export interface WorkerScopeHost {
 	workerCeiling(): WorkerCeiling;
 	servesLaneMemory(): boolean;
 	getSettingsManager(): { getMemoryRetrievalSettings(): { enabled: boolean } };
+	getSharedLaneToolOptions?(): { readonly codeMode?: { readonly enabled?: boolean } } | undefined;
 }
 
 /**
@@ -325,6 +327,7 @@ export function workerHostScope(
 		deniedPaths: getPrivateLaneDeniedPaths(host.getCwd(), host.getAgentDir()),
 		...(host.workerReadRoot ? { readRoot: host.workerReadRoot() } : {}),
 		parentCeiling: move && ceiling !== "unbounded" ? ceilingInLane(ceiling, move) : ceiling,
+		codeModeEnabled: host.getSharedLaneToolOptions?.()?.codeMode?.enabled !== false,
 		memoryEnabled: host.getSettingsManager().getMemoryRetrievalSettings().enabled && host.servesLaneMemory(),
 	};
 }

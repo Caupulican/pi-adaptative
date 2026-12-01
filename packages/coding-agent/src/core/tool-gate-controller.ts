@@ -19,6 +19,7 @@ import type { CapabilityEnvelope, GateOutcome } from "./autonomy/contracts.ts";
 import { classifyAllEdgeOperations, type EdgeClass } from "./autonomy/edge-policy.ts";
 import { evaluateToolGateAsync } from "./autonomy/gates.ts";
 import { safeRealpathSync } from "./autonomy/path-scope.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME } from "./codemode/receipt.ts";
 import type { ExtensionRunner } from "./extensions/index.ts";
 import { isMutatingToolCall } from "./model-router/tool-escalation.ts";
 import { refuseLocalPush } from "./objective-execution/local-commit-delivery.ts";
@@ -54,10 +55,10 @@ export const CONTROL_PLANE_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Tools that run sub-calls of other tools (a `lookup`'s requests, a `python` script's `pi_tools` calls); the gate keeps
+ * Tools that run sub-calls of other tools (a `lookup`'s requests, an `execute` script’s calls); the gate keeps
  * the admitted call's context for them (see `admitNested`).
  */
-const NESTED_ADMISSION_TOOL_NAMES: ReadonlySet<string> = new Set([LOOKUP_TOOL_NAME, "python"]);
+const NESTED_ADMISSION_TOOL_NAMES: ReadonlySet<string> = new Set([LOOKUP_TOOL_NAME, CODEMODE_EXECUTE_TOOL_NAME]);
 /**
  * Calls whose context the gate keeps for sub-calls: the carrying tools above, and a routine save, a `watch` arming or a
  * session's own `task_watch`, whose watched command or page is admitted as the call its check would make before the

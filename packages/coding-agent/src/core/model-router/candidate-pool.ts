@@ -104,6 +104,13 @@ const POOL_SOURCE_WORDS: Record<
 	models_selector: "modelsSelector",
 };
 
+export interface AdvisorPoolOptions {
+	/** Broaden an empty favorites pool to eligible authenticated models for independent review. */
+	includeAllAuthenticatedWhenNoFavorites?: boolean;
+	/** A pinned advisor can sit outside the lead model's cycling scope. */
+	bypassScopedModelsForSelectedAdvisor?: boolean;
+}
+
 /** Pure projection of the session's pool provenance onto the live registry. */
 export function resolveRouterCandidatePool(
 	pool: RouterPoolState | undefined,
@@ -113,7 +120,7 @@ export function resolveRouterCandidatePool(
 		/** Explicit advisor choice only; does not change favorites or the caller's hard model scope. */
 		selectedAdvisorRef?: string;
 		isRuntimeDisabled?: (runtime: "ollama" | "llamacpp" | "transformers") => boolean;
-	},
+	} & AdvisorPoolOptions,
 ): RouterCandidatePool {
 	const filterDisabled = (models: readonly Model<Api>[]): Model<Api>[] => {
 		if (!options?.isRuntimeDisabled) return [...models];
@@ -145,12 +152,19 @@ export function resolveRouterCandidatePool(
 		}
 	}
 	const scopedKeys = pool && new Set(pool.models.map((model) => `${model.provider}\0${model.id}`));
-	const models = available.filter(
-		(model) =>
-			(resolvedFavoriteKeys.has(`${model.provider}\0${model.id}`) ||
-				options.selectedAdvisorRef === `${model.provider}/${model.id}`) &&
-			(!scopedKeys || scopedKeys.has(`${model.provider}\0${model.id}`)),
-	);
+	const selectedAdvisorRef = options.selectedAdvisorRef?.trim();
+	const includeAllAvailable =
+		options.favorites.length === 0 && options.includeAllAuthenticatedWhenNoFavorites === true;
+	const models = available.filter((model) => {
+		const key = `${model.provider}\0${model.id}`;
+		const isSelectedAdvisor = selectedAdvisorRef === `${model.provider}/${model.id}`;
+		const inBasePool = includeAllAvailable || resolvedFavoriteKeys.has(key) || isSelectedAdvisor;
+		const inScope =
+			!scopedKeys ||
+			scopedKeys.has(key) ||
+			(isSelectedAdvisor && options.bypassScopedModelsForSelectedAdvisor === true);
+		return inBasePool && inScope;
+	});
 	const resolved: RouterCandidatePool = {
 		customized: pool !== undefined,
 		source: pool?.source ?? "favorites",

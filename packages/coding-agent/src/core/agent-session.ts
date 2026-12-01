@@ -208,6 +208,7 @@ import type { ModelRegistry } from "./model-registry.ts";
 import { resolveLaunchedChildModel } from "./model-resolver.ts";
 import { type AccountModelCatalog, accountModelCatalogOf } from "./model-router/account-models.ts";
 import {
+	type AdvisorPoolOptions,
 	type RouterCandidatePool,
 	type RouterPoolState,
 	resolveRouterCandidatePool,
@@ -386,6 +387,9 @@ import type { SpawnedUsageTotals } from "./cost/usage-records.ts";
 export type { ToolProbeReport, ToolProbeResult, ToolProbeVerdict } from "./tool-protocol-controller.ts";
 
 export class AgentSession {
+	private readonly setBaseSystemPrompt = (prompt: string): void => {
+		this._baseSystemPrompt = prompt;
+	};
 	readonly agent: Agent;
 	private readonly sessionManager: SessionManager;
 	private readonly settingsManager: SettingsManager;
@@ -629,9 +633,7 @@ export class AgentSession {
 		backgroundLanes: () => this._backgroundLanes,
 		goals: () => this._goals,
 		checkContextWindowUsageWarning: () => this._checkContextWindowUsageWarning(),
-		setBaseSystemPrompt: (prompt) => {
-			this._baseSystemPrompt = prompt;
-		},
+		setBaseSystemPrompt: this.setBaseSystemPrompt,
 		setRequestedActiveToolNames: (names) => {
 			this._requestedActiveToolNames = names;
 		},
@@ -1087,6 +1089,7 @@ export class AgentSession {
 			getResourceLoader: () => this._resourceLoader,
 			getMemoryManager: () => this._memory.getMemoryManager(),
 			hasTool: (name) => this._runtimeBuilder.hasTool(name),
+			getTool: (name) => this._runtimeBuilder.getRegisteredTool(name),
 			getToolPromptSnippet: (name) => this._runtimeBuilder.getToolPromptSnippet(name),
 			getToolPromptGuidelines: (name) => this._runtimeBuilder.getToolPromptGuidelines(name),
 			getModelAdaptationRules: () => this._toolProtocol.getAdaptationRulesForPrompt(),
@@ -2057,8 +2060,8 @@ export class AgentSession {
 			getSettingsManager: () => this.settingsManager,
 			integrationBranch: () => this._edgeIntent.localCommitBranch() || undefined,
 			getModelRegistry: () => this._modelRegistry,
-			getScopedModelCandidates: (selectedRef) =>
-				this._edgeIntent.modelPolicy.allowed(this.getRouterCandidatePool(selectedRef).models),
+			getScopedModelCandidates: (selectedRef, options) =>
+				this._edgeIntent.modelPolicy.allowed(this.getRouterCandidatePool(selectedRef, options).models),
 			isModelExhausted: (model) => this._modelAccess.isUnusable(model),
 			getResourceLoader: () => this._resourceLoader,
 			getSkillVault: () => this._skillVault,
@@ -2068,9 +2071,7 @@ export class AgentSession {
 				if (this._extensionRunnerRef) this._extensionRunnerRef.current = runner;
 			},
 			getBaseSystemPrompt: () => this._baseSystemPrompt,
-			setBaseSystemPrompt: (prompt) => {
-				this._baseSystemPrompt = prompt;
-			},
+			setBaseSystemPrompt: this.setBaseSystemPrompt,
 			getCustomTools: () => this._customTools,
 			getRuntimeUpdateTool: () => (this._caps.ownsProcessSingletons ? this.runtimeUpdates.createTool() : undefined),
 			getSelfCompactTool: () =>
@@ -2224,9 +2225,7 @@ export class AgentSession {
 				this._toolActivation.applyActiveTools(toolNames, assertCurrent),
 			refreshToolRegistry: () => this._runtimeBuilder.refreshToolRegistry(),
 			rebuildSystemPrompt: (toolNames) => this._systemPromptBuilder.rebuildSystemPrompt(toolNames),
-			setBaseSystemPrompt: (prompt) => {
-				this._baseSystemPrompt = prompt;
-			},
+			setBaseSystemPrompt: this.setBaseSystemPrompt,
 			getPromptTemplates: () => this.promptTemplates,
 			getThinkingLevel: () => this.thinkingLevel,
 			setThinkingLevel: (level, assertCurrent) => this._setThinkingLevel(level, {}, assertCurrent),
@@ -2699,9 +2698,10 @@ export class AgentSession {
 	}
 
 	/** The router's candidate pool as the operator configured it, with its provenance. */
-	getRouterCandidatePool(selectedAdvisorRef?: string): RouterCandidatePool {
+	getRouterCandidatePool(selectedAdvisorRef?: string, options?: AdvisorPoolOptions): RouterCandidatePool {
 		return resolveRouterCandidatePool(this._routerPool, this._modelRegistry, {
 			favorites: this.settingsManager.getModelFavorites(),
+			...options,
 			selectedAdvisorRef,
 			isRuntimeDisabled: (r) => !this.settingsManager.isLocalRuntimeEnabled(r),
 		});

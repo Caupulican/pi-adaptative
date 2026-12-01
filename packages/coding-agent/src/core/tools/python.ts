@@ -1,5 +1,4 @@
 import { readFile, stat } from "node:fs/promises";
-import { delimiter } from "node:path";
 import { Text } from "@caupulican/pi-tui";
 import { requestedBackgroundForms } from "../../kernel/tool-call-arguments.ts";
 import type { AgentToolFailureReceipt } from "../../kernel/tool-failure-receipt.ts";
@@ -25,8 +24,7 @@ import {
 	type FileFailureRecoveryAuthority,
 	selectFileFailureRecoveryAuthority,
 } from "./file-failure-recovery.ts";
-import { carryNestedMutation, releaseExclusiveHold, withExclusiveMutationBarrier } from "./file-mutation-queue.ts";
-import type { NestedCallHost } from "./nested-tool-call.ts";
+import { releaseExclusiveHold, withExclusiveMutationBarrier } from "./file-mutation-queue.ts";
 import { OutputAccumulator, type OutputSnapshot } from "./output-accumulator.ts";
 import {
 	createReductionProjector,
@@ -62,18 +60,6 @@ import {
 	type PythonToolDetails,
 	pythonSchema,
 } from "./schemas/python.ts";
-import {
-	formatToolBridgeReport,
-	openToolBridge,
-	summarizeToolBridgeReport,
-	type ToolBridgeReport,
-	toolBridgeFailureReceipt,
-} from "./tool-bridge.ts";
-import {
-	DEFAULT_TOOL_BRIDGE_MAX_CALLS,
-	MAX_TOOL_BRIDGE_CALLS,
-	TOOL_BRIDGE_CLIENT_MODULE,
-} from "./tool-bridge-policy.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const MIN_PYTHON_OUTPUT_BYTES = 1_000;
@@ -101,24 +87,10 @@ export interface PythonToolOptions {
 	mutationScope?: string;
 	/** Session owner within a shared worktree scope; provider call ids are only unique for this owner. */
 	mutationAnnouncer?: string;
-	/**
-	 * The surface a script's `pi_tools` calls are admitted through (tool-bridge.ts): its own executors and its
-	 * nested-call admission. Absent, a run that names `tools` is refused.
-	 */
-	toolBridge?: NestedCallHost;
 }
 
 const PYTHON_DESCRIPTION =
 	"Run Python through Pi's uv runtime. Bounded stdout/stderr can spill to a work directory outside the repository. Use edit/write for host file-change receipts. Raw transforms must preserve encoding and newlines, write atomically and verify the diff.";
-const PYTHON_TOOL_BRIDGE_DESCRIPTION = ` With \`tools\` the script calls Pi tools through \`import ${TOOL_BRIDGE_CLIENT_MODULE}\` in this one call.`;
-
-/** The script's import path starts with the bridge client's directory; an inherited one follows it. */
-function pythonPathWith(entry: string, environment: ExecutionEnvironment): Record<string, string> {
-	const existing = Object.entries(environment.variables).find(([name]) =>
-		environment.caseSensitive ? name === "PYTHONPATH" : name.toUpperCase() === "PYTHONPATH",
-	)?.[1];
-	return { PYTHONPATH: existing ? `${entry}${delimiter}${existing}` : entry };
-}
 
 export function resolvePythonToolPath(
 	base: string,
@@ -307,13 +279,10 @@ export function createPythonToolDefinition(
 		label: "python",
 		// The operating contract tells the model to script dependent or bulk work with it, so its schema is in every request.
 		neverDefer: true,
-		// A script with tools runs under this call and must not be handed to the background while it runs.
-		foregroundWait: (input) => (input.tools?.length ?? 0) > 0,
-		description: options.toolBridge ? `${PYTHON_DESCRIPTION}${PYTHON_TOOL_BRIDGE_DESCRIPTION}` : PYTHON_DESCRIPTION,
+		description: PYTHON_DESCRIPTION,
 		promptSnippet: "Run Python code or a script",
 		parameters: pythonSchema,
-		// A script with tools never becomes a session task: execute refuses that combination at once.
-		backgroundArguments: (input) => (input.tools?.length ? undefined : requestedBackgroundForms(input)),
+		backgroundArguments: requestedBackgroundForms,
 		failureRecovery: {
 			getTimeoutMs: ({ timeoutSeconds, background }) => resolvePythonTimeoutMs(timeoutSeconds, background === true),
 			actions: recoveryAuthority
@@ -333,17 +302,6 @@ export function createPythonToolDefinition(
 			const hasCode = typeof input.code === "string";
 			const hasScript = typeof input.scriptPath === "string" && input.scriptPath.length > 0;
 			if (hasCode === hasScript) throw new Error("Provide exactly one of code or scriptPath.");
-			const bridgeTools = input.tools ?? [];
-			const toolBridge = bridgeTools.length > 0 ? options.toolBridge : undefined;
-			if (bridgeTools.length > 0) {
-				// Its tool calls are admitted under this call, which a background run outlives.
-				if (input.background === true)
-					throw new Error("A script with tools runs in the foreground; drop background.");
-				if (!toolBridge) throw new Error("This session admits no tool calls from scripts; run it without tools.");
-				// The channel is local to this host; a custom backend runs Python somewhere it cannot reach.
-				if (options.operations) throw new Error("Tool calls from a script need the local Python runtime.");
-			}
-			const maxToolCalls = clampInteger(input.maxToolCalls, DEFAULT_TOOL_BRIDGE_MAX_CALLS, 1, MAX_TOOL_BRIDGE_CALLS);
 			const cwd = resolvePythonToolPath(baseCwd, input.cwd ?? ".", pathOptions);
 			await inspectPythonPath(cwd, "cwd", operations, signal);
 			const scriptPath = hasScript ? resolvePythonToolPath(cwd, input.scriptPath as string, pathOptions) : undefined;
@@ -352,7 +310,6 @@ export function createPythonToolDefinition(
 				scriptPath === undefined ? undefined : await readScriptStakes(scriptPath, baseCwd, localBackend, signal);
 			// The facts every failure below keeps: the stakes the host read from the file, whatever the run's outcome.
 			const receipt = scriptStakes ? { scriptStakes } : undefined;
-			let bridgeReport: ToolBridgeReport | undefined;
 			try {
 				const reduceStreams = input.fullOutput !== true && reductionEnabled;
 				let reductionOptions: ReduceToolOutputOptions | undefined;
@@ -436,51 +393,24 @@ export function createPythonToolDefinition(
 							],
 							options.omitEnvironmentVariables,
 						);
-						// The bridge lives inside this run's hold of the group lock: it opens here, and every call it carries has
-						// settled before the hold ends (see carryNestedMutation).
-						const bridge = toolBridge
-							? await openToolBridge({
-									host: toolBridge,
-									parentToolCallId: toolCallId,
-									tools: bridgeTools,
-									maxCalls: maxToolCalls,
-									signal,
-									carryMutation: (childCallId) =>
-										carryNestedMutation(toolCallId, childCallId, mutationScope, mutationAnnouncer),
-								})
-							: undefined;
-						try {
-							const composedEnvironment: ExecutionEnvironment = {
-								caseSensitive: baseEnvironment.caseSensitive,
-								variables: composed,
-							};
-							const environment = bridge
-								? composeExecutionEnvironment(composedEnvironment, [
-										bridge.environment,
-										pythonPathWith(bridge.clientDirectory, composedEnvironment),
-									])
-								: composed;
-							signal?.throwIfAborted();
-							return await operations.exec({
-								python: runtime.pythonPath,
-								args: scriptPath ? ["-B", scriptPath, ...args] : ["-B", "-", ...args],
-								cwd,
-								stdin: hasCode ? input.code : undefined,
-								timeoutMs,
-								signal,
-								env: environment,
-								onStdout: (chunk) => {
-									stdout.append(chunk);
-									stdoutProjector?.append(chunk);
-								},
-								onStderr: (chunk) => {
-									stderr.append(chunk);
-									stderrProjector?.append(chunk);
-								},
-							});
-						} finally {
-							if (bridge) bridgeReport = await bridge.close();
-						}
+						signal?.throwIfAborted();
+						return await operations.exec({
+							python: runtime.pythonPath,
+							args: scriptPath ? ["-B", scriptPath, ...args] : ["-B", "-", ...args],
+							cwd,
+							stdin: hasCode ? input.code : undefined,
+							timeoutMs,
+							signal,
+							env: composed,
+							onStdout: (chunk) => {
+								stdout.append(chunk);
+								stdoutProjector?.append(chunk);
+							},
+							onStderr: (chunk) => {
+								stderr.append(chunk);
+								stderrProjector?.append(chunk);
+							},
+						});
 					};
 					// Python cannot statically declare which files a snippet touches, so every run takes the
 					// coarse exclusive barrier. A background call releases it the instant its own body
@@ -519,7 +449,6 @@ export function createPythonToolDefinition(
 							if (notice) sections.push(notice);
 						}
 					}
-					if (bridgeReport) sections.push(formatToolBridgeReport(bridgeReport));
 					const status = `[python exitCode=${execution.exitCode ?? "null"}${execution.signal ? `; signal=${execution.signal}` : ""}]`;
 					sections.push(status);
 					const text = sections.join("\n\n");
@@ -551,10 +480,9 @@ export function createPythonToolDefinition(
 							"operation_outcome",
 						);
 					}
-					const failureReceipt = toolBridgeFailureReceipt(bridgeReport, receipt);
 					return {
 						content: [{ type: "text", text }],
-						...(failureReceipt ? { failureReceipt } : {}),
+						...(receipt ? { failureReceipt: receipt } : {}),
 						details: {
 							mode: scriptPath ? "script" : "code",
 							cwd,
@@ -579,7 +507,6 @@ export function createPythonToolDefinition(
 							...(stderrResult.reduction ? { stderrReduction: stderrResult.reduction } : {}),
 							stdoutOutputError: stdoutResult.fullOutputError,
 							stderrOutputError: stderrResult.fullOutputError,
-							...(bridgeReport ? { toolBridge: bridgeReport } : {}),
 							...(scriptStakes ? { scriptStakes } : {}),
 						},
 					};
@@ -589,7 +516,7 @@ export function createPythonToolDefinition(
 					await Promise.all([stdout.closeTempFile(), stderr.closeTempFile()]);
 				}
 			} catch (error) {
-				throw carryPythonFailureReceipt(error, toolBridgeFailureReceipt(bridgeReport, receipt));
+				throw carryPythonFailureReceipt(error, receipt);
 			}
 		},
 		renderCall(args, theme) {
@@ -602,8 +529,7 @@ export function createPythonToolDefinition(
 			if (!details) return new Text(theme.fg("dim", interfaceText().panes.python.done), 0, 0);
 			const words = interfaceText().panes.python;
 			const status = details.exitCode === 0 && !details.timedOut ? words.ok : words.exit(details.exitCode);
-			const bridged = details.toolBridge ? ` · ${summarizeToolBridgeReport(details.toolBridge)}` : "";
-			let text = theme.fg(details.exitCode === 0 ? "success" : "warning", `${status}${bridged}`);
+			let text = theme.fg(details.exitCode === 0 ? "success" : "warning", status);
 			if (expanded) {
 				const content = result.content[0];
 				if (content?.type === "text") {

@@ -481,6 +481,11 @@ export type ResolvedWorkerDelegationSettings = Required<
 /** Staleness-propagation policy for worktree-sync; see `core/worktree-sync/codes.ts`. */
 export type WorktreeSyncPolicySetting = "on_land_mandatory" | "overlap_mandatory" | "land_time_only";
 
+export interface CodeModeSettings {
+	enabled?: boolean;
+	surface?: "pure" | "hybrid";
+}
+
 export interface ToolOutputSettings {
 	/** `off` disables every reduction stage for bash and python output. Default `on`. */
 	reduction?: "on" | "off";
@@ -895,6 +900,7 @@ export interface Settings {
 	workerDelegation?: WorkerDelegationSettings; // Autonomous persistent leaf-worker scheduling; enabled by default on capable models
 	fleet?: FleetSettings; // Worker fleet safety ceilings and machine reserve (core/fleet); running width itself is computed room
 	worktreeSync?: WorktreeSyncSettings; // Opt-in hard-gated worktree-per-lane parallel-work workflow (core/worktree-sync)
+	codeMode?: CodeModeSettings;
 	toolOutput?: ToolOutputSettings; // Tool-output reduction pipeline (core/tools/output-reduction); on at the standard level by default
 	processMatrix?: ProcessMatrixSettings; // Durable master/worker process-matrix supervision (core/process-matrix); on by default
 	windowsShell?: WindowsShellSettings; // Windows shell contract engine tier (core/tools/windows-shell-engine); on by default

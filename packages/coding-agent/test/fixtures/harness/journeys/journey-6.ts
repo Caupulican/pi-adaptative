@@ -15,7 +15,7 @@ export async function runJourney6(): Promise<void> {
 			name: "journey-6",
 			journey: 6,
 			// worktree_sync is opt-in for the root: the owner's default-tools setting names it beside the default surface.
-			settings: { defaultTools: [...DEFAULT_ACTIVE_TOOL_NAMES, "worktree_sync"] },
+			settings: { codeMode: { surface: "hybrid" }, defaultTools: [...DEFAULT_ACTIVE_TOOL_NAMES, "worktree_sync"] },
 			files: { [LIMITS_PATH]: ORIGINAL_LIMITS, [TIMEOUTS_PATH]: ORIGINAL_TIMEOUTS },
 			repository: { committed: { "src/limits.ts": ORIGINAL_LIMITS, "src/timeouts.ts": ORIGINAL_TIMEOUTS } },
 		},

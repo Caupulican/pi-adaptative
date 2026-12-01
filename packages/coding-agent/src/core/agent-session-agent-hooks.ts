@@ -25,6 +25,9 @@ export interface AgentSessionAgentHookPorts {
 	analytics(): SessionAnalytics;
 }
 
+/** Isolated reviews use the requested effort without touching the lead conversation. */
+export const isolatedReviewReasoning: NonNullable<Agent["resolveRequestReasoning"]> = (requested) => requested;
+
 export function installSessionRequestHooks(agent: Agent, ports: AgentSessionAgentHookPorts): void {
 	const previousPrepareProviderRequest = agent.prepareProviderRequest?.bind(agent);
 	agent.prepareProviderRequest = async (model, signal) => {

@@ -40,6 +40,7 @@ import type { EditorOverlayHost } from "./editor-overlay-host.ts";
 import type { ExtensionUiHost } from "./extension-ui-host.ts";
 import type { InteractiveLayout } from "./interactive-layout.ts";
 import type { LoadedResourcesViewOptions } from "./loaded-resources-view.ts";
+import { handlePeerCommand } from "./peer-command.ts";
 import type { ProfileMenuController } from "./profile-menu-controller.ts";
 import * as reportCommands from "./report-commands.ts";
 import * as resourceShellCommands from "./resource-shell-commands.ts";
@@ -200,6 +201,10 @@ export class SlashCommandController {
 
 	async handleThinkingCommand(arg?: string): Promise<void> {
 		await sessionFlows.handleThinkingCommand(this.host.sessionFlowHost(), arg);
+	}
+
+	async handlePeerCommand(argsText = ""): Promise<void> {
+		await handlePeerCommand(this.host, argsText);
 	}
 
 	/**

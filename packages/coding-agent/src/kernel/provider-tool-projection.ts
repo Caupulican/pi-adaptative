@@ -398,10 +398,25 @@ function projectToolForProvider(tool: Tool): Tool {
 	return projected;
 }
 
+export const CODEMODE_PURE_WIRE_SYMBOL = Symbol.for("@caupulican/pi-adaptative:codemode-pure-wire");
+
+export function pureWireMetadata(tool: object) {
+	return Reflect.get(tool, CODEMODE_PURE_WIRE_SYMBOL) === true
+		? { [CODEMODE_PURE_WIRE_SYMBOL]: true as const }
+		: undefined;
+}
+
 export function projectToolsForProvider(tools: undefined): undefined;
 export function projectToolsForProvider(tools: readonly Tool[]): Tool[];
 export function projectToolsForProvider(tools: readonly Tool[] | undefined): Tool[] | undefined;
 export function projectToolsForProvider(tools: readonly Tool[] | undefined): Tool[] | undefined {
 	if (!tools) return undefined;
-	return tools.map(projectToolForProvider);
+	if (!tools.some((tool) => Reflect.get(tool, CODEMODE_PURE_WIRE_SYMBOL) === true))
+		return tools.map(projectToolForProvider);
+	const selected: Tool[] = [];
+	for (const name of ["search", "execute"]) {
+		const tool = tools.find((candidate) => candidate.name === name);
+		if (tool) selected.push(projectToolForProvider(tool));
+	}
+	return selected;
 }

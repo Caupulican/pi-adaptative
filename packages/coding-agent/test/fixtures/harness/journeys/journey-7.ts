@@ -26,6 +26,7 @@ export async function runJourney7(): Promise<void> {
 		{
 			name: "journey-7",
 			journey: 7,
+			settings: { codeMode: { surface: "hybrid" } },
 			warningAllowances: [
 				// The owner-messages leg plants an inbox file that neither reads nor can be set aside: told once per file it is.
 				/^Bot held-elsewhere: an inbox message could not be read \(.+\) nor set aside \(.+\); it stays in place, is not counted as waiting, and is read again at most \d+ minutes apart until it reads, told only this once\.$/,

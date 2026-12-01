@@ -1,3 +1,6 @@
+import { codeModeDefinition } from "../codemode/wiring.ts";
+import type { CodeModeExecuteToolOptions } from "./codemode.ts";
+
 export {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -227,6 +230,7 @@ import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { createWebFetchTool, createWebFetchToolDefinition, type WebFetchOptions } from "./webfetch.ts";
 import { createWriteTool, createWriteToolDefinition, type WriteToolOptions } from "./write.ts";
 
+export * from "./codemode.ts";
 export { createImageGenerateTool, createImageGenerateToolDefinition } from "./image-generate.ts";
 export { createToolSchemaSearchDefinition, type ToolSchemaSearchInput } from "./tool_search.ts";
 export { allToolNames, type ToolDef, type ToolName } from "./tool-definition-factory.ts";
@@ -241,6 +245,7 @@ export {
 export type Tool = AgentTool<any>;
 
 export interface ToolsOptions {
+	codemode?: CodeModeExecuteToolOptions;
 	read?: ReadToolOptions;
 	bash?: BashToolOptions;
 	python?: PythonToolOptions;
@@ -284,6 +289,9 @@ export function createToolDefinition(toolName: ToolName, cwd: string, options?: 
 
 export function createTool(toolName: ToolName, cwd: string, options?: ToolsOptions): Tool {
 	switch (toolName) {
+		case "search":
+		case "execute":
+			return wrapToolDefinition(createToolDefinition(toolName, cwd, options));
 		case "read":
 			return createReadTool(cwd, options?.read);
 		case "bash":
@@ -355,6 +363,8 @@ export function createAllToolDefinitions(
 	const sharedOptions = withSharedFileMutationIntents(options);
 	const bashOptions: BashToolOptions = { ...options?.bash, platform };
 	return {
+		search: codeModeDefinition("search", options?.codemode),
+		execute: codeModeDefinition("execute", options?.codemode),
 		read: createReadToolDefinition(cwd, options?.read),
 		bash: createBashToolDefinition(cwd, bashOptions),
 		python: createPythonToolDefinition(cwd, options?.python),
@@ -408,6 +418,8 @@ export function createAllTools(
 	const sharedOptions = withSharedFileMutationIntents(options);
 	const bashOptions: BashToolOptions = { ...options?.bash, platform };
 	return {
+		search: createTool("search", cwd, options),
+		execute: createTool("execute", cwd, options),
 		read: createReadTool(cwd, options?.read),
 		bash: createBashTool(cwd, bashOptions),
 		python: createPythonTool(cwd, options?.python),

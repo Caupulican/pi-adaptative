@@ -11,9 +11,28 @@ import { isPlainRecord } from "../../../../src/kernel/utils/value-guards.ts";
 import { calls, createBarrier, HARNESS_PROVIDER, type ScriptedRequest, text } from "../scripted-provider.ts";
 import { type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
 import { FakeBotApi, OWNER_ID, ownerLegUpdate, seedTelegramToken, withFakeBotApi } from "./journey-4-telegram.ts";
-import { handoffBlocks, J9_ROOT_JUDGMENTS, J9_ROOT_REPLY, J9_SETTINGS, workerReport } from "./journey-9-shared.ts";
+import { handoffBlocks, J9_ROOT_JUDGMENTS, J9_ROOT_REPLY, J9_SETTINGS } from "./journey-9-shared.ts";
 import { exerciseWorkerWaitBound } from "./journey-12-worker-wait.ts";
 import { assertBatchOk, LIMITS_PATH, latestBatchResults, ORIGINAL_LIMITS, runJourney } from "./shared.ts";
+
+const codeModeExecute = (id: string, code: string) => ({
+	type: "toolCall" as const,
+	id,
+	name: "execute",
+	arguments: { code },
+});
+
+const codeModeWorkerReport = (name: string, report: Record<string, unknown>) => ({
+	name,
+	reply: {
+		content: [codeModeExecute(`${name}-call`, `return await tools.submit_report(${JSON.stringify(report)});`)],
+		stopReason: "toolUse" as const,
+	},
+});
+
+const expectPureWire = ({ context }: ScriptedRequest): void => {
+	expect(context.tools?.map(({ name }) => name)).toEqual(["search", "execute"]);
+};
 
 const OTHER_OWNER_ID = 555000222;
 const OWNER_SETTING = "export const OWNER_BACKOFF = true;\n";
@@ -77,29 +96,24 @@ async function exerciseRestartHandoff(world: HarnessWorld, api?: FakeBotApi, cha
 	const maintenanceWake = createBarrier();
 	let maintenanceLane: string | undefined;
 	const target = `${HARNESS_PROVIDER}/worker-b`;
-	const expectRootTools = ({ context }: ScriptedRequest): void => {
-		const tools = context.tools?.map(({ name }) => name);
-		expect(tools).toContain("delegate");
-		expect(tools).toContain("memory");
-		expect(context.systemPrompt).toContain(preference);
+	const expectRootTools = (request: ScriptedRequest): void => {
+		expectPureWire(request);
+		expect(request.context.systemPrompt).toContain(preference);
+	};
+	const delegateArgs = {
+		action: "start",
+		model: "worker-a",
+		instructions: change
+			? "Change MAX_RETRIES in limits.ts from 3 to 7."
+			: "Read limits.ts and report the configured retry count.",
+		path: "src",
+		...(change ? { writePaths: ["src/limits.ts"] } : { readOnly: true }),
 	};
 	world.provider.enqueue(
 		"root",
 		{
 			...calls("restart-start", [
-				{
-					id: "start-restart-worker",
-					name: "delegate",
-					arguments: {
-						action: "start",
-						model: "worker-a",
-						instructions: change
-							? "Change MAX_RETRIES in limits.ts from 3 to 7."
-							: "Read limits.ts and report the configured retry count.",
-						path: "src",
-						...(change ? { writePaths: ["src/limits.ts"] } : { readOnly: true }),
-					},
-				},
+				codeModeExecute("start-restart-worker", `return await tools.delegate(${JSON.stringify(delegateArgs)});`),
 			]),
 			check: expectRootTools,
 		},
@@ -109,26 +123,32 @@ async function exerciseRestartHandoff(world: HarnessWorld, api?: FakeBotApi, cha
 		world.provider.enqueue(
 			"worker-a",
 			calls("restart-denied-adjacent-edit", [
-				{
-					id: "denied-adjacent",
-					name: "edit",
-					arguments: { path: "../owner-settings.ts", edits: [{ oldText: "true", newText: "false" }] },
-				},
+				codeModeExecute(
+					"denied-adjacent",
+					`return await tools.edit(${JSON.stringify({
+						path: "../owner-settings.ts",
+						edits: [{ oldText: "true", newText: "false" }],
+					})});`,
+				),
 			]),
 			{
 				...calls("restart-source-edit", [
-					{
-						id: "allowed-retry-edit",
-						name: "edit",
-						arguments: { path: "limits.ts", edits: [{ oldText: "MAX_RETRIES = 3", newText: "MAX_RETRIES = 7" }] },
-					},
+					codeModeExecute(
+						"allowed-retry-edit",
+						`return await tools.edit(${JSON.stringify({
+							path: "limits.ts",
+							edits: [{ oldText: "MAX_RETRIES = 3", newText: "MAX_RETRIES = 7" }],
+						})});`,
+					),
 				]),
-				check: (request) =>
+				check: (request) => {
+					expectPureWire(request);
 					expect(latestBatchResults(request), JSON.stringify(latestBatchResults(request))).toContainEqual({
-						toolName: "edit",
+						toolName: "execute",
 						isError: true,
 						text: expect.stringContaining("A worker writes only inside its working directory"),
-					}),
+					});
+				},
 			},
 		);
 	}
@@ -195,12 +215,10 @@ async function exerciseRestartHandoff(world: HarnessWorld, api?: FakeBotApi, cha
 				gate: successorGate.promise,
 				reply: {
 					content: [
-						{
-							type: "toolCall",
-							id: "restart-successor-read",
-							name: "read",
-							arguments: { path: change ? "limits.ts" : LIMITS_PATH },
-						},
+						codeModeExecute(
+							"restart-successor-read",
+							`return await tools.read(${JSON.stringify({ path: change ? "limits.ts" : LIMITS_PATH })});`,
+						),
 					],
 					stopReason: "toolUse",
 					...(change
@@ -217,16 +235,18 @@ async function exerciseRestartHandoff(world: HarnessWorld, api?: FakeBotApi, cha
 				},
 			},
 			{
-				...workerReport("restart-successor", {
+				...codeModeWorkerReport("restart-successor", {
 					status: "completed",
 					summary: change ? "The retry count in my worker checkout is seven in src/limits.ts." : answer,
 				}),
-				check: (transport) =>
+				check: (transport) => {
+					expectPureWire(transport);
 					expect(latestBatchResults(transport)).toContainEqual({
-						toolName: "read",
+						toolName: "execute",
 						isError: false,
 						text: expect.stringContaining((change ? EDITED_LIMITS : ORIGINAL_LIMITS).trim()),
-					}),
+					});
+				},
 			},
 		);
 		const hasSuccessorHandoff = (request: ScriptedRequest): boolean => {
@@ -257,15 +277,13 @@ async function exerciseRestartHandoff(world: HarnessWorld, api?: FakeBotApi, cha
 				if (change && hasSuccessorHandoff(transport))
 					return {
 						content: [
-							{
-								type: "toolCall",
-								id: "restart-integrate",
-								name: "edit",
-								arguments: {
+							codeModeExecute(
+								"restart-integrate",
+								`return await tools.edit(${JSON.stringify({
 									path: LIMITS_PATH,
 									edits: [{ oldText: "MAX_RETRIES = 3", newText: "MAX_RETRIES = 7" }],
-								},
-							},
+								})});`,
+							),
 						],
 						stopReason: "toolUse",
 					};
@@ -283,9 +301,10 @@ async function exerciseRestartHandoff(world: HarnessWorld, api?: FakeBotApi, cha
 			world.provider.enqueue("root", {
 				...text("restart-integration-requires-owner", answer),
 				check: (request) => {
+					expectPureWire(request);
 					expect(latestBatchResults(request), JSON.stringify(latestBatchResults(request))).toEqual([
 						{
-							toolName: "edit",
+							toolName: "execute",
 							isError: true,
 							text: expect.stringContaining("the phone owner's authority ended"),
 						},
@@ -315,7 +334,7 @@ async function exerciseRestartHandoff(world: HarnessWorld, api?: FakeBotApi, cha
 		if (change) {
 			const maintenanceGate = createBarrier();
 			world.provider.enqueue("worker-c", {
-				...workerReport("restart-maintenance-report", {
+				...codeModeWorkerReport("restart-maintenance-report", {
 					status: "completed",
 					summary: "The independent inventory finished.",
 				}),
@@ -445,7 +464,8 @@ async function exerciseRestartHandoff(world: HarnessWorld, api?: FakeBotApi, cha
 				status: "partial",
 				reasonCode: "worker_host_findings",
 				nextAction: "parent_review",
-				usage: { inputTokens: 17, outputTokens: 1008, totalTokens: 1025, toolCalls: 1 },
+				// Pure Code Mode records the two execute carrier calls plus the nested read call.
+				usage: { inputTokens: 17, outputTokens: 1008, totalTokens: 1025, toolCalls: 3 },
 			});
 		} else expect(finished.attempts[transfer.successorAttemptId]!.result!.usage.totalTokens).toBeGreaterThan(0);
 		const reviews = world.systemOne.decoded.slice(judgmentMark).filter((item) => "disposition" in item.questions);

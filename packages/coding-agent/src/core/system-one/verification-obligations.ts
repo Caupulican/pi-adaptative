@@ -29,6 +29,7 @@ const MAX_RESOLUTION_NOTE_LENGTH = 500;
 
 export type SemanticVerificationObligation = {
 	id: string;
+	reportId?: string;
 	source: string;
 	reason: string;
 	receiverId: string;
@@ -331,10 +332,11 @@ function readJudgedProof(candidate: unknown): VerificationJudgedProof | undefine
 
 function readObligation(candidate: unknown): SemanticVerificationObligation | undefined {
 	if (!isRecord(candidate)) return undefined;
-	const { id, source, reason, receiverId, candidateKind, candidateId, scope, sequence, status, resolution } =
+	const { id, reportId, source, reason, receiverId, candidateKind, candidateId, scope, sequence, status, resolution } =
 		candidate;
 	if (
 		!isBoundedText(id, MAX_ID_LENGTH) ||
+		(reportId !== undefined && !isBoundedText(reportId, MAX_ID_LENGTH)) ||
 		!isBoundedText(source, MAX_SOURCE_LENGTH) ||
 		!isBoundedReason(reason) ||
 		!isVerificationIdentity(receiverId) ||
@@ -348,7 +350,7 @@ function readObligation(candidate: unknown): SemanticVerificationObligation | un
 	}
 	if (status === "active") {
 		if (resolution !== undefined) return undefined;
-		return { id, source, reason, receiverId, candidateKind, candidateId, scope, sequence, status };
+		return { id, reportId, source, reason, receiverId, candidateKind, candidateId, scope, sequence, status };
 	}
 	if (!isRecord(resolution)) return undefined;
 	const { disposition, candidateId: resolvedCandidateId, evidenceIds, judgmentId, resolvedAt, note } = resolution;
@@ -371,6 +373,7 @@ function readObligation(candidate: unknown): SemanticVerificationObligation | un
 	}
 	return {
 		id,
+		reportId,
 		source,
 		reason,
 		receiverId,
@@ -698,7 +701,7 @@ export class SemanticVerificationObligationTracker {
 		const ids = new Set(snapshot.obligations.map((item) => item.id));
 		for (const input of inputs) {
 			if (
-				snapshot.obligations.some((item) => matchesOpenInput(item, input)) ||
+				snapshot.obligations.some((item) => item.reportId === reportId && matchesOpenInput(item, input)) ||
 				additions.some((item) => matchesOpenInput(item, input))
 			)
 				continue;
@@ -706,7 +709,7 @@ export class SemanticVerificationObligationTracker {
 			if (!isBoundedText(id, MAX_ID_LENGTH) || ids.has(id))
 				throw new Error("Invalid or duplicate verification obligation id.");
 			ids.add(id);
-			additions.push({ ...input, id, sequence: snapshot.sequence + 1, status: "active" });
+			additions.push({ ...input, reportId, id, sequence: snapshot.sequence + 1, status: "active" });
 		}
 		const retained = [...snapshot.obligations];
 		if (retained.filter((item) => item.status === "active").length + additions.length > MAX_OBLIGATIONS)
@@ -728,6 +731,56 @@ export class SemanticVerificationObligationTracker {
 			},
 			additions.length > 0,
 		);
+	}
+
+	/** Recover ownership of historical `reportId`-less peer obligations from durable review receipts; reject ambiguity. */
+	adoptLegacyReportIds(
+		receiverId: string,
+		owners: readonly { reportId: string; entries: readonly { source: string; reason: string }[] }[],
+	): number {
+		if (!isVerificationIdentity(receiverId)) {
+			throw new Error("Invalid semantic verification receiver identity.");
+		}
+		const { branchKey, snapshot } = this.load();
+		const legacyPeerObligations = snapshot.obligations.filter(
+			(item) =>
+				item.status === "active" &&
+				item.receiverId === receiverId &&
+				item.reportId === undefined &&
+				(item.source === "peer_review" || item.source === "peer_review_evidence"),
+		);
+		if (legacyPeerObligations.length === 0) return 0;
+
+		const uniqueOwners = new Map<string, readonly { source: string; reason: string }[]>();
+		for (const owner of owners) {
+			if (!isBoundedText(owner.reportId, MAX_ID_LENGTH)) continue;
+			if (!uniqueOwners.has(owner.reportId)) uniqueOwners.set(owner.reportId, owner.entries);
+		}
+
+		const assignments = new Map<string, string>();
+		for (const obligation of legacyPeerObligations) {
+			const matchedReportIds: string[] = [];
+			for (const [ownerReportId, entries] of uniqueOwners) {
+				if (entries.some((entry) => entry.source === obligation.source && entry.reason === obligation.reason)) {
+					matchedReportIds.push(ownerReportId);
+				}
+			}
+			if (matchedReportIds.length > 1) {
+				throw new Error(
+					`Ambiguous historical peer verification obligation (${obligation.id}) matches multiple reviews (${matchedReportIds.join(", ")}); resolve individually via peer resolve instead of acknowledgement.`,
+				);
+			}
+			if (matchedReportIds.length === 1) {
+				assignments.set(obligation.id, matchedReportIds[0]!);
+			}
+		}
+		if (assignments.size === 0) return 0;
+		const obligations = snapshot.obligations.map((item) => {
+			const reportId = assignments.get(item.id);
+			return reportId ? { ...item, reportId } : item;
+		});
+		this.save(branchKey, { ...snapshot, obligations }, false);
+		return assignments.size;
 	}
 
 	/** The caller must first persist its acknowledgement; removing a marker before that permits replay. */

@@ -11,8 +11,15 @@ import { ORDINARY_WORK_WORKER_WAIT_MS } from "../../../../src/core/ordinary-work
 import { WALL_ALARM_RECHECK_MS } from "../../../../src/kernel/timer-port.ts";
 import { calls, createBarrier, text } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
-import { J9_ROOT_JUDGMENTS, J9_ROOT_REPLY, J9_SETTINGS, workerReport } from "./journey-9-shared.ts";
+import { J9_ROOT_JUDGMENTS, J9_ROOT_REPLY, J9_SETTINGS } from "./journey-9-shared.ts";
 import { LIMITS_PATH, latestBatchResults, ORIGINAL_LIMITS, requestTexts } from "./shared.ts";
+
+const codeModeExecute = (id: string, code: string) => ({
+	type: "toolCall" as const,
+	id,
+	name: "execute",
+	arguments: { code },
+});
 
 const LABEL = "worker-wait";
 const REQUEST = "Inspect the retry configuration and report the configured retry count.";
@@ -47,35 +54,50 @@ export async function exerciseWorkerWaitBound(world: HarnessWorld): Promise<void
 	world.provider.enqueue(
 		"root",
 		calls(`${LABEL}-start`, [
-			{
-				id: `${LABEL}-delegate`,
-				name: "delegate",
-				arguments: {
+			codeModeExecute(
+				`${LABEL}-delegate`,
+				`return await tools.delegate(${JSON.stringify({
 					action: "start",
 					model: "worker-a",
 					instructions: "Read limits.ts and report the configured retry count.",
 					path: "src",
 					readOnly: true,
-				},
-			},
+				})});`,
+			),
 		]),
 		text(`${LABEL}-accepted`, J9_ROOT_REPLY),
 	);
 	world.provider.enqueue(
 		"worker-a",
 		{
-			...calls(`${LABEL}-read`, [{ id: `${LABEL}-read`, name: "read", arguments: { path: LIMITS_PATH } }]),
-			check: () => reached.release(),
+			...calls(`${LABEL}-read`, [
+				codeModeExecute(`${LABEL}-read`, `return await tools.read(${JSON.stringify({ path: LIMITS_PATH })});`),
+			]),
+			check: (request) => {
+				expect(request.context.tools?.map(({ name }) => name)).toEqual(["search", "execute"]);
+				reached.release();
+			},
 		},
 		{
-			...workerReport(`${LABEL}-report`, { status: "completed", summary: ANSWER }),
+			name: `${LABEL}-report`,
+			reply: {
+				content: [
+					codeModeExecute(
+						`${LABEL}-report-call`,
+						`return await tools.submit_report(${JSON.stringify({ status: "completed", summary: ANSWER })});`,
+					),
+				],
+				stopReason: "toolUse",
+			},
 			gate: gate.promise,
-			check: (request) =>
+			check: (request) => {
+				expect(request.context.tools?.map(({ name }) => name)).toEqual(["search", "execute"]);
 				expect(latestBatchResults(request)).toContainEqual({
-					toolName: "read",
+					toolName: "execute",
 					isError: false,
 					text: expect.stringContaining(ORIGINAL_LIMITS.trim()),
-				}),
+				});
+			},
 		},
 	);
 	try {

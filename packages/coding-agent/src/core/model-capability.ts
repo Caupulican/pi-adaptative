@@ -17,6 +17,7 @@ import {
 } from "@caupulican/pi-ai";
 import type { ToolDecision } from "./autonomy-status/tool-manifest.ts";
 import type { ModelCapabilityClass } from "./capability-tier.ts";
+import { CODEMODE_PROMPT_TOOL_NAMES } from "./codemode/receipt.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES } from "./goals/goal-tool-names.ts";
 import type { ModelToolProtocolResolution } from "./model-tool-protocol.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "./system-one/tool-names.ts";
@@ -93,6 +94,7 @@ export const MODEL_CAPABILITY_LEAN_BLOCKED_TOOLS: readonly string[] = [
 	"task_automation",
 ];
 export const MODEL_CAPABILITY_MINIMAL_ALLOWED_TOOLS: readonly string[] = [
+	...CODEMODE_PROMPT_TOOL_NAMES,
 	"read",
 	TOOL_SCHEMA_SEARCH_NAME,
 	"skill",

@@ -285,6 +285,8 @@ export interface SubmittedWorkerReport {
 
 /** Where the tool leaves what the worker submitted, read by the executor when the run ends. */
 export interface WorkerReportCapture {
+	submittedCallId?: string;
+	endCarrierCallId?: string;
 	submitted?: SubmittedWorkerReport;
 }
 
@@ -446,8 +448,10 @@ export function createSubmitReportTool(
 		description:
 			"Submit your final report: what you did, the status of each task requirement with its evidence, the command checks you ran (copy the host's receipt citation, or use checks: [] for file tools only), the files you changed, what remains. Calling it ends your task. A plain text answer is also accepted, but it cannot be checked against the host's records.",
 		parameters: submitReportParametersFor(capabilities),
-		execute: async (_toolCallId, params) => {
+		execute: async (toolCallId, params) => {
 			capture.submitted = submittedReportFromArguments(params, capabilities, receipts);
+			capture.submittedCallId = toolCallId;
+			capture.endCarrierCallId = undefined;
 			return {
 				content: [{ type: "text", text: "Report received." }],
 				details: { requirements: capture.submitted.report.requirements.length },

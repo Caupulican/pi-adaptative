@@ -10,6 +10,8 @@ import {
 } from "../../kernel/index.ts";
 import { resolveInstalledManagedTool } from "../../utils/tools-manager.ts";
 import type { ToolDecision } from "../autonomy-status/tool-manifest.ts";
+import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
+import { codeModeOptions, isWorkerCodeModeChild } from "../codemode/wiring.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { expandParams, type PathAliasTable } from "../context/path-alias-table.ts";
 import { wrapToolWithPathAliasExpansion } from "../context/path-alias-tool-wrap.ts";
@@ -42,10 +44,12 @@ import {
 } from "../secrets/credential-exposure-guard.ts";
 import { createCredentialPathPolicy } from "../secrets/native-credential-path-probe.ts";
 import { matchesResourceProfilePattern } from "../settings/settings-rules.ts";
+import type { CodeModeSettings } from "../settings/settings-schema.ts";
 import { wrapToolWithVerification } from "../system-one/session-verification-host.ts";
 import type { VerificationCoordinator } from "../system-one/verification-coordinator.ts";
 import { toolSurvivesReadOnly } from "../tool-capability-policy.ts";
 import { type BashToolOptions, createBashTool } from "../tools/bash.ts";
+import { createCodeModeExecuteTool, createCodeModeSearchTool } from "../tools/codemode.ts";
 import { createEditTool, type EditToolOptions } from "../tools/edit.ts";
 import { FileMutationIntentController } from "../tools/file-mutation-intent.ts";
 import { mutationScopeForWorktree } from "../tools/file-mutation-queue.ts";
@@ -84,6 +88,7 @@ export { WORKER_WRITE_SCOPE_GUIDANCE } from "./lane-tool-admission.ts";
  * owner's credentials.
  */
 export interface SharedLaneToolOptions {
+	readonly codeMode?: CodeModeSettings;
 	/** The parent owns unresolved findings even when a worker executes concrete tools. */
 	readonly getVerification?: () => VerificationCoordinator | undefined;
 	readonly bash?: Pick<
@@ -154,6 +159,8 @@ export function isLaneProcessTool(name: string): boolean {
 export interface LaneToolSurface {
 	/** Fresh tools owned by this lane only; no foreground tool instances or extension state leak in. */
 	tools: AgentTool[];
+	/** Install this attempt’s trusted task controls for the direct surface and nested calls. */
+	bindAttemptTools(tools: readonly AgentTool[]): AgentTool[];
 	/** Release exact mutation payload leases owned by this isolated lane. */
 	dispose(): Promise<void>;
 	/** Exact names after profile globs are expanded. Safe to persist in a capability envelope. */
@@ -196,8 +203,12 @@ export interface LaneToolSurface {
 
 /** One admitted call of a lane, as it starts and as it ends. */
 export interface LaneToolExecutionObserver {
-	start(toolCallId: string, toolName: string, args: unknown): void;
-	end(toolCallId: string, result: unknown): void;
+	start(toolCallId: string, toolName: string, args: unknown, parentToolCallId?: string): void;
+	end(
+		toolCallId: string,
+		result: Awaited<ReturnType<AgentTool["execute"]>> | undefined,
+		addNote?: (text: string) => void,
+	): void;
 }
 
 export interface LaneToolSurfaceOptions {
@@ -322,6 +333,7 @@ function createLaneTools(
 	bindTool?: (tool: AgentTool) => AgentTool,
 	shared: SharedLaneToolOptions = {},
 	nestedHost?: NestedCallHost,
+	getNestedTools?: () => readonly AgentTool[],
 ): AgentTool[] {
 	const packing =
 		shared.artifactStore && names.includes("artifact_retrieve") ? { artifactStore: shared.artifactStore } : {};
@@ -361,6 +373,18 @@ function createLaneTools(
 			: []),
 		["write", () => createWriteTool(cwd, { intentController: fileMutationIntents })],
 		["edit", () => createEditTool(cwd, { ...shared.edit, intentController: fileMutationIntents })],
+		...(nestedHost && getNestedTools
+			? ([
+					["search", () => createCodeModeSearchTool(getNestedTools)],
+					[
+						"execute",
+						() =>
+							createCodeModeExecuteTool(
+								codeModeOptions(shared.codeMode ?? {}, getNestedTools, nestedHost.admit),
+							),
+					],
+				] as const)
+			: []),
 		[TOOL_SCHEMA_SEARCH_NAME, () => wrapToolDefinition(createToolSchemaSearchDefinition())],
 		[
 			PYTHON_LANE_TOOL_NAME,
@@ -369,7 +393,6 @@ function createLaneTools(
 					...shared.python,
 					mutationScope,
 					...(shellSessionKey ? { mutationAnnouncer: shellSessionKey } : {}),
-					...(nestedHost ? { toolBridge: nestedHost } : {}),
 				}),
 		],
 	]);
@@ -508,6 +531,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 		options.toolManifests?.some((manifest) => manifest.toolName === TOOL_SCHEMA_SEARCH_NAME) === true;
 	const builtInCandidateNames = [
 		...READ_ONLY_LANE_TOOL_NAMES,
+		...(options.sharedToolOptions?.codeMode?.enabled !== false ? CODEMODE_PROMPT_TOOL_NAMES : []),
 		...(schemaSearchCapable ? [TOOL_SCHEMA_SEARCH_NAME] : []),
 		...(options.memoryBroker ? WORKER_MEMORY_BROKER_TOOL_NAMES : []),
 		...(writeCapable ? WRITE_LANE_TOOL_NAMES : []),
@@ -786,18 +810,23 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 		: processToolOptions;
 	// A lookup request or a script's tool call runs through the lane's watched, path-alias-expanded tools (credential
 	// guard, task binding and protected-path watch inside their `execute`, without top-level call attribution), resolved
-	// late because lookup and python are among them. A tool the lane did not materialize does not resolve, so it is refused.
+	// late because the catalog includes the attempt’s host controls. A tool the lane did not materialize does not resolve, so it is refused.
 	const getPathAliasTable = options.getPathAliasTable;
 	let laneToolsByName: ReadonlyMap<string, AgentTool> = new Map();
+	let attemptTools: ReadonlyMap<string, AgentTool> | undefined;
+	let catalog: readonly AgentTool[] = [];
+	const getNestedTools = () => catalog;
+	const executionObservers = new Set<LaneToolExecutionObserver>();
 	const nestedHost: NestedCallHost = {
 		resolveTool: (name) => laneToolsByName.get(name),
-		admit: async (_parentToolCallId, call, signal) => {
-			if (call.toolName === LOOKUP_TOOL_NAME || call.toolName === "python") {
+		admit: async (parentToolCallId, call, signal) => {
+			if (!isWorkerCodeModeChild(call.toolName)) {
 				return { kind: "refused", reason: `${call.toolName} cannot run as a sub-call of another tool call` };
 			}
 			const args = getPathAliasTable ? expandParams(getPathAliasTable(), call.args, true) : call.args;
 			// The same checks a standalone call faces (grant, budget, edge, path), with no attribution of the sub-call of its own.
-			const refused = await admission.admitNested(call.toolName, args, signal);
+			const hostTool = attemptTools?.has(call.toolName);
+			const refused = hostTool ? undefined : await admission.admitNested(call.toolName, args, signal);
 			signal?.throwIfAborted();
 			toolUsage.assertOpen();
 			admission.assertHealthy();
@@ -807,15 +836,37 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 					reason: refused.reason ?? "refused by this lane's tool policy",
 					correction: refused.correction,
 				};
+			const observers: LaneToolExecutionObserver[] = [];
+			const settle = (result?: Awaited<ReturnType<AgentTool["execute"]>>): string[] => {
+				const notes: string[] = [];
+				for (const observer of observers.splice(0).reverse()) {
+					observer.end(call.id, result, (text) => notes.push(text));
+				}
+				toolUsage.settle(call.id, result?.usage);
+				return notes;
+			};
 			return {
 				kind: "admitted",
 				start() {
 					signal?.throwIfAborted();
 					toolUsage.assertOpen();
 					admission.assertHealthy();
+					for (const observer of executionObservers) {
+						observers.push(observer);
+						observer.start(call.id, call.toolName, args, parentToolCallId);
+					}
 				},
-				finish: async (result, isError) => ({ content: result.content, details: result.details, isError }),
-				abandon() {},
+				finish: async (result, isError) => {
+					const notes = settle(result);
+					return {
+						content: [...result.content, ...notes.map((text) => ({ type: "text" as const, text }))],
+						details: result.details,
+						isError,
+					};
+				},
+				abandon() {
+					settle();
+				},
 				// A lane's admission claims nothing a start would spend.
 				consume() {},
 			};
@@ -839,6 +890,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 			options.bindTool,
 			sharedToolOptions,
 			nestedHost,
+			getNestedTools,
 		);
 	} catch (error) {
 		runEnvironment?.dispose();
@@ -860,7 +912,6 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 					: tool,
 			)
 		: rawTools;
-	const executionObservers = new Set<LaneToolExecutionObserver>();
 	const admittedTools = watchedTools.map((tool) =>
 		wrapToolExecution(tool, (executor) => ({
 			...executor,
@@ -905,10 +956,28 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 			)
 		: watchedTools;
 
-	laneToolsByName = new Map(nestedTools.map((tool) => [tool.name, tool]));
+	catalog = nestedTools
+		.filter((tool) => isWorkerCodeModeChild(tool.name))
+		.map((tool) =>
+			wrapToolExecution(tool, (executor) => ({
+				...executor,
+				execute: (id, ...args) => toolUsage.run(id, () => executor.execute(id, ...args)),
+			})),
+		);
+	laneToolsByName = new Map(catalog.map((tool) => [tool.name, tool]));
 
 	return {
 		tools,
+		bindAttemptTools(hostTools) {
+			toolUsage.assertOpen();
+			const hosts = new Map(hostTools.map((tool) => [tool.name, tool]));
+			if (attemptTools || hosts.size !== hostTools.length || tools.some((tool) => hosts.has(tool.name))) {
+				throw new Error("Worker host tools conflict with an existing lane binding.");
+			}
+			attemptTools = hosts;
+			catalog = [...catalog, ...hostTools];
+			return [...tools, ...hostTools];
+		},
 		dispose: () =>
 			settleIndependentLifecycle(
 				[

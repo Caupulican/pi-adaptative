@@ -28,6 +28,7 @@ export async function runJourney9(): Promise<void> {
 		{
 			name: "journey-9",
 			journey: 9,
+			settings: { codeMode: { surface: "hybrid" } },
 			warningAllowances: [
 				/^Worker worker-\d+ provider request failed \(server_error\); retrying in \d+s \(attempt [23]\/3\)\.$/,
 			],

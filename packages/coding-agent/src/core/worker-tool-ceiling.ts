@@ -108,6 +108,8 @@ export const WORKER_PROCESS_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
 	"bash",
 	"python",
 	"run_process",
+	"search",
+	"execute",
 	TOOL_SCHEMA_SEARCH_NAME,
 	"artifact_retrieve",
 	"skill",

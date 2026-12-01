@@ -39,12 +39,16 @@ import { ownerCallDigest, renderOwnerDraftCall } from "./autonomy/owner-draft-re
 import { enforceRepoTierBoundary, type RepoTier } from "./autonomy/repo-tier-policy.ts";
 import type { ToolDecision } from "./autonomy-status/tool-manifest.ts";
 import type { OwnerDraftView } from "./channels/owner-channel-types.ts";
+import {
+	CODEMODE_EXECUTE_TOOL_NAME,
+	CODEMODE_SEARCH_TOOL_NAME,
+	isForegroundFileOrRepoToolName,
+} from "./codemode/receipt.ts";
 import { type HarnessNotice, wordedNotice } from "./harness-notice.ts";
 import { englishText } from "./language/interface-text.ts";
 import { boundedRedactedDiagnosticText, MAX_RETAINED_DIAGNOSTIC_CHARS } from "./security/secret-text.ts";
 import type { SessionCapabilities } from "./session-standing.ts";
 import { isNestedCallPurpose, type NestedCallPurpose } from "./tools/nested-tool-call.ts";
-import { isToolBridgeToolName } from "./tools/tool-bridge-policy.ts";
 import {
 	entryTurnOrigin,
 	isRemoteOwnerOrigin,
@@ -895,7 +899,12 @@ async function enforceRemoteOwnerEdge(
 ): Promise<BeforeToolCallResult | undefined> {
 	const ended = remoteOwnerEnded(deps, origin, toolName);
 	if (ended) return { block: true, ...ended };
-	if (origin.routineRef && !isToolBridgeToolName(toolName)) {
+	if (
+		origin.routineRef &&
+		!isForegroundFileOrRepoToolName(toolName) &&
+		toolName !== CODEMODE_SEARCH_TOOL_NAME &&
+		toolName !== CODEMODE_EXECUTE_TOOL_NAME
+	) {
 		const reason = "phone task follow-ups can use only the foreground file and repository tools";
 		return { block: true, ...remoteOwnerTypedOnly(deps, toolName, reason) };
 	}

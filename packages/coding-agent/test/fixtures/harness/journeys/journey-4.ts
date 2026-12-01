@@ -4,7 +4,7 @@ import { runJourney4AwayChannelsPhase, runJourney4ChannelsPhase } from "./journe
 import { runJourney4GmailPhase } from "./journey-4-gmail.ts";
 import { runJourney4OrchestrationGatePhase } from "./journey-4-orchestration-gate.ts";
 import { runJourney4PhoneTaskControls } from "./journey-4-phone-tasks.ts";
-import { runJourney4PiToolsBridgePhase } from "./journey-4-pi-tools-bridge.ts";
+import { runJourney4CodeModePhase } from "./journey-4-pi-tools-bridge.ts";
 import { runJourney4RoutineProgressPhase } from "./journey-4-routine-progress.ts";
 import { runJourney4SlackPhase } from "./journey-4-slack.ts";
 import { runJourney4SystemOneToolPhase } from "./journey-4-systemone-tool.ts";
@@ -36,7 +36,8 @@ export async function runJourney4(): Promise<void> {
 			journey: 4,
 			virtualNetwork: true,
 			// Orchestration enabled: the root orchestrates and its workers carry out the work (the other journeys run the root directly).
-			settings: { orchestrator: { delegationGate: true } },
+			// Retain explicit hybrid coverage alongside the Pure Code Mode journeys (journey-4-pi-tools-bridge and journey-12-restart-handoff).
+			settings: { codeMode: { surface: "hybrid" }, orchestrator: { delegationGate: true } },
 			warningAllowances: [
 				// Each refusal of the delegation gate is disclosed once to the owner: exact prefix, the refused operation after it.
 				/^This session delegates task work: .+$/,
@@ -58,7 +59,7 @@ export async function runJourney4(): Promise<void> {
 			await runJourney4SlackPhase(world);
 			await runJourney4GmailPhase(world);
 			await runJourney4SystemOneToolPhase(world);
-			await runJourney4PiToolsBridgePhase(world);
+			await runJourney4CodeModePhase(world);
 			await runJourney4RoutineProgressPhase(world);
 			await runJourney4WatchPhase(world);
 			// Last: it advances the clock of the channels' alarm, which every session of the world shares.

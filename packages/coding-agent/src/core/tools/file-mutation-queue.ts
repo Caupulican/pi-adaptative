@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { isMissingPathError } from "../util/filesystem-errors.ts";
 import { waitInQueue } from "./abortable-queue-wait.ts";
 
@@ -165,8 +165,6 @@ export class MutationLockScope {
 	users = 0;
 	/** Live named command runs, keyed by the exact announcing-session and tool-call-id tuple. */
 	private readonly exclusiveHolds = new Map<string, ExclusiveHold>();
-	/** Sub-calls a named command run carries (see {@link carryCall}): the sub-call's identity to the run's hold identity. */
-	private readonly carriedCalls = new Map<string, string>();
 	/** A disposed scope leaves the registry only once nothing in it is still live. */
 	private disposeRequested = false;
 
@@ -182,8 +180,7 @@ export class MutationLockScope {
 			this.drainWaiters.size === 0 &&
 			this.announcements.size === 0 &&
 			this.earlierCallWaiters.size === 0 &&
-			this.exclusiveHolds.size === 0 &&
-			this.carriedCalls.size === 0
+			this.exclusiveHolds.size === 0
 		);
 	}
 
@@ -312,15 +309,28 @@ export class MutationLockScope {
 
 	retire(callId: string, announcer?: string): void {
 		if (!this.announcements.delete(ownedCallId(callId, announcer))) return;
+		let hasOtherForOwner = false;
+		for (const item of this.announcements.values()) {
+			if (item.announcer === announcer) {
+				hasOtherForOwner = true;
+				break;
+			}
+		}
+		if (!hasOtherForOwner) this.announcedBatchIds.delete(announcer);
 		this.releaseClearedWaiters();
 		this.settle();
 	}
 
 	/** The announcement stops being "pending": it joined the lock, or it never will. */
-	private markAnnouncementJoined(callId: string | undefined, announcer: string | undefined): void {
+	private markAnnouncementJoined(
+		callId: string | undefined,
+		announcer: string | undefined,
+		expected?: ToolCallAnnouncement,
+	): void {
 		if (callId === undefined) return;
 		const announcement = this.announcements.get(ownedCallId(callId, announcer));
 		if (!announcement || announcement.joined) return;
+		if (expected !== undefined && announcement !== expected) return;
 		announcement.joined = true;
 		this.releaseClearedWaiters();
 	}
@@ -374,6 +384,7 @@ export class MutationLockScope {
 		const holdId = options?.holdId;
 		const announcer = options?.announcer;
 		const holdIdentity = holdId === undefined ? undefined : ownedCallId(holdId, announcer);
+		const initialAnnouncement = holdIdentity === undefined ? undefined : this.announcements.get(holdIdentity);
 		// Declared synchronously, before any await: from here on a later-emitted mutation knows there is
 		// a command run ahead of it that has not taken the lock yet.
 		const group: LockGroup = this.declareAnnouncedShellRun(holdId, announcer) ? "shell" : "exclusive";
@@ -382,9 +393,11 @@ export class MutationLockScope {
 		const unregister = (): void => {
 			hold.done = true;
 			hold.release = undefined;
-			// A run that never joined the lock never will: a mutation ordered behind this announcement
-			// must stop waiting at this run's terminal, not at the host's retire.
-			this.markAnnouncementJoined(holdId, announcer);
+			// A run that never joined the lock never will: only mark the exact announcement this hold declared,
+			// never a later wave that reused the same provider call id.
+			if (initialAnnouncement !== undefined) {
+				this.markAnnouncementJoined(holdId, announcer, initialAnnouncement);
+			}
 			if (holdIdentity !== undefined && this.exclusiveHolds.get(holdIdentity) === hold)
 				this.exclusiveHolds.delete(holdIdentity);
 			this.settle();
@@ -465,31 +478,6 @@ export class MutationLockScope {
 		hold.release = undefined;
 		release();
 		return true;
-	}
-
-	/**
-	 * Let the file mutation of `childCallId` run inside the place the named command run `holdId` holds in the lock: a
-	 * script's own tool call is part of that run, and joining the mutation group (or the per-file queue, where a writer
-	 * waiting for this lock may stand first) would wait for the very run that is waiting for it. The run orders its own
-	 * carried mutations and keeps its hold until every one has settled; the returned release ends the carry.
-	 */
-	carryCall(holdId: string, childCallId: string, announcer: string | undefined): () => void {
-		const child = ownedCallId(childCallId, announcer);
-		const hold = ownedCallId(holdId, announcer);
-		this.carriedCalls.set(child, hold);
-		return () => {
-			if (this.carriedCalls.get(child) !== hold) return;
-			this.carriedCalls.delete(child);
-			this.settle();
-		};
-	}
-
-	/** Whether `callId` is carried by a named command run that holds its place in the lock right now. */
-	carriesCall(callId: string | undefined, announcer: string | undefined): boolean {
-		if (callId === undefined) return false;
-		const holdIdentity = this.carriedCalls.get(ownedCallId(callId, announcer));
-		const hold = holdIdentity === undefined ? undefined : this.exclusiveHolds.get(holdIdentity);
-		return hold !== undefined && !hold.done && hold.release !== undefined;
 	}
 
 	/** Join the mutation group and mark this call's announcement covered by the holders. */
@@ -589,16 +577,6 @@ export function retireToolCall(callId: string, scope?: string, announcer?: strin
 	getMutationLockScope(scope).retire(callId, announcer);
 }
 
-/** See {@link MutationLockScope.carryCall}: a sub-call of the named run `holdId` mutates inside that run's hold. */
-export function carryNestedMutation(
-	holdId: string,
-	childCallId: string,
-	scope?: string,
-	announcer?: string,
-): () => void {
-	return getMutationLockScope(scope).carryCall(holdId, childCallId, announcer);
-}
-
 /** Wait until no mutation announced EARLIER than `callId` is still pending. */
 export function waitForAnnouncedMutations(
 	callId: string | undefined,
@@ -645,10 +623,22 @@ async function getMutationQueueKey(filePath: string): Promise<string> {
 	try {
 		return await realpath(resolvedPath);
 	} catch (error) {
-		if (isMissingPathError(error)) {
-			return resolvedPath;
+		if (!isMissingPathError(error)) throw error;
+		// Walk up missing segments so concurrent creates through symlinked parent directories share one canonical key.
+		const missingParts: string[] = [];
+		let cursor = resolvedPath;
+		while (true) {
+			const parent = dirname(cursor);
+			if (parent === cursor) return resolvedPath;
+			missingParts.unshift(basename(cursor));
+			cursor = parent;
+			try {
+				const realParent = await realpath(cursor);
+				return join(realParent, ...missingParts);
+			} catch (parentError) {
+				if (!isMissingPathError(parentError)) throw parentError;
+			}
 		}
-		throw error;
 	}
 }
 
@@ -669,13 +659,6 @@ export async function withFileMutationQueue<T>(
 	backend: FileMutationQueueBackend = localFileMutationQueueBackend,
 	options?: { signal?: AbortSignal; callId?: string; scope?: string; announcer?: string },
 ): Promise<T> {
-	// A mutation a holding command run carries (a script's own tool call) is part of that run. The run holds its
-	// scope's lock, so no other mutation of the scope is running or can start, and the run orders its own mutations
-	// (tool-bridge.ts). Queuing it behind a writer that waits for that lock would wait for the very run waiting for it.
-	if (getMutationLockScope(options?.scope).carriesCall(options?.callId, options?.announcer)) {
-		if (options?.signal?.aborted) throw options.signal.reason;
-		return fn();
-	}
 	let state = backendQueues.get(backend);
 	if (!state) {
 		state = { queues: new Map(), registration: Promise.resolve() };
@@ -735,12 +718,16 @@ export async function withFileMutationQueue<T>(
 		// counted and let a command run start while mutations are still in flight.
 		if (holdsLock) scope?.releaseLock();
 		// The outer abort race can win after registration published its queue entry but before its
-		// promise resumes here. Cleanup follows the entry itself, not only the successful await.
+		// promise resumes here. Cleanup waits until our chained tail settles (and identity confirms
+		// we are still the map tail) so cancelling a waiter never clears an earlier active holder.
 		if (registeredQueue) {
-			registeredQueue.releaseNext();
-			if (queues.get(registeredQueue.key) === registeredQueue.chainedQueue) {
-				queues.delete(registeredQueue.key);
-			}
+			const entry = registeredQueue;
+			entry.releaseNext();
+			void entry.chainedQueue.finally(() => {
+				if (queues.get(entry.key) === entry.chainedQueue) {
+					queues.delete(entry.key);
+				}
+			});
 		}
 	}
 }

@@ -1,3 +1,4 @@
+import type { ImageContent } from "@caupulican/pi-ai";
 import { validateToolArguments } from "@caupulican/pi-ai/validation";
 import {
 	type AgentTool,
@@ -18,7 +19,7 @@ import {
 } from "./tool-output-fidelity.ts";
 
 /**
- * A tool call made from inside another admitted tool call (a `lookup` request, a `python` script's `pi_tools` call).
+ * A tool call made from inside another admitted tool call (a `lookup` request, an `execute` tool call).
  * The carrying tool owns no authority of its own: each sub-call is resolved to the session's registered executor
  * for its tool, validated against that tool's schema, bound by that tool's own `bindInvocation`, admitted by the
  * surface (see {@link NestedCallAdmitter}) and executed by that tool's own `execute`. A sub-call the surface refuses
@@ -128,6 +129,12 @@ interface NestedOutputEvidence {
 
 export interface NestedCallOutcome extends NestedOutputEvidence {
 	status: NestedCallStatus;
+	/** Physical body outcome before result hooks adjust the model-visible status. */
+	bodySucceeded?: boolean;
+	/** Set when cancellation hit the call or its admission/hooks via the supplied AbortSignal. */
+	abortedReason?: string;
+	/** Bounded, policy-finalized image blocks returned by the nested tool call. */
+	images?: readonly ImageContent[];
 	/** The tool's text; a refusal or a thrown failure reads `refused: <reason>` / `error: <message>`. */
 	text: string;
 	/** The bare reason of a refusal or a thrown failure. */
@@ -153,12 +160,17 @@ function describeError(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-/** A thrown refusal is a guard answering before the operation; any other throw is a failed operation. */
-function outcomeFromThrown(error: unknown): NestedCallOutcome {
+/** A thrown refusal is a guard answering before the operation; cancellation preserves abort reason; any other throw is failed. */
+function outcomeFromThrown(error: unknown, signal?: AbortSignal): NestedCallOutcome {
 	const denial = readAgentToolPolicyDeniedError(error);
 	if (denial) return refusedNestedOutcome(denial.message, denial.correction);
 	const execution = readAgentToolExecutionError(error);
 	if (execution?.failureCode === "credential_access_blocked") return refusedNestedOutcome(execution.message);
+	if (signal?.aborted) {
+		const abortMessage = signal.reason !== undefined ? describeError(signal.reason) : describeError(error);
+		const reason = abortMessage || "aborted";
+		return { status: "error", text: `error: ${reason}`, reason, abortedReason: reason };
+	}
 	return errorOutcome(describeError(error));
 }
 
@@ -177,7 +189,7 @@ function finalizedEvidence(
 		return {
 			...evidence,
 			producer: { ...producer, clipped: true },
-			readContinuation: "read the file as its own call to see the image",
+			readContinuation: "attached in the execute tool result",
 		};
 	}
 	if (
@@ -221,7 +233,7 @@ function contentText(content: AgentToolResult<unknown>["content"]): string {
 		.map((block) => block.text)
 		.join("\n");
 	if (images === 0) return text;
-	return `${text}${text ? "\n" : ""}[${images} image${images === 1 ? "" : "s"} omitted; read the file as its own call to see it]`;
+	return `${text}${text ? "\n" : ""}[${images} attached image${images === 1 ? "" : "s"} included in the execute tool result]`;
 }
 
 /** A sub-call is never handed off: it runs in its foreground form, the one a call that asked for a background task gets. */
@@ -268,7 +280,7 @@ export async function startNestedCall(
 		);
 	} catch (error) {
 		binding?.release();
-		signal?.throwIfAborted();
+		if (signal?.aborted) return { settled: outcomeFromThrown(error, signal) };
 		return { settled: refusedNestedOutcome(`not admitted (${describeError(error)})`) };
 	}
 	if (admission.kind === "refused") {
@@ -280,11 +292,19 @@ export async function startNestedCall(
 		args,
 		run: async () => {
 			try {
+				if (signal?.aborted) {
+					admission.abandon();
+					return outcomeFromThrown(signal.reason, signal);
+				}
 				try {
 					admission.start();
 				} catch (error) {
 					admission.abandon();
-					return outcomeFromThrown(error);
+					return outcomeFromThrown(error, signal);
+				}
+				if (signal?.aborted) {
+					admission.abandon();
+					return outcomeFromThrown(signal.reason, signal);
 				}
 				let result: AgentToolResult<unknown>;
 				let thrown: NestedCallOutcome | undefined;
@@ -296,32 +316,51 @@ export async function startNestedCall(
 						admission.abandon();
 						return refusedNestedOutcome(denial.message, denial.correction);
 					}
-					thrown = outcomeFromThrown(error);
+					thrown = outcomeFromThrown(error, signal);
 					result = { content: [{ type: "text", text: thrown.text }], details: undefined, isError: true };
 				}
 				const originalText = result.content[0]?.type === "text" ? result.content[0].text : undefined;
 				const originalRangeFooter = isPlainRecord(result.details) ? result.details.completeRangeFooter : undefined;
 				let content = result.content;
-				let isError = thrown !== undefined || result.isError === true;
+				const bodySucceeded = thrown === undefined && result.isError !== true;
+				let isError = !bodySucceeded;
 				let hookNote = "";
+				let hookAborted: string | undefined;
 				let evidence: NestedOutputEvidence = {};
+				let finishedImages: ImageContent[] = [];
 				try {
 					const finished = await admission.finish(result, isError, signal);
 					({ content, isError } = finished);
 					evidence = finalizedEvidence(toolName, finished.details, content, originalText, originalRangeFooter);
+					finishedImages = content.filter((block): block is ImageContent => block.type === "image");
 				} catch (error) {
+					if (signal?.aborted) {
+						hookAborted = signal.reason !== undefined ? describeError(signal.reason) : describeError(error);
+					}
 					// The operation ran; a failed result hook is told, not turned into a different result.
 					hookNote = `\n[result hooks failed: ${describeError(error)}]`;
 				}
 				if (thrown) return thrown;
+				if (hookAborted !== undefined) {
+					return {
+						status: "error",
+						bodySucceeded,
+						abortedReason: hookAborted || "aborted",
+						reason: hookAborted || "aborted",
+						text: `${contentText(content)}${hookNote}`,
+						...evidence,
+					};
+				}
 				return {
 					status: isError ? "error" : "ok",
+					bodySucceeded,
 					text: `${contentText(content)}${hookNote}`,
+					...(finishedImages.length > 0 ? { images: finishedImages } : {}),
 					...evidence,
 				};
 			} catch (error) {
 				// A sub-call settles as its own outcome; whatever went wrong around it never rejects its siblings.
-				return outcomeFromThrown(error);
+				return outcomeFromThrown(error, signal);
 			} finally {
 				binding?.release();
 			}

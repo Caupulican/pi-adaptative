@@ -342,6 +342,7 @@ export async function runWorkerModelHandoffJourney(): Promise<void> {
 		{
 			name: "worker-model-handoff",
 			journey: 11,
+			settings: { codeMode: { surface: "hybrid" } },
 			warningAllowances: [...CREDENTIAL_HANDOFF_WARNINGS],
 			repository: { committed: { "src/limits.ts": ORIGINAL_LIMITS, "src/evidence.txt": HISTORY } },
 			files: { [LIMITS_PATH]: ORIGINAL_LIMITS, [projectPath("src", "evidence.txt")]: HISTORY },

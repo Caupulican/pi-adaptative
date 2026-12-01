@@ -1,0 +1,169 @@
+/**
+ * Execution reports, mutation-path receipts, and failure-evidence formatting for confined CodeMode tool calls.
+ */
+
+import { type AgentToolFailureReceipt, readAgentToolFailureReceipt } from "../../kernel/tool-failure-receipt.ts";
+import { isPlainRecord } from "../util/value-guards.ts";
+import { MAX_CODEMODE_CALLS, type ToolErrorKind } from "./limits.ts";
+
+export const CODEMODE_SEARCH_TOOL_NAME = "search";
+export const CODEMODE_EXECUTE_TOOL_NAME = "execute";
+export const CODEMODE_PROMPT_TOOL_NAMES = [CODEMODE_SEARCH_TOOL_NAME, CODEMODE_EXECUTE_TOOL_NAME] as const;
+
+export const FOREGROUND_FILE_AND_REPO_TOOL_NAMES = [
+	"read",
+	"grep",
+	"find",
+	"ls",
+	"repo_read",
+	"edit",
+	"write",
+] as const;
+
+const FOREGROUND_FILE_AND_REPO_TOOL_SET: ReadonlySet<string> = new Set(FOREGROUND_FILE_AND_REPO_TOOL_NAMES);
+
+export function isForegroundFileOrRepoToolName(name: string): boolean {
+	return FOREGROUND_FILE_AND_REPO_TOOL_SET.has(name);
+}
+
+export const CODEMODE_MUTATION_TOOL_NAMES: ReadonlySet<string> = new Set(["edit", "write"]);
+
+export function isCodeModeMutationTool(name: string): boolean {
+	return CODEMODE_MUTATION_TOOL_NAMES.has(name);
+}
+
+export type CodeModeOutcome = "ok" | ToolErrorKind;
+
+export interface CodeModeTraceEntry {
+	readonly n: number;
+	readonly tool: string;
+	readonly outcome: CodeModeOutcome;
+	readonly ms: number;
+	readonly reason?: string;
+}
+
+export interface CodeModeReport {
+	readonly tools: readonly string[];
+	readonly calls: number;
+	readonly byTool: Readonly<Record<string, number>>;
+	readonly outcomes: Readonly<Record<CodeModeOutcome, number>>;
+	readonly ms: number;
+	readonly steps?: number;
+	readonly logsTruncated?: boolean;
+	readonly trace: readonly CodeModeTraceEntry[];
+	readonly changedPaths?: readonly string[];
+	readonly settledMutations?: number;
+}
+
+/**
+ * Host-observed paths modified by admitted, succeeded `edit`/`write` calls inside a CodeMode run.
+ * Accepts either `CodeModeToolDetails` (`{ codeMode: ... }`), a failure receipt (`{ codeMode: ... }`),
+ * or a bare `CodeModeReport`-shaped object.
+ */
+export function readCodeModeChangedPaths(details: unknown): readonly string[] {
+	if (!isPlainRecord(details)) return [];
+	const candidate = isPlainRecord(details.codeMode) ? details.codeMode : details;
+	const { tools, outcomes, changedPaths } = candidate;
+	if (!Array.isArray(tools) || !tools.some((name) => typeof name === "string" && isCodeModeMutationTool(name))) {
+		return [];
+	}
+	if (!isPlainRecord(outcomes)) return [];
+	const okCount = candidate.settledMutations ?? outcomes.ok;
+	if (typeof okCount !== "number" || !Number.isSafeInteger(okCount) || okCount <= 0) return [];
+	if (
+		!Array.isArray(changedPaths) ||
+		changedPaths.length === 0 ||
+		changedPaths.length > MAX_CODEMODE_CALLS ||
+		changedPaths.length > okCount
+	) {
+		return [];
+	}
+	const unique: string[] = [];
+	for (const entry of changedPaths) {
+		if (typeof entry !== "string" || entry.length === 0) return [];
+		if (!unique.includes(entry)) unique.push(entry);
+	}
+	return unique;
+}
+
+/**
+ * Preserve settled file-mutation evidence in a bounded failure receipt without carrying stdout or trace diagnostics.
+ */
+export function codeModeFailureReceipt(
+	report: CodeModeReport | undefined,
+	base?: AgentToolFailureReceipt,
+): AgentToolFailureReceipt | undefined {
+	if (!report?.changedPaths?.length) return base;
+	const observed = report.changedPaths;
+	const baseReceipt = readAgentToolFailureReceipt(base);
+	// Keep mutation tools first so a run touching >32 distinct tools still preserves mutation provenance within receipt bounds.
+	const boundedTools = [...report.tools]
+		.sort((left, right) => Number(isCodeModeMutationTool(right)) - Number(isCodeModeMutationTool(left)))
+		.slice(0, 32);
+	const build = (paths: readonly string[]) =>
+		readAgentToolFailureReceipt({
+			...baseReceipt,
+			codeMode: {
+				tools: boundedTools,
+				outcomes: { ok: report.outcomes.ok },
+				...(report.settledMutations !== undefined ? { settledMutations: report.settledMutations } : {}),
+				changedPaths: paths,
+				omittedChangedPaths: observed.length - paths.length,
+			},
+		});
+	let accepted = build([]);
+	const fitted: string[] = [];
+	for (const path of observed) {
+		const next = build([...fitted, path]);
+		if (!next) continue;
+		fitted.push(path);
+		accepted = next;
+	}
+	return accepted ?? base;
+}
+
+function renderCountList(counts: Readonly<Record<string, number>>): string {
+	const items: string[] = [];
+	for (const key of Object.keys(counts)) {
+		const amount = counts[key];
+		if (amount > 0) items.push(`${amount} ${key}`);
+	}
+	return items.join(", ");
+}
+
+/** One-line summary suitable for TUI status rows: `12 tool calls, 1 refused`. */
+export function summarizeCodeModeReport(report: CodeModeReport): string {
+	const failures: Record<string, number> = {
+		refused: report.outcomes.refused,
+		error: report.outcomes.error,
+		limit: report.outcomes.limit,
+		cancelled: report.outcomes.cancelled,
+	};
+	const failedSummary = renderCountList(failures);
+	const noun = report.calls === 1 ? "tool call" : "tool calls";
+	return failedSummary ? `${report.calls} ${noun}, ${failedSummary}` : `${report.calls} ${noun}`;
+}
+
+function formatTraceEntry(entry: CodeModeTraceEntry): string {
+	const base = `#${entry.n} ${entry.tool} ${entry.outcome} ${entry.ms} ms`;
+	return entry.reason ? `${base}: ${entry.reason}` : base;
+}
+
+/** Bounded multi-line trace of the nested tool calls made during an `execute` run. */
+export function formatCodeModeReport(report: CodeModeReport): string {
+	const stepsPart = report.steps !== undefined ? `, ${report.steps} steps` : "";
+	if (report.calls === 0) {
+		return `[execute: no tool calls; ${report.ms} ms${stepsPart}]`;
+	}
+	const rows = [
+		`[execute: ${report.calls} call${report.calls === 1 ? "" : "s"} (${renderCountList(report.byTool)}): ${renderCountList(report.outcomes)}; ${report.ms} ms${stepsPart}]`,
+	];
+	for (const entry of report.trace) {
+		rows.push(formatTraceEntry(entry));
+	}
+	const omitted = report.calls - report.trace.length;
+	if (omitted > 0) {
+		rows.push(`[${omitted} more calls not listed]`);
+	}
+	return rows.join("\n");
+}

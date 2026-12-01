@@ -8,6 +8,7 @@ import type { AgentSession } from "../../core/agent-session.ts";
 import type { LaneRecord } from "../../core/autonomy/lane-tracker.ts";
 import { CacheClock } from "../../core/cache-clock.ts";
 import type { CiStatusSource } from "../../core/ci-status-view.ts";
+import { advisorBadge } from "../../core/codemode/wiring.ts";
 import { expandMessageTextForDisplay } from "../../core/context/path-alias-display.ts";
 import type { ActiveChatTarget, PersistentBotView } from "../../core/delegation/persistent-bot-team-store.ts";
 import type { FooterDataProvider } from "../../core/footer-data-provider.ts";
@@ -32,7 +33,7 @@ import {
 } from "../../core/provider-admission/usage-overview.ts";
 import { onPullRequestChange, peekPullRequestView, refreshPullRequestView } from "../../core/pull-request-view.ts";
 import { SessionWatchCount } from "../../core/routines/routine-watch-arming.ts";
-import type { WorkbenchSettings } from "../../core/settings/settings-schema.ts";
+import type { AdvisorSettings, WorkbenchSettings } from "../../core/settings/settings-schema.ts";
 import type { TaskStepStatus } from "../../core/tasks/task-state.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";
@@ -69,6 +70,7 @@ import { WorkbenchViewProjection } from "./workbench-view-projection.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface InteractiveLayoutSettingsSource {
+	getAdvisorSettings?(): AdvisorSettings;
 	getWorkbenchSettings(): Required<WorkbenchSettings>;
 	setWorkbenchSetting<K extends keyof WorkbenchSettings>(key: K, value: Required<WorkbenchSettings>[K]): void;
 	setWorkbenchSettings(values: Partial<Required<WorkbenchSettings>>): void;
@@ -802,6 +804,7 @@ export class InteractiveLayout {
 			getCacheRemainingMs: () => this.cacheClock.remainingMs(),
 			getAutonomyStatus: () => port.footerDataProvider.getAutonomyStatus(),
 			getExtensionStatuses: () => port.footerDataProvider.getExtensionStatuses(),
+			getAdvisorBadge: () => advisorBadge(port.getSettings().getAdvisorSettings?.(), port.getSession().model),
 			getPeerFindingCount: () => port.getSession().getSemanticVerificationObligations().length,
 		};
 		const statusProjection = this.projectView(() =>

@@ -1,5 +1,7 @@
 import type { Model } from "@caupulican/pi-ai";
+import type { AgentTool } from "../../kernel/types.ts";
 import { composeSubagentSystemPrompt } from "../autonomy/subagent-prompt.ts";
+import { codeModePrompt, isWorkerCodeModeChild } from "../codemode/wiring.ts";
 import { enforceModelCapabilitySystemPromptBudget, type ModelCapabilityProfile } from "../model-capability.ts";
 import {
 	type ModelAdaptationProfile,
@@ -23,6 +25,7 @@ export interface WorkerModelGuidance {
 }
 
 export interface BuildWorkerSystemPromptOptions {
+	tools?: readonly AgentTool[];
 	/** Situational soul / identity snippet from shipped profile. */
 	soul?: string;
 	/** Worker role prompt or execution plan prompt. */
@@ -153,8 +156,19 @@ export function buildWorkerSystemPrompt(options: BuildWorkerSystemPromptOptions)
 					canRead: options.canReadContextFiles === true,
 				}).trim()
 			: undefined;
+	const tools = options.tools ?? [];
+	const codeMode = codeModePrompt(
+		tools.map((tool) => tool.name),
+		tools.filter((tool) => isWorkerCodeModeChild(tool.name)),
+		undefined,
+		options.modelCapability?.systemPromptMaxChars === undefined ? 700 : 180,
+	);
 	const rolePromptParts = [
 		options.rolePrompt,
+		codeMode,
+		codeMode && tools.some((tool) => tool.name === "submit_report")
+			? "Finish with await tools.submit_report(report) inside execute."
+			: undefined,
 		options.workerResourceSystemPrompt,
 		modelGuidancePrompt,
 		options.toolSelectionHints,

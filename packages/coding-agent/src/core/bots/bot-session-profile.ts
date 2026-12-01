@@ -21,6 +21,7 @@ import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
 import { laneCapabilityEnvelope } from "../autonomy/lane-envelope.ts";
 import type { SessionPrivatePathScope } from "../autonomy/worker-session-private-scope.ts";
 import { WORKER_TOOL_ADAPTER_NAMES } from "../autonomy/worker-tool-adapter-registry.ts";
+import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
 import { SELF_COMPACT_TOOL_NAME } from "../compaction/self-compaction.ts";
 import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import type { BotSessionCompilation } from "../delegation/bot-session-compile.ts";
@@ -84,7 +85,13 @@ const BOT_SESSION_GOAL_TOOL_NAMES: readonly string[] = [LEGACY_GOAL_TOOL_NAME, .
  * file and process tools only when the bot may write.
  */
 export function botSessionToolNames(canWrite: boolean): string[] {
-	const reads = [...READ_TOOL_NAMES, REPO_READ_TOOL_NAME, LOOKUP_TOOL_NAME, SYSTEM_ONE_TOOL_NAME];
+	const reads = [
+		...CODEMODE_PROMPT_TOOL_NAMES,
+		...READ_TOOL_NAMES,
+		REPO_READ_TOOL_NAME,
+		LOOKUP_TOOL_NAME,
+		SYSTEM_ONE_TOOL_NAME,
+	];
 	// A read-only bot keeps what a read-only worker keeps: the shell is judged command by command (`privatePathScope.readOnlyShell`),
 	// and so is a watched command, at arming and at every check (`WatchAdmission`), so `task_watch` widens nothing;
 	// `self_compact` touches only the session's own context. A read-only bot's workers are read-only too: their parent

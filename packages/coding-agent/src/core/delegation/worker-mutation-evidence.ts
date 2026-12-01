@@ -9,10 +9,10 @@ import type { WorkerClaim, WorkerHostFinding, WorkerRequest } from "../autonomy/
 import { hostFindingBlockerLine, uncertainWorkerMutationFinding } from "../autonomy/host-findings.ts";
 import { isLaneProcessTool } from "../autonomy/lane-tool-surface.ts";
 import { safeRealpathSync } from "../autonomy/path-scope.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME, readCodeModeChangedPaths } from "../codemode/receipt.ts";
 import { STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import { isProvablyObservationalToolCall } from "../model-router/tool-escalation.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime-state.ts";
-import { readToolBridgeChangedPaths, requestsToolBridgeMutation } from "../tools/tool-bridge-policy.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import { readWorkerActionMutationProgress } from "./worker-action-journal.ts";
 import type { AppliedActionsReport } from "./worker-actions.ts";
@@ -68,7 +68,7 @@ export class WorkerMutationEvidence {
 	readonly changedFiles: Set<string>;
 	private readonly options: WorkerMutationEvidenceOptions;
 	private readonly inFlight = new Map<string, { writeId: string; target: string }>();
-	private readonly inFlightBridgedPython = new Map<string, unknown>();
+	private readonly inFlightCodeMode = new Set<string>();
 	private uncertain: boolean;
 	private uncertaintyPersisted: boolean;
 
@@ -86,8 +86,8 @@ export class WorkerMutationEvidence {
 			// Record intent before file I/O so an abruptly interrupted process can still report it.
 			this.options.store.recordNativeWriteProgress(this.options.attemptId, writeId);
 			this.inFlight.set(toolCallId, { writeId, target });
-		} else if (toolName === "python" && requestsToolBridgeMutation(args)) {
-			this.inFlightBridgedPython.set(toolCallId, args);
+		} else if (toolName === CODEMODE_EXECUTE_TOOL_NAME) {
+			this.inFlightCodeMode.add(toolCallId);
 		}
 		if (
 			isLaneProcessTool(toolName) &&
@@ -104,12 +104,11 @@ export class WorkerMutationEvidence {
 	end(toolCallId: string, result: unknown): NativeWriteCompletion | undefined {
 		const write = this.inFlight.get(toolCallId);
 		if (!write) {
-			const pythonArgs = this.inFlightBridgedPython.get(toolCallId);
-			if (pythonArgs !== undefined) {
-				this.inFlightBridgedPython.delete(toolCallId);
+			if (this.inFlightCodeMode.delete(toolCallId)) {
 				const details = (result as { details?: unknown } | undefined)?.details;
-				for (const rawPath of readToolBridgeChangedPaths(pythonArgs, details)) {
+				for (const rawPath of readCodeModeChangedPaths(details)) {
 					const target = normalizeMutationPath(this.options.cwd, rawPath);
+					if (this.changedFiles.has(target)) continue;
 					this.recordChangedFile(target);
 					this.options.onOwnedWrite?.(target);
 				}
@@ -162,7 +161,7 @@ export class WorkerMutationEvidence {
 			this.inFlight.clear();
 			this.uncertain = true;
 		}
-		this.inFlightBridgedPython.clear();
+		this.inFlightCodeMode.clear();
 		this.persistUncertainty();
 	}
 

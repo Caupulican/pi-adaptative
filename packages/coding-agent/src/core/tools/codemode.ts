@@ -1,0 +1,412 @@
+/**
+ * CodeMode `search` and `execute` tool definitions exposing the confined JS VM and in-process tool bridge.
+ */
+
+import { Text } from "@caupulican/pi-tui";
+import {
+	type AgentTool,
+	type AgentToolErrorKind,
+	AgentToolExecutionError,
+	readAgentToolExecutionError,
+	readAgentToolPolicyDeniedError,
+} from "../../kernel/index.ts";
+import { CODEMODE_PURE_WIRE_SYMBOL } from "../../kernel/provider-tool-projection.ts";
+import { formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
+import { boundedJson } from "../codemode/bounded-json.ts";
+import { createCodeModeBridge } from "../codemode/bridge.ts";
+import { type CodeModeSourceTool, searchCodeModeCatalog } from "../codemode/catalog.ts";
+import { runConfinedScript } from "../codemode/evaluator.ts";
+import {
+	CodeModeLimitError,
+	CodeModeRuntimeError,
+	CodeModeSecurityError,
+	CodeModeSyntaxError,
+	DEFAULT_CODEMODE_MAX_CALLS,
+	DEFAULT_CODEMODE_TIMEOUT_SECONDS,
+	MAX_CODEMODE_CALLS,
+	MAX_CODEMODE_TIMEOUT_SECONDS,
+	MAX_OUTPUT_BYTES,
+	ToolError,
+} from "../codemode/limits.ts";
+import {
+	CODEMODE_EXECUTE_TOOL_NAME,
+	CODEMODE_SEARCH_TOOL_NAME,
+	type CodeModeReport,
+	codeModeFailureReceipt,
+	formatCodeModeReport,
+	summarizeCodeModeReport,
+} from "../codemode/receipt.ts";
+import type { ToolDefinition } from "../extensions/types.ts";
+import type { NestedCallHost } from "./nested-tool-call.ts";
+import { renderTextComponent } from "./render-utils.ts";
+import {
+	type CodeModeExecuteInput,
+	type CodeModeSearchInput,
+	type CodeModeToolDetails,
+	codeModeExecuteSchema,
+	codeModeSearchSchema,
+} from "./schemas/codemode.ts";
+import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
+
+/**
+ * Marker attached to `execute` when Pure Code Mode is active so `projectToolsForProvider`
+ * can identify the pure-wire surface without relying solely on tool-name checks.
+ */
+export { CODEMODE_PURE_WIRE_SYMBOL } from "../../kernel/provider-tool-projection.ts";
+
+const PROGRESS_THROTTLE_MS = 150;
+const MAX_VALUE_PREVIEW_CHARS = 240;
+const MAX_EXPANDED_RESULT_LINES = 20;
+
+const REFUSING_NESTED_HOST: NestedCallHost = {
+	resolveTool: () => undefined,
+	admit: async () => ({
+		kind: "refused",
+		reason: "this session admits no nested tool calls from execute",
+	}),
+};
+
+export interface CodeModeExecuteToolOptions {
+	readonly getTools: () => readonly CodeModeSourceTool[];
+	readonly getHost?: () => NestedCallHost | undefined;
+	readonly pureSurface?: boolean;
+}
+
+function clampBound(value: number | undefined, fallback: number, min: number, max: number): number {
+	if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
+	return Math.max(min, Math.min(max, Math.trunc(value)));
+}
+
+function resolveCodeModeTimeoutMs(timeoutSeconds: number | undefined): number {
+	return clampBound(timeoutSeconds, DEFAULT_CODEMODE_TIMEOUT_SECONDS, 1, MAX_CODEMODE_TIMEOUT_SECONDS) * 1000;
+}
+
+function serializeValue(value: unknown): string | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value === "string") return value;
+	try {
+		const pretty = boundedJson(value, {
+			maxBytes: MAX_OUTPUT_BYTES,
+			maxNodes: MAX_OUTPUT_BYTES,
+			space: 2,
+			preview: true,
+		});
+		if (pretty !== undefined) return pretty;
+	} catch {
+		return "[result exceeds the JSON output budget or is not serializable]";
+	}
+	return undefined;
+}
+
+function formatBoundedCodeModeOutput(body: string, summaryLine?: string): string {
+	const suffix = summaryLine?.trim() ?? "";
+	const combined = body && suffix ? `${body}\n\n${suffix}` : body || suffix;
+	if (!combined || Buffer.byteLength(combined, "utf8") <= MAX_OUTPUT_BYTES) {
+		return combined;
+	}
+	if (!suffix) {
+		const noticeReserve = 80;
+		const head = truncateHead(body, {
+			maxBytes: Math.max(0, MAX_OUTPUT_BYTES - noticeReserve),
+			maxLines: Number.MAX_SAFE_INTEGER,
+		});
+		const result = head.truncated
+			? `${head.content}\n[output truncated: ${formatSize(head.outputBytes)} of ${formatSize(head.totalBytes)} shown]`
+			: head.content;
+		return Buffer.byteLength(result, "utf8") <= MAX_OUTPUT_BYTES
+			? result
+			: truncateHead(result, { maxBytes: MAX_OUTPUT_BYTES, maxLines: Number.MAX_SAFE_INTEGER }).content;
+	}
+	const noticeReserve = 80;
+	const suffixReserve = Buffer.byteLength(suffix, "utf8") + 2;
+	const bodyBudget = MAX_OUTPUT_BYTES - suffixReserve - noticeReserve;
+	if (bodyBudget > 0 && body) {
+		const head = truncateHead(body, { maxBytes: bodyBudget, maxLines: Number.MAX_SAFE_INTEGER });
+		const notice = head.truncated
+			? `[output truncated: ${formatSize(head.outputBytes)} of ${formatSize(head.totalBytes)} shown]`
+			: "";
+		const boundedBody = head.content && notice ? `${head.content}\n${notice}` : head.content || notice;
+		const assembled = boundedBody ? `${boundedBody}\n\n${suffix}` : suffix;
+		if (Buffer.byteLength(assembled, "utf8") <= MAX_OUTPUT_BYTES) return assembled;
+	}
+	return truncateHead(combined, { maxBytes: MAX_OUTPUT_BYTES, maxLines: Number.MAX_SAFE_INTEGER }).content;
+}
+
+function singleLinePreview(text: string, maxChars: number): string {
+	const flat = text.replace(/\s+/g, " ").trim();
+	return flat.length <= maxChars ? flat : `${flat.slice(0, maxChars - 1)}…`;
+}
+
+function classifyExecutionFailure(error: unknown): {
+	failureCode: string;
+	errorKind: AgentToolErrorKind;
+	message: string;
+} {
+	if (error instanceof CodeModeSyntaxError) {
+		return { failureCode: "codemode_syntax", errorKind: "tool_failure", message: error.message };
+	}
+	if (error instanceof CodeModeSecurityError) {
+		return { failureCode: "codemode_security", errorKind: "tool_failure", message: error.message };
+	}
+	if (error instanceof CodeModeLimitError) {
+		return { failureCode: "codemode_limit", errorKind: "tool_failure", message: error.message };
+	}
+	if (error instanceof ToolError) {
+		return { failureCode: `codemode_tool_${error.kind}`, errorKind: "operation_outcome", message: error.message };
+	}
+	if (error instanceof CodeModeRuntimeError) {
+		return { failureCode: "codemode_runtime", errorKind: "operation_outcome", message: error.message };
+	}
+	const message = error instanceof Error ? error.message : String(error);
+	return { failureCode: "codemode_error", errorKind: "tool_failure", message };
+}
+
+function toExecutionError(error: unknown, report: CodeModeReport | undefined): unknown {
+	if (readAgentToolPolicyDeniedError(error) !== undefined) return error;
+	const receipt = codeModeFailureReceipt(report);
+	const existing = readAgentToolExecutionError(error);
+	if (existing) {
+		const boundedMessage = formatBoundedCodeModeOutput(existing.message);
+		if (boundedMessage === existing.message && (existing.receipt !== undefined || receipt === undefined)) {
+			return existing;
+		}
+		return new AgentToolExecutionError(
+			boundedMessage,
+			existing.failureCode,
+			existing.outputSignature,
+			existing.errorKind,
+			existing.details,
+			existing.receipt ?? receipt,
+		);
+	}
+	const classified = classifyExecutionFailure(error);
+	const reportText = report && report.calls > 0 ? formatCodeModeReport(report) : undefined;
+	return new AgentToolExecutionError(
+		formatBoundedCodeModeOutput(classified.message, reportText),
+		classified.failureCode,
+		"",
+		classified.errorKind,
+		undefined,
+		receipt,
+	);
+}
+
+function markPureWireSurface<T extends object>(target: T, pureSurface: boolean | undefined): T {
+	if (pureSurface !== false) {
+		Object.defineProperty(target, CODEMODE_PURE_WIRE_SYMBOL, {
+			value: true,
+			enumerable: true,
+			configurable: true,
+		});
+	}
+	return target;
+}
+
+export function createCodeModeSearchToolDefinition(
+	getTools: () => readonly CodeModeSourceTool[],
+): ToolDefinition<typeof codeModeSearchSchema, CodeModeToolDetails> {
+	return {
+		name: CODEMODE_SEARCH_TOOL_NAME,
+		label: "search",
+		readOnly: true,
+		neverDefer: true,
+		description:
+			"Search available tools and inspect compact TypeScript signatures for use inside execute(). Read-only: lists tools already granted in this session.",
+		promptSnippet: "Search available tools and TypeScript signatures",
+		promptGuidelines: ["Use search before calling unfamiliar or namespaced tools inside execute()."],
+		parameters: codeModeSearchSchema,
+		async execute(_toolCallId, input: CodeModeSearchInput) {
+			const result = searchCodeModeCatalog(getTools(), input);
+			return {
+				content: [{ type: "text", text: result.text }],
+				details: { kind: "codemode_search" },
+			};
+		},
+		renderCall(args, theme) {
+			const parts: string[] = [];
+			if (args.query) parts.push(args.query);
+			if (args.namespace) parts.push(`ns:${args.namespace}`);
+			if (args.category) parts.push(`cat:${args.category}`);
+			const detail = parts.length > 0 ? parts.join(" ") : "all tools";
+			return new Text(`${theme.fg("toolTitle", theme.bold("search"))} ${theme.fg("muted", detail)}`, 0, 0);
+		},
+		renderResult(result, { expanded }, theme, context) {
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			const lines = text ? text.split("\n") : [];
+			const summary = lines[0] ?? "done";
+			if (!expanded || lines.length <= 1) {
+				return renderTextComponent(context.lastComponent, theme.fg("success", summary));
+			}
+			const shown = lines.slice(1, MAX_EXPANDED_RESULT_LINES + 1);
+			let rendered = theme.fg("success", summary);
+			for (const line of shown) rendered += `\n${theme.fg("dim", line)}`;
+			if (lines.length - 1 > shown.length) {
+				rendered += `\n${theme.fg("muted", `... (${lines.length - 1 - shown.length} more lines)`)}`;
+			}
+			return renderTextComponent(context.lastComponent, rendered);
+		},
+	};
+}
+
+export function createCodeModeExecuteToolDefinition(
+	options: CodeModeExecuteToolOptions,
+): ToolDefinition<typeof codeModeExecuteSchema, CodeModeToolDetails> {
+	const definition: ToolDefinition<typeof codeModeExecuteSchema, CodeModeToolDetails> = {
+		name: CODEMODE_EXECUTE_TOOL_NAME,
+		label: "execute",
+		neverDefer: true,
+		description:
+			"Run JavaScript in a confined VM with `tools` and `search`. Batch file reads, searches, parallel async calls, and multi-step edits in one call instead of round-tripping.",
+		promptSnippet: "Execute JavaScript in a confined VM with tools.*",
+		promptGuidelines: [
+			"Batch multi-file reads, searches, and data processing inside execute() with Promise.all(...) and return only the distilled result.",
+			"Every tools.<name>(args) call returns Promise<string> (or rejects with ToolRefused, ToolFailed, ToolLimit, or ToolCancelled); search(queryOrOpts) / tools.search(queryOrOpts) returns { total, matches, text }.",
+		],
+		parameters: codeModeExecuteSchema,
+		failureRecovery: {
+			getTimeoutMs: ({ timeout }) => resolveCodeModeTimeoutMs(timeout),
+		},
+		async execute(toolCallId, input: CodeModeExecuteInput, signal, onUpdate) {
+			signal?.throwIfAborted();
+			if (typeof input.code !== "string" || input.code.trim().length === 0) {
+				throw new Error("Provide non-empty JavaScript code to execute.");
+			}
+			const timeoutMs = resolveCodeModeTimeoutMs(input.timeout);
+			const maxCalls = clampBound(input.maxCalls, DEFAULT_CODEMODE_MAX_CALLS, 1, MAX_CODEMODE_CALLS);
+			const timeout = new AbortController();
+			const grantedTools = options.getTools();
+			const host = options.getHost?.() ?? REFUSING_NESTED_HOST;
+			let lastProgressAt = -Infinity;
+			const emitProgress = (snapshot: () => CodeModeReport): void => {
+				if (!onUpdate) return;
+				const now = Date.now();
+				if (now - lastProgressAt < PROGRESS_THROTTLE_MS) return;
+				lastProgressAt = now;
+				const report = snapshot();
+				onUpdate({
+					content: [{ type: "text", text: `Running execute (${summarizeCodeModeReport(report)})...` }],
+					details: { kind: "codemode_execute", codeMode: report },
+				});
+			};
+
+			const deadline = setTimeout(() => timeout.abort(new CodeModeLimitError("Code Mode timed out")), timeoutMs);
+			const runSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+			let closedReport: CodeModeReport | undefined;
+			try {
+				const bridge = createCodeModeBridge({
+					host,
+					parentToolCallId: toolCallId,
+					grantedTools,
+					maxCalls,
+					signal: runSignal,
+					onProgress: emitProgress,
+				});
+				try {
+					const runResult = await runConfinedScript(input.code, {
+						globals: {
+							tools: bridge.toolsObject,
+							search: bridge.toolsObject.search,
+						},
+						signal,
+						timeoutMs,
+					});
+					await bridge.drain(runSignal, 250);
+					runSignal.throwIfAborted();
+					closedReport = bridge.close();
+
+					const finalReport: CodeModeReport = {
+						...closedReport,
+						steps: runResult.steps,
+						...(runResult.logsTruncated ? { logsTruncated: true } : {}),
+					};
+					closedReport = finalReport;
+
+					const bodyParts: string[] = [];
+					if (runResult.logs.length > 0) {
+						const logBlock = runResult.logs.join("\n");
+						bodyParts.push(runResult.logsTruncated ? `${logBlock}\n[logs truncated]` : logBlock);
+					}
+					const serialized = serializeValue(runResult.value);
+					if (serialized !== undefined && serialized.length > 0) {
+						bodyParts.push(serialized);
+					}
+
+					const summaryLine = formatCodeModeReport(finalReport);
+					const text = formatBoundedCodeModeOutput(bodyParts.join("\n\n"), summaryLine);
+					const images = bridge.getImages();
+					const valuePreview =
+						serialized !== undefined && serialized.length > 0
+							? singleLinePreview(serialized, MAX_VALUE_PREVIEW_CHARS)
+							: undefined;
+					const receipt = codeModeFailureReceipt(finalReport);
+
+					return {
+						content: [{ type: "text", text }, ...images],
+						...(receipt ? { failureReceipt: receipt } : {}),
+						details: {
+							kind: "codemode_execute",
+							codeMode: finalReport,
+							steps: runResult.steps,
+							durationMs: runResult.durationMs,
+							...(runResult.logs.length > 0 ? { logs: runResult.logs.slice(0, 100) } : {}),
+							...(valuePreview !== undefined ? { valuePreview } : {}),
+						},
+					};
+				} finally {
+					bridge.abort();
+					await bridge.drain(undefined, 250);
+					if (!closedReport) closedReport = bridge.close();
+				}
+			} catch (error) {
+				throw toExecutionError(error, closedReport);
+			} finally {
+				clearTimeout(deadline);
+			}
+		},
+		renderCall(args, theme) {
+			const preview = typeof args.code === "string" ? singleLinePreview(args.code, 72) : "";
+			return new Text(`${theme.fg("toolTitle", theme.bold("execute"))} ${theme.fg("muted", preview)}`, 0, 0);
+		},
+		renderResult(result, { expanded, isPartial }, theme, context) {
+			const details = result.details as CodeModeToolDetails | undefined;
+			if (isPartial) {
+				const live = details?.codeMode ? `running (${summarizeCodeModeReport(details.codeMode)})` : "running…";
+				return renderTextComponent(context.lastComponent, theme.fg("warning", live));
+			}
+			const report = details?.codeMode;
+			if (!report) {
+				return renderTextComponent(context.lastComponent, theme.fg("dim", "done"));
+			}
+			const hasFailures =
+				report.outcomes.refused > 0 ||
+				report.outcomes.error > 0 ||
+				report.outcomes.limit > 0 ||
+				report.outcomes.cancelled > 0;
+			const statusTone = hasFailures ? "warning" : "success";
+			const duration = details?.durationMs ?? report.ms;
+			const header = `${summarizeCodeModeReport(report)} · ${duration} ms`;
+			let text = theme.fg(statusTone, header);
+			if (expanded) {
+				const content = result.content[0];
+				if (content?.type === "text") {
+					const lines = content.text.split("\n").slice(-MAX_EXPANDED_RESULT_LINES);
+					for (const line of lines) text += `\n${theme.fg("dim", line)}`;
+				}
+			}
+			return renderTextComponent(context.lastComponent, text);
+		},
+	};
+	return markPureWireSurface(definition, options.pureSurface);
+}
+
+export function createCodeModeSearchTool(
+	getTools: () => readonly CodeModeSourceTool[],
+): AgentTool<typeof codeModeSearchSchema, CodeModeToolDetails> {
+	return wrapToolDefinition(createCodeModeSearchToolDefinition(getTools));
+}
+
+export function createCodeModeExecuteTool(
+	options: CodeModeExecuteToolOptions,
+): AgentTool<typeof codeModeExecuteSchema, CodeModeToolDetails> {
+	return markPureWireSurface(wrapToolDefinition(createCodeModeExecuteToolDefinition(options)), options.pureSurface);
+}

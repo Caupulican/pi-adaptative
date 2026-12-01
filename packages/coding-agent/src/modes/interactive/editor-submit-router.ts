@@ -422,6 +422,11 @@ export class EditorSubmitRouter {
 			await this.slashCommands.handleModelCommand(searchTerm);
 			return;
 		}
+		if (builtin?.name === "peer" || builtin?.name === "advisor") {
+			this.host.editor.setText("");
+			await this.slashCommands.handlePeerCommand(text);
+			return;
+		}
 		if (text === "/thinking" || text.startsWith("/thinking ")) {
 			const levelArg = text.startsWith("/thinking ") ? text.slice(10).trim() : undefined;
 			this.host.editor.setText("");

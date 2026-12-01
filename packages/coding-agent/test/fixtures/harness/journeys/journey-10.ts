@@ -1215,6 +1215,7 @@ export async function runJourney10(): Promise<void> {
 		{
 			name: "journey-10",
 			journey: 10,
+			settings: { codeMode: { surface: "hybrid" } },
 			virtualNetwork: true,
 			files: {
 				[projectPath("src", "limits.ts")]: LIMITS_CONTENT,

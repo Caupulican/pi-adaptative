@@ -282,6 +282,7 @@ export function callbackEvidencedCompletion(
 	historyLength: number,
 	emittedMessages: readonly WorkerTranscriptMessage[],
 	endToolName?: string,
+	endCarrierCallId?: string,
 ): { completion: IsolatedCompletionResult; suffix: WorkerTranscriptMessage[] } {
 	if (result.messageSuffix !== undefined && result.messages !== undefined)
 		throw new WorkerCompletionProtocolError("Worker completion protocol returned conflicting message evidence.");
@@ -322,7 +323,9 @@ export function callbackEvidencedCompletion(
 		finalMessage !== undefined &&
 		endToolName !== undefined &&
 		trailing.length > 0 &&
-		finalMessage.content.some((content) => content.type === "toolCall" && content.name === endToolName) &&
+		finalMessage.content.some(
+			(content) => content.type === "toolCall" && (content.name === endToolName || content.id === endCarrierCallId),
+		) &&
 		trailing.every(
 			(message) =>
 				message.role === "toolResult" &&

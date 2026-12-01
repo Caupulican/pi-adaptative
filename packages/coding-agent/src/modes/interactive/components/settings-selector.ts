@@ -68,6 +68,7 @@ import type { ThinkingLevel } from "../../../kernel/index.ts";
 import { keyDisplayText } from "../../../presentation/keybinding-hints.ts";
 import { getSettingsListTheme, theme } from "../../../presentation/theme-model.ts";
 import { THINKING_LEVEL_DESCRIPTIONS } from "../thinking-level-descriptions.ts";
+import { AdvisorSettingsSubmenu, formatAdvisorSummary } from "./advisor-settings-submenu.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { languageSettingsItem } from "./language-settings-item.ts";
 import {
@@ -490,6 +491,7 @@ export interface SettingsConfig {
 	advisor?: AdvisorSettings & { error?: string };
 	advisorScope?: SettingsScope;
 	getAdvisorSettingsScope?: () => SettingsScope | undefined;
+	readAdvisorScopeSettings?: (scope: SettingsScope) => AdvisorSettings;
 	modelCapability: ModelCapabilitySettings;
 	modelCapabilityScope?: SettingsScope;
 	workerDelegationScope?: SettingsScope;
@@ -557,6 +559,7 @@ export interface SettingsCallbacks {
 	onContextCurationChange: (settings: ContextCurationSettings, scope: SettingsScope) => void;
 	onLearningPolicyChange: (settings: LearningPolicySettings, scope: SettingsScope) => void;
 	onAdvisorChange?: (settings: AdvisorSettings, scope: SettingsScope) => AdvisorSettings & { error?: string };
+	onAdvisorClear?: (scope: SettingsScope) => AdvisorSettings & { error?: string };
 	onModelCapabilityChange: (settings: ModelCapabilitySettings, scope: SettingsScope) => void;
 	onSystemOneProviderChange?: (choice: SystemOneProviderChoice) => void;
 	onModelRouterChange: (settings: ModelRouterSettings, scope: SettingsScope) => void;
@@ -1099,126 +1102,6 @@ class LearningPolicySettingsSubmenu extends SettingsListSubmenu {
 						return;
 				}
 				onChange({ ...this.state }, this.scope);
-			},
-			onCancel,
-		);
-	}
-}
-
-class AdvisorSettingsSubmenu extends SettingsListSubmenu {
-	constructor(
-		settings: AdvisorSettings,
-		modelOptions: SelectItem[],
-		resolveLevels: (model?: string) => ThinkingLevel[] | undefined,
-		onChange: (settings: AdvisorSettings, scope: SettingsScope) => AdvisorSettings,
-		onCancel: () => void,
-		scope: SettingsScope,
-	) {
-		super();
-		let state = { ...settings };
-		let saveScope = scope;
-		const publish = () => {
-			state = { ...onChange({ ...state }, saveScope) };
-			items.find((item) => item.id === "advisor-enabled")!.currentValue = String(state.enabled ?? true);
-			items.find((item) => item.id === "advisor-model")!.currentValue =
-				state.model ?? screenText().values.agentChooses;
-			items.find((item) => item.id === "advisor-thinking")!.currentValue =
-				state.thinkingLevel ?? screenText().values.agentChooses;
-		};
-		const items: SettingItem[] = [
-			{
-				id: "advisor-scope",
-				label: screenText().peer.scope.label,
-				description: screenText().peer.scope.description,
-				currentValue: saveScope,
-				values: ["global", "project", "directoryProfile"],
-				valueLabels: screenText().valueLabels.scope,
-			},
-			{
-				id: "advisor-enabled",
-				label: screenText().peer.enabled.label,
-				description: screenText().peer.enabled.description,
-				currentValue: String(state.enabled ?? true),
-				values: ["true", "false"],
-				valueLabels: screenText().valueLabels.onOff,
-			},
-			{
-				id: "advisor-model",
-				label: screenText().peer.model.label,
-				description: screenText().peer.model.description,
-				currentValue: state.model ?? screenText().values.agentChooses,
-				submenu: (_value, done) =>
-					new ModelSelectionSubmenu(
-						[
-							{
-								value: "",
-								label: screenText().values.agentChooses,
-								description: screenText().peer.choosesForEachReview,
-							},
-							...modelOptions,
-						],
-						state.model ?? "",
-						(value) => {
-							const model = value || undefined;
-							const levels = model ? resolveLevels(model) : undefined;
-							state = {
-								...state,
-								model,
-								enabled: true,
-								thinkingLevel:
-									state.thinkingLevel && levels?.includes(state.thinkingLevel)
-										? state.thinkingLevel
-										: undefined,
-							};
-							publish();
-							done(state.model ?? screenText().values.agentChooses);
-						},
-						() => done(),
-						{
-							title: screenText().modelPicker.peer.title,
-							description: screenText().modelPicker.peer.description,
-							customTitle: screenText().modelPicker.peer.customTitle,
-							customDescription: screenText().modelPicker.peer.customDescription,
-							customEmptyHint: screenText().modelPicker.peer.customEmptyHint,
-							customEmptyValue: "",
-						},
-					),
-			},
-			{
-				id: "advisor-thinking",
-				label: screenText().peer.thinking.label,
-				description: screenText().peer.thinking.description,
-				currentValue: state.thinkingLevel ?? screenText().values.agentChooses,
-				submenu: (_value, done) =>
-					new SelectSubmenu(
-						screenText().peer.thinkingTitle,
-						screenText().peer.thinkingDescription,
-						[
-							{ value: "", label: screenText().values.agentChooses },
-							...(state.model ? (resolveLevels(state.model) ?? []) : []).map((level) => ({
-								value: level,
-								label: level,
-							})),
-						],
-						state.thinkingLevel ?? "",
-						(value) => {
-							state = { ...state, thinkingLevel: value ? (value as ThinkingLevel) : undefined };
-							publish();
-							done(state.thinkingLevel ?? screenText().values.agentChooses);
-						},
-						() => done(),
-					),
-			},
-		];
-		this.mountSettingsList(
-			items,
-			(id, value) => {
-				if (id === "advisor-scope") {
-					saveScope = value as SettingsScope;
-					return;
-				} else if (id === "advisor-enabled") state = { ...state, enabled: value === "true" };
-				else return;
-				publish();
 			},
 			onCancel,
 		);
@@ -2610,12 +2493,11 @@ export class SettingsSelectorComponent extends Container {
 				: []),
 			{
 				id: "advisor",
-				label: screenText().rows.peer.label,
+				label: screenText().rows.peer.label.toLowerCase().includes("advisor")
+					? screenText().rows.peer.label
+					: `${screenText().rows.peer.label} / Advisor`,
 				description: advisorDescription(),
-				currentValue:
-					currentAdvisor.enabled === false
-						? screenText().values.off
-						: (currentAdvisor.model ?? screenText().values.agentChooses),
+				currentValue: formatAdvisorSummary(currentAdvisor),
 				submenu: (_value, done) =>
 					new AdvisorSettingsSubmenu(
 						currentAdvisor,
@@ -2627,13 +2509,19 @@ export class SettingsSelectorComponent extends Container {
 							if (row) row.description = advisorDescription();
 							return currentAdvisor;
 						},
-						() =>
-							done(
-								currentAdvisor.enabled === false
-									? screenText().values.off
-									: (currentAdvisor.model ?? screenText().values.agentChooses),
-							),
+						() => done(formatAdvisorSummary(currentAdvisor)),
 						config.getAdvisorSettingsScope?.() ?? config.advisorScope ?? "global",
+						{
+							readScopeSettings: config.readAdvisorScopeSettings,
+							onClear: callbacks.onAdvisorClear
+								? (scope) => {
+										currentAdvisor = { ...(callbacks.onAdvisorClear?.(scope) ?? currentAdvisor) };
+										const row = items.find((item) => item.id === "advisor");
+										if (row) row.description = advisorDescription();
+										return currentAdvisor;
+									}
+								: undefined,
+						},
 					),
 			},
 			{

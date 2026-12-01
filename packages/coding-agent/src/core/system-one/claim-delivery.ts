@@ -22,6 +22,7 @@ import {
 } from "../../kernel/verification-obligations.ts";
 import type { WorkerCommandReceipt } from "../autonomy/contracts.ts";
 import { backgroundToolInvocationObservations } from "../background-tool-task-controller.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME, readCodeModeChangedPaths } from "../codemode/receipt.ts";
 import { settledAnswer } from "../decision/noul.ts";
 import { choiceAct } from "../decision/thresholds.ts";
 import {
@@ -32,11 +33,40 @@ import {
 } from "../delegation/worker-receipts.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../goals/goal-tool-names.ts";
 import type { ClaimReceipts, DeliveryReceipt } from "../orchestration/claim-receipts.ts";
-import { readToolBridgeChangedPaths } from "../tools/tool-bridge-policy.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import type { WorkUnitRecord } from "../work-units.ts";
 import { EPOCH_CHANGED_PATHS_CAP } from "../worktree-sync/codes.ts";
 import type { LadderOutcome } from "./unsettled-ladder.ts";
+
+const LEGACY_TOOL_BRIDGE_MAX_CALLS = 200;
+
+function requestsLegacyToolBridgeMutation(args: unknown): boolean {
+	if (!isRecordObject(args)) return false;
+	const tools = args.tools;
+	return Array.isArray(tools) && tools.some((tool) => tool === "edit" || tool === "write");
+}
+
+/** Read-only decoder for historical `python` toolBridge receipts on resumed sessions. */
+function readLegacyToolBridgeChangedPaths(args: unknown, details: unknown): readonly string[] {
+	if (!requestsLegacyToolBridgeMutation(args) || !isRecordObject(details)) return [];
+	const bridge = details.toolBridge;
+	if (!requestsLegacyToolBridgeMutation(bridge) || !isRecordObject(bridge)) return [];
+	const outcomes = bridge.outcomes;
+	if (!isRecordObject(outcomes)) return [];
+	const okCount = outcomes.ok;
+	if (typeof okCount !== "number" || !Number.isSafeInteger(okCount) || okCount <= 0) return [];
+	const changedPaths = bridge.changedPaths;
+	if (
+		!Array.isArray(changedPaths) ||
+		changedPaths.length === 0 ||
+		changedPaths.length > LEGACY_TOOL_BRIDGE_MAX_CALLS ||
+		changedPaths.length > okCount ||
+		!changedPaths.every((path): path is string => typeof path === "string" && path.length > 0)
+	) {
+		return [];
+	}
+	return [...new Set(changedPaths)];
+}
 
 export type ClaimReceiptEvent =
 	| { readonly kind: "message"; readonly message: AgentMessage }
@@ -252,9 +282,13 @@ export function collectClaimReceiptEvents(
 			!acceptInvocation(seenRequests, invocation.requestId, result.toolCallId)
 		)
 			continue;
-		// Child write receipts describe settled operations independently of the parent Python status.
-		if (result.toolName === "python") {
-			for (const path of readToolBridgeChangedPaths(call.arguments, result.details)) {
+		// Child write receipts describe settled operations independently of the parent execute or legacy python status.
+		if (result.toolName === CODEMODE_EXECUTE_TOOL_NAME) {
+			for (const path of readCodeModeChangedPaths(result.details)) {
+				if (!filesChanged.includes(path)) filesChanged.push(path);
+			}
+		} else if (result.toolName === "python") {
+			for (const path of readLegacyToolBridgeChangedPaths(call.arguments, result.details)) {
 				if (!filesChanged.includes(path)) filesChanged.push(path);
 			}
 		}
