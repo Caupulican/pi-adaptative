@@ -280,6 +280,7 @@ export function createCodeModeExecuteToolDefinition(
 		name: CODEMODE_EXECUTE_TOOL_NAME,
 		label: "execute",
 		neverDefer: true,
+		executionMode: "sequential",
 		description:
 			"Run JavaScript in a confined VM with `tools` and `search`. Batch file reads, searches, parallel async calls, and multi-step edits in one call instead of round-tripping.",
 		promptSnippet: "Execute JavaScript in a confined VM with tools.*",

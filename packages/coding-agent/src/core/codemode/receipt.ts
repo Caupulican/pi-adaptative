@@ -141,24 +141,41 @@ export interface CodeModeReport {
 export function readCodeModeChangedPaths(details: unknown): readonly string[] {
 	if (!isPlainRecord(details)) return [];
 	const candidate = isPlainRecord(details.codeMode) ? details.codeMode : details;
+	if (candidate.readOnly === true) return [];
 	const { tools, outcomes, changedPaths } = candidate;
-	const settledCount =
-		typeof candidate.settledMutations === "number" &&
-		Number.isSafeInteger(candidate.settledMutations) &&
-		candidate.settledMutations > 0
-			? candidate.settledMutations
-			: undefined;
-	const hasSettledMutationCount = settledCount !== undefined;
-	const hasMutationTool =
-		Array.isArray(tools) && tools.some((name) => typeof name === "string" && isCodeModeMutationTool(name));
-	const hasAnyTool = Array.isArray(tools) && tools.some((name) => typeof name === "string" && name.length > 0);
-	if (!hasAnyTool || (!hasMutationTool && !hasSettledMutationCount)) {
-		return [];
-	}
 	if (!isPlainRecord(outcomes)) return [];
-	if (typeof outcomes.ok !== "number" || !Number.isSafeInteger(outcomes.ok) || outcomes.ok <= 0) return [];
-	if (settledCount !== undefined && settledCount > outcomes.ok) return [];
-	const okCount = settledCount ?? outcomes.ok;
+	if (typeof outcomes.ok !== "number" || !Number.isSafeInteger(outcomes.ok) || outcomes.ok < 0) return [];
+	const hasExplicitSettled = Object.hasOwn(candidate, "settledMutations") && candidate.settledMutations !== undefined;
+	let okCount: number;
+	if (hasExplicitSettled) {
+		if (
+			typeof candidate.settledMutations !== "number" ||
+			!Number.isSafeInteger(candidate.settledMutations) ||
+			candidate.settledMutations <= 0 ||
+			candidate.settledMutations > MAX_CODEMODE_CALLS
+		) {
+			return [];
+		}
+		if (
+			Object.hasOwn(candidate, "calls") &&
+			candidate.calls !== undefined &&
+			(typeof candidate.calls !== "number" ||
+				!Number.isSafeInteger(candidate.calls) ||
+				candidate.settledMutations > candidate.calls)
+		) {
+			return [];
+		}
+		if (!Array.isArray(tools) || !tools.some((name) => typeof name === "string" && name.length > 0)) {
+			return [];
+		}
+		okCount = candidate.settledMutations;
+	} else {
+		if (!Array.isArray(tools) || !tools.some((name) => typeof name === "string" && isCodeModeMutationTool(name))) {
+			return [];
+		}
+		if (outcomes.ok <= 0 || outcomes.ok > MAX_CODEMODE_CALLS) return [];
+		okCount = outcomes.ok;
+	}
 	if (
 		!Array.isArray(changedPaths) ||
 		changedPaths.length === 0 ||

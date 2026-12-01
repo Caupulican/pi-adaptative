@@ -2189,7 +2189,7 @@ async function prepareToolCall(
 		const hostFilled = hostFilledArguments(tool.sessionIdentity, modelArguments, validatedArgs);
 		if (tool.bindInvocation) binding = await bindToolInvocation(tool, toolCall.id, validatedArgs, signal);
 		if (binding) tool = binding.tool;
-		const form = toolCallForm(tool, validatedArgs);
+		let form = toolCallForm(tool, validatedArgs);
 		if (
 			previousSuccessfulResult &&
 			previousSuccessfulResult.operationKey === getToolExecutionKey(toolCall.name, validatedArgs) &&
@@ -2266,6 +2266,7 @@ async function prepareToolCall(
 					validationEvent,
 				};
 			}
+			form = toolCallForm(tool, validatedArgs);
 		}
 		if (signal?.aborted) {
 			return { ...createAbortedToolCallOutcome(validationEvent), executionScope: binding?.executionScope };
@@ -2321,12 +2322,12 @@ async function prepareToolCall(
 const READ_ONLY_EXECUTE_MARKER = { kind: "codemode_execute", readOnlyExecute: true, settledMutations: 0 } as const;
 
 function readPreservedReadOnlyExecuteDetails(details: unknown): typeof READ_ONLY_EXECUTE_MARKER | undefined {
-	const matched =
-		isPlainRecord(details) &&
-		details.kind === "codemode_execute" &&
-		details.readOnlyExecute === true &&
-		details.settledMutations === 0;
-	return matched ? READ_ONLY_EXECUTE_MARKER : undefined;
+	if (!isPlainRecord(details)) return undefined;
+	const cm = isPlainRecord(details.codeMode) ? details.codeMode : undefined;
+	const ok =
+		(details.kind === "codemode_execute" && details.readOnlyExecute === true && details.settledMutations === 0) ||
+		(cm?.readOnly === true && (cm.settledMutations === undefined || cm.settledMutations === 0));
+	return ok ? READ_ONLY_EXECUTE_MARKER : undefined;
 }
 
 function finalizeUnstartedToolCall(
@@ -2974,6 +2975,7 @@ async function finalizeExecutedToolCall(
 	};
 	if (verificationDetails) stampFrozenDetail("piVerification", verificationDetails.piVerification);
 	if (recalledHistory) stampFrozenDetail(RECALLED_HISTORY_DETAIL_KEY, true);
+	if (preservedReadOnlyExecute) Object.assign(invocationDetails, preservedReadOnlyExecute);
 	const resultWithVerification = { ...repairedResult, details: invocationDetails };
 	if (afterHookFailed) {
 		resultWithVerification.content = [

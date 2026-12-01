@@ -2,6 +2,7 @@
  * In-process CodeMode tool bridge routing confined script `tools.*` calls through `startNestedCall`.
  */
 
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import type { ImageContent } from "@caupulican/pi-ai";
@@ -99,12 +100,37 @@ function createKeyedConcurrencyLimiter(
 
 const sharedMutationByPath = createKeyedConcurrencyLimiter(1);
 
+function foldNativeCase(filePath: string): string {
+	return process.platform === "win32" || process.platform === "darwin" ? filePath.toLowerCase() : filePath;
+}
+
+function canonicalizeMutationPath(normalized: string, isWin: boolean): string {
+	const api = isWin ? win32 : posix;
+	const missing: string[] = [];
+	let probe = normalized;
+	while (true) {
+		try {
+			const real = realpathSync(probe);
+			return foldNativeCase(missing.length > 0 ? api.join(real, ...missing.reverse()) : real);
+		} catch (error) {
+			if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT") {
+				return foldNativeCase(normalized);
+			}
+			const parent = api.dirname(probe);
+			if (parent === probe) return foldNativeCase(normalized);
+			missing.push(api.basename(probe));
+			probe = parent;
+		}
+	}
+}
+
 function normalizeMutationPathKey(rawPath: string | undefined, cwd?: string): string {
-	if (typeof rawPath !== "string" || rawPath.trim().length === 0) return "*";
+	if (typeof rawPath !== "string" || rawPath.length === 0) return "*";
 	const isWin =
 		process.platform === "win32" ||
 		(cwd !== undefined && (/^[A-Za-z]:[\\/]/.test(cwd) || /^\\\\[^\\/]+[\\/][^\\/]+/.test(cwd)));
 	if (isWin) {
+		if (rawPath.trim().length === 0) return "*";
 		const winInputOptions = {
 			flavor: "win32" as const,
 			normalizeUnicodeSpaces: true,
@@ -131,12 +157,12 @@ function normalizeMutationPathKey(rawPath: string | undefined, cwd?: string): st
 		if (normalized.length > 3 && normalized.endsWith("\\") && !normalized.endsWith(":\\")) {
 			normalized = normalized.replace(/\\+$/, "");
 		}
-		return normalized.toLowerCase();
+		return process.platform === "win32" ? canonicalizeMutationPath(normalized, true) : normalized.toLowerCase();
 	}
 	const hasPosixCwd = cwd !== undefined && cwd.length > 0;
 	let normalized = hasPosixCwd ? resolveToCwd(rawPath, cwd) : posix.normalize(expandPath(rawPath));
 	if (normalized.length > 1) normalized = normalized.replace(/\/+$/, "") || "/";
-	return process.platform === "darwin" ? normalized.toLowerCase() : normalized;
+	return canonicalizeMutationPath(normalized, false);
 }
 
 function waitForSignalOrPromise(promise: Promise<unknown>, signal: AbortSignal): Promise<void> {
@@ -427,10 +453,19 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 				return sharedMutationByPath(key, () => runBodyWithSearchCap(started), callSignal);
 			};
 			const executeCall = async (): Promise<string> => {
-				const runSerialAdmission = async (): Promise<string> => {
-					const prevAdmission = admissionTail;
-					const step = Promise.withResolvers<void>();
-					admissionTail = Promise.allSettled([prevAdmission, step.promise]).then(() => undefined);
+				// Reserve this call's FIFO slot synchronously at dispatch so a parallelAdmit call
+				// that reroutes to serial admission keeps its original order ahead of later calls.
+				const prevAdmission = admissionTail;
+				const step = Promise.withResolvers<void>();
+				admissionTail = Promise.allSettled([prevAdmission, step.promise]).then(() => undefined);
+				let stepResolved = false;
+				const finishStep = (): void => {
+					if (!stepResolved) {
+						stepResolved = true;
+						step.resolve();
+					}
+				};
+				const runAtReservedPosition = async (): Promise<string> => {
 					let runPromise: Promise<string>;
 					try {
 						await waitForSignalOrPromise(prevAdmission, callSignal);
@@ -445,46 +480,58 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 						if (!("run" in started)) {
 							return settleOutcome(n, toolName, startedCallMs, started.settled, callTimeout.signal.aborted);
 						}
-						// Synchronously initiate sharedMutationByPath before step.resolve() wakes the next waiter
+						// Synchronously initiate sharedMutationByPath before finishStep() wakes the next waiter
 						// so per-path lock acquisition/queueing stays in strict FIFO admission order.
 						runPromise = startLockedBody(started);
 					} finally {
-						step.resolve();
+						finishStep();
 					}
 					return await runPromise;
 				};
 
 				if (parallelAdmit) {
-					const started = await runParallelAdmission(async () => {
-						const currentTool = options.host.resolveTool(toolName);
-						if (!isCodeModeReadOnlyTool(toolName, currentTool) || isCodeModeMutatingTool(toolName, currentTool)) {
-							if (!reportFrozen) nonReadOnlyInvoked = true;
-							return undefined;
+					let rerouting = false;
+					try {
+						const started = await runParallelAdmission(async () => {
+							const currentTool = options.host.resolveTool(toolName);
+							if (
+								!isCodeModeReadOnlyTool(toolName, currentTool) ||
+								isCodeModeMutatingTool(toolName, currentTool)
+							) {
+								if (!reportFrozen) nonReadOnlyInvoked = true;
+								return undefined;
+							}
+							return await startNestedCall(
+								options.host,
+								options.parentToolCallId,
+								id,
+								toolName,
+								rawRecord,
+								callSignal,
+							);
+						}, callSignal);
+						if (started === undefined) {
+							rerouting = true;
+							return await runAtReservedPosition();
 						}
-						return await startNestedCall(
-							options.host,
-							options.parentToolCallId,
-							id,
-							toolName,
-							rawRecord,
-							callSignal,
-						);
-					}, callSignal);
-					if (started === undefined) {
-						return await runSerialAdmission();
+						if (!("run" in started)) {
+							finishStep();
+							return settleOutcome(n, toolName, startedCallMs, started.settled, callTimeout.signal.aborted);
+						}
+						if (started.isMutation || !started.isReadOnly) {
+							if (!reportFrozen) nonReadOnlyInvoked = true;
+							started.abandon();
+							rerouting = true;
+							return await runAtReservedPosition();
+						}
+						finishStep();
+						return await startLockedBody(started);
+					} finally {
+						if (!rerouting) finishStep();
 					}
-					if (!("run" in started)) {
-						return settleOutcome(n, toolName, startedCallMs, started.settled, callTimeout.signal.aborted);
-					}
-					if (started.isMutation || !started.isReadOnly) {
-						if (!reportFrozen) nonReadOnlyInvoked = true;
-						started.abandon();
-						return await runSerialAdmission();
-					}
-					return await startLockedBody(started);
 				}
 
-				return await runSerialAdmission();
+				return await runAtReservedPosition();
 			};
 			try {
 				return await executeCall();

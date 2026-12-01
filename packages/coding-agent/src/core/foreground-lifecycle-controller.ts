@@ -441,7 +441,7 @@ export class ForegroundLifecycleController {
 				for (const call of calls) {
 					const kind = call.mutation
 						? "mutation"
-						: call.toolName === "bash" || call.toolName === "python" || call.toolName === "execute"
+						: call.toolName === "bash" || call.toolName === "python"
 							? "shell"
 							: "other";
 					releases.set(

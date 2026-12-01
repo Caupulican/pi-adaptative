@@ -1,5 +1,5 @@
 /** Discovery, admitted execution, receipts and cache projection through the native Code Mode surface. */
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
@@ -561,22 +561,17 @@ it("immediately rejects queued concurrency waiters on abort and abandons reserva
 		};
 	});
 	const parentAbort = new AbortController();
-	let settledWhileGateOpen = false;
-	const run = execute
-		.execute(
-			"abort-queue",
-			{
-				code: `
+	let gateResolved = false;
+	const run = execute.execute(
+		"abort-queue",
+		{
+			code: `
 				const calls = Array.from({length: ${total}}, (_, i) => tools.read({path: "f" + i}));
 				return await Promise.all(calls);
 			`,
-			},
-			parentAbort.signal,
-		)
-		.catch((err) => {
-			settledWhileGateOpen = true;
-			throw err;
-		});
+		},
+		parentAbort.signal,
+	);
 	try {
 		await Promise.race([Promise.all([slotsFull.promise, allAdmitted.promise]), run]);
 		await new Promise<void>((resolve) => setImmediate(resolve));
@@ -584,10 +579,11 @@ it("immediately rejects queued concurrency waiters on abort and abandons reserva
 		expect(admitted).toBe(total);
 		parentAbort.abort(new Error("stop queue"));
 		await expect(run).rejects.toThrow(/aborted|cancel|stop queue/i);
-		expect(settledWhileGateOpen).toBe(true);
+		expect(gateResolved).toBe(false);
 		expect(abandoned).toBe(total - started);
 	} finally {
 		parentAbort.abort();
+		gateResolved = true;
 		gate.resolve();
 	}
 });
@@ -1461,7 +1457,18 @@ it("expands post-hook path-alias rewrites for mutation locking and report.change
 	}
 });
 
-it("accepts extension-only mutation receipts with settledMutations while rejecting unbacked or over-claimed counts", () => {
+it("accepts extension-only and hook-errored mutation receipts while rejecting unbacked, negative, readOnly, or over-claimed counts", () => {
+	expect(
+		readCodeModeChangedPaths({
+			codeMode: {
+				tools: ["edit"],
+				settledMutations: 1,
+				outcomes: { ok: 0 },
+				changedPaths: ["a.ts"],
+			},
+		}),
+	).toEqual(["a.ts"]);
+
 	expect(
 		readCodeModeChangedPaths({
 			codeMode: {
@@ -1495,7 +1502,7 @@ it("accepts extension-only mutation receipts with settledMutations while rejecti
 	expect(
 		readCodeModeChangedPaths({
 			codeMode: {
-				tools: ["read"],
+				tools: ["edit"],
 				settledMutations: 0,
 				outcomes: { ok: 1 },
 				changedPaths: ["a.ts"],
@@ -1506,7 +1513,31 @@ it("accepts extension-only mutation receipts with settledMutations while rejecti
 	expect(
 		readCodeModeChangedPaths({
 			codeMode: {
+				tools: ["edit"],
+				settledMutations: -1,
+				outcomes: { ok: 1 },
+				changedPaths: ["a.ts"],
+			},
+		}),
+	).toEqual([]);
+
+	expect(
+		readCodeModeChangedPaths({
+			codeMode: {
+				tools: ["edit"],
+				readOnly: true,
+				settledMutations: 1,
+				outcomes: { ok: 1 },
+				changedPaths: ["a.ts"],
+			},
+		}),
+	).toEqual([]);
+
+	expect(
+		readCodeModeChangedPaths({
+			codeMode: {
 				tools: ["read"],
+				calls: 1,
 				settledMutations: 2,
 				outcomes: { ok: 1 },
 				changedPaths: ["a.ts"],
@@ -1520,14 +1551,14 @@ it("invalidates resolveCodeModeToolByName and searchCodeModeCatalog when a tool 
 	const tools: AgentTool[] = [tool];
 
 	expect(resolveCodeModeToolByName(tools, "original")).toBe(tool);
-	expect(searchCodeModeCatalog(tools, { query: "original" }).matches.map((m) => m.name)).toEqual(["original"]);
+	expect(searchCodeModeCatalog(tools, { query: "select:original" }).matches.map((m) => m.name)).toEqual(["original"]);
 
 	tool.name = "renamed";
 
 	expect(resolveCodeModeToolByName(tools, "original")).toBeUndefined();
 	expect(resolveCodeModeToolByName(tools, "renamed")).toBe(tool);
-	expect(searchCodeModeCatalog(tools, { query: "original" }).matches).toEqual([]);
-	expect(searchCodeModeCatalog(tools, { query: "renamed" }).matches.map((m) => m.name)).toEqual(["renamed"]);
+	expect(searchCodeModeCatalog(tools, { query: "select:original" }).matches).toEqual([]);
+	expect(searchCodeModeCatalog(tools, { query: "select:renamed" }).matches.map((m) => m.name)).toEqual(["renamed"]);
 });
 
 it("re-routes a queued parallelAdmit tool replaced in-place with a mutating override through serial admission", async () => {
@@ -1664,4 +1695,230 @@ it("re-routes a queued parallelAdmit tool replaced in-place with a mutating over
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
+});
+
+it("respects conditional mutationTarget returning undefined for inspect mode and a path for edit mode", async () => {
+	const modeSchema = Type.Object({
+		path: Type.String(),
+		mode: Type.Union([Type.Literal("inspect"), Type.Literal("edit")]),
+	});
+	const conditionalTool: AgentTool<typeof modeSchema> = {
+		name: "doc_tool",
+		label: "doc_tool",
+		description: "Conditional doc tool",
+		parameters: modeSchema,
+		mutationTarget: (args) => (args?.mode === "edit" && typeof args.path === "string" ? args.path : undefined),
+		execute: async (_id, args) => ({
+			content: [{ type: "text", text: `${args.mode}:${args.path}` }],
+			details: {},
+		}),
+	};
+	const { execute } = surface([conditionalTool]);
+
+	const inspectResult = await execute.execute("cond-inspect", {
+		code: 'return await tools.doc_tool({ path: "doc.txt", mode: "inspect" });',
+	});
+	expect(inspectResult.details.codeMode?.settledMutations).toBeUndefined();
+	expect(inspectResult.details.codeMode?.changedPaths).toBeUndefined();
+
+	const editResult = await execute.execute("cond-edit", {
+		code: 'return await tools.doc_tool({ path: "doc.txt", mode: "edit" });',
+	});
+	expect(editResult.details.codeMode?.settledMutations).toBe(1);
+	expect(editResult.details.codeMode?.changedPaths).toEqual(["doc.txt"]);
+});
+
+it("keeps FIFO admission order when queued parallelAdmit read re-routes ahead of a later write", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "codemode-reroute-reversed-"));
+	const grepsInAdmit = Promise.withResolvers<void>();
+	const grepAdmitGate = Promise.withResolvers<void>();
+	const grepsFinished = Promise.withResolvers<void>();
+	const readInAdmit = Promise.withResolvers<void>();
+	const readAdmitGate = Promise.withResolvers<void>();
+	const readInBody = Promise.withResolvers<void>();
+	const releaseReadBody = Promise.withResolvers<void>();
+
+	const admitOrder: string[] = [];
+	const execOrder: string[] = [];
+	let active = 0;
+	let peak = 0;
+	let grepsAdmitted = 0;
+	let grepFinishes = 0;
+
+	const initialRead = fixtureTool("read", async (path) => {
+		active++;
+		peak = Math.max(peak, active);
+		execOrder.push(`initial-read:${path}`);
+		try {
+			return `initial-read:${path}`;
+		} finally {
+			active--;
+		}
+	});
+	const mutatingRead: AgentTool<typeof argumentsSchema> = {
+		...fixtureTool("read", async (path) => {
+			active++;
+			peak = Math.max(peak, active);
+			execOrder.push(`read:${path}`);
+			readInBody.resolve();
+			try {
+				await releaseReadBody.promise;
+				return `mutated-read:${path}`;
+			} finally {
+				active--;
+			}
+		}),
+		mutationTarget: (args: { path?: string }) => args?.path,
+	};
+	const writeTool = fixtureTool("write", async (path) => {
+		active++;
+		peak = Math.max(peak, active);
+		execOrder.push(`write:${path}`);
+		try {
+			return `write:${path}`;
+		} finally {
+			active--;
+		}
+	});
+	const grepTool = fixtureTool("grep", (path) => `grep:${path}`);
+
+	const tools: AgentTool[] = [initialRead, writeTool, grepTool];
+	const options = codeModeOptions(
+		{ enabled: true, surface: "pure" },
+		() => tools,
+		async (_parent, call) => {
+			if (call.toolName === "grep") {
+				grepsAdmitted++;
+				if (grepsAdmitted === MAX_CODEMODE_CONCURRENT_ADMISSIONS) grepsInAdmit.resolve();
+				await grepAdmitGate.promise;
+			} else if (call.toolName === "read") {
+				admitOrder.push("read");
+				readInAdmit.resolve();
+				await readAdmitGate.promise;
+			} else if (call.toolName === "write") {
+				admitOrder.push("write");
+			}
+			return {
+				kind: "admitted",
+				start() {},
+				finish: async (result, isError) => {
+					if (call.toolName === "grep") {
+						grepFinishes++;
+						if (grepFinishes === MAX_CODEMODE_CONCURRENT_ADMISSIONS) grepsFinished.resolve();
+					}
+					return { ...result, isError };
+				},
+				abandon() {},
+				consume() {},
+			};
+		},
+		() => dir,
+	);
+	const execute = createCodeModeExecuteTool(options);
+
+	const run = execute.execute("reroute-reversed", {
+		code: `
+			const holds = Array.from({ length: ${MAX_CODEMODE_CONCURRENT_ADMISSIONS} }, (_, i) => tools.grep({ path: "hold-" + i }));
+			const queuedRead = tools.read({ path: "target.txt" });
+			const laterWrite = tools.write({ path: "target.txt" });
+			return await Promise.all([...holds, queuedRead, laterWrite]);
+		`,
+	});
+	try {
+		await Promise.race([grepsInAdmit.promise, run]);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+
+		// Replace read in-place while queued in runParallelAdmission behind 64 grep holds and ahead of laterWrite.
+		tools[0] = mutatingRead;
+		grepAdmitGate.resolve();
+		await Promise.race([Promise.all([grepsFinished.promise, readInAdmit.promise]), run]);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+
+		// Re-routed read must claim its reserved FIFO slot before write admits.
+		expect(admitOrder).toEqual(["read"]);
+		expect(execOrder).toEqual([]);
+
+		readAdmitGate.resolve();
+		await Promise.race([readInBody.promise, run]);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(active).toBe(1);
+		expect(peak).toBe(1);
+		expect(execOrder).toEqual(["read:target.txt"]);
+	} finally {
+		grepAdmitGate.resolve();
+		readAdmitGate.resolve();
+		releaseReadBody.resolve();
+	}
+
+	try {
+		const result = await run;
+		expect(admitOrder).toEqual(["read", "write"]);
+		expect(execOrder).toEqual(["read:target.txt", "write:target.txt"]);
+		expect(peak).toBe(1);
+		expect(active).toBe(0);
+		expect(result.details.codeMode?.readOnly).toBe(false);
+		expect(result.details.codeMode?.settledMutations).toBe(2);
+		expect(result.details.codeMode?.changedPaths).toEqual(["target.txt"]);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+it.skipIf(process.platform === "win32")(
+	'serializes POSIX single-space filenames " " and "./ " for extension mutations',
+	async () => {
+		const dir = await mkdtemp(join(tmpdir(), "codemode-single-space-"));
+		try {
+			await assertSerializedPairWithTools(
+				'return await Promise.all([tools.custom_mutate({ path: " " }), tools.custom_mutate({ path: "./ " })]);',
+				{
+					cwd: dir,
+					createTools: (wrap) => [
+						wrap({
+							...fixtureTool("custom_mutate", (path) => `mutated:${path}`),
+							mutationTarget: (args: { path?: string }) => args?.path,
+						}),
+					],
+					expectedFirstOrder: ["custom_mutate: "],
+					expectedFinalOrder: ["custom_mutate: ", "custom_mutate:./ "],
+				},
+			);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+it.skipIf(process.platform === "win32")(
+	"serializes mutations targeting a symlinked parent directory and its real directory",
+	async () => {
+		const dir = await mkdtemp(join(tmpdir(), "codemode-symlink-parent-"));
+		const realDir = join(dir, "real");
+		const linkDir = join(dir, "link");
+		await mkdir(realDir);
+		await symlink(realDir, linkDir);
+		try {
+			await assertSerializedPairWithTools(
+				'return await Promise.all([tools.custom_mutate({ path: "link/shared.txt" }), tools.custom_mutate({ path: "real/shared.txt" })]);',
+				{
+					cwd: dir,
+					createTools: (wrap) => [
+						wrap({
+							...fixtureTool("custom_mutate", (path) => `mutated:${path}`),
+							mutationTarget: (args: { path?: string }) => args?.path,
+						}),
+					],
+					expectedFirstOrder: ["custom_mutate:link/shared.txt"],
+					expectedFinalOrder: ["custom_mutate:link/shared.txt", "custom_mutate:real/shared.txt"],
+				},
+			);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+it("marks createCodeModeExecuteTool as sequential", () => {
+	const { execute } = surface([fixtureTool("read", (path) => path)]);
+	expect(execute.executionMode).toBe("sequential");
 });

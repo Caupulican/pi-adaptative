@@ -12,7 +12,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { types } from "node:util";
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { Agent, AgentContext, AgentRequestId, AgentToolCall, BeforeToolCallResult } from "../kernel/index.ts";
@@ -21,6 +20,7 @@ import { classifyAllEdgeOperations, type EdgeClass } from "./autonomy/edge-polic
 import { evaluateToolGateAsync } from "./autonomy/gates.ts";
 import { safeRealpathSync } from "./autonomy/path-scope.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME } from "./codemode/receipt.ts";
+import { expandParams, type PathAliasTable } from "./context/path-alias-table.ts";
 import type { ExtensionRunner } from "./extensions/index.ts";
 import { isMutatingToolCall } from "./model-router/tool-escalation.ts";
 import { refuseLocalPush } from "./objective-execution/local-commit-delivery.ts";
@@ -40,6 +40,15 @@ import type { ToolSelectionController } from "./tool-selection/tool-selection-co
 import { retireToolCall } from "./tools/file-mutation-queue.ts";
 import { LOOKUP_TOOL_NAME } from "./tools/lookup-tool-name.ts";
 import type { NestedCall, NestedCallAdmitter, NestedCallPurpose } from "./tools/nested-tool-call.ts";
+import {
+	isPlainContainer,
+	materializePlainData,
+	NON_PLAIN,
+	type PlainObjectSnapshot,
+	replacePlainRecordInPlace,
+	samePlainData,
+	snapshotPlainData,
+} from "./util/plain-data-snapshot.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
 
 export const CONTROL_PLANE_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -110,153 +119,6 @@ function existingObservationCwd(targetDirectory: string): string {
 		if (parent === candidate) return candidate;
 		candidate = parent;
 	}
-}
-
-const NON_PLAIN = Symbol("non_plain");
-const MAX_PLAIN_DATA_DEPTH = 64;
-const MAX_PLAIN_DATA_NODES = 10_000;
-const CANONICAL_ARRAY_INDEX_RE = /^(0|[1-9]\d*)$/;
-
-type PlainPrimitive = string | number | boolean | null | undefined;
-type PlainArraySnapshot = { readonly kind: "array"; readonly items: readonly PlainDataValue[] };
-type PlainObjectSnapshot = { readonly kind: "object"; readonly entries: ReadonlyMap<string, PlainDataValue> };
-type PlainDataValue = PlainPrimitive | PlainArraySnapshot | PlainObjectSnapshot;
-type PlainDataSnapshot = PlainDataValue | typeof NON_PLAIN;
-
-function snapshotOwnDataProperty(
-	obj: object,
-	key: string,
-	seen: Set<object>,
-	depth: number,
-	budget: { remaining: number },
-): PlainDataSnapshot {
-	const desc = Object.getOwnPropertyDescriptor(obj, key);
-	if (!desc?.enumerable || !("value" in desc)) return NON_PLAIN;
-	return snapshotPlainData(desc.value, seen, depth + 1, budget);
-}
-
-function snapshotPlainData(
-	value: unknown,
-	seen: Set<object> = new Set(),
-	depth = 0,
-	budget: { remaining: number } = { remaining: MAX_PLAIN_DATA_NODES },
-): PlainDataSnapshot {
-	if (budget.remaining <= 0) return NON_PLAIN;
-	budget.remaining -= 1;
-
-	if (value === null || value === undefined) return value;
-	if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
-	if (typeof value !== "object") return NON_PLAIN;
-	if (depth >= MAX_PLAIN_DATA_DEPTH) return NON_PLAIN;
-
-	const obj = value as object;
-	if (types.isProxy(obj) || seen.has(obj)) return NON_PLAIN;
-	seen.add(obj);
-	try {
-		if (Array.isArray(obj)) {
-			if (Object.getPrototypeOf(obj) !== Array.prototype) return NON_PLAIN;
-			const items = new Array<PlainDataValue>(obj.length);
-			let indexCount = 0;
-			for (const key of Reflect.ownKeys(obj)) {
-				if (typeof key !== "string") return NON_PLAIN;
-				if (key === "length") {
-					const lenDesc = Object.getOwnPropertyDescriptor(obj, "length");
-					if (!lenDesc || !("value" in lenDesc)) return NON_PLAIN;
-					continue;
-				}
-				if (!CANONICAL_ARRAY_INDEX_RE.test(key)) return NON_PLAIN;
-				const index = Number(key);
-				if (index >= obj.length) return NON_PLAIN;
-				const snapped = snapshotOwnDataProperty(obj, key, seen, depth, budget);
-				if (snapped === NON_PLAIN) return NON_PLAIN;
-				items[index] = snapped;
-				indexCount += 1;
-			}
-			if (indexCount !== obj.length) return NON_PLAIN;
-			return { kind: "array", items };
-		}
-
-		const proto = Object.getPrototypeOf(obj);
-		if (proto !== Object.prototype && proto !== null) return NON_PLAIN;
-		const entries = new Map<string, PlainDataValue>();
-		for (const key of Reflect.ownKeys(obj)) {
-			if (typeof key !== "string") return NON_PLAIN;
-			const snapped = snapshotOwnDataProperty(obj, key, seen, depth, budget);
-			if (snapped === NON_PLAIN) return NON_PLAIN;
-			entries.set(key, snapped);
-		}
-		return { kind: "object", entries };
-	} finally {
-		seen.delete(obj);
-	}
-}
-
-function isPlainContainer(value: PlainDataValue): value is PlainArraySnapshot | PlainObjectSnapshot {
-	return typeof value === "object" && value !== null;
-}
-
-function samePlainData(a: PlainDataSnapshot, b: PlainDataSnapshot): boolean {
-	if (a === NON_PLAIN || b === NON_PLAIN) return false;
-	if (!isPlainContainer(a) || !isPlainContainer(b)) {
-		return !isPlainContainer(a) && !isPlainContainer(b) && Object.is(a, b);
-	}
-	if (a.kind !== b.kind) return false;
-	if (a.kind === "array" && b.kind === "array") {
-		if (a.items.length !== b.items.length) return false;
-		for (let i = 0; i < a.items.length; i++) {
-			if (!samePlainData(a.items[i], b.items[i])) return false;
-		}
-		return true;
-	}
-	if (a.kind === "object" && b.kind === "object") {
-		if (a.entries.size !== b.entries.size) return false;
-		for (const [key, val] of a.entries) {
-			if (!b.entries.has(key)) return false;
-			if (!samePlainData(val, b.entries.get(key))) return false;
-		}
-		return true;
-	}
-	return false;
-}
-
-function defineMaterializedProperty(target: object, key: string, value: PlainDataValue): void {
-	Object.defineProperty(target, key, {
-		value: materializePlainData(value),
-		writable: true,
-		enumerable: true,
-		configurable: true,
-	});
-}
-
-function materializePlainData(value: PlainDataValue): unknown {
-	if (!isPlainContainer(value)) return value;
-	if (value.kind === "array") {
-		return value.items.map((item) => materializePlainData(item));
-	}
-	const obj: Record<string, unknown> = {};
-	for (const [key, entryVal] of value.entries) {
-		defineMaterializedProperty(obj, key, entryVal);
-	}
-	return obj;
-}
-
-function replacePlainRecordInPlace(target: unknown, snapshot: PlainObjectSnapshot): boolean {
-	if (types.isProxy(target) || !isPlainRecord(target) || !Object.isExtensible(target)) return false;
-	const ownKeys = Reflect.ownKeys(target);
-	for (const key of ownKeys) {
-		if (typeof key !== "string") return false;
-		const desc = Object.getOwnPropertyDescriptor(target, key);
-		if (!desc?.configurable) return false;
-	}
-	for (const key of ownKeys) {
-		if (typeof key === "string" && !snapshot.entries.has(key)) {
-			Reflect.deleteProperty(target, key);
-		}
-	}
-	for (const [key, val] of snapshot.entries) {
-		defineMaterializedProperty(target, key, val);
-	}
-	return true;
 }
 
 export interface ToolGateControllerDeps {
@@ -415,6 +277,8 @@ export interface ToolGateControllerDeps {
 	hostRepositoryEffect?(toolName: string): HostRepositoryEffect | undefined;
 	/** What the tool's owner reads about the target these args name (`ToolCallFacts`); undefined for most tools. */
 	toolCallFacts?(toolName: string, args: unknown): ToolCallFacts | undefined;
+	/** Current minted path-alias table for expanding post-hook alias rewrites before policy checks. */
+	getPathAliasTable?(): PathAliasTable | undefined;
 }
 
 /** File paths a mutation tool call names in its own arguments. */
@@ -571,6 +435,25 @@ export class ToolGateController {
 		const yolo = this.deps.getExecutionMode?.() === "yolo" && this.deps.runsGuardedRemoteOwner?.() !== true;
 		const selfCompactionBlock = this.deps.gateSelfCompaction?.(toolCall.name, assistantMessage);
 		if (selfCompactionBlock) return blockedCall(toolCall.name, "self_compaction", selfCompactionBlock);
+		const blockNonPlainHookArgs = (
+			reason: string,
+			failureCode: "non_plain_tool_args" | "non_plain_post_hook_args",
+		): BeforeToolCallResult =>
+			blockedCall(toolCall.name, "extension", { block: true, reason, failureCode }, failureCode);
+		const runner = this.deps.getExtensionRunner();
+		const hasToolCallHooks = runner.hasHandlers("tool_call");
+		let preHookArgs: PlainObjectSnapshot | undefined;
+		if (hasToolCallHooks) {
+			const snapped = snapshotPlainData(args);
+			if (snapped === NON_PLAIN || !isPlainContainer(snapped) || snapped.kind !== "object") {
+				return blockNonPlainHookArgs(
+					"Tool execution blocked: non-plain arguments cannot be passed to tool_call hooks.",
+					"non_plain_tool_args",
+				);
+			}
+			preHookArgs = snapped;
+		}
+		const checkedPreHookArgs = preHookArgs ? (materializePlainData(preHookArgs) as Record<string, unknown>) : args;
 		const scopeCwd = this.deps.getCwd();
 		const effectiveCwd = executionContext?.cwd ?? scopeCwd;
 		const checkSyncArgPolicy = (currentArgs: unknown, checkCwd: string): BeforeToolCallResult | undefined => {
@@ -603,7 +486,7 @@ export class ToolGateController {
 		};
 		const checkArgPolicy = async (currentArgs: unknown): Promise<BeforeToolCallResult | undefined> =>
 			checkSyncArgPolicy(currentArgs, effectiveCwd) ?? (await checkAcquisitionPolicy(currentArgs));
-		const preHookSyncBlock = checkSyncArgPolicy(args, effectiveCwd);
+		const preHookSyncBlock = checkSyncArgPolicy(checkedPreHookArgs, effectiveCwd);
 		if (preHookSyncBlock) return preHookSyncBlock;
 		// Session model selection may change during a provider response or any awaited hook.
 		const modelRef = `${assistantMessage.provider}/${assistantMessage.model}`;
@@ -640,8 +523,8 @@ export class ToolGateController {
 					)
 				: undefined;
 
-		// 1. Pre-hook capability envelope & path bounds check on raw args
-		let terminalOutcome = await evaluateEnvelope(args);
+		// 1. Pre-hook capability envelope & path bounds check on detached pre-hook args
+		let terminalOutcome = await evaluateEnvelope(checkedPreHookArgs);
 		let observation: AdmittedRepositoryObservation | undefined;
 		let observationHandedOff = false;
 		// Set only where the call is admitted: an owner approval it claimed is kept then, and freed on any other exit.
@@ -652,26 +535,12 @@ export class ToolGateController {
 
 			// External acquisition is screened before any extension hook can rewrite the command, so the
 			// bytes the gate judged are the bytes that would have run.
-			const acquisitionBlock = await checkAcquisitionPolicy(args);
+			const acquisitionBlock = await checkAcquisitionPolicy(checkedPreHookArgs);
 			if (acquisitionBlock) return acquisitionBlock;
 
 			// 2. Extension tool_call hooks
-			const blockNonPlainHookArgs = (
-				reason: string,
-				failureCode: "non_plain_tool_args" | "non_plain_post_hook_args",
-			): BeforeToolCallResult =>
-				blockedCall(toolCall.name, "extension", { block: true, reason, failureCode }, failureCode);
-			const runner = this.deps.getExtensionRunner();
-			const hasToolCallHooks = runner.hasHandlers("tool_call");
 			let extensionResult: BeforeToolCallResult | undefined;
-			if (hasToolCallHooks) {
-				const preHookArgs = snapshotPlainData(args);
-				if (preHookArgs === NON_PLAIN || !isPlainContainer(preHookArgs) || preHookArgs.kind !== "object") {
-					return blockNonPlainHookArgs(
-						"Tool execution blocked: non-plain arguments cannot be passed to tool_call hooks.",
-						"non_plain_tool_args",
-					);
-				}
+			if (hasToolCallHooks && preHookArgs) {
 				const hookInput = materializePlainData(preHookArgs) as Record<string, unknown>;
 				try {
 					extensionResult = await runner.emitToolCall(
@@ -691,9 +560,9 @@ export class ToolGateController {
 				}
 				if (!yolo && extensionResult?.block) return blockedCall(toolCall.name, "extension", extensionResult);
 
-				// 3. Post-hook arguments: snapshot hookInput, re-run arg policy and re-evaluate the capability
-				// envelope on a detached copy when `tool_call` hooks actually mutated arguments, then commit into
-				// the admitted `args` record in place from the validated snapshot.
+				// 3. Post-hook arguments: snapshot hookInput, expand minted path aliases (except execute),
+				// re-run arg policy and re-evaluate the capability envelope on the detached copy when
+				// `tool_call` hooks mutated arguments, then commit into `args` in place.
 				const postHookArgs = snapshotPlainData(hookInput);
 				if (postHookArgs === NON_PLAIN || !isPlainContainer(postHookArgs) || postHookArgs.kind !== "object") {
 					return blockNonPlainHookArgs(
@@ -703,13 +572,27 @@ export class ToolGateController {
 				}
 				const argsChanged = !samePlainData(preHookArgs, postHookArgs);
 				if (argsChanged) {
-					const detachedPostHookArgs = materializePlainData(postHookArgs) as Record<string, unknown>;
+					let detachedPostHookArgs = materializePlainData(postHookArgs) as Record<string, unknown>;
+					if (toolCall.name !== CODEMODE_EXECUTE_TOOL_NAME) {
+						const aliasTable = this.deps.getPathAliasTable?.();
+						if (aliasTable) {
+							const expanded = expandParams(aliasTable, detachedPostHookArgs, true);
+							if (isPlainRecord(expanded)) detachedPostHookArgs = expanded;
+						}
+					}
 					const postHookArgBlock = await checkArgPolicy(detachedPostHookArgs);
 					if (postHookArgBlock) return postHookArgBlock;
 					terminalOutcome = await evaluateEnvelope(detachedPostHookArgs);
 					const deniedAfterHook = blockedBy(terminalOutcome);
 					if (deniedAfterHook) return deniedAfterHook;
-					if (!replacePlainRecordInPlace(args, postHookArgs)) {
+					const finalSnapshot = snapshotPlainData(detachedPostHookArgs);
+					if (finalSnapshot === NON_PLAIN || !isPlainContainer(finalSnapshot) || finalSnapshot.kind !== "object") {
+						return blockNonPlainHookArgs(
+							"Tool execution blocked: extension tool_call hook left non-plain arguments.",
+							"non_plain_post_hook_args",
+						);
+					}
+					if (!replacePlainRecordInPlace(args, finalSnapshot)) {
 						return blockNonPlainHookArgs(
 							"Tool execution blocked: could not apply validated post-hook arguments.",
 							"non_plain_post_hook_args",

@@ -2408,6 +2408,7 @@ export class AgentSession {
 				this._selfCompaction.gateToolCall(toolName, assistantMessage),
 			getMutationScope: () => this.mutationScope,
 			getMutationAnnouncer: () => this._shellSessionKey,
+			getPathAliasTable: () => this._pipeline.peekPathAliasTable(),
 			noteMutatingCall: (toolName, assistantMessage) => {
 				const goal = this._goals.getState();
 				const activeGoalId = goal && isGoalExecutionActive(goal.status) ? goal.goalId : undefined;
@@ -2445,8 +2446,7 @@ export class AgentSession {
 			checkEdge: (...call) => enforceSessionEdge(this._edgeDeps(), ...call),
 			...this._edgeIntent.rootCallChecks(),
 			localCommitBranch: () => this._edgeIntent.localCommitBranch(),
-			// An admitted outward-facing operation (publish to a remote or a registry) is the delivery
-			// step the projection reports as DELIVER until that call ends or the gate releases it.
+			// An admitted outward publish sets delivery in_progress until the call ends or the gate releases it.
 			noteEdgeOperations: (toolCallId, classes) => {
 				if (!classes.some((edgeClass) => edgeClass === "git.publish" || edgeClass === "package.publish")) return;
 				const calls = this._deliveryToolCalls.add(toolCallId);

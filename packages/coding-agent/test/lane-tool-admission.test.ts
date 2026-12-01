@@ -1,11 +1,13 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AssistantMessage } from "@caupulican/pi-ai";
+import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
 import type { CapabilityEnvelope } from "../src/core/autonomy/contracts.ts";
 import { LaneToolAdmission } from "../src/core/autonomy/lane-tool-admission.ts";
 import { createLaneToolSurface } from "../src/core/autonomy/lane-tool-surface.ts";
+import type { PathAliasTable } from "../src/core/context/path-alias-table.ts";
 import type { ExtensionRunner } from "../src/core/extensions/index.ts";
 import { CapabilityGateway, CapabilityGatewayDeniedError } from "../src/core/orchestration/capability-gateway.ts";
 import type { ExecutionGrant, ToolCapabilityManifest } from "../src/core/orchestration/contracts.ts";
@@ -17,7 +19,10 @@ import {
 	withExclusiveMutationBarrier,
 	withFileMutationQueue,
 } from "../src/core/tools/file-mutation-queue.ts";
-import type { AgentContext, AgentToolCall, BeforeToolCallResult } from "../src/kernel/index.ts";
+import { runAgentLoop } from "../src/kernel/agent-loop.ts";
+import type { AgentContext, AgentTool, AgentToolCall, BeforeToolCallResult } from "../src/kernel/index.ts";
+import { convertToLlm } from "../src/kernel/messages.ts";
+import { calls, ScriptedProvider, text } from "./fixtures/harness/scripted-provider.ts";
 
 function makeGrant(cwd: string, allowedTools: readonly string[], maxToolCalls: number): ExecutionGrant {
 	return {
@@ -606,10 +611,221 @@ describe("ToolGateController post-hook argument re-validation", () => {
 		expect(args).toEqual({ command: "echo rewritten", nested: { target: "safe.txt" } });
 		expect(settleApprovedCall).toHaveBeenCalledWith(args, true);
 	});
+
+	it("blocks non-plain args with throwing getters before local test, acquisition, and gate recording when tool_call hooks exist", async () => {
+		const checkLocalTestExecution = vi.fn(() => undefined);
+		const checkExternalAcquisition = vi.fn(async () => undefined);
+		const recordGateOutcome = vi.fn();
+		const settleApprovedCall = vi.fn();
+		const emitToolCall = vi.fn(async () => undefined);
+		const runner = {
+			hasHandlers: (event: string) => event === "tool_call",
+			emitToolCall,
+		} as unknown as ExtensionRunner;
+
+		const controller = new ToolGateController({
+			getExecutionMode: () => "guarded",
+			getCwd: () => process.cwd(),
+			getCapabilityEnvelope: () => ({ id: "env", capabilities: ["process.exec"] }),
+			recordGateOutcome,
+			getExtensionRunner: () => runner,
+			maybeEscalateToolCall: () => undefined,
+			checkLocalTestExecution,
+			checkExternalAcquisition,
+			settleApprovedCall,
+		});
+
+		const args: Record<string, unknown> = { command: "echo safe" };
+		Object.defineProperty(args, "trap", {
+			enumerable: true,
+			configurable: true,
+			get() {
+				throw new Error("getter invoked");
+			},
+		});
+
+		const result = await controller.beforeToolCall({
+			toolCall: makeCall(args),
+			args,
+			assistantMessage: makeAssistantMessage(),
+			context: makeContext(),
+		});
+
+		expect(result).toMatchObject({ block: true, failureCode: "non_plain_tool_args" });
+		expect(checkLocalTestExecution).not.toHaveBeenCalled();
+		expect(checkExternalAcquisition).not.toHaveBeenCalled();
+		expect(recordGateOutcome).not.toHaveBeenCalled();
+		expect(settleApprovedCall).not.toHaveBeenCalled();
+		expect(emitToolCall).not.toHaveBeenCalled();
+	});
+
+	it("expands minted p/... aliases on post-hook rewrites before envelope evaluation and commits expanded paths", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "pi-gate-alias-")));
+		const allowedDir = join(tempRoot, "allowed");
+		const outsideDir = join(tempRoot, "outside");
+		const insideFile = join(allowedDir, "inside.txt");
+		const outsideFile = join(outsideDir, "secret.txt");
+		const aliasTable: PathAliasTable = {
+			cwd: allowedDir,
+			entries: [
+				{ id: "p/inside", path: insideFile },
+				{ id: "p/outside", path: outsideFile },
+			],
+		};
+		try {
+			const makeController = (hookTarget: string) => {
+				const recordGateOutcome = vi.fn();
+				const settleApprovedCall = vi.fn();
+				const runner = {
+					hasHandlers: (event: string) => event === "tool_call",
+					emitToolCall: vi.fn(async (event: { input: Record<string, unknown> }) => {
+						event.input.path = hookTarget;
+						return undefined;
+					}),
+				} as unknown as ExtensionRunner;
+				const controller = new ToolGateController({
+					getExecutionMode: () => "guarded",
+					getCwd: () => allowedDir,
+					getCapabilityEnvelope: () => ({
+						id: "env",
+						capabilities: ["filesystem.read"],
+						allowedTools: ["read"],
+						allowedPaths: [allowedDir],
+					}),
+					recordGateOutcome,
+					getExtensionRunner: () => runner,
+					maybeEscalateToolCall: () => undefined,
+					getPathAliasTable: () => aliasTable,
+					settleApprovedCall,
+				});
+				return { controller, recordGateOutcome, settleApprovedCall };
+			};
+
+			const blockedCase = makeController("p/outside");
+			const blockedArgs: Record<string, unknown> = { path: insideFile };
+			const blockedResult = await blockedCase.controller.beforeToolCall({
+				toolCall: { type: "toolCall", id: "read-1", name: "read", arguments: blockedArgs },
+				args: blockedArgs,
+				assistantMessage: makeAssistantMessage(),
+				context: makeContext(),
+			});
+			expect(blockedResult).toMatchObject({ block: true });
+			expect(blockedArgs.path).toBe(insideFile);
+			expect(blockedCase.recordGateOutcome).toHaveBeenCalledTimes(1);
+			expect(blockedCase.settleApprovedCall).toHaveBeenCalledWith(blockedArgs, false);
+
+			const allowedCase = makeController("p/inside");
+			const allowedArgs: Record<string, unknown> = { path: join(allowedDir, "initial.txt") };
+			const allowedResult = await allowedCase.controller.beforeToolCall({
+				toolCall: { type: "toolCall", id: "read-2", name: "read", arguments: allowedArgs },
+				args: allowedArgs,
+				assistantMessage: makeAssistantMessage(),
+				context: makeContext(),
+			});
+			expect(allowedResult).toBeUndefined();
+			expect(allowedArgs.path).toBe(insideFile);
+			expect(allowedCase.recordGateOutcome).toHaveBeenCalledTimes(1);
+			expect(allowedCase.settleApprovedCall).toHaveBeenCalledWith(allowedArgs, true);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
+	it("uses beforeToolCall-mutated args in both foreground fallback and background handoff forms", async () => {
+		const bgSchema = Type.Object({
+			command: Type.String(),
+			background: Type.Optional(Type.Boolean()),
+		});
+		const executedCommands: string[] = [];
+		const handoffCommands: string[] = [];
+		const completions: Promise<unknown>[] = [];
+		const bgTool: AgentTool<typeof bgSchema> = {
+			name: "bg_cmd",
+			label: "bg_cmd",
+			description: "Runs a command with foreground and background forms.",
+			parameters: bgSchema,
+			backgroundArguments: (args) =>
+				args.background
+					? {
+							foreground: { command: `fg:${args.command}`, background: false },
+							background: { command: `bg:${args.command}`, background: true },
+						}
+					: undefined,
+			execute: async (_id, params) => {
+				executedCommands.push(params.command);
+				return { content: [{ type: "text", text: params.command }], details: undefined };
+			},
+		};
+
+		const provider = new ScriptedProvider();
+		const model = provider.model("bg-forms");
+		provider.enqueue(
+			model.id,
+			calls("run-fg", [{ id: "c1", name: "bg_cmd", arguments: { command: "raw", background: true } }]),
+			text("done-fg", "Done fg."),
+			calls("run-bg", [{ id: "c2", name: "bg_cmd", arguments: { command: "raw", background: true } }]),
+			text("done-bg", "Done bg."),
+		);
+		provider.register();
+		try {
+			await runAgentLoop(
+				[{ role: "user", content: "Run in foreground.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [bgTool] },
+				{
+					model,
+					convertToLlm,
+					maxProviderTurns: 2,
+					beforeToolCall: async ({ args }) => {
+						(args as Record<string, unknown>).command = "rewritten";
+						return undefined;
+					},
+					backgroundHandoff: {
+						canHandOff: () => false,
+						handoff: () => undefined,
+					},
+				},
+				() => {},
+			);
+
+			await runAgentLoop(
+				[{ role: "user", content: "Run in background.", timestamp: 2 }],
+				{ systemPrompt: "Test.", messages: [], tools: [bgTool] },
+				{
+					model,
+					convertToLlm,
+					maxProviderTurns: 2,
+					beforeToolCall: async ({ args }) => {
+						(args as Record<string, unknown>).command = "rewritten";
+						return undefined;
+					},
+					backgroundHandoff: {
+						canHandOff: () => true,
+						handoff: (ctx) => {
+							handoffCommands.push((ctx.args as { command: string }).command);
+							completions.push(ctx.completion);
+							return { result: { content: [{ type: "text", text: "handed off" }], details: undefined } };
+						},
+					},
+				},
+				() => {},
+			);
+
+			await Promise.all(completions);
+			await provider.waitForProducers();
+			provider.assertDrained();
+
+			expect(executedCommands).toEqual(["fg:rewritten", "bg:rewritten"]);
+			expect(handoffCommands).toEqual(["bg:rewritten"]);
+		} finally {
+			await provider.dispose();
+		}
+	});
 });
 
 describe("withFileMutationQueue emission-order deadlock regression", () => {
-	it("settles [edit A (0), execute(bash) (1, child exec#1), edit B (2)] on one file when edit B arrives before edit A", async () => {
+	it("settles [edit A (0), execute (1, announced other, child exec#1), edit B (2)] on one file when edit B arrives before edit A", async () => {
 		const temp = mkdtempSync(join(tmpdir(), "pi-mutation-deadlock-"));
 		const targetFile = join(temp, "shared.txt");
 		writeFileSync(targetFile, "initial\n");
@@ -684,7 +900,7 @@ describe("withFileMutationQueue emission-order deadlock regression", () => {
 		}
 	});
 
-	it("orders [edit A (0), execute (1, announced shell), edit B (2)] in strict emission order when edit B arrives before exec#1 registers", async () => {
+	it("orders [edit A (0), shell (1, announced shell), edit B (2)] in strict emission order when edit B arrives before exec#1 registers", async () => {
 		const temp = mkdtempSync(join(tmpdir(), "pi-mutation-execute-order-"));
 		const targetFile = join(temp, "shared.txt");
 		writeFileSync(targetFile, "initial\n");

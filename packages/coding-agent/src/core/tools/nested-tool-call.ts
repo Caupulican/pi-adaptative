@@ -10,7 +10,7 @@ import {
 } from "../../kernel/index.ts";
 import { prepareToolCallArguments, toolCallForm } from "../../kernel/tool-call-arguments.ts";
 import { type BoundToolInvocation, bindToolInvocation } from "../../kernel/tool-invocation-binding.ts";
-import { isCodeModeMutatingTool, isCodeModeReadOnlyTool } from "../codemode/receipt.ts";
+import { isCodeModeMutationTool, isCodeModeReadOnlyTool } from "../codemode/receipt.ts";
 import { PATH_ALIAS_EXPANDER_SYMBOL, type PathAliasExpandableTool } from "../context/path-alias-tool-wrap.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import type { ReadToolDetails } from "./schemas/read.ts";
@@ -247,14 +247,31 @@ function contentText(content: AgentToolResult<unknown>["content"]): string {
 	return `${text}${text ? "\n" : ""}[${images} attached image${images === 1 ? "" : "s"} included in the execute tool result]`;
 }
 
-function resolveMutationTarget(executor: AgentTool, args: Readonly<Record<string, unknown>>): string | undefined {
-	try {
-		const target = executor.mutationTarget?.(args);
-		if (typeof target === "string" && target.length > 0) return target;
-	} catch {
-		// Fall back to validated path if a tool's mutationTarget throws.
+function classifyNestedMutation(
+	toolName: string,
+	executor: AgentTool,
+	expandedArgs: Readonly<Record<string, unknown>>,
+): { isMutation: boolean; mutationTarget: string | undefined } {
+	const pathFallback =
+		typeof expandedArgs.path === "string" && expandedArgs.path.length > 0 ? expandedArgs.path : undefined;
+	if (executor.readOnly === true) {
+		return { isMutation: false, mutationTarget: undefined };
 	}
-	return typeof args.path === "string" && args.path.length > 0 ? args.path : undefined;
+	if (typeof executor.mutationTarget === "function") {
+		try {
+			const target = executor.mutationTarget(expandedArgs);
+			if (typeof target === "string" && target.length > 0) {
+				return { isMutation: true, mutationTarget: target };
+			}
+			return { isMutation: false, mutationTarget: undefined };
+		} catch {
+			return { isMutation: true, mutationTarget: pathFallback };
+		}
+	}
+	if (isCodeModeMutationTool(toolName)) {
+		return { isMutation: true, mutationTarget: pathFallback };
+	}
+	return { isMutation: false, mutationTarget: undefined };
 }
 
 /** A sub-call is never handed off: it runs in its foreground form, the one a call that asked for a background task gets. */
@@ -309,14 +326,13 @@ export async function startNestedCall(
 		return { settled: refusedNestedOutcome(admission.reason, admission.correction) };
 	}
 	const executor = binding?.tool ?? tool;
-	const isMutation = isCodeModeMutatingTool(toolName, executor);
-	const isReadOnly = isCodeModeReadOnlyTool(toolName, executor);
 	const aliasExpander =
 		(executor as PathAliasExpandableTool)[PATH_ALIAS_EXPANDER_SYMBOL] ??
 		(tool as PathAliasExpandableTool)[PATH_ALIAS_EXPANDER_SYMBOL];
 	const expandedRaw = aliasExpander ? aliasExpander(args) : args;
 	const expandedArgs = isPlainRecord(expandedRaw) ? expandedRaw : args;
-	const mutationTarget = isMutation ? resolveMutationTarget(executor, expandedArgs) : undefined;
+	const { isMutation, mutationTarget } = classifyNestedMutation(toolName, executor, expandedArgs);
+	const isReadOnly = !isMutation && isCodeModeReadOnlyTool(toolName, executor);
 	let claimed = false;
 	const abandon = (): void => {
 		if (claimed) return;

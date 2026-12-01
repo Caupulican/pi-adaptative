@@ -1,10 +1,13 @@
 import { stripVTControlCharacters } from "node:util";
 import { Container, Text, type TUI, visibleWidth } from "@caupulican/pi-tui";
+import { Type } from "typebox";
 import { beforeAll, expect, it, type MockInstance, vi } from "vitest";
 import type { PersistentTeamRecord } from "../src/core/delegation/persistent-bot-team-store.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
-import { stampToolInvocation } from "../src/kernel/index.ts";
+import { createCodeModeExecuteTool } from "../src/core/tools/codemode.ts";
+import type { NestedCallHost } from "../src/core/tools/nested-tool-call.ts";
+import { type AgentTool, convertToLlm, runAgentLoop, stampToolInvocation } from "../src/kernel/index.ts";
 import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.ts";
 import type { DecisionGraphModel } from "../src/modes/interactive/components/decision-graph-model.ts";
 import { DecisionGraphPane } from "../src/modes/interactive/components/decision-graph-pane.ts";
@@ -28,6 +31,7 @@ import { WorkbenchController } from "../src/modes/interactive/workbench-controll
 import { WorkspaceObservation } from "../src/modes/interactive/workbench-workspace.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 import { theme } from "../src/presentation/theme-model.ts";
+import { calls, ScriptedProvider, text } from "./fixtures/harness/scripted-provider.ts";
 
 beforeAll(() => {
 	setInterfaceLanguage("en");
@@ -1122,4 +1126,71 @@ it("retires unstarted and unproductive-failure read-only execute outcomes withou
 		postprocessingFailures: [],
 	});
 	await verifyReadOnlyExecuteRetiresOverlap(stampedUnproductiveDetails, "exec-unproductive-stamped-ro");
+});
+
+it("retires overlaps end-to-end across runAgentLoop + createCodeModeExecuteTool failure shapes without calling workspace.observe()", async () => {
+	const readArgs = Type.Object({ path: Type.String() });
+	const readTool: AgentTool<typeof readArgs> = {
+		name: "read",
+		label: "read",
+		description: "Read fixture file",
+		parameters: readArgs,
+		readOnly: true,
+		execute: async (_id, args) => ({
+			content: [{ type: "text", text: `read:${args.path}` }],
+			details: {},
+		}),
+	};
+	const tools: AgentTool[] = [readTool];
+	const host: NestedCallHost = {
+		resolveTool: (name) => tools.find((tool) => tool.name === name),
+		admit: async () => ({
+			kind: "admitted",
+			start() {},
+			finish: async (result, isError) => ({ ...result, isError }),
+			abandon() {},
+			consume() {},
+		}),
+	};
+	const executeTool = createCodeModeExecuteTool({ getTools: () => tools, getHost: () => host });
+
+	const scenarios = [
+		{ id: "e2e-empty", code: "", overrideAfterHook: false },
+		{ id: "e2e-whitespace", code: "   ", overrideAfterHook: false },
+		{ id: "e2e-after-hook", code: 'return await tools.read({ path: "a.txt" });', overrideAfterHook: true },
+	] as const;
+
+	for (const scenario of scenarios) {
+		const provider = new ScriptedProvider();
+		const model = provider.model("root");
+		provider.enqueue(
+			model.id,
+			calls("execute-failure", [{ id: scenario.id, name: "execute", arguments: { code: scenario.code } }]),
+			text("done", "Done."),
+		);
+		provider.register();
+		try {
+			const messages = await runAgentLoop(
+				[{ role: "user", content: "Run execute.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [executeTool] },
+				{
+					model,
+					convertToLlm,
+					maxProviderTurns: 2,
+					...(scenario.overrideAfterHook ? { afterToolCall: async () => ({ isError: true, details: {} }) } : {}),
+				},
+				() => {},
+			);
+			await provider.waitForProducers();
+			provider.assertDrained();
+			const toolResult = messages.find(
+				(message): message is Extract<(typeof messages)[number], { role: "toolResult" }> =>
+					message.role === "toolResult" && message.toolCallId === scenario.id,
+			);
+			expect(toolResult).toMatchObject({ role: "toolResult", toolName: "execute", isError: true });
+			await verifyReadOnlyExecuteRetiresOverlap(toolResult?.details, scenario.id);
+		} finally {
+			await provider.dispose();
+		}
+	}
 });
