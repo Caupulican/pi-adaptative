@@ -28,7 +28,8 @@ import {
 	retainedToolInvocation,
 } from "../src/kernel/index.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
-import { cloneExecutionArgs, cloneToolEventArgs } from "../src/kernel/tool-result-events.ts";
+import { compactRetainedDetails } from "../src/kernel/session/message-retention.ts";
+import { cloneExecutionArgs, cloneToolEventArgs, snapshotBatchToolCalls } from "../src/kernel/tool-result-events.ts";
 import { calls, ScriptedProvider, text } from "./fixtures/harness/scripted-provider.ts";
 
 function makeGrant(cwd: string, allowedTools: readonly string[], maxToolCalls: number): ExecutionGrant {
@@ -1190,10 +1191,11 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 				(event) => {
 					if (event.type === "message_end" && event.message.role === "assistant") {
 						observedMessageEnd = event.message;
+						const original = { ...event.message };
 						const record = event.message as unknown as Record<string, unknown>;
 						for (const key of Object.keys(record)) delete record[key];
 						Object.assign(record, {
-							...event.message,
+							...original,
 							content: [{ type: "text", text: "Removed tool call." }],
 						});
 					}
@@ -1268,6 +1270,266 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 			await handoffCompletion?.catch(() => undefined);
 			await provider.dispose();
 		}
+	});
+
+	it("preserves 50k-number primitive arrays in cloneExecutionArgs while guarding SAB, getters, and cycles", () => {
+		const numbers = Array.from({ length: 50_000 }, (_, i) => i);
+		const cloned = cloneExecutionArgs({ numbers }) as { numbers: number[] };
+		expect(Array.isArray(cloned.numbers)).toBe(true);
+		expect(cloned.numbers).toHaveLength(50_000);
+		expect(cloned.numbers[0]).toBe(0);
+		expect(cloned.numbers[49_999]).toBe(49_999);
+		cloned.numbers[0] = -99;
+		expect(numbers[0]).toBe(0);
+
+		const sab = new SharedArrayBuffer(4);
+		expect(cloneExecutionArgs({ sab, ok: 1 })).toEqual({ ok: 1 });
+
+		const getterObj: Record<string, unknown> = { ok: "yes" };
+		Object.defineProperty(getterObj, "boom", {
+			enumerable: true,
+			get() {
+				throw new Error("must not invoke getter");
+			},
+		});
+		expect(cloneExecutionArgs(getterObj)).toEqual({ ok: "yes" });
+
+		const cyclic: Record<string, unknown> = { a: 1 };
+		cyclic.self = cyclic;
+		const clonedCyclic = cloneExecutionArgs(cyclic) as Record<string, unknown>;
+		expect(clonedCyclic.a).toBe(1);
+		expect(clonedCyclic.self).toBe(clonedCyclic);
+	});
+
+	it("preserves >1024-item beforeToolCall validated arguments in transcript history without aliasing", async () => {
+		const schema = Type.Object({ items: Type.Array(Type.Number()) });
+		let executedItems: number[] | undefined;
+		let beforeCtxArgs: Record<string, unknown> | undefined;
+		const probeTool: AgentTool<typeof schema> = {
+			name: "probe",
+			label: "probe",
+			description: "Probe large validated array",
+			parameters: schema,
+			execute: async (_id, params) => {
+				executedItems = params.items;
+				executedItems[0] = -1;
+				return { content: [{ type: "text", text: `len:${params.items.length}` }], details: undefined };
+			},
+		};
+
+		const provider = new ScriptedProvider();
+		const model = provider.model("before-tool-call-1025");
+		provider.enqueue(
+			model.id,
+			calls("run-1025", [{ id: "p-1025", name: "probe", arguments: { items: [0] } }]),
+			text("done-1025", "Done."),
+		);
+		provider.register();
+		try {
+			const messages = await runAgentLoop(
+				[{ role: "user", content: "Run probe.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [probeTool] },
+				{
+					model,
+					convertToLlm,
+					maxProviderTurns: 2,
+					beforeToolCall: async (ctx) => {
+						beforeCtxArgs = ctx.args as Record<string, unknown>;
+						beforeCtxArgs.items = Array.from({ length: 1_025 }, (_, i) => i);
+						return undefined;
+					},
+				},
+				() => {},
+			);
+			await provider.waitForProducers();
+			provider.assertDrained();
+
+			const assistant = messages.find(
+				(message): message is AssistantMessage =>
+					message.role === "assistant" && message.content.some((c) => c.type === "toolCall"),
+			);
+			const call = assistant?.content.find((c): c is AgentToolCall => c.type === "toolCall");
+			const historyItems = (call?.arguments as { items: number[] } | undefined)?.items;
+			expect(historyItems).toHaveLength(1_025);
+			expect(historyItems?.[0]).toBe(0);
+			expect(historyItems?.[1_024]).toBe(1_024);
+			expect(executedItems?.[0]).toBe(-1);
+			expect(call?.arguments).not.toBe(beforeCtxArgs);
+			expect(historyItems).not.toBe(executedItems);
+		} finally {
+			await provider.dispose();
+		}
+	});
+
+	it("isolates batch call #1 arguments when call #0 mutates assistantMessage toolCall arguments", async () => {
+		const sharedNested = { value: "safe" };
+		const firstOriginal: AgentToolCall = {
+			type: "toolCall",
+			id: "c0",
+			name: "probe",
+			arguments: { nested: sharedNested },
+		};
+		const secondOriginal: AgentToolCall = {
+			type: "toolCall",
+			id: "c1",
+			name: "probe",
+			arguments: { nested: sharedNested },
+		};
+		const { executionCalls, batchOriginals } = snapshotBatchToolCalls([firstOriginal, secondOriginal]);
+		expect(batchOriginals.get(executionCalls[0]!)).toBe(firstOriginal);
+		expect(batchOriginals.get(executionCalls[1]!)).toBe(secondOriginal);
+		(executionCalls[0]!.arguments as { nested: { value: string } }).nested.value = "mutated";
+		expect((executionCalls[1]!.arguments as { nested: { value: string } }).nested.value).toBe("safe");
+
+		const schema = Type.Object({ nested: Type.Object({ value: Type.String() }) });
+		const seenValues: string[] = [];
+		const probeTool: AgentTool<typeof schema> = {
+			name: "probe",
+			label: "probe",
+			description: "Records nested value",
+			parameters: schema,
+			execute: async (_id, params) => {
+				seenValues.push(params.nested.value);
+				return { content: [{ type: "text", text: params.nested.value }], details: undefined };
+			},
+		};
+		const provider = new ScriptedProvider();
+		const model = provider.model("batch-call-isolation");
+		provider.enqueue(
+			model.id,
+			calls("run-batch", [
+				{ id: "b-0", name: "probe", arguments: { nested: { value: "first" } } },
+				{ id: "b-1", name: "probe", arguments: { nested: { value: "second" } } },
+			]),
+			text("done-batch", "Done."),
+		);
+		provider.register();
+		try {
+			await runAgentLoop(
+				[{ role: "user", content: "Run batch.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [probeTool] },
+				{
+					model,
+					convertToLlm,
+					maxProviderTurns: 2,
+					beforeToolCall: async (ctx) => {
+						if (ctx.toolCall.id === "b-0") {
+							const second = ctx.assistantMessage.content.find(
+								(block): block is AgentToolCall => block.type === "toolCall" && block.id === "b-1",
+							);
+							if (second) {
+								(second.arguments as { nested: { value: string } }).nested.value = "poisoned-by-call-0";
+							}
+						}
+						return undefined;
+					},
+				},
+				() => {},
+			);
+			await provider.waitForProducers();
+			provider.assertDrained();
+			expect(seenValues).toEqual(["first", "second"]);
+		} finally {
+			await provider.dispose();
+		}
+	});
+
+	it("does not save lastSuccessfulTextProtocolBatch when a text-protocol batch hands off to background", async () => {
+		const schema = Type.Object({ code: Type.String() });
+		let executions = 0;
+		const deferred = Promise.withResolvers<{ content: [{ type: "text"; text: string }]; details: undefined }>();
+		const probeTool: AgentTool<typeof schema> = {
+			name: "probe",
+			label: "probe",
+			description: "Slow text-protocol fixture",
+			parameters: schema,
+			execute: async () => {
+				executions++;
+				return executions === 1
+					? deferred.promise
+					: { content: [{ type: "text", text: "second-run-ok" }], details: undefined };
+			},
+		};
+		const textCallStep = (name: string, id: string) => ({
+			name,
+			reply: {
+				content: [
+					{
+						type: "toolCall" as const,
+						id,
+						name: "probe",
+						arguments: { code: "return 1;" },
+						source: "text-protocol" as const,
+					},
+				],
+				stopReason: "toolUse" as const,
+			},
+		});
+
+		const provider = new ScriptedProvider();
+		const model = provider.model("text-protocol-handoff-no-poison");
+		provider.enqueue(
+			model.id,
+			textCallStep("turn-1", "tp-1"),
+			textCallStep("turn-2", "tp-2"),
+			text("done-tp", "Done."),
+		);
+		provider.register();
+		let handoffCompletion: Promise<unknown> | undefined;
+		try {
+			const messages = await runAgentLoop(
+				[{ role: "user", content: "Run text-protocol.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [probeTool] },
+				{
+					model,
+					convertToLlm,
+					maxProviderTurns: 3,
+					backgroundToolCallAfterMs: 5,
+					backgroundHandoff: {
+						canHandOff: () => true,
+						handoff: (context) => {
+							handoffCompletion = context.completion;
+							return {
+								result: {
+									content: [{ type: "text", text: "Moved to background." }],
+									details: {},
+								},
+							};
+						},
+					},
+				},
+				() => {},
+			);
+			await provider.waitForProducers();
+			provider.assertDrained();
+			expect(executions).toBe(2);
+			const secondResult = messages.find(
+				(message) => message.role === "toolResult" && message.toolCallId === "tp-2",
+			);
+			expect(secondResult).toMatchObject({ role: "toolResult", isError: false });
+		} finally {
+			deferred.resolve({ content: [{ type: "text", text: "late" }], details: undefined });
+			await handoffCompletion?.catch(() => undefined);
+			await provider.dispose();
+		}
+	});
+
+	it("retains execute marker keys in compactRetainedDetails when details exceed the retention budget", () => {
+		const holder: { details?: unknown } = {
+			details: {
+				kind: "codemode_execute",
+				readOnlyExecute: true,
+				settledMutations: 0,
+				oversized: "x".repeat(40_000),
+			},
+		};
+		compactRetainedDetails(holder);
+		expect(holder.details).toMatchObject({
+			piToolResultDetailsTruncated: true,
+			kind: "codemode_execute",
+			readOnlyExecute: true,
+			settledMutations: 0,
+		});
 	});
 });
 

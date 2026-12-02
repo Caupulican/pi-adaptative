@@ -2039,6 +2039,39 @@ it.skipIf(process.platform === "win32")(
 	},
 );
 
+it.skipIf(process.platform === "win32")(
+	"serializes mutations targeting a symlink whose target .. traverses a symlinked directory when target and decoy exist",
+	async () => {
+		const dir = await mkdtemp(join(tmpdir(), "codemode-symlink-dotdot-existing-"));
+		const realDeepDir = join(dir, "real", "deep");
+		const symDir = join(dir, "symDir");
+		const aliasPath = join(dir, "alias");
+		try {
+			await mkdir(realDeepDir, { recursive: true });
+			await writeFile(join(dir, "real", "target.txt"), "real target\n");
+			await writeFile(join(dir, "target.txt"), "decoy lexical file\n");
+			await symlink("real/deep", symDir);
+			await symlink("symDir/../target.txt", aliasPath);
+			await assertSerializedPairWithTools(
+				'return await Promise.all([tools.custom_mutate({ path: "alias" }), tools.custom_mutate({ path: "real/target.txt" })]);',
+				{
+					cwd: dir,
+					createTools: (wrap) => [
+						wrap({
+							...fixtureTool("custom_mutate", (path) => `mutated:${path}`),
+							mutationTarget: (args: { path?: string }) => args?.path,
+						}),
+					],
+					expectedFirstOrder: ["custom_mutate:alias"],
+					expectedFinalOrder: ["custom_mutate:alias", "custom_mutate:real/target.txt"],
+				},
+			);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	},
+);
+
 it("marks createCodeModeExecuteTool as sequential", () => {
 	const { execute } = surface([fixtureTool("read", (path) => path)]);
 	expect(execute.executionMode).toBe("sequential");

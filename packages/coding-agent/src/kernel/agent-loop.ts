@@ -89,16 +89,17 @@ import {
 	appendRepairTeachNotes,
 	cloneExecutionArgs,
 	cloneToolEventArgs,
+	computeExecuteReceiptRestoration,
 	createToolResultMessage,
 	declineCallsAfterCompletion,
 	detailsWithoutVerification,
 	emitToolExecutionEnd,
 	emitToolExecutionStart,
 	emitToolResultMessage,
-	hasCodeModeDescriptor,
 	READ_ONLY_EXECUTE_MARKER,
 	readPreservedExecuteOutcomeDetails,
 	readPreservedReadOnlyExecuteDetails,
+	snapshotBatchToolCalls,
 	snapshotCodeModeDetail,
 	stampPreservedInvocationDetails,
 	type ToolRepairTeachTracker,
@@ -709,6 +710,8 @@ async function runLoop(
 					const executedCalls = executedToolBatch.executedCalls ?? toolCalls;
 					lastSuccessfulTextProtocolBatch =
 						textProtocolBatch &&
+						!batchHandoff &&
+						executedToolBatch.allCompleted !== false &&
 						toolResults.length === toolCalls.length &&
 						executedCalls.length === toolCalls.length &&
 						toolResults.every((result) => !result.isError)
@@ -1158,6 +1161,7 @@ interface ToolExecutionContext {
 	/** Set while preparing a batch; only an entirely clean tool turn closes validation episodes. */
 	validationBounced: boolean;
 	previousSuccessfulResults?: readonly SuccessfulTextProtocolResult[];
+	batchOriginals?: ReadonlyMap<AgentToolCall, AgentToolCall>;
 	signal?: AbortSignal;
 	emit: AgentEventSink;
 }
@@ -1178,7 +1182,9 @@ async function executeToolCalls(
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
-	const toolCalls = assistantMessage.content.filter((c) => c.type === "toolCall");
+	const { executionCalls: toolCalls, batchOriginals } = snapshotBatchToolCalls(
+		assistantMessage.content.filter((c) => c.type === "toolCall"),
+	);
 	beginToolFailureBatch(toolFailureMemory);
 	const execCtx: ToolExecutionContext = {
 		pendingPreparations: new Set(),
@@ -1193,6 +1199,7 @@ async function executeToolCalls(
 		toolFailureRecoveryGate,
 		validationBounced: false,
 		previousSuccessfulResults: previousSuccessfulTextProtocolResults,
+		batchOriginals,
 		signal,
 		emit,
 	};
@@ -1238,6 +1245,7 @@ function releasePendingPreparations(execCtx: ToolExecutionContext): unknown[] {
 type ExecutedToolCallBatch = {
 	messages: ToolResultMessage[];
 	executedCalls?: readonly { name: string; arguments: Record<string, unknown> }[];
+	allCompleted?: boolean;
 	terminate: boolean;
 	handoff?: Exclude<AgentToolResult<unknown>["handoff"], CommittedToolReport> | PublishedToolReport;
 	failure?: { cause: unknown };
@@ -1260,18 +1268,7 @@ async function prepareAndStartToolCall(
 	toolCall: AgentToolCall,
 	index: number,
 ): Promise<StartedToolCall> {
-	const preparation = await prepareToolCall(
-		execCtx.context,
-		execCtx.assistantMessage,
-		toolCall,
-		execCtx.config,
-		execCtx.validationFailureTracker,
-		execCtx.toolFailureMemory,
-		execCtx.toolFailureRecoveryGate,
-		execCtx.signal,
-		execCtx.requestId,
-		execCtx.previousSuccessfulResults?.[index],
-	);
+	const preparation = await prepareToolCall(execCtx, toolCall, index);
 	if (preparation.kind === "immediate") {
 		if (preparation.validationEvent?.outcome === "bounced") execCtx.validationBounced = true;
 		await emitToolExecutionStart(toolCall, execCtx.emit);
@@ -1868,15 +1865,19 @@ function finalizeExecutedToolBatch(
 		name: call.toolCall.name,
 		arguments: call.executedArgs ?? call.toolCall.arguments,
 	}));
+	const allCompleted = calls.every(
+		(call) => call.backgroundCompletion === undefined && call.executedArgs !== undefined,
+	);
 	const terminal = calls.at(-1)?.committedReport;
 	const receipt = messages.at(-1);
-	if (terminal && receipt) return { messages, executedCalls, terminate: true, handoff: { ...terminal, receipt } };
+	if (terminal && receipt)
+		return { messages, executedCalls, allCompleted, terminate: true, handoff: { ...terminal, receipt } };
 	const terminate = calls.length > 0 && calls.every((call) => call.result.terminate === true);
 	if (calls.some((call) => !call.isError && call.result.terminate && call.result.handoff === "resume_after_idle")) {
-		return { messages, executedCalls, terminate: true, handoff: "resume_after_idle" };
+		return { messages, executedCalls, allCompleted, terminate: true, handoff: "resume_after_idle" };
 	}
 	const handoff = terminate && calls.every((call) => call.result.handoff === true);
-	return { messages, executedCalls, terminate, ...(handoff ? { handoff: true } : {}) };
+	return { messages, executedCalls, allCompleted, terminate, ...(handoff ? { handoff: true } : {}) };
 }
 
 function createValidationBounceTelemetry(
@@ -2092,17 +2093,22 @@ function unknownToolCorrection(attempted: string, tools: readonly AgentTool[]): 
 }
 
 async function prepareToolCall(
-	currentContext: AgentContext,
-	assistantMessage: AssistantMessage,
+	execCtx: ToolExecutionContext,
 	toolCall: AgentToolCall,
-	config: AgentLoopConfig,
-	validationFailureTracker: ToolValidationFailureTracker,
-	toolFailureMemory: ToolFailureMemoryTracker,
-	toolFailureRecoveryGate: ToolFailureRecoveryGate,
-	signal: AbortSignal | undefined,
-	requestId: AgentRequestId,
-	previousSuccessfulResult?: SuccessfulTextProtocolResult,
+	index: number,
 ): Promise<PreparedToolCall | ImmediateToolCallOutcome> {
+	const {
+		context: currentContext,
+		assistantMessage,
+		config,
+		validationFailureTracker,
+		toolFailureMemory,
+		toolFailureRecoveryGate,
+		signal,
+		requestId,
+	} = execCtx;
+	const previousSuccessfulResult = execCtx.previousSuccessfulResults?.[index];
+	const originalToolCall = execCtx.batchOriginals?.get(toolCall) ?? toolCall;
 	let tool = currentContext.tools?.find((candidate) => candidate.name === toolCall.name);
 	if (!tool) {
 		const correction = unknownToolCorrection(toolCall.name, currentContext.tools ?? []);
@@ -2196,14 +2202,14 @@ async function prepareToolCall(
 			},
 		});
 		if (preparedToolCall.repairNotes) {
-			toolCall.repairNotes = preparedToolCall.repairNotes;
+			originalToolCall.repairNotes = preparedToolCall.repairNotes;
 			executionCall.repairNotes = preparedToolCall.repairNotes;
 		}
 		if (validatedArgs !== detachedInput) {
-			toolCall.rawArguments ??= modelArguments;
-			toolCall.arguments = cloneToolEventArgs(validatedArgs) as Record<string, unknown>;
+			originalToolCall.rawArguments ??= modelArguments;
+			originalToolCall.arguments = cloneExecutionArgs(validatedArgs) as Record<string, unknown>;
 			executionCall.rawArguments ??= modelArguments;
-			executionCall.arguments = cloneToolEventArgs(validatedArgs) as Record<string, unknown>;
+			executionCall.arguments = cloneExecutionArgs(validatedArgs) as Record<string, unknown>;
 		}
 		if (preparedToolCall.repairNotes || validatedArgs !== detachedInput) {
 			if (config.onMessageContentsEdited) config.onMessageContentsEdited(assistantMessage);
@@ -2289,8 +2295,8 @@ async function prepareToolCall(
 					validationEvent,
 				};
 			}
-			toolCall.arguments = cloneToolEventArgs(validatedArgs) as Record<string, unknown>;
-			executionCall.arguments = cloneToolEventArgs(validatedArgs) as Record<string, unknown>;
+			originalToolCall.arguments = cloneExecutionArgs(validatedArgs) as Record<string, unknown>;
+			executionCall.arguments = cloneExecutionArgs(validatedArgs) as Record<string, unknown>;
 			form = toolCallForm(tool, validatedArgs);
 		}
 		if (signal?.aborted) {
@@ -2942,17 +2948,12 @@ async function finalizeExecutedToolCall(
 					],
 				}
 			: taught.result;
-	const repairedCodeModeSnapshot = snapshotCodeModeDetail(repairedResult.details);
-	const codeModeMutatedByHook =
-		hasCodeModeDescriptor(repairedResult.details) &&
-		(repairedCodeModeSnapshot === undefined || repairedCodeModeSnapshot !== originalCodeModeSnapshot);
-	const shouldRestoreCodeMode =
-		preservedExecute?.readOnlyExecute === false &&
-		failureReceipt?.codeMode !== undefined &&
-		(originalCodeModeSnapshot === undefined || codeModeMutatedByHook);
-	const shouldStripHookCodeMode =
-		shouldRestoreCodeMode ||
-		(preservedExecute?.readOnlyExecute === false && failureReceipt?.codeMode === undefined && codeModeMutatedByHook);
+	const { shouldRestoreCodeMode, shouldStripHookCodeMode } = computeExecuteReceiptRestoration({
+		preservedExecute,
+		failureReceiptCodeMode: failureReceipt?.codeMode,
+		originalCodeModeSnapshot,
+		details: repairedResult.details,
+	});
 	const projectedDetails = detailsWithoutVerification(
 		repairedResult.details,
 		preservedExecute !== undefined,

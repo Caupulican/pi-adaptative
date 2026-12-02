@@ -113,7 +113,7 @@ function canonicalizeMutationPath(normalized: string, isWin: boolean): string {
 	const api = isWin ? win32 : posix;
 	let root = api.parse(normalized).root;
 	const pending = normalized.slice(root.length).split(sepPattern);
-	if (!pending.includes("..")) {
+	if (isWin && !pending.includes("..")) {
 		try {
 			return foldNativeCase(realpathSync(normalized));
 		} catch (error) {

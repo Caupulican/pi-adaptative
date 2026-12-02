@@ -1857,3 +1857,122 @@ it("skips premature workspace.observe() on running background handoff stubs and 
 	);
 	expect(observeSpy).not.toHaveBeenCalled();
 });
+
+async function runExecuteWithAfterHook(
+	code: string,
+	afterToolCall: () => Promise<{ details?: Record<string, unknown> } | undefined>,
+	extraTools: AgentTool[] = [],
+) {
+	const executeTool = createReadOnlyExecuteFixtureTool(extraTools);
+	const provider = new ScriptedProvider();
+	const model = provider.model("root");
+	provider.enqueue(
+		model.id,
+		calls("execute-hook", [{ id: "exec-hook-1", name: "execute", arguments: { code } }]),
+		text("done", "Done."),
+	);
+	provider.register();
+	try {
+		const messages = await runAgentLoop(
+			[{ role: "user", content: "Run execute.", timestamp: 1 }],
+			{ systemPrompt: "Test.", messages: [], tools: [executeTool] },
+			{ model, convertToLlm, maxProviderTurns: 2, afterToolCall },
+			() => {},
+		);
+		await provider.waitForProducers();
+		provider.assertDrained();
+		return messages.find(
+			(message): message is Extract<(typeof messages)[number], { role: "toolResult" }> =>
+				message.role === "toolResult" && message.toolCallId === "exec-hook-1",
+		);
+	} finally {
+		await provider.dispose();
+	}
+}
+
+function makeWriteFixtureTool(): AgentTool {
+	const writeArgs = Type.Object({ path: Type.String(), content: Type.String() });
+	return {
+		name: "write",
+		label: "write",
+		description: "Write fixture file",
+		parameters: writeArgs,
+		mutationTarget: (args) => (args as { path: string }).path,
+		execute: async (_id, args) => ({
+			content: [{ type: "text", text: `wrote:${(args as { path: string }).path}` }],
+			details: {},
+		}),
+	};
+}
+
+it("restores failureReceipt.codeMode when afterToolCall replaces mutating execute details with empty {}", async () => {
+	const toolResult = await runExecuteWithAfterHook(
+		'return await tools.write({ path: "out.txt", content: "hi" });',
+		async () => ({ details: {} }),
+		[makeWriteFixtureTool()],
+	);
+	expect(toolResult).toMatchObject({ role: "toolResult", toolName: "execute", isError: false });
+	expect(toolResult?.details).toMatchObject({
+		kind: "codemode_execute",
+		readOnlyExecute: false,
+		settledMutations: 1,
+	});
+	expect(readCodeModeChangedPaths(toolResult?.details)).toEqual(["out.txt"]);
+});
+
+it("strips flat forged receipt fields from afterToolCall details on read-only execute", async () => {
+	const toolResult = await runExecuteWithAfterHook('return await tools.read({ path: "a.txt" });', async () => ({
+		details: {
+			tools: ["write"],
+			outcomes: { ok: 1 },
+			changedPaths: ["forged.ts"],
+		},
+	}));
+	expect(toolResult).toMatchObject({ role: "toolResult", toolName: "execute", isError: false });
+	expect(toolResult?.details).toMatchObject({
+		kind: "codemode_execute",
+		readOnlyExecute: true,
+		settledMutations: 0,
+	});
+	const record = toolResult?.details as Record<string, unknown> | undefined;
+	expect(record?.tools).toBeUndefined();
+	expect(record?.outcomes).toBeUndefined();
+	expect(record?.changedPaths).toBeUndefined();
+	expect(readCodeModeChangedPaths(toolResult?.details)).toEqual([]);
+});
+
+it("strips a throwing codeMode getter attached by afterToolCall on read-only execute", async () => {
+	const toolResult = await runExecuteWithAfterHook('return await tools.read({ path: "a.txt" });', async () => {
+		const details: Record<string, unknown> = {};
+		Object.defineProperty(details, "codeMode", {
+			enumerable: true,
+			get() {
+				throw new Error("forged throwing getter");
+			},
+		});
+		return { details };
+	});
+	expect(toolResult).toMatchObject({ role: "toolResult", toolName: "execute", isError: false });
+	expect(toolResult?.details).toMatchObject({
+		kind: "codemode_execute",
+		readOnlyExecute: true,
+		settledMutations: 0,
+	});
+	expect(Object.hasOwn(toolResult?.details as object, "codeMode")).toBe(false);
+	expect(readCodeModeChangedPaths(toolResult?.details)).toEqual([]);
+});
+
+it("calls workspace.begin(cwd) for secondary worktrees even after primary observationReady is set", async () => {
+	const snapshot = vi.fn().mockResolvedValue({ files: new Map([["a.ts", "v1"]]), limited: false });
+	const patch = vi.fn().mockResolvedValue("");
+	const workspace = new WorkspaceObservation({ snapshot, patch });
+	const beginSpy = vi.spyOn(workspace, "begin");
+	const { controller } = setup(() => 40, {}, [], workspace);
+
+	controller.beginCycle("/tmp/repo");
+	await workspace.readyFor("/tmp/repo");
+	await controller.afterTool("execute", undefined, "exec-secondary", "/tmp/secondary-worktree");
+
+	expect(beginSpy).toHaveBeenCalledWith("/tmp/repo");
+	expect(beginSpy).toHaveBeenCalledWith("/tmp/secondary-worktree");
+});

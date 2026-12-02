@@ -118,6 +118,9 @@ export const RETAINED_RECEIPT_DETAIL_KEYS = [
 	"scriptStakes",
 	"codeMode",
 	"toolBridge",
+	"kind",
+	"readOnlyExecute",
+	"settledMutations",
 ] as const;
 const MAX_RETAINED_RECEIPT_BYTES = 4 * 1024;
 /**

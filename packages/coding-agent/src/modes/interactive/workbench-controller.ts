@@ -249,7 +249,7 @@ export class WorkbenchController {
 		this.view.setInspector([]);
 		this.cancelPointerGesture();
 		this.view.viewportSelection.clear();
-		this.publishHeadline();
+		this.view.setHeadline({ title: this.workTitle });
 		if (!this.disposed)
 			for (const record of this.ports.semanticEvaluations?.() ?? []) this.recordSystemOneEvaluation(record);
 	}
@@ -392,10 +392,6 @@ export class WorkbenchController {
 		this.refreshExecution();
 	}
 
-	private publishHeadline(): void {
-		this.view.setHeadline({ title: this.workTitle });
-	}
-
 	beforeTool(name: string, cwd: string, toolCallId?: string): void {
 		if (name !== "python" && name !== "bash" && name !== "execute") return;
 		const ready = this.workspace.begin(cwd);
@@ -412,7 +408,8 @@ export class WorkbenchController {
 		}
 		if (cwd !== undefined) {
 			const hadScope = this.workspace.hasScope(cwd);
-			this.observationReady ??= this.workspace.begin(cwd);
+			const ready = this.workspace.begin(cwd);
+			this.observationReady ??= ready;
 			if (!hadScope) this.workspace.noteExecution(toolCallId, cwd);
 		}
 		const turn = this.observationTurn;
@@ -612,7 +609,7 @@ export class WorkbenchController {
 		this.snapshot = snapshot;
 		this.publishSections(snapshot);
 		this.workTitle = workTitle(snapshot.items);
-		this.publishHeadline();
+		this.view.setHeadline({ title: this.workTitle });
 	}
 
 	/** The inspector's sections from one snapshot and the live sources; every writer goes through here. */

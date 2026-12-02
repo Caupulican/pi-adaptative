@@ -107,8 +107,8 @@ function scanSharedArrayBuffer(
 		if (value instanceof Map) {
 			for (const [k, v] of value) {
 				if (
-					scanSharedArrayBuffer(k, seen, budget, depth + 1) ||
-					scanSharedArrayBuffer(v, seen, budget, depth + 1)
+					(typeof k === "object" && k !== null && scanSharedArrayBuffer(k, seen, budget, depth + 1)) ||
+					(typeof v === "object" && v !== null && scanSharedArrayBuffer(v, seen, budget, depth + 1))
 				) {
 					return true;
 				}
@@ -117,17 +117,20 @@ function scanSharedArrayBuffer(
 		}
 		if (value instanceof Set) {
 			for (const item of value) {
-				if (scanSharedArrayBuffer(item, seen, budget, depth + 1)) return true;
+				if (typeof item === "object" && item !== null && scanSharedArrayBuffer(item, seen, budget, depth + 1)) {
+					return true;
+				}
 			}
 			return false;
 		}
 		if (!Array.isArray(value) && !isPlainRecord(value)) return false;
 		for (const key in value) {
-			if (budget.remaining-- <= 0) return true;
 			if (!Object.hasOwn(value, key)) continue;
 			const desc = Object.getOwnPropertyDescriptor(value, key);
 			if (!desc || !("value" in desc)) return true;
-			if (scanSharedArrayBuffer(desc.value, seen, budget, depth + 1)) return true;
+			if (typeof desc.value === "object" && desc.value !== null) {
+				if (scanSharedArrayBuffer(desc.value, seen, budget, depth + 1)) return true;
+			}
 		}
 		return false;
 	} catch {
@@ -213,6 +216,27 @@ export function cloneExecutionArgs(args: unknown): unknown {
 		// Fall back to bounded event sanitization when structuredClone rejects functions/accessors/proxies.
 	}
 	return cloneToolEventArgs(args);
+}
+
+/**
+ * Snapshot every tool call in a batch upfront so executing or mutating call #0 cannot alias
+ * or alter call #1's arguments before call #1 starts, while mapping each execution copy back
+ * to its original `finalMessage` call for transcript updates.
+ */
+export function snapshotBatchToolCalls(originalCalls: readonly AgentToolCall[]): {
+	executionCalls: AgentToolCall[];
+	batchOriginals: Map<AgentToolCall, AgentToolCall>;
+} {
+	const batchOriginals = new Map<AgentToolCall, AgentToolCall>();
+	const executionCalls = originalCalls.map((original) => {
+		const executionCall: AgentToolCall = {
+			...original,
+			arguments: cloneExecutionArgs(original.arguments) as Record<string, unknown>,
+		};
+		batchOriginals.set(executionCall, original);
+		return executionCall;
+	});
+	return { executionCalls, batchOriginals };
 }
 
 interface ToolCallEventOutcome {
@@ -334,17 +358,55 @@ export function detailsWithoutVerification(
 		for (const key of ["kind", "readOnlyExecute", "settledMutations"]) delete descriptors[key];
 	}
 	if (stripCodeMode) {
-		delete descriptors.codeMode;
+		for (const key of ["codeMode", "tools", "outcomes", "changedPaths"]) delete descriptors[key];
 	}
 	return Object.defineProperties({}, descriptors);
 }
 
-export function hasCodeModeDescriptor(details: unknown): boolean {
+function hasAnyDescriptor(details: unknown, keys: readonly string[]): boolean {
 	try {
-		return details !== null && typeof details === "object" && Object.hasOwn(details, "codeMode");
+		return details !== null && typeof details === "object" && keys.some((key) => Object.hasOwn(details, key));
 	} catch {
 		return true;
 	}
+}
+
+export function hasCodeModeDescriptor(details: unknown): boolean {
+	return hasAnyDescriptor(details, ["codeMode"]);
+}
+
+export interface ExecuteReceiptRestoration {
+	readonly shouldRestoreCodeMode: boolean;
+	readonly shouldStripHookCodeMode: boolean;
+}
+
+/**
+ * Decide whether post-hook `execute` details must strip hook-forged/throwing receipt fields
+ * and/or restore the authoritative `failureReceipt.codeMode` snapshot.
+ */
+export function computeExecuteReceiptRestoration(params: {
+	preservedExecute?: PreservedExecuteDetails;
+	failureReceiptCodeMode?: unknown;
+	originalCodeModeSnapshot?: string;
+	details: unknown;
+}): ExecuteReceiptRestoration {
+	const { preservedExecute, failureReceiptCodeMode, originalCodeModeSnapshot, details } = params;
+	if (!preservedExecute) {
+		return { shouldRestoreCodeMode: false, shouldStripHookCodeMode: false };
+	}
+	const repairedCodeModeSnapshot = snapshotCodeModeDetail(details);
+	const codeModeDescriptorPresent = hasCodeModeDescriptor(details);
+	const flatReceiptPresent = hasAnyDescriptor(details, ["tools", "outcomes", "changedPaths"]);
+	const codeModeChanged =
+		repairedCodeModeSnapshot !== originalCodeModeSnapshot ||
+		(codeModeDescriptorPresent && repairedCodeModeSnapshot === undefined);
+	const shouldRestoreCodeMode =
+		preservedExecute.readOnlyExecute === false &&
+		failureReceiptCodeMode !== undefined &&
+		(originalCodeModeSnapshot === undefined || codeModeChanged);
+	const shouldStripHookCodeMode =
+		shouldRestoreCodeMode || flatReceiptPresent || (codeModeChanged && codeModeDescriptorPresent);
+	return { shouldRestoreCodeMode, shouldStripHookCodeMode };
 }
 
 export function snapshotCodeModeDetail(details: unknown): string | undefined {
