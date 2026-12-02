@@ -87,6 +87,7 @@ import { ToolProgressDelivery } from "./tool-progress-delivery.ts";
 import { rejectNativeToolProtocolResidue, rejectToolCallsFromToolFreeResponse } from "./tool-protocol-residue.ts";
 import {
 	appendRepairTeachNotes,
+	cloneAssistantMessageForEvent,
 	cloneToolEventArgs,
 	createToolResultMessage,
 	declineCallsAfterCompletion,
@@ -401,7 +402,9 @@ async function emitProviderTurnLimitStop(
 	await emit({ type: "agent_end", messages: newMessages });
 }
 
-function textProtocolBatchSignature(toolCalls: readonly AgentToolCall[]): string {
+function textProtocolBatchSignature(
+	toolCalls: readonly { readonly name: string; readonly arguments?: unknown }[],
+): string {
 	return JSON.stringify(toolCalls.map((toolCall) => getToolExecutionKey(toolCall.name, toolCall.arguments ?? null)));
 }
 
@@ -702,18 +705,20 @@ async function runLoop(
 					return;
 				}
 				if (!previousSuccessfulTextProtocolResults || toolResults.every((result) => !result.isError)) {
+					const executedCalls = executedToolBatch.executedCalls ?? toolCalls;
 					lastSuccessfulTextProtocolBatch =
 						textProtocolBatch &&
 						toolResults.length === toolCalls.length &&
+						executedCalls.length === toolCalls.length &&
 						toolResults.every((result) => !result.isError)
 							? {
-									signature: textProtocolBatchSignature(toolCalls),
+									signature: textProtocolBatchSignature(executedCalls),
 									modelSignature: incomingBatchSignature,
 									results: toolResults.map((message, index) => ({
 										message,
 										operationKey: getToolExecutionKey(
-											toolCalls[index].name,
-											toolCalls[index].arguments ?? null,
+											executedCalls[index].name,
+											executedCalls[index].arguments ?? null,
 										),
 									})),
 								}
@@ -1121,10 +1126,10 @@ async function streamAssistantResponse(
 			context.messages[context.messages.length - 1] = finalMessage;
 		} else {
 			context.messages.push(finalMessage);
-			await emit({ type: "message_start", message: { ...finalMessage } });
+			await emit({ type: "message_start", message: cloneAssistantMessageForEvent(finalMessage) });
 		}
 		response.observeAssistant?.(providerMessage, finalMessage);
-		await emit({ type: "message_end", message: finalMessage });
+		await emit({ type: "message_end", message: cloneAssistantMessageForEvent(finalMessage) });
 		return {
 			message: finalMessage,
 			comparisonMessage,
@@ -1231,6 +1236,7 @@ function releasePendingPreparations(execCtx: ToolExecutionContext): unknown[] {
 
 type ExecutedToolCallBatch = {
 	messages: ToolResultMessage[];
+	executedCalls?: readonly { name: string; arguments: Record<string, unknown> }[];
 	terminate: boolean;
 	handoff?: Exclude<AgentToolResult<unknown>["handoff"], CommittedToolReport> | PublishedToolReport;
 	failure?: { cause: unknown };
@@ -1536,23 +1542,9 @@ function referencesMutationTarget(call: AgentToolCall, mutationTargets: Readonly
 }
 
 /**
- * S3 - refill-batch pool (replaces the fixed-size wave barrier). Slots are refilled in batches:
- * whenever k slots are free, prepare those k calls serially (preflight stays serial - never
- * parallelized), reserve them as ONE array through the unchanged `reservePreparedToolCalls` (a
- * host can still atomically persist the whole refill's reservation before any of its bodies
- * start), then dispatch them. A slot frees and is immediately eligible for refill as soon as ITS
- * call finishes, instead of waiting for the rest of a fixed-size wave to settle - that removes the
- * wave barrier while keeping preparation incremental, so `beforeToolCall` policy and
- * `toolFailureRecoveryGate.admit()` keep observing in-turn state that earlier completions changed.
- * `tool_execution_end` fires at each call's actual completion (S4), not replayed once a whole wave
- * settles - that reordering is audited safe (agent-loop.test.ts:3108) because nothing downstream
- * is order-sensitive. The recovery gate is a DIFFERENT story: `apply()` stamps a failure with the
- * gate's shared world-cursor, and a sibling's success bumps that same cursor, so which one lands
- * first changes whether a later retry is admitted. The old code applied one whole wave's effects
- * together, synchronously, in emission order after `Promise.all`; gate effects here therefore
- * still apply in strict emission order via `nextToApply`, catching up as soon as the next slot in
- * line is ready, decoupled from actual completion order (which only governs telemetry and pool
- * width accounting).
+ * S3 - refill-batch pool (replaces the fixed-size wave barrier): whenever k slots are free, prepare
+ * serially, reserve as ONE `reservePreparedToolCalls` wave, then dispatch; slots refill on individual
+ * completion while `toolFailureRecoveryGate.apply()` still drains in strict emission order via `nextToApply`.
  */
 async function pooledExecuteToolCalls(
 	execCtx: ToolExecutionContext,
@@ -1760,6 +1752,7 @@ type ExecutedToolCallOutcome = (
 type FinalizedToolCallOutcome = {
 	committedReport?: CommittedToolReport;
 	toolCall: AgentToolCall;
+	executedArgs?: Record<string, unknown>;
 	result: AgentToolResult<any>;
 	isError: boolean;
 	/** Startup failed before execution; terminal the call before ending its batch. */
@@ -1869,15 +1862,19 @@ function finalizeExecutedToolBatch(
 	messages: ToolResultMessage[],
 	calls: FinalizedToolCallOutcome[],
 ): ExecutedToolCallBatch {
+	const executedCalls = calls.map((call) => ({
+		name: call.toolCall.name,
+		arguments: call.executedArgs ?? call.toolCall.arguments,
+	}));
 	const terminal = calls.at(-1)?.committedReport;
 	const receipt = messages.at(-1);
-	if (terminal && receipt) return { messages, terminate: true, handoff: { ...terminal, receipt } };
+	if (terminal && receipt) return { messages, executedCalls, terminate: true, handoff: { ...terminal, receipt } };
 	const terminate = calls.length > 0 && calls.every((call) => call.result.terminate === true);
 	if (calls.some((call) => !call.isError && call.result.terminate && call.result.handoff === "resume_after_idle")) {
-		return { messages, terminate: true, handoff: "resume_after_idle" };
+		return { messages, executedCalls, terminate: true, handoff: "resume_after_idle" };
 	}
 	const handoff = terminate && calls.every((call) => call.result.handoff === true);
-	return { messages, terminate, ...(handoff ? { handoff: true } : {}) };
+	return { messages, executedCalls, terminate, ...(handoff ? { handoff: true } : {}) };
 }
 
 function createValidationBounceTelemetry(
@@ -2186,7 +2183,13 @@ async function prepareToolCall(
 	try {
 		const modelArguments = toolCall.arguments;
 		const detachedInput = cloneToolEventArgs(modelArguments) as Record<string, unknown>;
-		const preparedToolCall = prepareToolCallArguments(tool, { ...toolCall, arguments: detachedInput });
+		const executionCall: AgentToolCall = {
+			...toolCall,
+			id: toolCall.id,
+			name: toolCall.name,
+			arguments: detachedInput,
+		};
+		const preparedToolCall = prepareToolCallArguments(tool, executionCall);
 		const validatedArgs = validateToolArguments(tool, preparedToolCall, {
 			model: config.model.id,
 			provider: config.model.provider,
@@ -2195,22 +2198,27 @@ async function prepareToolCall(
 				validationEvent = event;
 			},
 		});
-		if (preparedToolCall.repairNotes) toolCall.repairNotes = preparedToolCall.repairNotes;
+		if (preparedToolCall.repairNotes) {
+			toolCall.repairNotes = preparedToolCall.repairNotes;
+			executionCall.repairNotes = preparedToolCall.repairNotes;
+		}
 		if (validatedArgs !== detachedInput) {
 			toolCall.rawArguments ??= modelArguments;
 			toolCall.arguments = cloneToolEventArgs(validatedArgs) as Record<string, unknown>;
+			executionCall.rawArguments ??= modelArguments;
+			executionCall.arguments = cloneToolEventArgs(validatedArgs) as Record<string, unknown>;
 		}
 		if (preparedToolCall.repairNotes || validatedArgs !== detachedInput) {
 			if (config.onMessageContentsEdited) config.onMessageContentsEdited(assistantMessage);
 			else advanceMessageContentRevision(assistantMessage);
 		}
 		const hostFilled = hostFilledArguments(tool.sessionIdentity, modelArguments, validatedArgs);
-		if (tool.bindInvocation) binding = await bindToolInvocation(tool, toolCall.id, validatedArgs, signal);
+		if (tool.bindInvocation) binding = await bindToolInvocation(tool, executionCall.id, validatedArgs, signal);
 		if (binding) tool = binding.tool;
 		let form = toolCallForm(tool, validatedArgs);
 		if (
 			previousSuccessfulResult &&
-			previousSuccessfulResult.operationKey === getToolExecutionKey(toolCall.name, validatedArgs) &&
+			previousSuccessfulResult.operationKey === getToolExecutionKey(executionCall.name, validatedArgs) &&
 			retainedToolInvocation(previousSuccessfulResult.message.details)?.executionScope === binding?.executionScope
 		) {
 			return {
@@ -2220,7 +2228,7 @@ async function prepareToolCall(
 		}
 		const unresolvedRecord = getUnresolvedToolFailure(
 			toolFailureMemory,
-			toolCall.name,
+			executionCall.name,
 			validatedArgs,
 			binding?.executionScope,
 		);
@@ -2250,7 +2258,7 @@ async function prepareToolCall(
 				diagnostic: memoryRecord.diagnostic,
 				repeatedToolFailure: true,
 				executionScope: binding?.executionScope,
-				validationEvent: createValidationBounceTelemetry(config, toolCall, "repeated_failed_operation"),
+				validationEvent: createValidationBounceTelemetry(config, executionCall, "repeated_failed_operation"),
 			};
 		}
 		recoveryReservation = admission.reservation;
@@ -2266,7 +2274,7 @@ async function prepareToolCall(
 					},
 					requestId,
 					assistantMessage,
-					toolCall,
+					toolCall: executionCall,
 					args: validatedArgs,
 					context: currentContext,
 					executionContext: binding?.executionContext,
@@ -2285,6 +2293,7 @@ async function prepareToolCall(
 				};
 			}
 			toolCall.arguments = cloneToolEventArgs(validatedArgs) as Record<string, unknown>;
+			executionCall.arguments = cloneToolEventArgs(validatedArgs) as Record<string, unknown>;
 			form = toolCallForm(tool, validatedArgs);
 		}
 		if (signal?.aborted) {
@@ -2303,7 +2312,7 @@ async function prepareToolCall(
 			start() {
 				for (const onStart of startHooks.splice(0)) onStart();
 			},
-			toolCall,
+			toolCall: executionCall,
 			tool,
 			args: validatedArgs,
 			form,
@@ -2934,7 +2943,16 @@ async function finalizeExecutedToolCall(
 					],
 				}
 			: taught.result;
-	const projectedDetails = detailsWithoutVerification(repairedResult.details, preservedExecute !== undefined);
+	const shouldRestoreCodeMode =
+		preservedExecute?.readOnlyExecute === false &&
+		failureReceipt?.codeMode !== undefined &&
+		(originalCodeModeSnapshot === undefined ||
+			snapshotCodeModeDetail(repairedResult.details) !== originalCodeModeSnapshot);
+	const projectedDetails = detailsWithoutVerification(
+		repairedResult.details,
+		preservedExecute !== undefined,
+		shouldRestoreCodeMode,
+	);
 	const executorFailureIdentity =
 		executed.failureCode === undefined ? {} : { failureCode: boundedFailureCode(executed.failureCode) };
 	const invocationDetails = stampToolInvocation(projectedDetails, {
@@ -2954,7 +2972,7 @@ async function finalizeExecutedToolCall(
 		recalledHistory,
 		recalledHistoryKey: RECALLED_HISTORY_DETAIL_KEY,
 		preservedExecute,
-		preservedCodeMode: failureReceipt?.codeMode,
+		preservedCodeMode: shouldRestoreCodeMode ? failureReceipt?.codeMode : undefined,
 		originalCodeModeSnapshot,
 	});
 	const resultWithVerification = { ...repairedResult, details: invocationDetails };
@@ -2976,6 +2994,7 @@ async function finalizeExecutedToolCall(
 
 	const finalized: FinalizedToolCallOutcome = {
 		toolCall: prepared.toolCall,
+		executedArgs: prepared.args as Record<string, unknown>,
 		result: resultWithVerification,
 		committedReport,
 		isError,

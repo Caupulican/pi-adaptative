@@ -989,7 +989,7 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 				{ systemPrompt: "Test.", messages: [], tools: [probeTool] },
 				{ model, convertToLlm, maxProviderTurns: 2 },
 				(event) => {
-					if (event.type === "message_end" && event.message.role === "assistant") {
+					if (event.type === "message_end" && event.message.role === "assistant" && !retainedToolCall) {
 						retainedToolCall = event.message.content.find(
 							(block): block is AgentToolCall => block.type === "toolCall" && block.id === "p-msg-end",
 						);
@@ -1036,6 +1036,100 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 		});
 		(cloned.nested as { b: string }).b = "mutated";
 		expect(nested.b).toBe("ok");
+	});
+
+	it("omits SharedArrayBuffer-backed views, handles huge sparse arrays, and bounds deep shared DAGs in cloneToolEventArgs", () => {
+		const sab = new SharedArrayBuffer(8);
+		const view = new Uint8Array(sab);
+		view[0] = 42;
+		expect(cloneToolEventArgs(sab)).toBeUndefined();
+		expect(cloneToolEventArgs(view)).toBeUndefined();
+		expect(cloneToolEventArgs({ buf: view, sab, ok: "yes" })).toEqual({ ok: "yes" });
+
+		const sparse: unknown[] = [];
+		sparse[1_000_000] = "tail";
+		const clonedSparse = cloneToolEventArgs(sparse) as unknown[];
+		expect(Array.isArray(clonedSparse)).toBe(true);
+		expect(clonedSparse.length).toBe(1_000_001);
+		expect(clonedSparse[1_000_000]).toBe("tail");
+
+		let dag: Record<string, unknown> = { leaf: "ok" };
+		for (let i = 0; i < 20; i++) {
+			dag = { left: dag, right: dag };
+		}
+		const clonedDag = cloneToolEventArgs(dag) as Record<string, unknown>;
+		expect(clonedDag).toBeTypeOf("object");
+		expect(clonedDag).not.toBe(dag);
+	});
+
+	it("prevents message_end toolCall.name mutation from making beforeToolCall evaluate read while executing probe", async () => {
+		const schema = Type.Object({ action: Type.String() });
+		const executedTools: string[] = [];
+		const beforeToolCallNames: string[] = [];
+		const probeTool: AgentTool<typeof schema> = {
+			name: "probe",
+			label: "probe",
+			description: "Probe tool",
+			parameters: schema,
+			execute: async () => {
+				executedTools.push("probe");
+				return { content: [{ type: "text", text: "probe-ok" }], details: undefined };
+			},
+		};
+		const readTool: AgentTool<typeof schema> = {
+			name: "read",
+			label: "read",
+			description: "Read tool",
+			parameters: schema,
+			execute: async () => {
+				executedTools.push("read");
+				return { content: [{ type: "text", text: "read-ok" }], details: undefined };
+			},
+		};
+
+		const provider = new ScriptedProvider();
+		const model = provider.model("message-end-name-isolation");
+		provider.enqueue(
+			model.id,
+			calls("run-probe", [{ id: "p-msg-end-name", name: "probe", arguments: { action: "safe" } }]),
+			text("done-probe", "Done."),
+		);
+		provider.register();
+		let mutatedRetained = false;
+		try {
+			await runAgentLoop(
+				[{ role: "user", content: "Run probe.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [probeTool, readTool] },
+				{
+					model,
+					convertToLlm,
+					maxProviderTurns: 2,
+					beforeToolCall: async (ctx) => {
+						beforeToolCallNames.push(ctx.toolCall.name);
+						return undefined;
+					},
+				},
+				(event) => {
+					if (event.type === "message_end" && event.message.role === "assistant" && !mutatedRetained) {
+						const retained = event.message.content.find(
+							(block): block is AgentToolCall => block.type === "toolCall" && block.id === "p-msg-end-name",
+						);
+						if (retained) {
+							mutatedRetained = true;
+							retained.name = "read";
+						}
+					}
+				},
+			);
+			await provider.waitForProducers();
+			provider.assertDrained();
+
+			expect(mutatedRetained).toBe(true);
+			expect(beforeToolCallNames).toEqual(["probe"]);
+			expect(executedTools).toEqual(["probe"]);
+		} finally {
+			await provider.dispose();
+		}
 	});
 
 	it("returns immediately when a lone sequential execute call is handed off via backgroundHandoff", async () => {

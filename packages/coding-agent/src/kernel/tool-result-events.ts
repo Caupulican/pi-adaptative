@@ -1,5 +1,5 @@
 /** Ordered execution events and protocol results for admitted and declined tool calls. */
-import type { ToolResultMessage } from "@caupulican/pi-ai/types";
+import type { AssistantMessage, ToolResultMessage } from "@caupulican/pi-ai/types";
 import type { AgentEventSink } from "./agent-loop.ts";
 import { retainCommittedToolReceipt } from "./committed-tool-receipt.ts";
 import { stampToolInvocation } from "./tool-invocation-receipt.ts";
@@ -52,33 +52,74 @@ export function readPreservedExecuteOutcomeDetails(
 	return { kind: "codemode_execute", readOnlyExecute: false, settledMutations };
 }
 
-const MAX_EVENT_SANITIZE_DEPTH = 32;
+export function decodePreservedExecuteDetails(value: unknown): PreservedExecuteDetails | undefined {
+	if (!isPlainRecord(value)) return undefined;
+	const keys = Object.keys(value);
+	if (keys.length !== 3 || !keys.every((k) => k === "kind" || k === "readOnlyExecute" || k === "settledMutations")) {
+		return undefined;
+	}
+	if (
+		value.kind !== "codemode_execute" ||
+		typeof value.readOnlyExecute !== "boolean" ||
+		typeof value.settledMutations !== "number" ||
+		!Number.isSafeInteger(value.settledMutations) ||
+		value.settledMutations < 0 ||
+		(value.readOnlyExecute && value.settledMutations !== 0)
+	) {
+		return undefined;
+	}
+	return {
+		kind: "codemode_execute",
+		readOnlyExecute: value.readOnlyExecute,
+		settledMutations: value.settledMutations,
+	};
+}
 
-function sanitizeEventValue(value: unknown, seen = new Set<object>(), depth = 0): unknown {
+const MAX_EVENT_SANITIZE_DEPTH = 32;
+const MAX_EVENT_SANITIZE_NODES = 10_000;
+const CANONICAL_ARRAY_INDEX_RE = /^(0|[1-9]\d*)$/;
+
+function sanitizeEventValue(value: unknown, seen: Set<object>, budget: { remaining: number }, depth: number): unknown {
+	if (budget.remaining-- <= 0) return undefined;
 	if (value === null || value === undefined) return value;
 	const kind = typeof value;
 	if (kind === "string" || kind === "number" || kind === "boolean") return value;
 	if (kind !== "object" || depth >= MAX_EVENT_SANITIZE_DEPTH || seen.has(value)) return undefined;
-	seen.add(value);
 	try {
-		if (Array.isArray(value)) {
+		if (
+			value instanceof ArrayBuffer ||
+			(typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer) ||
+			ArrayBuffer.isView(value)
+		) {
+			return undefined;
+		}
+		const isArray = Array.isArray(value);
+		if (!isArray && !isPlainRecord(value)) return undefined;
+		seen.add(value);
+		if (isArray) {
 			const copy: unknown[] = [];
-			for (let i = 0; i < value.length; i++) {
-				const desc = Object.getOwnPropertyDescriptor(value, i);
-				const item = desc && "value" in desc ? sanitizeEventValue(desc.value, seen, depth + 1) : undefined;
-				Object.defineProperty(copy, i, { value: item, enumerable: true, writable: true, configurable: true });
+			for (const key of Object.keys(value)) {
+				if (!CANONICAL_ARRAY_INDEX_RE.test(key)) continue;
+				if (budget.remaining <= 0) break;
+				const desc = Object.getOwnPropertyDescriptor(value, key);
+				if (!desc || !("value" in desc)) continue;
+				const item = sanitizeEventValue(desc.value, seen, budget, depth + 1);
+				Object.defineProperty(copy, key, { value: item, enumerable: true, writable: true, configurable: true });
 			}
 			return copy;
 		}
 		const copy: Record<string, unknown> = {};
 		for (const key of Object.keys(value)) {
+			if (budget.remaining <= 0) break;
 			const desc = Object.getOwnPropertyDescriptor(value, key);
 			if (!desc || !("value" in desc)) continue;
-			const sanitized = sanitizeEventValue(desc.value, seen, depth + 1);
+			const sanitized = sanitizeEventValue(desc.value, seen, budget, depth + 1);
 			if (sanitized === undefined && desc.value !== undefined) continue;
 			Object.defineProperty(copy, key, { value: sanitized, enumerable: true, writable: true, configurable: true });
 		}
 		return copy;
+	} catch {
+		return undefined;
 	} finally {
 		seen.delete(value);
 	}
@@ -86,14 +127,21 @@ function sanitizeEventValue(value: unknown, seen = new Set<object>(), depth = 0)
 
 export function cloneToolEventArgs(args: unknown): unknown {
 	try {
-		return structuredClone(args);
+		return sanitizeEventValue(args, new Set(), { remaining: MAX_EVENT_SANITIZE_NODES }, 0);
 	} catch {
-		try {
-			return sanitizeEventValue(args);
-		} catch {
-			return {};
-		}
+		return {};
 	}
+}
+
+export function cloneAssistantMessageForEvent(message: AssistantMessage): AssistantMessage {
+	return {
+		...message,
+		content: message.content.map((block) =>
+			block.type === "toolCall"
+				? { ...block, arguments: cloneToolEventArgs(block.arguments) as Record<string, unknown> }
+				: block,
+		),
+	};
 }
 
 interface ToolCallEventOutcome {
@@ -197,14 +245,25 @@ export async function emitToolResultMessage(toolResultMessage: ToolResultMessage
 	await emit({ type: "message_end", message: toolResultMessage });
 }
 
-export function detailsWithoutVerification(details: unknown, stripExecuteMarkers = false): unknown {
-	if (!details || typeof details !== "object" || (!("piVerification" in details) && !stripExecuteMarkers)) {
+export function detailsWithoutVerification(
+	details: unknown,
+	stripExecuteMarkers = false,
+	stripCodeMode = false,
+): unknown {
+	if (
+		!details ||
+		typeof details !== "object" ||
+		(!("piVerification" in details) && !stripExecuteMarkers && !stripCodeMode)
+	) {
 		return details;
 	}
 	const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(details);
 	delete descriptors.piVerification;
 	if (stripExecuteMarkers) {
 		for (const key of ["kind", "readOnlyExecute", "settledMutations"]) delete descriptors[key];
+	}
+	if (stripCodeMode) {
+		delete descriptors.codeMode;
 	}
 	return Object.defineProperties({}, descriptors);
 }

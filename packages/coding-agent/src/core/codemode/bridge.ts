@@ -14,7 +14,7 @@ import {
 	type StartedNestedCall,
 	startNestedCall,
 } from "../tools/nested-tool-call.ts";
-import { expandPath, resolveToCwd } from "../tools/path-utils.ts";
+import { expandPath } from "../tools/path-utils.ts";
 import {
 	acquireConcurrencyPoolSlot,
 	type ConcurrencyPoolBucket,
@@ -198,10 +198,11 @@ function normalizeMutationPathKey(rawPath: string | undefined, cwd?: string): st
 		}
 		return process.platform === "win32" ? canonicalizeMutationPath(normalized, true) : normalized.toLowerCase();
 	}
+	const expanded = expandPath(rawPath);
 	const hasPosixCwd = cwd !== undefined && cwd.length > 0;
-	let normalized = hasPosixCwd ? resolveToCwd(rawPath, cwd) : posix.normalize(expandPath(rawPath));
-	if (normalized.length > 1) normalized = normalized.replace(/\/+$/, "") || "/";
-	return canonicalizeMutationPath(normalized, false);
+	let joined = hasPosixCwd && !posix.isAbsolute(expanded) ? `${cwd.replace(/\/+$/, "") || "/"}/${expanded}` : expanded;
+	if (joined.length > 1) joined = joined.replace(/\/+$/, "") || "/";
+	return canonicalizeMutationPath(joined, false);
 }
 
 function waitForSignalOrPromise(promise: Promise<unknown>, signal: AbortSignal): Promise<void> {

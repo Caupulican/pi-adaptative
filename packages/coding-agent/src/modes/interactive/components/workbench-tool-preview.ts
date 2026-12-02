@@ -324,10 +324,9 @@ function codeModeSubject(details: Record<string, unknown>, parameters: Record<st
 			}
 		}
 		if (counts.length > 0) {
-			const readOnlyMarker =
-				details.kind === "codemode_execute" && details.readOnlyExecute === true && details.settledMutations === 0;
+			const zeroSettledMutations = details.kind === "codemode_execute" && details.settledMutations === 0;
 			const changedPaths =
-				!readOnlyMarker && Array.isArray(codeMode.changedPaths)
+				!zeroSettledMutations && Array.isArray(codeMode.changedPaths)
 					? codeMode.changedPaths.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
 					: [];
 			const suffix = changedPaths.length

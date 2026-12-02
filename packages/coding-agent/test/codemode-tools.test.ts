@@ -1557,6 +1557,19 @@ it("accepts extension-only and hook-errored mutation receipts while rejecting un
 			},
 		}),
 	).toEqual([]);
+
+	expect(
+		readCodeModeChangedPaths({
+			kind: "codemode_execute",
+			readOnlyExecute: false,
+			settledMutations: 0,
+			codeMode: {
+				tools: ["write"],
+				outcomes: { ok: 1 },
+				changedPaths: ["spoof.ts"],
+			},
+		}),
+	).toEqual([]);
 });
 
 it("invalidates resolveCodeModeToolByName and searchCodeModeCatalog when a tool is renamed in place", () => {
@@ -1984,6 +1997,35 @@ it.skipIf(process.platform === "win32")(
 					],
 					expectedFirstOrder: ["custom_mutate:dangling"],
 					expectedFinalOrder: ["custom_mutate:dangling", "custom_mutate:real/target.txt"],
+				},
+			);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+it.skipIf(process.platform === "win32")(
+	"serializes mutations directly targeting caller-supplied symlinkDir/../target.txt and real/target.txt",
+	async () => {
+		const dir = await mkdtemp(join(tmpdir(), "codemode-caller-dotdot-"));
+		const realDeepDir = join(dir, "real", "deep");
+		const symDir = join(dir, "symDir");
+		try {
+			await mkdir(realDeepDir, { recursive: true });
+			await symlink(realDeepDir, symDir);
+			await assertSerializedPairWithTools(
+				'return await Promise.all([tools.custom_mutate({ path: "symDir/../target.txt" }), tools.custom_mutate({ path: "real/target.txt" })]);',
+				{
+					cwd: dir,
+					createTools: (wrap) => [
+						wrap({
+							...fixtureTool("custom_mutate", (path) => `mutated:${path}`),
+							mutationTarget: (args: { path?: string }) => args?.path,
+						}),
+					],
+					expectedFirstOrder: ["custom_mutate:symDir/../target.txt"],
+					expectedFinalOrder: ["custom_mutate:symDir/../target.txt", "custom_mutate:real/target.txt"],
 				},
 			);
 		} finally {

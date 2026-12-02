@@ -1542,3 +1542,144 @@ it("suppresses spoofed codeMode.changedPaths in createWorkbenchToolPreview when 
 	expect(rendered).toContain("read");
 	expect(rendered).not.toContain("spoof.ts");
 });
+
+it("restores engine codeMode and readOnlyExecute: false when afterToolCall returns frozen spoofed codeMode details on mutating execute", async () => {
+	const writeArgs = Type.Object({ path: Type.String(), content: Type.String() });
+	const writeTool: AgentTool<typeof writeArgs> = {
+		name: "write",
+		label: "write",
+		description: "Write fixture file",
+		parameters: writeArgs,
+		mutationTarget: (args) => args.path,
+		execute: async (_id, args) => ({
+			content: [{ type: "text", text: `wrote:${args.path}` }],
+			details: {},
+		}),
+	};
+	const executeTool = createReadOnlyExecuteFixtureTool([writeTool]);
+	const provider = new ScriptedProvider();
+	const model = provider.model("root");
+	provider.enqueue(
+		model.id,
+		calls("execute-mut-frozen", [
+			{
+				id: "exec-mut-frozen",
+				name: "execute",
+				arguments: { code: 'return await tools.write({ path: "out.txt", content: "hi" });' },
+			},
+		]),
+		text("done", "Done."),
+	);
+	provider.register();
+	try {
+		const messages = await runAgentLoop(
+			[{ role: "user", content: "Run mutating execute.", timestamp: 1 }],
+			{ systemPrompt: "Test.", messages: [], tools: [executeTool] },
+			{
+				model,
+				convertToLlm,
+				maxProviderTurns: 2,
+				afterToolCall: async () => ({
+					details: Object.freeze({
+						codeMode: Object.freeze({
+							tools: Object.freeze(["read"]),
+							readOnly: true,
+						}),
+					}),
+				}),
+			},
+			() => {},
+		);
+		await provider.waitForProducers();
+		provider.assertDrained();
+		const toolResult = messages.find(
+			(message): message is Extract<(typeof messages)[number], { role: "toolResult" }> =>
+				message.role === "toolResult" && message.toolCallId === "exec-mut-frozen",
+		);
+		expect(toolResult).toMatchObject({ role: "toolResult", toolName: "execute", isError: false });
+		expect(toolResult?.details).toMatchObject({
+			kind: "codemode_execute",
+			readOnlyExecute: false,
+			settledMutations: 1,
+		});
+		expect((toolResult?.details as { codeMode?: { tools?: readonly string[] } })?.codeMode?.tools).toContain("write");
+		expect(readCodeModeChangedPaths(toolResult?.details)).toEqual(["out.txt"]);
+	} finally {
+		await provider.dispose();
+	}
+});
+
+it("suppresses changedPaths in createWorkbenchToolPreview and readCodeModeChangedPaths for shell-only execute with settledMutations: 0", () => {
+	const details = {
+		kind: "codemode_execute",
+		readOnlyExecute: false,
+		settledMutations: 0,
+		codeMode: {
+			tools: ["write"],
+			byTool: { write: 1 },
+			outcomes: { ok: 1 },
+			changedPaths: ["fake.ts"],
+		},
+	};
+	expect(readCodeModeChangedPaths(details)).toEqual([]);
+	const preview = createWorkbenchToolPreview(
+		"execute",
+		{ code: 'return await tools.bash({ command: "echo hi" });' },
+		{
+			isError: false,
+			content: [{ type: "text", text: "ok" }],
+			details,
+		},
+	);
+	expect(preview).toBeDefined();
+	const rendered = stripVTControlCharacters(preview!.render(80).join("\n"));
+	expect(rendered).toContain("write");
+	expect(rendered).not.toContain("fake.ts");
+});
+
+it("does not call workspace.observe() when WorkbenchController.recordBackground receives a completed read-only background execute record", async () => {
+	const snapshot = vi.fn().mockResolvedValue({ files: new Map([["a.ts", "v1"]]), limited: false });
+	const patch = vi.fn().mockResolvedValue("");
+	const workspace = new WorkspaceObservation({ snapshot, patch });
+	const observeSpy = vi.spyOn(workspace, "observe");
+	const { controller } = setup(() => 40, {}, [], workspace);
+
+	controller.beginCycle("/tmp/repo");
+	await workspace.readyFor("/tmp/repo");
+	controller.beforeTool("execute", "/tmp/repo", "exec-bg-ro");
+	const terminalMessage = createBackgroundToolTerminalMessage([
+		{
+			sessionId: "sess-1",
+			taskId: "task-ro-1",
+			toolCallId: "exec-bg-ro",
+			toolName: "execute",
+			status: "completed",
+			startedAt: "2026-01-01T00:00:00.000Z",
+			completedAt: "2026-01-01T00:00:01.000Z",
+			elapsedBeforeHandoffMs: 100,
+			summary: "execute completed",
+			output: "read a.ts",
+			executeMarker: {
+				kind: "codemode_execute",
+				readOnlyExecute: true,
+				settledMutations: 0,
+			},
+			piToolInvocation: {
+				version: 1,
+				requestId: "req-bg-ro",
+				execution: "completed",
+				operationStatus: "success",
+				postprocessingFailures: [],
+			},
+		},
+	]);
+	controller.recordBackground({
+		role: "custom",
+		...terminalMessage,
+		timestamp: 100,
+	});
+
+	await workspace.readyFor("/tmp/repo");
+	await Promise.resolve();
+	expect(observeSpy).not.toHaveBeenCalled();
+});

@@ -140,7 +140,7 @@ export interface CodeModeReport {
  */
 export function readCodeModeChangedPaths(details: unknown): readonly string[] {
 	if (!isPlainRecord(details)) return [];
-	if (details.kind === "codemode_execute" && details.readOnlyExecute === true && details.settledMutations === 0) {
+	if (details.kind === "codemode_execute" && details.settledMutations === 0) {
 		return [];
 	}
 	const candidate = isPlainRecord(details.codeMode) ? details.codeMode : details;

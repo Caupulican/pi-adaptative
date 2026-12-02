@@ -16,6 +16,11 @@ import {
 import type { SessionManager } from "../kernel/node.ts";
 import { readToolFailureTelemetry, type ToolFailureTelemetry } from "../kernel/tool-failure-memory.ts";
 import {
+	decodePreservedExecuteDetails,
+	type PreservedExecuteDetails,
+	readPreservedExecuteOutcomeDetails,
+} from "../kernel/tool-result-events.ts";
+import {
 	ownDataValue,
 	retainedVerificationDetails,
 	type VerificationRecord,
@@ -41,26 +46,13 @@ import { hasOnlyKeys, isPlainRecord, isRecordObject } from "./util/value-guards.
 import { type WaitEndReason, type WaitStatusEvent, type WaitSteer, type WakeSource, waitFor } from "./util/wait.ts";
 
 /**
- * Clock-based handoff of foreground tool calls; `0` means off, which is the default. Configurable
- * via `SettingsManager.getBackgroundToolSettings().callAfterMs` for an operator who wants the old
- * behaviour back at a threshold of their choice.
- *
- * Off by measurement: the 15 s default that shipped before turned every build or test into three
- * provider requests — the handoff stub, the model's `tool_task wait`, and the "parent woke" cycle —
- * 411 handoffs and 518 waits across 58 sessions, about 12 % of every request those sessions made,
- * while re-collecting a backgrounded result cost p50 5.7 s per round trip. The reasons for the
- * clock (a frozen screen, undeliverable steering) are gone: the live row shows the running call
- * with its elapsed time, and Escape or an empty Enter interrupts it. A call now stays in the
- * foreground up to its own timeout unless the model asks for a background task (`background: true`)
- * or the operator moves it (`app.tools.background`).
+ * Clock-based foreground handoff (`0` = off by default; configurable via `callAfterMs`). Live row +
+ * Escape/Enter handle slow foreground calls without spurious round-trips; calls only move to the
+ * background when requested (`background: true`) or manually moved (`app.tools.background`).
  */
 export const DEFAULT_BACKGROUND_TOOL_CALL_AFTER_MS = 0;
 
-/**
- * How long one `tool_task wait` may block by default. A wait is the model's own decision to have
- * nothing else to do until the task ends, so it blocks as long as a delegate wait may (five
- * minutes) instead of returning "still running" after thirty seconds and inviting a poll.
- */
+/** Default `tool_task wait` deadline (5 min), matching delegate waits so callers don't poll. */
 export const DEFAULT_BACKGROUND_TOOL_TASK_WAIT_TIMEOUT_MS = 300_000;
 /** Absolute in-process ownership bound for a detached tool that provides no terminal event. */
 export const DEFAULT_BACKGROUND_TOOL_TASK_MAX_RUNTIME_MS = 3_600_000;
@@ -76,18 +68,9 @@ const MAX_INLINE_OUTPUT_LINES = 400;
 /** Budgeted so a projected failure summary keeps its diagnostic instead of cutting it off. */
 const MAX_SUMMARY_CHARS = 320;
 const MAX_TERMINAL_HANDOFF_RECORDS = 8;
-/**
- * Total byte budget for one completion wake-up, outputs included. Smaller than the per-record
- * inline bound (`MAX_INLINE_OUTPUT_BYTES`) times the record bound on purpose: the wake-up rides an
- * ordinary request, so a batch of large results spends the budget on the first ones and leaves the
- * rest an exact `tool_task wait` to collect.
- */
+/** Total wake-up byte budget (smaller than per-record * count so `tool_task wait` collects overflow). */
 const MAX_TERMINAL_MESSAGE_BYTES = 24 * 1024;
-/**
- * Consecutive rejected wake-up deliveries before the queue parks (about 16 s of the capped
- * backoff). A rejection that outlives this is a session-lifetime condition, not a race; the
- * batch stays queued and pending on the branch until a task event or a resume re-arms it.
- */
+/** Consecutive delivery failures before parking (~16s backoff); kept queued until a task event or resume. */
 const MAX_CONSECUTIVE_NOTIFICATION_FAILURES = 10;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const TASK_ID_PATTERN = /^tool-task-([1-9]\d*)$/;
@@ -112,6 +95,7 @@ const RECORD_KEYS = [
 	"piVerification",
 	"piToolInvocation",
 	"executionContext",
+	"executeMarker",
 ] as const;
 const DELIVERY_RECEIPT_KEYS = ["sessionId", "taskId", "completedAt", "terminalDelivery"] as const;
 
@@ -211,15 +195,11 @@ export interface BackgroundToolTaskRecord {
 	piToolInvocation?: ToolInvocationReceipt;
 	/** Immutable admitted context, retained as historical provenance, never as renewed authority. */
 	executionContext?: ExecutionContext;
+	/** Preserved engine `execute` read-only / mutation outcome marker across completion. */
+	executeMarker?: PreservedExecuteDetails;
 	/** Runtime-only receipt; never serialized into the durable task record. */
 	observedAt?: string;
-	/**
-	 * Foreground submission epoch that was current when this task was STARTED (captured in
-	 * `handoff()`, never at completion or schedule time -- see
-	 * foreground-terminal-handoff-controller.ts's ownership check). Runtime-only; never serialized
-	 * into the durable task record, same as `observedAt`. Absent on legacy, resumed, or
-	 * cross-process records, which is the signal that the boundary-fold route must not use them.
-	 */
+	/** Foreground submission epoch captured at `handoff()` for boundary-fold ownership; runtime-only. */
 	ownerEpoch?: number;
 }
 
@@ -546,6 +526,7 @@ export function projectBackgroundToolTerminalDelivery(
 			...(record.artifactId ? { artifactId: record.artifactId } : {}),
 			...(record.piToolInvocation ? { piToolInvocation: retainedToolInvocation(record) } : {}),
 			...(record.executionContext ? { executionContext: record.executionContext } : {}),
+			...(record.executeMarker ? record.executeMarker : {}),
 			...(verification ? { piVerification: verification } : {}),
 		};
 	});
@@ -768,6 +749,10 @@ function decodeRecord(value: unknown, sessionIds: ReadonlySet<string>): Backgrou
 				(value.status === "running") !== (invocation.execution === "running")))
 	)
 		return undefined;
+	const executeMarker = Object.hasOwn(value, "executeMarker")
+		? decodePreservedExecuteDetails(ownDataValue(value, "executeMarker"))
+		: undefined;
+	if (Object.hasOwn(value, "executeMarker") && !executeMarker) return undefined;
 	const rawVerification = retainedToolVerification(value);
 	if (value.piVerification !== undefined && !rawVerification) return undefined;
 	const verification = rawVerification
@@ -796,6 +781,7 @@ function decodeRecord(value: unknown, sessionIds: ReadonlySet<string>): Backgrou
 		...(verification ? { piVerification: verification } : {}),
 		...(invocation ? { piToolInvocation: invocation } : {}),
 		...(executionContext ? { executionContext } : {}),
+		...(executeMarker ? { executeMarker } : {}),
 	};
 }
 
@@ -1231,6 +1217,9 @@ export class BackgroundToolTaskController {
 		const output = late
 			? this.lateRevisionOutput(state, "Physical execution settled", renderCompletionOutput(completion))
 			: renderCompletionOutput(completion);
+		const executeMarker = readPreservedExecuteOutcomeDetails(state.record.toolName, completion.result.details);
+		if (executeMarker) state.record.executeMarker = executeMarker;
+		else delete state.record.executeMarker;
 		this.finishState(
 			state,
 			status,
