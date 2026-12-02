@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Grok device authorization uses the HTTP 404 status immediately when switching to browser sign-in, even if the error body stalls.
+
 ### Changed
 
 - Admitted the reviewed Claude Code `2.1.334` image and packaged its external CLI identity. The OAuth client, endpoints, redirect, and scopes are unchanged.

@@ -50,7 +50,8 @@ async function runBrowserLogin(
 	const fetchMock = vi.fn<typeof fetch>(async (input) => {
 		const url = String(input);
 		if (deviceFallback && url === `${issuerBase}/oauth2/device/code`) {
-			return new Response(null, { status: 404 });
+			// A server can send the fallback status and never complete its error body.
+			return new Response(new ReadableStream<Uint8Array>({}), { status: 404 });
 		}
 		if (url === `${issuerBase}/.well-known/openid-configuration`) {
 			return Response.json({
@@ -313,7 +314,7 @@ describe("Grok browser OIDC login", () => {
 		expect(new Headers(tokenCall?.[1]?.headers).has("x-grok-client-surface")).toBe(false);
 	});
 
-	it("falls back from a device authorization 404 to browser OIDC", async () => {
+	it("falls back from a device authorization 404 without waiting for its body", async () => {
 		const result = await runBrowserLogin(true);
 		expect(result.credentials).toMatchObject({ authMethod: "oidc", access: "browser-access" });
 		expect(result.fetchMock.mock.calls[0]?.[0]).toBe("https://auth.x.ai/oauth2/device/code");

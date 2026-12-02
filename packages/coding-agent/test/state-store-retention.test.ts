@@ -8,12 +8,48 @@ import {
 	pruneDecisionLedger,
 } from "../src/core/operator-projection/decision-ledger-retention.ts";
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
+import { initializeVerificationCalibrationSchema } from "../src/core/operator-projection/verification-calibration-store.ts";
 import {
 	MAX_TOOL_PERFORMANCE_HOSTS,
 	pruneToolPerformanceHosts,
 	TOOL_PERFORMANCE_TOTAL_BYTES_BUDGET,
 	ToolPerformanceStore,
 } from "../src/core/tool-selection/tool-performance-store.ts";
+
+it("bounds verification probability observations and calibration history by age and capacity", () => {
+	using database = constructSqliteDatabase({ databasePath: ":memory:" }, (db) => {
+		initializeVerificationCalibrationSchema(db);
+		return db;
+	});
+	const now = 1_800_000_000_000;
+	const day = 86_400_000;
+	database
+		.prepare(`
+		WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM seq WHERE i < 5001)
+		INSERT INTO verification_operation_observations
+		(id, session_id, candidate_id, tool, local_recovery, bounded_local_read, baseline_admitted, primary_noul, decision, observed_at)
+		SELECT 'fixture-' || i, 'fixture', 'fixture', 'bash', 1, 1, 1, 0.9, 'provisional',
+			CASE WHEN i = 0 THEN ? ELSE ? + i END FROM seq
+	`)
+		.run(now - 46 * day, now - 10000);
+	database
+		.prepare(`
+		WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM seq WHERE i < 101)
+		INSERT INTO verification_operation_calibrations
+		(id, active, provenance, training_rows, heldout_rows, accuracy, false_allow_rate, false_reject_rate, weights_json, created_at)
+		SELECT 'fixture-' || i, 0, 'fixture', 8, 4, 1, 0, 0, '{}',
+			CASE WHEN i = 0 THEN ? ELSE ? + i END FROM seq
+	`)
+		.run(now - 181 * day, now - 10000);
+	expect(pruneDecisionLedger(database, now).perTable).toMatchObject({
+		verification_operation_observations: 2,
+		verification_operation_calibrations: 2,
+	});
+	expect(database.prepare("SELECT COUNT(*) AS count FROM verification_operation_observations").get()?.count).toBe(
+		5000,
+	);
+	expect(database.prepare("SELECT COUNT(*) AS count FROM verification_operation_calibrations").get()?.count).toBe(100);
+});
 
 it("prunes expired and over-cap decision ledger rows while preserving recent evidence", () => {
 	const db = constructSqliteDatabase({ databasePath: ":memory:" }, (sqlite) => {

@@ -41,6 +41,7 @@ import type {
 } from "./decision-stage-log.ts";
 import { isLegacyIdleStageRow } from "./decision-stage-log.ts";
 import type { RouteDecisionRow } from "./types.ts";
+import * as verificationSqlite from "./verification-calibration-store.ts";
 import { writeRecoveredWorkerRouteStarts } from "./worker-route-starts.ts";
 
 export type { RouteDecisionRow } from "./types.ts";
@@ -416,6 +417,7 @@ export class DecisionLedgerStore {
 				try {
 					initializeOrdinaryWorkSchema(database);
 					initializeOwnerPreferenceAttestations(database);
+					verificationSqlite.initializeVerificationCalibrationSchema(database);
 					// Serialize the schema check and alteration across every process sharing this ledger.
 					// Ledgers created before observations carried these columns gain them; their rows stay unassigned.
 					const tableColumns = (table: string) =>
@@ -482,7 +484,9 @@ export class DecisionLedgerStore {
 		this.ordinaryWorkStore ??= new OrdinaryWorkStore(this.database);
 		return this.ordinaryWorkStore;
 	}
-
+	get verificationCalibration() {
+		return new verificationSqlite.VerificationCalibrationStore(this.database);
+	}
 	/**
 	 * Every row is keyed by session id, so one row per session saying who wrote it attributes them
 	 * all: a worker session's rows stay in the ledger (it is an analysis asset) but are separable

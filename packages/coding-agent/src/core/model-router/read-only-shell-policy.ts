@@ -18,6 +18,7 @@ import {
 	type ShellToken,
 	tokenizeShellCommand,
 } from "../tools/shell-command-parser.ts";
+import { limitedShellCommand } from "./read-only-shell-commands.ts";
 
 /**
  * The read-only shell line: one structural walk over the shared tokenizer's output that every caller uses (the
@@ -96,6 +97,7 @@ const READ_ONLY_COMMANDS = new Set([
 	"rg",
 	"sed",
 	"seq",
+	"set",
 	"sha1sum",
 	"sha256sum",
 	"sleep",
@@ -221,12 +223,6 @@ const ASSIGNMENT_RE = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/u;
 const TEST_RUN_RE =
 	/^(?:(?:(?:npx|bunx)|(?:pnpm|yarn)\s+exec)\s+)?(?:vitest\s+run|jest|mocha|pytest)(?:\s|$)|^node\s+--test(?:\s|$)|^python3?\s+-m\s+(?:pytest|unittest)(?:\s|$)|^(?:go|cargo|deno|bun)\s+test(?:\s|$)|^(?:npm|pnpm|yarn)\s+(?:run\s+)?test(?::\S+)?(?:\s|$)/u;
 const TEST_RUN_WRITE_OPTION_RE = /^(?:-u|--update\S*|--watch\S*|--fix\S*)$/u;
-/**
- * A type check a requirement check may run: `tsc --noEmit` emits nothing but may write its own incremental build
- * cache, as a test run writes its runner's caches. Options that create files, build projects or never finish are not.
- */
-const TSC_CHECK_EFFECT_RE = /^(?:--init|--build|-b|--watch|-w|--generateTrace|--tsBuildInfoFile)(?:=|$)/u;
-
 const MAX_NESTED_SHELL_DEPTH = 2;
 
 /** Programs that list the directory they run in when they are given no path operand (`ls`, `find -name x`). */
@@ -280,6 +276,7 @@ interface JudgeContext {
 	readonly depth: number;
 	readonly writes: WriteRule;
 	readonly admitTestRuns: boolean;
+	readonly admitVerificationChecks?: boolean;
 	readonly lane: ReadOnlyShellLaneScope | undefined;
 	/** Every program judged (wrappers and wrapped programs included), for the observational line. */
 	readonly programs: string[];
@@ -2231,14 +2228,9 @@ function laneOperandViolation(
 function leafViolation(args: readonly string[], cwds: WorkingDirectories, context: JudgeContext): string | undefined {
 	const name = executableName(args[0]!);
 	const lane = context.lane;
-	if (!READ_ONLY_COMMANDS.has(name)) {
-		if (name === "tsc" && context.admitTestRuns) {
-			const option = args.find((arg) => TSC_CHECK_EFFECT_RE.test(arg));
-			if (option) return `tsc ${option} writes files or never finishes`;
-			return args.includes("--noEmit") ? undefined : "tsc without --noEmit writes compiled files";
-		}
-		return `${name} is not a command the read-only line admits`;
-	}
+	const limited = limitedShellCommand(name, args, context);
+	if (limited !== undefined) return limited ?? undefined;
+	if (!READ_ONLY_COMMANDS.has(name)) return `${name} is not a command the read-only line admits`;
 	const rest = args.slice(1);
 	const subcommand = rest.find((arg) => !arg.startsWith("-"))?.toLowerCase();
 	if (lane?.confined) {
@@ -2978,7 +2970,11 @@ export function readOnlyShellViolation(
  * The programs a command runs when it only reads (writes nothing at all), or undefined when it may change
  * something: the line the router's escalation, the work boundary and System One's observational check draw.
  */
-export function readOnlyShellPrograms(command: string, dialect: ShellCommandDialect = "posix"): string[] | undefined {
+export function readOnlyShellPrograms(
+	command: string,
+	dialect: ShellCommandDialect = "posix",
+	admitVerificationChecks = false,
+): string[] | undefined {
 	const trimmed = command.trim();
 	if (!trimmed) return undefined;
 	const context: JudgeContext = {
@@ -2986,6 +2982,7 @@ export function readOnlyShellPrograms(command: string, dialect: ShellCommandDial
 		depth: 0,
 		writes: "none",
 		admitTestRuns: false,
+		admitVerificationChecks,
 		lane: undefined,
 		programs: [],
 	};

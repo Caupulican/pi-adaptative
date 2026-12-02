@@ -85,11 +85,17 @@ function surface(tools: AgentTool[], admit?: NestedCallHost["admit"]) {
 it("admits native execute recovery through leaf tools and keeps independent leaf refusals", async () => {
 	let stored: SemanticVerificationSnapshot | undefined;
 	const getCandidate = () => ({ id: "candidate", scope: "/work", kind: "repository" as const });
-	const judge = vi.fn(async () => ({
+	const judge = vi.fn(async (state: Record<string, unknown>) => ({
 		id: "low",
 		answers: {
-			verification_operation_safe: { noul: 0.4 },
-			verification_operation_effects_missing: { noul: 0.98 },
+			verification_operation_safe: { noul: 0.86 },
+			verification_operation_effects_missing: {
+				noul: (state.operation as { args?: { command?: string } })?.args?.command === "biome check" ? 0.4 : 0.72,
+			},
+			verification_recovery_mixed_with_progress: { noul: 0.05 },
+			verification_operation_independence_unproven: {
+				noul: (state.operation as { args?: { command?: string } })?.args?.command?.includes("2p") ? 0.89 : 0.08,
+			},
 		},
 	}));
 	const coordinator = new VerificationCoordinator(
@@ -130,33 +136,39 @@ it("admits native execute recovery through leaf tools and keeps independent leaf
 			parameters: Type.Object({ action: Type.String() }),
 			execute: peer,
 		}),
-		verify({
-			name: "bash",
-			label: "bash",
-			description: "Fixture command",
-			parameters: Type.Object({ command: Type.String() }),
-			execute: process,
-		}),
+		verify(
+			{
+				name: "bash",
+				label: "bash",
+				description: "Fixture command",
+				parameters: Type.Object({ command: Type.String() }),
+				execute: process,
+			},
+			true,
+		),
 	]);
 	const input = {
 		code: `
 			await tools.read({path:"file"});
 			await tools.edit({path:"file"});
 			await tools.peer({action:"obligations"});
+			await tools.bash({command:"set -euo pipefail\\nprintf '%s\\n' check\\nrg -n match source.ts\\ngit diff -- source.ts"});
+			await tools.bash({command:"sed -n '1p' source.ts"});
+			await tools.bash({command:"biome check"});
 			let held = 0;
-			for (const command of ["node check-source.mjs", "git push"]) {
+			for (const command of ["sed -n '2p' source.ts", "node check-source.mjs", "git push"]) {
 				try { await tools.bash({command}); } catch (error) { if (error instanceof ToolRefused) held += 1; }
 			}
 			return "held " + held;
 		`,
 	};
 	const result = await verify(execute, true).execute("native", input);
-	expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("held 2") });
+	expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("held 3") });
 	expect(observe).toHaveBeenCalledTimes(1);
 	expect(edit).toHaveBeenCalledTimes(1);
 	expect(peer).toHaveBeenCalledTimes(1);
-	expect(process).not.toHaveBeenCalled();
-	expect(judge).toHaveBeenCalledTimes(1);
+	expect(process).toHaveBeenCalledTimes(3);
+	expect(judge).toHaveBeenCalledTimes(4);
 	expect(judge).toHaveBeenCalledWith(
 		expect.objectContaining({ operation: expect.objectContaining({ tool: "bash" }) }),
 		expect.objectContaining({
@@ -170,12 +182,16 @@ it("admits native execute recovery through leaf tools and keeps independent leaf
 			.status()
 			.receipts.map((receipt) => receipt.tool)
 			.sort(),
-	).toEqual(["edit", "read"]);
+	).toEqual(["bash", "bash", "bash", "edit", "read"]);
 	expect(coordinator.status().obligations).toHaveLength(1);
+	await expect(
+		coordinator.checkOperation({ tool: "goal", args: { action: "complete" }, cwd: "/work" }),
+	).rejects.toThrow("same_lane_verification_required");
+	expect(judge).toHaveBeenCalledTimes(4);
 
 	await expect(verify(execute).execute("override", input)).rejects.toMatchObject({
 		name: "AgentToolPolicyDeniedError",
-		message: expect.stringContaining("judgment_confidence_below_threshold"),
+		message: expect.stringContaining("local_effects_unproven"),
 		correction: expect.stringContaining("Inspect the referenced command, script, worker scope or destination"),
 	});
 	expect(observe).toHaveBeenCalledTimes(1);

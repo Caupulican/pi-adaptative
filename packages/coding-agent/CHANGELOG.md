@@ -2,6 +2,18 @@
 
 ### Fixed
 
+- Verification uses canonical probability bands. Bounded local recovery can continue provisionally while findings stay open, and side questions can hold operations with established risk.
+- Read-only shell analysis accepts error-handling `set` flags alongside ordinary source inspection.
+- Verification lets bounded local checks continue on a soft pass with clean side answers, while preserving publication, completion, and adverse-effect holds.
+
+### Added
+
+- Pi's full system prompt asks for the smallest complete change, names safeguards to preserve, and requires a clear account of remaining verification and risk. System One's existing plan review batch also checks for unrequested scope.
+- An offline verification calibration CLI fits optional side-question weights and compares them with the baseline on saved held-out probability fixtures.
+- The decision ledger links sanitized verification probabilities to host receipts, refits on grounded evidence, and rolls back regressing weights. The offline CLI can inspect an existing ledger and can write a promotion only with the explicit promotion flag.
+
+### Fixed
+
 - Code Mode checks mandatory verification on each concrete tool call. Reads, repairs and peer-obligation actions can proceed during recovery, and held calls report how to continue.
 - Code Mode reports its deadline when a child call is interrupted and gives recovery guidance for deadline and script syntax failures.
 - Verification batches advisory side questions with its admission judgment to suggest how the agent can gather evidence or continue independent work after a hold.

@@ -497,9 +497,9 @@ the deterministic gates alone.
 Enforced by: packages/coding-agent/src/core/system-one/operation-gate.ts (OperationGate.check refuses a held operation for a worker and asks for root; the judgment itself is prose only)
 
 **System One checks a plan when it is published or changed.** After a `task_steps` set, intake or
-add, the whole current plan and the owner's request go to System One as three questions, each naming
-one defect: a requested part no step does, a step that needs a later step's result, no step that
-checks the result. A defect at the noul hard-fail band (0.8) is appended to the tool result as a
+add, the whole current plan and the owner's request go to System One in one batch. Four questions
+check for missing requested work, a step that needs a later result, an unchecked result, and
+unrequested or speculative scope. A defect at the noul hard-fail band (0.8) is appended to the tool result as a
 steer, so the model revises the plan before working from it; a defect above an even chance is a
 doubt shown to the operator; a failing System One is a doubt, never a block. Status updates are not
 reviewed.
@@ -1054,6 +1054,18 @@ explicit owner resume permit another bounded attempt; cancellation and System On
 not consume completed recovery. This bounds repeated replanning without inventing verification.
 Resolution reports identify selected receipts and uncertain proof conditions in the same judgment;
 diagnostic answers do not create an additional acceptance gate.
+During recovery, a soft or undecided operation judgment leaves a structurally bounded native
+local read available for evidence collection when the adverse answers are present and clear.
+A bounded local check such as a non-emitting type check may run provisionally after a soft pass
+with all three side effects read absent. Host-promoted offline weights can reinforce a bounded
+local operation at the canonical hard-pass band or veto admission at the advisory hard-fail
+band. Missing primary or adverse answers, a primary hard failure, an established adverse
+effect, and hard edges retain their refusal. A provisional call records its ordinary receipt
+and cannot close a finding, publish, or complete work.
+Only feedback tied to exact host receipts may fit live weights. The host records model-only
+holds for diagnosis and excludes them from fitting. A successful tool exit establishes no
+label by itself. The candidate fit must improve held-out decisions without regressing measured
+error or deadlock rates, and a newly grounded regression can roll it back to baseline.
 Enforced by: prose only
 
 **The TUI reads unresolved items from their lifecycle owners.** Deterministic checks, mandatory peer

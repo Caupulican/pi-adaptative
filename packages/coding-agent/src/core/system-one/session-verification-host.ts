@@ -109,18 +109,19 @@ export function wrapToolWithVerification<TParameters extends TSchema, TDetails>(
 			const input = structuredClone(args);
 			const invocationCwd = context?.cwd ?? getCwd();
 			const invocationReceiverId = options?.receiverId ?? context?.sessionId;
-			await verification.checkOperation(
+			const link = await verification.checkOperation(
 				{
 					tool: tool.name,
 					args: input,
 					cwd: invocationCwd,
 					readOnly: tool.readOnly === true,
+					nativeTool: options?.nativeTool === true,
 					receiverId: invocationReceiverId,
 				},
 				signal,
 			);
 			signal?.throwIfAborted();
-			const receiptCallId = await verification.beginCall(invocationReceiverId, tool.name, invocationCwd);
+			const receiptCallId = await verification.beginCall(invocationReceiverId, tool.name, invocationCwd, link);
 			try {
 				const result = await executor.execute(callId, input, signal, onUpdate);
 				await verification.finishCall({

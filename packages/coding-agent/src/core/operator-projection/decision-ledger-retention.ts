@@ -22,6 +22,19 @@ export interface DecisionLedgerPruneReport {
 const DAY_MS = 24 * 60 * 60 * 1_000;
 export const DEFAULT_DECISION_LEDGER_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1_000;
 
+export const VERIFICATION_OBSERVATION_RETENTION = Object.freeze({
+	table: "verification_operation_observations",
+	timestampColumn: "observed_at",
+	maxAgeMs: 45 * DAY_MS,
+	maxRows: 5_000,
+});
+export const VERIFICATION_CALIBRATION_RETENTION = Object.freeze({
+	table: "verification_operation_calibrations",
+	timestampColumn: "created_at",
+	maxAgeMs: 180 * DAY_MS,
+	maxRows: 100,
+});
+
 export const DEFAULT_DECISION_LEDGER_RETENTION: DecisionLedgerRetentionPolicy = Object.freeze({
 	defaultMaxAgeMs: 45 * DAY_MS,
 	pruneIntervalMs: DEFAULT_DECISION_LEDGER_PRUNE_INTERVAL_MS,
@@ -36,11 +49,50 @@ export const DEFAULT_DECISION_LEDGER_RETENTION: DecisionLedgerRetentionPolicy = 
 		{ table: "worker_prefixes", timestampColumn: "observed_at", maxAgeMs: 60 * DAY_MS, maxRows: 2_000 },
 		{ table: "operation_effects", timestampColumn: "updated_at", maxAgeMs: 45 * DAY_MS, maxRows: 5_000 },
 		{ table: "operation_gate_decisions", timestampColumn: "decided_at", maxAgeMs: 45 * DAY_MS, maxRows: 5_000 },
+		VERIFICATION_OBSERVATION_RETENTION,
+		VERIFICATION_CALIBRATION_RETENTION,
 		{ table: "supervision_actions", timestampColumn: "decided_at", maxAgeMs: 45 * DAY_MS, maxRows: 5_000 },
 		{ table: "account_claim_passes", timestampColumn: "updated_at", maxAgeMs: 45 * DAY_MS, maxRows: 2_000 },
 		{ table: "session_attribution", timestampColumn: "first_seen_at", maxAgeMs: 90 * DAY_MS, maxRows: 2_000 },
 	]),
 });
+
+/** Enforce a single registered table's limits inside the writer's transaction. */
+export function pruneDecisionLedgerTable(
+	database: SqliteDatabase,
+	entry: DecisionLedgerTablePolicy,
+	nowMs: number,
+): number {
+	let tableDeleted = 0;
+	const cutoff = nowMs - entry.maxAgeMs;
+	if (Number.isFinite(cutoff)) {
+		const ageResult = database.prepare(`DELETE FROM ${entry.table} WHERE ${entry.timestampColumn} < ?`).run(cutoff) as
+			| { changes?: number | bigint }
+			| undefined;
+		tableDeleted += Number(ageResult?.changes ?? 0);
+	}
+	if (entry.maxRows > 0) {
+		const countRow = database.prepare(`SELECT COUNT(*) AS count FROM ${entry.table}`).get() as
+			| { count?: number | bigint }
+			| undefined;
+		const total = Number(countRow?.count ?? 0);
+		const excess = total - entry.maxRows;
+		if (excess > 0) {
+			const capResult = database
+				.prepare(
+					`DELETE FROM ${entry.table}
+					 WHERE rowid IN (
+					   SELECT rowid FROM ${entry.table}
+					   ORDER BY ${entry.timestampColumn} ASC, rowid ASC
+					   LIMIT ?
+					 )`,
+				)
+				.run(excess) as { changes?: number | bigint } | undefined;
+			tableDeleted += Number(capResult?.changes ?? 0);
+		}
+	}
+	return tableDeleted;
+}
 
 /** Prunes expired and overflowing rows across `decision-ledger.sqlite` tables inside a single transaction. */
 export function pruneDecisionLedger(
@@ -61,34 +113,7 @@ export function pruneDecisionLedger(
 	try {
 		for (const entry of policy.tables) {
 			if (!existingTables.has(entry.table)) continue;
-			let tableDeleted = 0;
-			const cutoff = nowMs - entry.maxAgeMs;
-			if (Number.isFinite(cutoff)) {
-				const ageResult = database
-					.prepare(`DELETE FROM ${entry.table} WHERE ${entry.timestampColumn} < ?`)
-					.run(cutoff) as { changes?: number | bigint } | undefined;
-				tableDeleted += Number(ageResult?.changes ?? 0);
-			}
-			if (entry.maxRows > 0) {
-				const countRow = database.prepare(`SELECT COUNT(*) AS count FROM ${entry.table}`).get() as
-					| { count?: number | bigint }
-					| undefined;
-				const total = Number(countRow?.count ?? 0);
-				const excess = total - entry.maxRows;
-				if (excess > 0) {
-					const capResult = database
-						.prepare(
-							`DELETE FROM ${entry.table}
-							 WHERE rowid IN (
-							   SELECT rowid FROM ${entry.table}
-							   ORDER BY ${entry.timestampColumn} ASC, rowid ASC
-							   LIMIT ?
-							 )`,
-						)
-						.run(excess) as { changes?: number | bigint } | undefined;
-					tableDeleted += Number(capResult?.changes ?? 0);
-				}
-			}
+			const tableDeleted = pruneDecisionLedgerTable(database, entry, nowMs);
 			if (tableDeleted > 0) {
 				perTable[entry.table] = tableDeleted;
 				deletedRows += tableDeleted;

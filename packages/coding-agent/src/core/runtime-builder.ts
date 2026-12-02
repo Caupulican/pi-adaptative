@@ -218,6 +218,7 @@ import {
 	wrapToolWithVerification,
 } from "./system-one/session-verification-host.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "./system-one/tool-names.ts";
+import { createVerificationCalibrationLoop } from "./system-one/verification-calibration-loop.ts";
 import { TaskDirectoryRuntime } from "./tasks/task-directory-runtime.ts";
 import { deriveOpenTaskStepRefs } from "./tasks/task-projection.ts";
 import type { TaskStepsState } from "./tasks/task-state.ts";
@@ -1519,7 +1520,10 @@ export class RuntimeBuilder {
 			() => this._taskDirectories.cwd,
 		);
 		const systemOne = this.deps.getSystemOneController?.();
-		systemOne?.setVerificationHost(verificationHost);
+		systemOne?.setVerificationHost(
+			verificationHost,
+			createVerificationCalibrationLoop(() => this.deps.getDecisionLedger?.()?.verificationCalibration),
+		);
 		systemOne?.setStageExecutionScopeSource(
 			createSessionStageExecutionScope(
 				verificationHost,

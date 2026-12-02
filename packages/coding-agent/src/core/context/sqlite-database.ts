@@ -19,6 +19,7 @@ export interface SqliteDatabase {
 export interface OpenSqliteDatabaseOptions {
 	databasePath: string;
 	busyTimeoutMs?: number;
+	readOnly?: boolean;
 }
 
 type EngineStatement = {
@@ -142,8 +143,13 @@ export function wrapBunDatabase(
 }
 
 function openBunDatabase(options: OpenSqliteDatabaseOptions): SqliteDatabase {
-	const bunSqlite = require("bun:sqlite") as { Database: new (filename: string) => BunEngineDatabase };
-	return wrapBunDatabase(new bunSqlite.Database(options.databasePath), options);
+	const bunSqlite = require("bun:sqlite") as {
+		Database: new (filename: string, config?: { readonly?: boolean }) => BunEngineDatabase;
+	};
+	return wrapBunDatabase(
+		new bunSqlite.Database(options.databasePath, options.readOnly ? { readonly: true } : undefined),
+		options,
+	);
 }
 
 function openNodeDatabase(options: OpenSqliteDatabaseOptions): SqliteDatabase {
@@ -151,11 +157,12 @@ function openNodeDatabase(options: OpenSqliteDatabaseOptions): SqliteDatabase {
 	const nodeSqlite = require(specifier) as {
 		DatabaseSync: new (
 			filename: string,
-			sqliteOptions?: { enableForeignKeyConstraints?: boolean; timeout?: number },
+			sqliteOptions?: { enableForeignKeyConstraints?: boolean; timeout?: number; readOnly?: boolean },
 		) => EngineDatabase & { readonly isTransaction: boolean; [Symbol.dispose](): void };
 	};
 	const database = new nodeSqlite.DatabaseSync(options.databasePath, {
 		enableForeignKeyConstraints: true,
+		...(options.readOnly ? { readOnly: true } : {}),
 		timeout: options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS,
 	});
 	return wrapDatabase(

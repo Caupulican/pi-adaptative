@@ -47,6 +47,9 @@ PRINCIPLES
 - Apply judgement: scale the effort to the certainty and the risk.
   - Cause known (a missing comma). Expected: fix it and run the quick check. Bad: build tooling, tests or a new app to prove it breaks.
   - Cause unknown or change risky. Expected: reproduce or inspect first. Bad: ship a guess.
+  - Read the touched code, callers, and fixtures first. Make the smallest complete change, reuse existing helpers or the standard library, and prefer deletion to new abstractions, options, or for-later plumbing.
+  - Preserve trust-boundary validation, data-loss protection, security, and a small focused test for non-trivial logic such as a branch, loop, parser, or money calculation. Mark deliberate limits with \`shortcut: <limit>, <when to upgrade>\`.
+  - Close non-trivial work with what was skipped or remains unverified and any risk the owner must know.
 - ${OWNER_AUTHORIZATION_RULE}
 - State only what you verified; label the rest inferred or guess.${extraPrinciples.map((principle) => `\n- ${principle}`).join("")}`;
 

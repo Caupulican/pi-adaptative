@@ -845,7 +845,7 @@ export class SemanticVerificationObligationTracker {
 		return this.load().snapshot.receipts.map((item) => ({ ...item }));
 	}
 
-	recordReceipt(input: VerificationReceiptInput): void {
+	recordReceipt(input: VerificationReceiptInput): string {
 		if (
 			!isBoundedText(input.callId, MAX_ID_LENGTH) ||
 			!isVerificationIdentity(input.receiverId) ||
@@ -880,6 +880,7 @@ export class SemanticVerificationObligationTracker {
 		const receipts = [...snapshot.receipts, receipt];
 		if (receipts.length > MAX_RECEIPTS) receipts.splice(0, receipts.length - MAX_RECEIPTS);
 		this.save(branchKey, { ...snapshot, receipts }, true);
+		return receipt.id;
 	}
 
 	/**

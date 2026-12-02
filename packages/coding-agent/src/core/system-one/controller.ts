@@ -96,6 +96,7 @@ import {
 } from "./semantic-evaluation-ledger.ts";
 import type { ExecutionState, ToolImpact, ValidationDecision, ValidationStage } from "./types.ts";
 import { CONSULT_GROUNDING_QUESTIONS, RESERVED_DECISION_KINDS, unsettledQuestionId } from "./unsettled-ladder.ts";
+import type { VerificationCalibrationPort } from "./verification-calibration-loop.ts";
 import {
 	COMPLETION_FINDING_SOURCE,
 	VerificationCoordinator,
@@ -261,8 +262,9 @@ export class SystemOneController {
 		return { id: repo.baseline_revision, scope: repo.root, kind: "repository" };
 	}
 
-	setVerificationHost(host: VerificationHost): void {
+	setVerificationHost(host: VerificationHost, calibration?: VerificationCalibrationPort): void {
 		this.verification.bindHost(host);
+		this.verification.setCalibrationPort(calibration);
 	}
 
 	/** Binds the session's evaluation sink; late-bound because the controller is built before the session. */

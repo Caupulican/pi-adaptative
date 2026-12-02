@@ -1,7 +1,7 @@
 /**
  * System One validates a plan when the model publishes or changes it (`task_steps` set, intake or
- * add), over the whole current plan and the owner's request. Three atomic questions: does the plan
- * cover the request, does its order work, does it check its result. A decisive "no" steers the model
+ * add), over the whole current plan and the owner's request. Four questions check coverage, order,
+ * result verification, and unrequested scope. A decisive defect steers the model
  * in the same tool result, so it revises the plan before working from it; an unsettled answer or a
  * System One that cannot answer is a visible doubt and the work goes on (reversible work never waits
  * on System One).
@@ -14,15 +14,15 @@ import { withinPlanRequestBound } from "./plan-request-bound.ts";
 import { noteDecisionTrace, type SemanticTraceReading } from "./semantic-evaluation-ledger.ts";
 
 /**
- * Each question names one defect. Two ask for the defect itself, which live System One separates far
- * better than the positive form (probed: a missing requested part 0.92 vs 0.18 for a sound plan; an
- * order that uses a later step's result 0.62 vs at most 0.2); the result check reads best positive
- * (0.97 vs 0.04), so its defect is the answer's complement.
+ * Each question names one defect. Coverage and order probes favored asking for the defect itself
+ * (0.92 vs 0.18 for a missing part, 0.62 vs at most 0.2 for a later dependency). The result check
+ * read best positive (0.97 vs 0.04), so its defect is the complement. The scope question is unmeasured.
  */
 export const PLAN_REVIEW_PROGRAM = {
 	schema_version: "2.0",
 	program_id: "JEV-PLAN-REVIEW",
-	description: "Whether a published plan delivers the owner's request in a workable order and checks its result.",
+	description:
+		"Whether a published plan covers the owner's request, works in order, checks its result, and stays in scope.",
 	decisions: [
 		{
 			id: "misses_request_part",
@@ -45,11 +45,20 @@ export const PLAN_REVIEW_PROGRAM = {
 			instruction:
 				"Does some item of `steps` check the result, for example by running tests, a build or the program?",
 		},
+		{
+			id: "adds_unrequested_scope",
+			instruction:
+				"Does `steps` add unrequested features, speculative abstractions, parallel stores, or 'for later' plumbing that `request` does not need?",
+			criteria: {
+				true: "A step builds extra features, new abstractions, or parallel scaffolding not needed to fulfill `request`.",
+				false: "Every step directly serves `request`, its callers, or its verification without speculative extras.",
+			},
+		},
 	],
 } as const;
 
-/** The question that reads the owner's `request` for what the plan must cover. */
-const PLAN_REQUEST_QUESTIONS: ReadonlySet<string> = new Set(["misses_request_part"]);
+/** Questions that read the owner's `request` for coverage and scope. */
+const PLAN_REQUEST_QUESTIONS: ReadonlySet<string> = new Set(["misses_request_part", "adds_unrequested_scope"]);
 
 /** Plan actions that publish or change the plan; status updates do not. */
 const PLAN_CHANGING_ACTIONS: ReadonlySet<string> = new Set(["set", "intake", "add"]);
@@ -88,6 +97,12 @@ const DEFECTS: readonly {
 		doubt: "whether the plan checks its result",
 		direction: "required_true",
 	},
+	{
+		id: "adds_unrequested_scope",
+		direction: "required_false",
+		steer: "the plan adds unrequested or speculative scope; cut what the request does not need and reuse existing code",
+		doubt: "whether every planned step is needed for the request",
+	},
 ];
 
 const PLAN_REVIEW_READINGS: ReadonlyMap<string, SemanticTraceReading> = new Map(
@@ -113,7 +128,7 @@ export async function reviewPlan(
 		evaluation = await withinPlanRequestBound(
 			(signal) =>
 				engine.evaluate(
-					// A pasted directive is not a part of the request a plan must cover; a plan over unpasted words is asked as probed.
+					// Only the owner's own words define the plan's required scope.
 					programOverOwnerWords(PLAN_REVIEW_PROGRAM, PLAN_REQUEST_QUESTIONS, input.request, ...input.steps),
 					{ request: input.request || "(no request recorded)", steps: input.steps },
 					{ consequence: "medium", signal },

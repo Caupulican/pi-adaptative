@@ -220,7 +220,7 @@ function validateVerificationUri(raw: string): string {
 async function postForm(
 	url: string,
 	fields: Record<string, string>,
-	options: { signal?: AbortSignal; headers?: Record<string, string> } = {},
+	options: { signal?: AbortSignal; headers?: Record<string, string>; statusWithoutBody?: number } = {},
 ): Promise<OAuthHttpResponse> {
 	const { signal } = options;
 	const requestSignal = createOAuthRequestSignal(signal);
@@ -240,6 +240,12 @@ async function postForm(
 	} catch (error) {
 		signal?.throwIfAborted();
 		throw error;
+	}
+
+	if (response.status === options.statusWithoutBody) {
+		void response.body?.cancel().catch(() => {});
+		signal?.throwIfAborted();
+		return { ok: response.ok, status: response.status, body: {} };
 	}
 
 	let body: JsonObject;
@@ -337,7 +343,7 @@ async function requestDeviceCode(config: XaiOAuth2Config, signal?: AbortSignal):
 			scope: config.scopes.join(" "),
 			referrer: "grok-build",
 		},
-		{ signal, headers: XAI_DEVICE_FLOW_HEADERS },
+		{ signal, headers: XAI_DEVICE_FLOW_HEADERS, statusWithoutBody: 404 },
 	);
 	if (!response.ok) throw new XaiOAuthRequestError("device authorization", response);
 	return parseDeviceCode(response.body);
