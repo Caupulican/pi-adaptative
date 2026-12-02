@@ -109,15 +109,17 @@ function isEnoent(error: unknown): boolean {
 }
 
 function canonicalizeMutationPath(normalized: string, isWin: boolean): string {
-	try {
-		return foldNativeCase(realpathSync(normalized));
-	} catch (error) {
-		if (!isEnoent(error)) return foldNativeCase(normalized);
-	}
-	const api = isWin ? win32 : posix;
 	const sepPattern = isWin ? /[\\/]/ : /\//;
+	const api = isWin ? win32 : posix;
 	let root = api.parse(normalized).root;
 	const pending = normalized.slice(root.length).split(sepPattern);
+	if (!pending.includes("..")) {
+		try {
+			return foldNativeCase(realpathSync(normalized));
+		} catch (error) {
+			if (!isEnoent(error)) return foldNativeCase(normalized);
+		}
+	}
 	let resolved: string[] = [];
 	let missingPrefix = false;
 	let hops = 0;

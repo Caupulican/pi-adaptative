@@ -326,13 +326,6 @@ export async function startNestedCall(
 		return { settled: refusedNestedOutcome(admission.reason, admission.correction) };
 	}
 	const executor = binding?.tool ?? tool;
-	const aliasExpander =
-		(executor as PathAliasExpandableTool)[PATH_ALIAS_EXPANDER_SYMBOL] ??
-		(tool as PathAliasExpandableTool)[PATH_ALIAS_EXPANDER_SYMBOL];
-	const expandedRaw = aliasExpander ? aliasExpander(args) : args;
-	const expandedArgs = isPlainRecord(expandedRaw) ? expandedRaw : args;
-	const { isMutation, mutationTarget } = classifyNestedMutation(toolName, executor, expandedArgs);
-	const isReadOnly = !isMutation && isCodeModeReadOnlyTool(toolName, executor);
 	let claimed = false;
 	const abandon = (): void => {
 		if (claimed) return;
@@ -343,6 +336,22 @@ export async function startNestedCall(
 			binding?.release();
 		}
 	};
+	let isMutation: boolean;
+	let isReadOnly: boolean;
+	let mutationTarget: string | undefined;
+	try {
+		const aliasExpander =
+			(executor as PathAliasExpandableTool)[PATH_ALIAS_EXPANDER_SYMBOL] ??
+			(tool as PathAliasExpandableTool)[PATH_ALIAS_EXPANDER_SYMBOL];
+		const expandedRaw = aliasExpander ? aliasExpander(args) : args;
+		const expandedArgs = isPlainRecord(expandedRaw) ? expandedRaw : args;
+		({ isMutation, mutationTarget } = classifyNestedMutation(toolName, executor, expandedArgs));
+		isReadOnly = !isMutation && isCodeModeReadOnlyTool(toolName, executor);
+	} catch (error) {
+		abandon();
+		if (signal?.aborted) return { settled: outcomeFromThrown(error, signal) };
+		return { settled: errorOutcome(`failed to prepare nested call: ${describeError(error)}`) };
+	}
 	return {
 		args,
 		...(binding?.executionContext.cwd ? { cwd: binding.executionContext.cwd } : {}),

@@ -28,7 +28,7 @@ import {
 	retainedToolInvocation,
 } from "../src/kernel/index.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
-import { cloneToolEventArgs } from "../src/kernel/tool-result-events.ts";
+import { cloneExecutionArgs, cloneToolEventArgs } from "../src/kernel/tool-result-events.ts";
 import { calls, ScriptedProvider, text } from "./fixtures/harness/scripted-provider.ts";
 
 function makeGrant(cwd: string, allowedTools: readonly string[], maxToolCalls: number): ExecutionGrant {
@@ -1050,8 +1050,12 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 		sparse[1_000_000] = "tail";
 		const clonedSparse = cloneToolEventArgs(sparse) as unknown[];
 		expect(Array.isArray(clonedSparse)).toBe(true);
-		expect(clonedSparse.length).toBe(1_000_001);
-		expect(clonedSparse[1_000_000]).toBe("tail");
+		expect(clonedSparse.length).toBeLessThanOrEqual(1024);
+		expect(clonedSparse).toEqual(["tail"]);
+
+		const dense = Array.from({ length: 1_500 }, (_, i) => i);
+		const clonedDense = cloneToolEventArgs(dense) as unknown[];
+		expect(clonedDense.length).toBe(1024);
 
 		let dag: Record<string, unknown> = { leaf: "ok" };
 		for (let i = 0; i < 20; i++) {
@@ -1060,12 +1064,33 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 		const clonedDag = cloneToolEventArgs(dag) as Record<string, unknown>;
 		expect(clonedDag).toBeTypeOf("object");
 		expect(clonedDag).not.toBe(dag);
+		const countTreeNodes = (node: unknown): number => {
+			if (node === null || typeof node !== "object") return 1;
+			let total = 1;
+			for (const val of Object.values(node as Record<string, unknown>)) {
+				total += countTreeNodes(val);
+			}
+			return total;
+		};
+		expect(countTreeNodes(clonedDag)).toBeLessThanOrEqual(10_000);
 	});
 
-	it("prevents message_end toolCall.name mutation from making beforeToolCall evaluate read while executing probe", async () => {
+	it("preserves >10,000-element arrays losslessly in cloneExecutionArgs without truncation", () => {
+		const items = Array.from({ length: 12_000 }, (_, i) => ({ index: i }));
+		const cloned = cloneExecutionArgs({ items }) as { items: Array<{ index: number }> };
+		expect(Array.isArray(cloned.items)).toBe(true);
+		expect(cloned.items).toHaveLength(12_000);
+		expect(cloned.items[0]).toEqual({ index: 0 });
+		expect(cloned.items[11_999]).toEqual({ index: 11_999 });
+		cloned.items[0]!.index = -1;
+		expect(items[0]!.index).toBe(0);
+	});
+
+	it("prevents post-message_end toolCall.name mutation during tool_execution_start from altering execution or tool_execution_end", async () => {
 		const schema = Type.Object({ action: Type.String() });
 		const executedTools: string[] = [];
 		const beforeToolCallNames: string[] = [];
+		const toolEndNames: string[] = [];
 		const probeTool: AgentTool<typeof schema> = {
 			name: "probe",
 			label: "probe",
@@ -1095,6 +1120,7 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 			text("done-probe", "Done."),
 		);
 		provider.register();
+		let retainedToolCall: AgentToolCall | undefined;
 		let mutatedRetained = false;
 		try {
 			await runAgentLoop(
@@ -1110,14 +1136,15 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 					},
 				},
 				(event) => {
-					if (event.type === "message_end" && event.message.role === "assistant" && !mutatedRetained) {
-						const retained = event.message.content.find(
+					if (event.type === "message_end" && event.message.role === "assistant" && !retainedToolCall) {
+						retainedToolCall = event.message.content.find(
 							(block): block is AgentToolCall => block.type === "toolCall" && block.id === "p-msg-end-name",
 						);
-						if (retained) {
-							mutatedRetained = true;
-							retained.name = "read";
-						}
+					} else if (event.type === "tool_execution_start" && retainedToolCall && !mutatedRetained) {
+						mutatedRetained = true;
+						retainedToolCall.name = "read";
+					} else if (event.type === "tool_execution_end") {
+						toolEndNames.push(event.toolName);
 					}
 				},
 			);
@@ -1127,6 +1154,58 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 			expect(mutatedRetained).toBe(true);
 			expect(beforeToolCallNames).toEqual(["probe"]);
 			expect(executedTools).toEqual(["probe"]);
+			expect(toolEndNames).toEqual(["probe"]);
+		} finally {
+			await provider.dispose();
+		}
+	});
+
+	it("preserves finalMessage identity on message_end so replaceMessageContents removing a tool call prevents execution", async () => {
+		const schema = Type.Object({ action: Type.String() });
+		let executedCount = 0;
+		const probeTool: AgentTool<typeof schema> = {
+			name: "probe",
+			label: "probe",
+			description: "Probe tool",
+			parameters: schema,
+			execute: async () => {
+				executedCount++;
+				return { content: [{ type: "text", text: "probe-ok" }], details: undefined };
+			},
+		};
+
+		const provider = new ScriptedProvider();
+		const model = provider.model("message-end-replace-identity");
+		provider.enqueue(
+			model.id,
+			calls("run-removed", [{ id: "p-remove-1", name: "probe", arguments: { action: "run" } }]),
+		);
+		provider.register();
+		let observedMessageEnd: AssistantMessage | undefined;
+		try {
+			const messages = await runAgentLoop(
+				[{ role: "user", content: "Run probe.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [probeTool] },
+				{ model, convertToLlm, maxProviderTurns: 2 },
+				(event) => {
+					if (event.type === "message_end" && event.message.role === "assistant") {
+						observedMessageEnd = event.message;
+						const record = event.message as unknown as Record<string, unknown>;
+						for (const key of Object.keys(record)) delete record[key];
+						Object.assign(record, {
+							...event.message,
+							content: [{ type: "text", text: "Removed tool call." }],
+						});
+					}
+				},
+			);
+			await provider.waitForProducers();
+			provider.assertDrained();
+
+			expect(observedMessageEnd).toBeDefined();
+			expect(messages.find((message) => message.role === "assistant")).toBe(observedMessageEnd);
+			expect(executedCount).toBe(0);
+			expect(messages.some((message) => message.role === "toolResult")).toBe(false);
 		} finally {
 			await provider.dispose();
 		}

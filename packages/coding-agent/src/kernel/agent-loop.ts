@@ -87,7 +87,7 @@ import { ToolProgressDelivery } from "./tool-progress-delivery.ts";
 import { rejectNativeToolProtocolResidue, rejectToolCallsFromToolFreeResponse } from "./tool-protocol-residue.ts";
 import {
 	appendRepairTeachNotes,
-	cloneAssistantMessageForEvent,
+	cloneExecutionArgs,
 	cloneToolEventArgs,
 	createToolResultMessage,
 	declineCallsAfterCompletion,
@@ -95,6 +95,7 @@ import {
 	emitToolExecutionEnd,
 	emitToolExecutionStart,
 	emitToolResultMessage,
+	hasCodeModeDescriptor,
 	READ_ONLY_EXECUTE_MARKER,
 	readPreservedExecuteOutcomeDetails,
 	readPreservedReadOnlyExecuteDetails,
@@ -1126,10 +1127,10 @@ async function streamAssistantResponse(
 			context.messages[context.messages.length - 1] = finalMessage;
 		} else {
 			context.messages.push(finalMessage);
-			await emit({ type: "message_start", message: cloneAssistantMessageForEvent(finalMessage) });
+			await emit({ type: "message_start", message: { ...finalMessage } });
 		}
 		response.observeAssistant?.(providerMessage, finalMessage);
-		await emit({ type: "message_end", message: cloneAssistantMessageForEvent(finalMessage) });
+		await emit({ type: "message_end", message: finalMessage });
 		return {
 			message: finalMessage,
 			comparisonMessage,
@@ -1737,6 +1738,7 @@ type ExecutedToolCallOutcome = (
 			result: AgentToolResult<any>;
 			operationCompleted: boolean;
 			isError: boolean;
+			executedArgs?: Record<string, unknown>;
 			errorClass?: string;
 			failureMessage?: string;
 			failureCode?: string;
@@ -2182,13 +2184,8 @@ async function prepareToolCall(
 	let admitted = false;
 	try {
 		const modelArguments = toolCall.arguments;
-		const detachedInput = cloneToolEventArgs(modelArguments) as Record<string, unknown>;
-		const executionCall: AgentToolCall = {
-			...toolCall,
-			id: toolCall.id,
-			name: toolCall.name,
-			arguments: detachedInput,
-		};
+		const detachedInput = cloneExecutionArgs(modelArguments) as Record<string, unknown>;
+		const executionCall: AgentToolCall = { ...toolCall, arguments: detachedInput };
 		const preparedToolCall = prepareToolCallArguments(tool, executionCall);
 		const validatedArgs = validateToolArguments(tool, preparedToolCall, {
 			model: config.model.id,
@@ -2652,6 +2649,7 @@ async function executePreparedToolCall(
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallOutcome> {
 	const timeoutMs = readToolFailureTimeoutMs(args, prepared.tool);
+	const replayArgs = cloneExecutionArgs(args) as Record<string, unknown>;
 	const progress = new ToolProgressDelivery<AgentToolResult<unknown>>((partialResult) =>
 		emit({
 			type: "tool_execution_update",
@@ -2724,6 +2722,7 @@ async function executePreparedToolCall(
 	}
 	return {
 		...executed,
+		...("rejection" in executed ? {} : { executedArgs: replayArgs }),
 		...("rejection" in executed || timeoutMs === undefined ? {} : { timeoutMs }),
 		progressDeliveryFailed: await progress.finish(),
 	};
@@ -2943,15 +2942,21 @@ async function finalizeExecutedToolCall(
 					],
 				}
 			: taught.result;
+	const repairedCodeModeSnapshot = snapshotCodeModeDetail(repairedResult.details);
+	const codeModeMutatedByHook =
+		hasCodeModeDescriptor(repairedResult.details) &&
+		(repairedCodeModeSnapshot === undefined || repairedCodeModeSnapshot !== originalCodeModeSnapshot);
 	const shouldRestoreCodeMode =
 		preservedExecute?.readOnlyExecute === false &&
 		failureReceipt?.codeMode !== undefined &&
-		(originalCodeModeSnapshot === undefined ||
-			snapshotCodeModeDetail(repairedResult.details) !== originalCodeModeSnapshot);
+		(originalCodeModeSnapshot === undefined || codeModeMutatedByHook);
+	const shouldStripHookCodeMode =
+		shouldRestoreCodeMode ||
+		(preservedExecute?.readOnlyExecute === false && failureReceipt?.codeMode === undefined && codeModeMutatedByHook);
 	const projectedDetails = detailsWithoutVerification(
 		repairedResult.details,
 		preservedExecute !== undefined,
-		shouldRestoreCodeMode,
+		shouldStripHookCodeMode,
 	);
 	const executorFailureIdentity =
 		executed.failureCode === undefined ? {} : { failureCode: boundedFailureCode(executed.failureCode) };
@@ -2994,7 +2999,7 @@ async function finalizeExecutedToolCall(
 
 	const finalized: FinalizedToolCallOutcome = {
 		toolCall: prepared.toolCall,
-		executedArgs: prepared.args as Record<string, unknown>,
+		executedArgs: executed.executedArgs ?? (prepared.args as Record<string, unknown>),
 		result: resultWithVerification,
 		committedReport,
 		isError,

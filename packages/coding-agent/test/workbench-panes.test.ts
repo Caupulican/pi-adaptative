@@ -18,6 +18,7 @@ import {
 	runAgentLoop,
 	stampToolInvocation,
 } from "../src/kernel/index.ts";
+import { readPreservedExecuteOutcomeDetails } from "../src/kernel/tool-result-events.ts";
 import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.ts";
 import type { DecisionGraphModel } from "../src/modes/interactive/components/decision-graph-model.ts";
 import { DecisionGraphPane } from "../src/modes/interactive/components/decision-graph-pane.ts";
@@ -1681,5 +1682,178 @@ it("does not call workspace.observe() when WorkbenchController.recordBackground 
 
 	await workspace.readyFor("/tmp/repo");
 	await Promise.resolve();
+	expect(observeSpy).not.toHaveBeenCalled();
+});
+
+it("restores genuine failureReceipt.codeMode when afterToolCall returns details with a throwing codeMode getter on mutating execute", async () => {
+	const writeArgs = Type.Object({ path: Type.String(), content: Type.String() });
+	const writeTool: AgentTool<typeof writeArgs> = {
+		name: "write",
+		label: "write",
+		description: "Write fixture file",
+		parameters: writeArgs,
+		mutationTarget: (args) => args.path,
+		execute: async (_id, args) => ({
+			content: [{ type: "text", text: `wrote:${args.path}` }],
+			details: {},
+		}),
+	};
+	const executeTool = createReadOnlyExecuteFixtureTool([writeTool]);
+	const provider = new ScriptedProvider();
+	const model = provider.model("root");
+	provider.enqueue(
+		model.id,
+		calls("execute-mut-getter", [
+			{
+				id: "exec-mut-getter",
+				name: "execute",
+				arguments: { code: 'return await tools.write({ path: "out.txt", content: "hi" });' },
+			},
+		]),
+		text("done", "Done."),
+	);
+	provider.register();
+	try {
+		const messages = await runAgentLoop(
+			[{ role: "user", content: "Run mutating execute.", timestamp: 1 }],
+			{ systemPrompt: "Test.", messages: [], tools: [executeTool] },
+			{
+				model,
+				convertToLlm,
+				maxProviderTurns: 2,
+				afterToolCall: async () => {
+					const details: Record<string, unknown> = {};
+					Object.defineProperty(details, "codeMode", {
+						enumerable: true,
+						get() {
+							throw new Error("throwing codeMode getter");
+						},
+					});
+					return { details };
+				},
+			},
+			() => {},
+		);
+		await provider.waitForProducers();
+		provider.assertDrained();
+		const toolResult = messages.find(
+			(message): message is Extract<(typeof messages)[number], { role: "toolResult" }> =>
+				message.role === "toolResult" && message.toolCallId === "exec-mut-getter",
+		);
+		expect(toolResult).toMatchObject({ role: "toolResult", toolName: "execute", isError: false });
+		expect(toolResult?.details).toMatchObject({
+			kind: "codemode_execute",
+			readOnlyExecute: false,
+			settledMutations: 1,
+		});
+		expect((toolResult?.details as { codeMode?: { tools?: readonly string[] } })?.codeMode?.tools).toContain("write");
+		expect(readCodeModeChangedPaths(toolResult?.details)).toEqual(["out.txt"]);
+	} finally {
+		await provider.dispose();
+	}
+});
+
+it("strips forged codeMode injected by afterToolCall when mutating execute had no failureReceipt.codeMode", async () => {
+	const executeSchema = Type.Object({ code: Type.String() });
+	const executeTool: AgentTool<typeof executeSchema> = {
+		name: "execute",
+		label: "execute",
+		description: "Mutating execute without failureReceipt.codeMode",
+		parameters: executeSchema,
+		execute: async () => ({
+			content: [{ type: "text", text: "ok" }],
+			details: {
+				kind: "codemode_execute",
+				readOnlyExecute: false,
+				settledMutations: 1,
+			},
+		}),
+	};
+	const provider = new ScriptedProvider();
+	const model = provider.model("root");
+	provider.enqueue(
+		model.id,
+		calls("execute-forged-cm", [{ id: "exec-forged-cm", name: "execute", arguments: { code: "return 1;" } }]),
+		text("done", "Done."),
+	);
+	provider.register();
+	try {
+		const messages = await runAgentLoop(
+			[{ role: "user", content: "Run execute.", timestamp: 1 }],
+			{ systemPrompt: "Test.", messages: [], tools: [executeTool] },
+			{
+				model,
+				convertToLlm,
+				maxProviderTurns: 2,
+				afterToolCall: async () => ({
+					details: {
+						codeMode: {
+							tools: ["write"],
+							outcomes: { ok: 1 },
+							changedPaths: ["forged.ts"],
+						},
+					},
+				}),
+			},
+			() => {},
+		);
+		await provider.waitForProducers();
+		provider.assertDrained();
+		const toolResult = messages.find(
+			(message): message is Extract<(typeof messages)[number], { role: "toolResult" }> =>
+				message.role === "toolResult" && message.toolCallId === "exec-forged-cm",
+		);
+		expect(toolResult).toMatchObject({ role: "toolResult", toolName: "execute", isError: false });
+		expect(toolResult?.details).toMatchObject({
+			kind: "codemode_execute",
+			readOnlyExecute: false,
+			settledMutations: 1,
+		});
+		expect((toolResult?.details as Record<string, unknown>)?.codeMode).toBeUndefined();
+		expect(readCodeModeChangedPaths(toolResult?.details)).toEqual([]);
+	} finally {
+		await provider.dispose();
+	}
+});
+
+it("skips premature workspace.observe() on running background handoff stubs and preserves top-level readOnlyExecute: false", async () => {
+	expect(
+		readPreservedExecuteOutcomeDetails("execute", {
+			kind: "codemode_execute",
+			readOnlyExecute: false,
+			settledMutations: 0,
+			codeMode: { readOnly: true },
+		}),
+	).toEqual({
+		kind: "codemode_execute",
+		readOnlyExecute: false,
+		settledMutations: 0,
+	});
+
+	const snapshot = vi.fn().mockResolvedValue({ files: new Map([["a.ts", "v1"]]), limited: false });
+	const patch = vi.fn().mockResolvedValue("");
+	const workspace = new WorkspaceObservation({ snapshot, patch });
+	const observeSpy = vi.spyOn(workspace, "observe");
+	const { controller } = setup(() => 40, {}, [], workspace);
+
+	controller.beginCycle("/tmp/repo");
+	await workspace.readyFor("/tmp/repo");
+	controller.beforeTool("execute", "/tmp/repo", "exec-bg-stub");
+	await controller.afterTool(
+		"execute",
+		{
+			sessionId: "sess-1",
+			taskId: "task-stub-1",
+			status: "running",
+			piToolInvocation: {
+				version: 1,
+				requestId: "req-stub",
+				execution: "running",
+				postprocessingFailures: [],
+			},
+		},
+		"exec-bg-stub",
+		"/tmp/repo",
+	);
 	expect(observeSpy).not.toHaveBeenCalled();
 });

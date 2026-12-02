@@ -16,7 +16,11 @@ import { readCodeModeChangedPaths } from "../src/core/codemode/receipt.ts";
 import { codeModeOptions } from "../src/core/codemode/wiring.ts";
 import { CacheCustody } from "../src/core/context/cache-custody.ts";
 import type { PathAliasTable } from "../src/core/context/path-alias-table.ts";
-import { wrapToolWithPathAliasExpansion } from "../src/core/context/path-alias-tool-wrap.ts";
+import {
+	PATH_ALIAS_EXPANDER_SYMBOL,
+	type PathAliasExpandableTool,
+	wrapToolWithPathAliasExpansion,
+} from "../src/core/context/path-alias-tool-wrap.ts";
 import {
 	compareRequestPrefix,
 	exactToolsFingerprint,
@@ -27,7 +31,7 @@ import { createEditTool } from "../src/core/tools/edit.ts";
 import { FileMutationIntentController } from "../src/core/tools/file-mutation-intent.ts";
 import { withFileMutationQueue } from "../src/core/tools/file-mutation-queue.ts";
 import { createGrepTool } from "../src/core/tools/grep.ts";
-import type { NestedCallHost } from "../src/core/tools/nested-tool-call.ts";
+import { type NestedCallHost, startNestedCall } from "../src/core/tools/nested-tool-call.ts";
 import { createReadTool } from "../src/core/tools/read.ts";
 import { createWriteTool } from "../src/core/tools/write.ts";
 import { projectToolsForProvider } from "../src/kernel/provider-tool-projection.ts";
@@ -2014,6 +2018,7 @@ it.skipIf(process.platform === "win32")(
 		try {
 			await mkdir(realDeepDir, { recursive: true });
 			await symlink(realDeepDir, symDir);
+			await writeFile(join(dir, "target.txt"), "decoy lexical file\n");
 			await assertSerializedPairWithTools(
 				'return await Promise.all([tools.custom_mutate({ path: "symDir/../target.txt" }), tools.custom_mutate({ path: "real/target.txt" })]);',
 				{
@@ -2037,4 +2042,71 @@ it.skipIf(process.platform === "win32")(
 it("marks createCodeModeExecuteTool as sequential", () => {
 	const { execute } = surface([fixtureTool("read", (path) => path)]);
 	expect(execute.executionMode).toBe("sequential");
+});
+
+it("abandons admission and releases binding if post-admission preparation throws in startNestedCall", async () => {
+	const releaseBinding = vi.fn();
+	const abandonAdmission = vi.fn();
+	const start = vi.fn();
+	const tool: AgentTool & PathAliasExpandableTool = {
+		name: "custom_mutate",
+		label: "custom_mutate",
+		description: "Fixture tool custom_mutate",
+		parameters: argumentsSchema,
+		execute: async (_id, args) => ({
+			content: [{ type: "text", text: String((args as { path: string }).path) }],
+			details: {},
+		}),
+		bindInvocation: async (_id, args) => ({
+			executionContext: {
+				attachment: {
+					workspaceId: "ws-1",
+					attachmentId: "att-1",
+					root: "/tmp/test",
+					flavor: "posix",
+					caseSensitive: true,
+				},
+				sessionId: "session-1",
+				generation: 1,
+				cwd: "/tmp/test",
+			},
+			execute: async () => ({
+				content: [{ type: "text", text: `mutated:${(args as { path: string }).path}` }],
+				details: {},
+			}),
+			release: releaseBinding,
+		}),
+		[PATH_ALIAS_EXPANDER_SYMBOL]: () => {
+			throw new Error("alias expansion exploded");
+		},
+	};
+	const host: NestedCallHost = {
+		resolveTool: (name) => (name === "custom_mutate" ? tool : undefined),
+		admit: async () => ({
+			kind: "admitted",
+			start,
+			finish: async (result, isError) => ({ ...result, isError }),
+			abandon: abandonAdmission,
+			consume: vi.fn(),
+		}),
+	};
+
+	const started = await startNestedCall(
+		host,
+		"parent-1",
+		"parent-1#1",
+		"custom_mutate",
+		{ path: "file.txt" },
+		undefined,
+	);
+	expect("settled" in started).toBe(true);
+	if (!("settled" in started)) throw new Error("expected settled error outcome");
+	expect(started.settled).toMatchObject({
+		status: "error",
+		text: "error: failed to prepare nested call: alias expansion exploded",
+		reason: "failed to prepare nested call: alias expansion exploded",
+	});
+	expect(abandonAdmission).toHaveBeenCalledTimes(1);
+	expect(releaseBinding).toHaveBeenCalledTimes(1);
+	expect(start).not.toHaveBeenCalled();
 });

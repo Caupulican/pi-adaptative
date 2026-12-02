@@ -1,5 +1,5 @@
 /** Ordered execution events and protocol results for admitted and declined tool calls. */
-import type { AssistantMessage, ToolResultMessage } from "@caupulican/pi-ai/types";
+import type { ToolResultMessage } from "@caupulican/pi-ai/types";
 import type { AgentEventSink } from "./agent-loop.ts";
 import { retainCommittedToolReceipt } from "./committed-tool-receipt.ts";
 import { stampToolInvocation } from "./tool-invocation-receipt.ts";
@@ -26,11 +26,13 @@ export interface PreservedExecuteDetails {
 
 export function readPreservedReadOnlyExecuteDetails(details: unknown): typeof READ_ONLY_EXECUTE_MARKER | undefined {
 	if (!isPlainRecord(details)) return undefined;
+	if (details.kind === "codemode_execute" && typeof details.readOnlyExecute === "boolean") {
+		return details.readOnlyExecute === true && details.settledMutations === 0 ? READ_ONLY_EXECUTE_MARKER : undefined;
+	}
 	const cm = isPlainRecord(details.codeMode) ? details.codeMode : undefined;
-	const ok =
-		(details.kind === "codemode_execute" && details.readOnlyExecute === true && details.settledMutations === 0) ||
-		(cm?.readOnly === true && (cm.settledMutations === undefined || cm.settledMutations === 0));
-	return ok ? READ_ONLY_EXECUTE_MARKER : undefined;
+	return cm?.readOnly === true && (cm.settledMutations === undefined || cm.settledMutations === 0)
+		? READ_ONLY_EXECUTE_MARKER
+		: undefined;
 }
 
 function positiveSafeInt(value: unknown): number | undefined {
@@ -77,7 +79,65 @@ export function decodePreservedExecuteDetails(value: unknown): PreservedExecuteD
 
 const MAX_EVENT_SANITIZE_DEPTH = 32;
 const MAX_EVENT_SANITIZE_NODES = 10_000;
+const MAX_EVENT_ARRAY_LENGTH = 1024;
+const MAX_EXECUTION_SCAN_DEPTH = 128;
+const MAX_EXECUTION_SCAN_NODES = 100_000;
 const CANONICAL_ARRAY_INDEX_RE = /^(0|[1-9]\d*)$/;
+
+function isSharedArrayBufferValue(value: unknown): boolean {
+	return (
+		typeof SharedArrayBuffer !== "undefined" &&
+		(value instanceof SharedArrayBuffer || (ArrayBuffer.isView(value) && value.buffer instanceof SharedArrayBuffer))
+	);
+}
+
+function scanSharedArrayBuffer(
+	value: unknown,
+	seen: Set<object>,
+	budget: { remaining: number },
+	depth: number,
+): boolean {
+	if (budget.remaining-- <= 0) return true;
+	if (value === null || typeof value !== "object") return false;
+	if (isSharedArrayBufferValue(value)) return true;
+	if (seen.has(value)) return false;
+	if (depth >= MAX_EXECUTION_SCAN_DEPTH) return true;
+	try {
+		seen.add(value);
+		if (value instanceof Map) {
+			for (const [k, v] of value) {
+				if (
+					scanSharedArrayBuffer(k, seen, budget, depth + 1) ||
+					scanSharedArrayBuffer(v, seen, budget, depth + 1)
+				) {
+					return true;
+				}
+			}
+			return false;
+		}
+		if (value instanceof Set) {
+			for (const item of value) {
+				if (scanSharedArrayBuffer(item, seen, budget, depth + 1)) return true;
+			}
+			return false;
+		}
+		if (!Array.isArray(value) && !isPlainRecord(value)) return false;
+		for (const key in value) {
+			if (budget.remaining-- <= 0) return true;
+			if (!Object.hasOwn(value, key)) continue;
+			const desc = Object.getOwnPropertyDescriptor(value, key);
+			if (!desc || !("value" in desc)) return true;
+			if (scanSharedArrayBuffer(desc.value, seen, budget, depth + 1)) return true;
+		}
+		return false;
+	} catch {
+		return true;
+	}
+}
+
+export function hasSharedArrayBuffer(value: unknown, seen = new Set<object>()): boolean {
+	return scanSharedArrayBuffer(value, seen, { remaining: MAX_EXECUTION_SCAN_NODES }, 0);
+}
 
 function sanitizeEventValue(value: unknown, seen: Set<object>, budget: { remaining: number }, depth: number): unknown {
 	if (budget.remaining-- <= 0) return undefined;
@@ -86,11 +146,7 @@ function sanitizeEventValue(value: unknown, seen: Set<object>, budget: { remaini
 	if (kind === "string" || kind === "number" || kind === "boolean") return value;
 	if (kind !== "object" || depth >= MAX_EVENT_SANITIZE_DEPTH || seen.has(value)) return undefined;
 	try {
-		if (
-			value instanceof ArrayBuffer ||
-			(typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer) ||
-			ArrayBuffer.isView(value)
-		) {
+		if (value instanceof ArrayBuffer || isSharedArrayBufferValue(value) || ArrayBuffer.isView(value)) {
 			return undefined;
 		}
 		const isArray = Array.isArray(value);
@@ -98,19 +154,34 @@ function sanitizeEventValue(value: unknown, seen: Set<object>, budget: { remaini
 		seen.add(value);
 		if (isArray) {
 			const copy: unknown[] = [];
-			for (const key of Object.keys(value)) {
-				if (!CANONICAL_ARRAY_INDEX_RE.test(key)) continue;
-				if (budget.remaining <= 0) break;
+			if (value.length <= MAX_EVENT_ARRAY_LENGTH) {
+				for (let i = 0; i < value.length; i++) {
+					if (budget.remaining <= 0) break;
+					budget.remaining--;
+					const desc = Object.getOwnPropertyDescriptor(value, i);
+					if (!desc || !("value" in desc)) {
+						copy.push(undefined);
+						continue;
+					}
+					copy.push(sanitizeEventValue(desc.value, seen, budget, depth + 1));
+				}
+				return copy;
+			}
+			for (const key in value) {
+				if (budget.remaining <= 0 || copy.length >= MAX_EVENT_ARRAY_LENGTH) break;
+				budget.remaining--;
+				if (!Object.hasOwn(value, key) || !CANONICAL_ARRAY_INDEX_RE.test(key)) continue;
 				const desc = Object.getOwnPropertyDescriptor(value, key);
 				if (!desc || !("value" in desc)) continue;
-				const item = sanitizeEventValue(desc.value, seen, budget, depth + 1);
-				Object.defineProperty(copy, key, { value: item, enumerable: true, writable: true, configurable: true });
+				copy.push(sanitizeEventValue(desc.value, seen, budget, depth + 1));
 			}
 			return copy;
 		}
 		const copy: Record<string, unknown> = {};
-		for (const key of Object.keys(value)) {
+		for (const key in value) {
 			if (budget.remaining <= 0) break;
+			budget.remaining--;
+			if (!Object.hasOwn(value, key)) continue;
 			const desc = Object.getOwnPropertyDescriptor(value, key);
 			if (!desc || !("value" in desc)) continue;
 			const sanitized = sanitizeEventValue(desc.value, seen, budget, depth + 1);
@@ -133,15 +204,15 @@ export function cloneToolEventArgs(args: unknown): unknown {
 	}
 }
 
-export function cloneAssistantMessageForEvent(message: AssistantMessage): AssistantMessage {
-	return {
-		...message,
-		content: message.content.map((block) =>
-			block.type === "toolCall"
-				? { ...block, arguments: cloneToolEventArgs(block.arguments) as Record<string, unknown> }
-				: block,
-		),
-	};
+export function cloneExecutionArgs(args: unknown): unknown {
+	try {
+		if (!hasSharedArrayBuffer(args)) {
+			return structuredClone(args);
+		}
+	} catch {
+		// Fall back to bounded event sanitization when structuredClone rejects functions/accessors/proxies.
+	}
+	return cloneToolEventArgs(args);
 }
 
 interface ToolCallEventOutcome {
@@ -268,10 +339,20 @@ export function detailsWithoutVerification(
 	return Object.defineProperties({}, descriptors);
 }
 
-export function snapshotCodeModeDetail(details: unknown): string | undefined {
-	if (!isPlainRecord(details) || !isPlainRecord(details.codeMode)) return undefined;
+export function hasCodeModeDescriptor(details: unknown): boolean {
 	try {
-		return JSON.stringify(details.codeMode);
+		return details !== null && typeof details === "object" && Object.hasOwn(details, "codeMode");
+	} catch {
+		return true;
+	}
+}
+
+export function snapshotCodeModeDetail(details: unknown): string | undefined {
+	try {
+		if (!isPlainRecord(details)) return undefined;
+		const desc = Object.getOwnPropertyDescriptor(details, "codeMode");
+		if (!desc || !("value" in desc) || !isPlainRecord(desc.value)) return undefined;
+		return JSON.stringify(desc.value);
 	} catch {
 		return undefined;
 	}

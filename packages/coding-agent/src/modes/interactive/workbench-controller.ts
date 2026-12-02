@@ -60,6 +60,7 @@ import {
 	type ExecutionPreview,
 	isExecutionPreview,
 	isReadOnlyExecuteBatch,
+	isRunningBackgroundHandoff,
 	type PreviewAttribution,
 	type RowRole,
 } from "./components/workbench-tool-preview.ts";
@@ -404,15 +405,14 @@ export class WorkbenchController {
 
 	async afterTool(name: string, details?: unknown, toolCallId?: string, cwd?: string): Promise<void> {
 		if (name !== "python" && name !== "bash" && name !== "execute") return;
-		if (cwd === undefined && !this.observationReady) return;
+		if ((cwd === undefined && !this.observationReady) || isRunningBackgroundHandoff(details)) return;
 		if (name === "execute" && isReadOnlyExecuteBatch(details)) {
 			this.workspace.retireExecution(toolCallId, cwd);
 			return;
 		}
 		if (cwd !== undefined) {
 			const hadScope = this.workspace.hasScope(cwd);
-			const ready = this.workspace.begin(cwd);
-			this.observationReady ??= ready;
+			this.observationReady ??= this.workspace.begin(cwd);
 			if (!hadScope) this.workspace.noteExecution(toolCallId, cwd);
 		}
 		const turn = this.observationTurn;

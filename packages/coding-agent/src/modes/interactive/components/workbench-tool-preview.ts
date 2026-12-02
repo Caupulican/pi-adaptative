@@ -499,6 +499,17 @@ export function createWorkbenchToolPreview(
 	});
 }
 
+/** Whether tool details represent a background-handoff stub still running asynchronously. */
+export function isRunningBackgroundHandoff(details: unknown): boolean {
+	return (
+		isRecordObject(details) &&
+		details.status === "running" &&
+		typeof details.taskId === "string" &&
+		isRecordObject(details.piToolInvocation) &&
+		details.piToolInvocation.execution === "running"
+	);
+}
+
 /** Whether an `execute` batch touched zero mutations and ran only read-only tools. */
 export function isReadOnlyExecuteBatch(details: unknown): boolean {
 	if (!isRecordObject(details)) return false;
