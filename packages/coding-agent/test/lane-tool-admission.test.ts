@@ -31,7 +31,12 @@ import {
 import { messageContentRevision } from "../src/kernel/message-revision.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
 import { compactRetainedDetails } from "../src/kernel/session/message-retention.ts";
-import { cloneExecutionArgs, cloneToolEventArgs, snapshotBatchToolCalls } from "../src/kernel/tool-result-events.ts";
+import {
+	cloneExecutionArgs,
+	cloneToolEventArgs,
+	readPreservedExecuteOutcomeDetails,
+	snapshotBatchToolCalls,
+} from "../src/kernel/tool-result-events.ts";
 import { calls, ScriptedProvider, text } from "./fixtures/harness/scripted-provider.ts";
 
 function makeGrant(cwd: string, allowedTools: readonly string[], maxToolCalls: number): ExecutionGrant {
@@ -2060,5 +2065,27 @@ describe("withFileMutationQueue emission-order deadlock regression", () => {
 			disposeMutationLockScope(scope);
 			rmSync(temp, { recursive: true, force: true });
 		}
+	});
+
+	it("infers settledMutations from legacy codeMode changedPaths when omitted while honoring explicit 0", () => {
+		expect(
+			readPreservedExecuteOutcomeDetails("execute", {
+				codeMode: { tools: ["write"], outcomes: { ok: 1 }, changedPaths: ["written.ts"] },
+			}),
+		).toEqual({
+			kind: "codemode_execute",
+			readOnlyExecute: false,
+			settledMutations: 1,
+		});
+		expect(
+			readPreservedExecuteOutcomeDetails("execute", {
+				settledMutations: 0,
+				codeMode: { tools: ["write"], outcomes: { ok: 1 }, changedPaths: ["written.ts"] },
+			}),
+		).toEqual({
+			kind: "codemode_execute",
+			readOnlyExecute: false,
+			settledMutations: 0,
+		});
 	});
 });

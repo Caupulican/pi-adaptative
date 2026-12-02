@@ -65,18 +65,34 @@ function positiveSafeInt(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
+function countValidChangedPaths(record: Record<string, unknown>): number | undefined {
+	const paths = ownDataProperty(record, "changedPaths");
+	if (!Array.isArray(paths) || paths.length === 0) return undefined;
+	for (let i = 0; i < paths.length; i++) {
+		const item = ownDataProperty(paths as unknown as Record<string, unknown>, String(i));
+		if (typeof item !== "string" || item.length === 0) return undefined;
+	}
+	return positiveSafeInt(paths.length);
+}
+
 export function readPreservedExecuteOutcomeDetails(
 	toolName: string,
 	details: unknown,
+	fallbackCodeMode?: unknown,
 ): PreservedExecuteDetails | undefined {
 	if (toolName !== "execute") return undefined;
 	const readOnly = readPreservedReadOnlyExecuteDetails(details);
 	if (readOnly) return readOnly;
 	const rawCodeMode = isPlainRecord(details) ? ownDataProperty(details, "codeMode") : undefined;
-	const cm = isPlainRecord(rawCodeMode) ? rawCodeMode : undefined;
+	const cm = isPlainRecord(rawCodeMode) ? rawCodeMode : isPlainRecord(fallbackCodeMode) ? fallbackCodeMode : undefined;
+	const explicitCmSettled = cm ? ownDataProperty(cm, "settledMutations") : undefined;
+	const explicitDetailSettled = isPlainRecord(details) ? ownDataProperty(details, "settledMutations") : undefined;
 	const settledMutations =
-		(cm ? positiveSafeInt(ownDataProperty(cm, "settledMutations")) : undefined) ??
-		(isPlainRecord(details) ? positiveSafeInt(ownDataProperty(details, "settledMutations")) : undefined) ??
+		positiveSafeInt(explicitCmSettled) ??
+		positiveSafeInt(explicitDetailSettled) ??
+		(explicitCmSettled === undefined && explicitDetailSettled === undefined && cm
+			? countValidChangedPaths(cm)
+			: undefined) ??
 		0;
 	return { kind: "codemode_execute", readOnlyExecute: false, settledMutations };
 }
@@ -431,7 +447,7 @@ export function capturePreHookReceipts(
 		failureReceiptCodeMode?: unknown;
 	},
 ): CapturedPreHookReceipts {
-	const preserved = readPreservedExecuteOutcomeDetails(toolName, details);
+	const preserved = readPreservedExecuteOutcomeDetails(toolName, details, options.failureReceiptCodeMode);
 	let execute: ExecuteReceipt | undefined;
 	if (preserved) {
 		if (preserved.readOnlyExecute) {
