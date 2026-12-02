@@ -8,7 +8,8 @@ import { isPlainRecord } from "./value-guards.ts";
 
 export const NON_PLAIN = Symbol("non_plain");
 const MAX_PLAIN_DATA_DEPTH = 64;
-const MAX_PLAIN_DATA_NODES = 10_000;
+const MAX_PLAIN_DATA_NODES = 100_000;
+const MAX_PLAIN_DATA_PRIMITIVES = 1_000_000;
 const CANONICAL_ARRAY_INDEX_RE = /^(0|[1-9]\d*)$/;
 
 type PlainPrimitive = string | number | boolean | null | undefined;
@@ -22,7 +23,7 @@ function snapshotOwnDataProperty(
 	key: string,
 	seen: Set<object>,
 	depth: number,
-	budget: { remaining: number },
+	budget: { remaining: number; primitivesRemaining?: number },
 ): PlainDataSnapshot {
 	const desc = Object.getOwnPropertyDescriptor(obj, key);
 	if (!desc?.enumerable || !("value" in desc)) return NON_PLAIN;
@@ -33,13 +34,26 @@ export function snapshotPlainData(
 	value: unknown,
 	seen: Set<object> = new Set(),
 	depth = 0,
-	budget: { remaining: number } = { remaining: MAX_PLAIN_DATA_NODES },
+	budget: { remaining: number; primitivesRemaining?: number } = {
+		remaining: MAX_PLAIN_DATA_NODES,
+		primitivesRemaining: MAX_PLAIN_DATA_PRIMITIVES,
+	},
 ): PlainDataSnapshot {
+	if (
+		value === null ||
+		value === undefined ||
+		typeof value === "string" ||
+		typeof value === "number" ||
+		typeof value === "boolean"
+	) {
+		const primitivesLeft = budget.primitivesRemaining ?? MAX_PLAIN_DATA_PRIMITIVES;
+		if (primitivesLeft <= 0) return NON_PLAIN;
+		budget.primitivesRemaining = primitivesLeft - 1;
+		return value;
+	}
 	if (budget.remaining <= 0) return NON_PLAIN;
 	budget.remaining -= 1;
 
-	if (value === null || value === undefined) return value;
-	if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
 	if (typeof value !== "object") return NON_PLAIN;
 	if (depth >= MAX_PLAIN_DATA_DEPTH) return NON_PLAIN;
 

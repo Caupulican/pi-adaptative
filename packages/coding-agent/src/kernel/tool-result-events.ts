@@ -2,7 +2,7 @@
 import type { ToolResultMessage } from "@caupulican/pi-ai/types";
 import type { AgentEventSink } from "./agent-loop.ts";
 import { retainCommittedToolReceipt } from "./committed-tool-receipt.ts";
-import { stampToolInvocation } from "./tool-invocation-receipt.ts";
+import { retainedToolInvocation, stampToolInvocation } from "./tool-invocation-receipt.ts";
 import type {
 	AgentRequestId,
 	AgentToolCall,
@@ -24,13 +24,39 @@ export interface PreservedExecuteDetails {
 	readonly settledMutations: number;
 }
 
+declare const FrozenCodeModeBrand: unique symbol;
+export type FrozenCodeModeReceipt = Readonly<Record<string, unknown>> & {
+	readonly [FrozenCodeModeBrand]: true;
+};
+export type ExecuteReceipt =
+	| Readonly<{ kind: "read_only"; settledMutations: 0 }>
+	| Readonly<{ kind: "mutating"; settledMutations: number; readonly codeMode?: FrozenCodeModeReceipt }>;
+export interface CapturedPreHookReceipts {
+	readonly piVerification?: unknown;
+	readonly recalledHistory: boolean;
+	readonly execute?: ExecuteReceipt;
+}
+
+function ownDataProperty(record: Record<string, unknown>, key: string): unknown {
+	const desc = Object.getOwnPropertyDescriptor(record, key);
+	return desc && "value" in desc ? desc.value : undefined;
+}
+
 export function readPreservedReadOnlyExecuteDetails(details: unknown): typeof READ_ONLY_EXECUTE_MARKER | undefined {
 	if (!isPlainRecord(details)) return undefined;
-	if (details.kind === "codemode_execute" && typeof details.readOnlyExecute === "boolean") {
-		return details.readOnlyExecute === true && details.settledMutations === 0 ? READ_ONLY_EXECUTE_MARKER : undefined;
+	if (
+		ownDataProperty(details, "kind") === "codemode_execute" &&
+		typeof ownDataProperty(details, "readOnlyExecute") === "boolean"
+	) {
+		return ownDataProperty(details, "readOnlyExecute") === true && ownDataProperty(details, "settledMutations") === 0
+			? READ_ONLY_EXECUTE_MARKER
+			: undefined;
 	}
-	const cm = isPlainRecord(details.codeMode) ? details.codeMode : undefined;
-	return cm?.readOnly === true && (cm.settledMutations === undefined || cm.settledMutations === 0)
+	const rawCodeMode = ownDataProperty(details, "codeMode");
+	const cm = isPlainRecord(rawCodeMode) ? rawCodeMode : undefined;
+	if (!cm) return undefined;
+	const cmSettled = ownDataProperty(cm, "settledMutations");
+	return ownDataProperty(cm, "readOnly") === true && (cmSettled === undefined || cmSettled === 0)
 		? READ_ONLY_EXECUTE_MARKER
 		: undefined;
 }
@@ -43,13 +69,14 @@ export function readPreservedExecuteOutcomeDetails(
 	toolName: string,
 	details: unknown,
 ): PreservedExecuteDetails | undefined {
+	if (toolName !== "execute") return undefined;
 	const readOnly = readPreservedReadOnlyExecuteDetails(details);
-	if (toolName !== "execute") return readOnly;
 	if (readOnly) return readOnly;
-	const cm = isPlainRecord(details) && isPlainRecord(details.codeMode) ? details.codeMode : undefined;
+	const rawCodeMode = isPlainRecord(details) ? ownDataProperty(details, "codeMode") : undefined;
+	const cm = isPlainRecord(rawCodeMode) ? rawCodeMode : undefined;
 	const settledMutations =
-		positiveSafeInt(cm?.settledMutations) ??
-		(isPlainRecord(details) ? positiveSafeInt(details.settledMutations) : undefined) ??
+		(cm ? positiveSafeInt(ownDataProperty(cm, "settledMutations")) : undefined) ??
+		(isPlainRecord(details) ? positiveSafeInt(ownDataProperty(details, "settledMutations")) : undefined) ??
 		0;
 	return { kind: "codemode_execute", readOnlyExecute: false, settledMutations };
 }
@@ -340,84 +367,183 @@ export async function emitToolResultMessage(toolResultMessage: ToolResultMessage
 	await emit({ type: "message_end", message: toolResultMessage });
 }
 
-export function detailsWithoutVerification(
-	details: unknown,
-	stripExecuteMarkers = false,
-	stripCodeMode = false,
+const MAX_RECEIPT_FREEZE_DEPTH = 16;
+const MAX_RECEIPT_FREEZE_NODES = 10_000;
+const EXECUTE_RECEIPT_DETAIL_KEYS = [
+	"kind",
+	"readOnlyExecute",
+	"settledMutations",
+	"codeMode",
+	"tools",
+	"outcomes",
+	"changedPaths",
+] as const;
+
+export function freezePlainReceiptValue(
+	value: unknown,
+	seen = new Set<object>(),
+	depth = 0,
+	budget = { remaining: MAX_RECEIPT_FREEZE_NODES },
 ): unknown {
-	if (
-		!details ||
-		typeof details !== "object" ||
-		(!("piVerification" in details) && !stripExecuteMarkers && !stripCodeMode)
-	) {
-		return details;
+	if (budget.remaining-- <= 0) return undefined;
+	if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+	if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+	if (typeof value !== "object" || depth > MAX_RECEIPT_FREEZE_DEPTH || seen.has(value)) return undefined;
+	try {
+		if (Array.isArray(value)) {
+			seen.add(value);
+			const copy: unknown[] = [];
+			for (let i = 0; i < value.length; i++) {
+				const desc = Object.getOwnPropertyDescriptor(value, i);
+				if (!desc || !("value" in desc)) return undefined;
+				const item = freezePlainReceiptValue(desc.value, seen, depth + 1, budget);
+				if (item === undefined) return undefined;
+				copy.push(item);
+			}
+			return Object.freeze(copy);
+		}
+		if (!isPlainRecord(value)) return undefined;
+		seen.add(value);
+		const copy: Record<string, unknown> = {};
+		for (const key of Object.keys(value)) {
+			if (budget.remaining <= 0) return undefined;
+			const desc = Object.getOwnPropertyDescriptor(value, key);
+			if (!desc || !("value" in desc)) continue;
+			const item = freezePlainReceiptValue(desc.value, seen, depth + 1, budget);
+			if (budget.remaining < 0) return undefined;
+			if (item === undefined) continue;
+			Object.defineProperty(copy, key, { value: item, enumerable: true, writable: false, configurable: false });
+		}
+		return Object.freeze(copy);
+	} catch {
+		return undefined;
+	} finally {
+		seen.delete(value);
 	}
+}
+
+export function capturePreHookReceipts(
+	toolName: string,
+	details: unknown,
+	options: {
+		piVerification?: unknown;
+		recalledHistory: boolean;
+		failureReceiptCodeMode?: unknown;
+	},
+): CapturedPreHookReceipts {
+	const preserved = readPreservedExecuteOutcomeDetails(toolName, details);
+	let execute: ExecuteReceipt | undefined;
+	if (preserved) {
+		if (preserved.readOnlyExecute) {
+			execute = { kind: "read_only", settledMutations: 0 };
+		} else {
+			const detailCodeMode = isPlainRecord(details) ? ownDataProperty(details, "codeMode") : undefined;
+			const frozenDetail = isPlainRecord(detailCodeMode) ? freezePlainReceiptValue(detailCodeMode) : undefined;
+			const frozenFallback =
+				!isPlainRecord(frozenDetail) && isPlainRecord(options.failureReceiptCodeMode)
+					? freezePlainReceiptValue(options.failureReceiptCodeMode)
+					: undefined;
+			const frozenCodeMode = isPlainRecord(frozenDetail)
+				? frozenDetail
+				: isPlainRecord(frozenFallback)
+					? frozenFallback
+					: undefined;
+			execute = {
+				kind: "mutating",
+				settledMutations: preserved.settledMutations,
+				...(frozenCodeMode !== undefined ? { codeMode: frozenCodeMode as FrozenCodeModeReceipt } : {}),
+			};
+		}
+	}
+	return {
+		...(options.piVerification !== undefined ? { piVerification: options.piVerification } : {}),
+		recalledHistory: options.recalledHistory,
+		...(execute !== undefined ? { execute } : {}),
+	};
+}
+
+export function detailsWithoutVerification(details: unknown, stripExecuteKeys = false): unknown {
+	if (!details || typeof details !== "object") return details;
+	if (!("piVerification" in details) && !stripExecuteKeys) return details;
 	const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(details);
 	delete descriptors.piVerification;
-	if (stripExecuteMarkers) {
-		for (const key of ["kind", "readOnlyExecute", "settledMutations"]) delete descriptors[key];
-	}
-	if (stripCodeMode) {
-		for (const key of ["codeMode", "tools", "outcomes", "changedPaths"]) delete descriptors[key];
+	if (stripExecuteKeys) {
+		for (const key of EXECUTE_RECEIPT_DETAIL_KEYS) delete descriptors[key];
 	}
 	return Object.defineProperties({}, descriptors);
 }
 
-function hasAnyDescriptor(details: unknown, keys: readonly string[]): boolean {
-	try {
-		return details !== null && typeof details === "object" && keys.some((key) => Object.hasOwn(details, key));
-	} catch {
-		return true;
-	}
-}
-
-export function hasCodeModeDescriptor(details: unknown): boolean {
-	return hasAnyDescriptor(details, ["codeMode"]);
-}
-
-export interface ExecuteReceiptRestoration {
-	readonly shouldRestoreCodeMode: boolean;
-	readonly shouldStripHookCodeMode: boolean;
-}
-
-/**
- * Decide whether post-hook `execute` details must strip hook-forged/throwing receipt fields
- * and/or restore the authoritative `failureReceipt.codeMode` snapshot.
- */
-export function computeExecuteReceiptRestoration(params: {
-	preservedExecute?: PreservedExecuteDetails;
-	failureReceiptCodeMode?: unknown;
-	originalCodeModeSnapshot?: string;
+export function finalizeToolResultDetails(params: {
 	details: unknown;
-}): ExecuteReceiptRestoration {
-	const { preservedExecute, failureReceiptCodeMode, originalCodeModeSnapshot, details } = params;
-	if (!preservedExecute) {
-		return { shouldRestoreCodeMode: false, shouldStripHookCodeMode: false };
+	requestId: AgentRequestId;
+	operationCompleted: boolean;
+	isError: boolean;
+	failureCode?: string;
+	timeoutMs?: number | null;
+	executionScope?: string;
+	afterHookFailed: boolean;
+	recalledHistoryKey: string;
+	capturedReceipts: CapturedPreHookReceipts;
+}): Record<string, unknown> {
+	const { capturedReceipts } = params;
+	let cleanDetails = detailsWithoutVerification(params.details, capturedReceipts.execute !== undefined);
+	if (
+		capturedReceipts.recalledHistory &&
+		cleanDetails &&
+		typeof cleanDetails === "object" &&
+		Object.hasOwn(cleanDetails, params.recalledHistoryKey)
+	) {
+		const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(cleanDetails);
+		delete descriptors[params.recalledHistoryKey];
+		cleanDetails = Object.defineProperties({}, descriptors);
 	}
-	const repairedCodeModeSnapshot = snapshotCodeModeDetail(details);
-	const codeModeDescriptorPresent = hasCodeModeDescriptor(details);
-	const flatReceiptPresent = hasAnyDescriptor(details, ["tools", "outcomes", "changedPaths"]);
-	const codeModeChanged =
-		repairedCodeModeSnapshot !== originalCodeModeSnapshot ||
-		(codeModeDescriptorPresent && repairedCodeModeSnapshot === undefined);
-	const shouldRestoreCodeMode =
-		preservedExecute.readOnlyExecute === false &&
-		failureReceiptCodeMode !== undefined &&
-		(originalCodeModeSnapshot === undefined || codeModeChanged);
-	const shouldStripHookCodeMode =
-		shouldRestoreCodeMode || flatReceiptPresent || (codeModeChanged && codeModeDescriptorPresent);
-	return { shouldRestoreCodeMode, shouldStripHookCodeMode };
+	const failureIdentity = params.failureCode === undefined ? {} : { failureCode: params.failureCode };
+	const invocationDetails = stampToolInvocation(cleanDetails, {
+		version: 1,
+		requestId: params.requestId,
+		...(params.timeoutMs === undefined ? {} : { timeoutMs: params.timeoutMs }),
+		...(params.executionScope ? { executionScope: params.executionScope } : {}),
+		...(params.operationCompleted
+			? params.isError
+				? { execution: "completed", operationStatus: "error", ...failureIdentity }
+				: { execution: "completed", operationStatus: "success" }
+			: { execution: "unknown", ...failureIdentity }),
+		postprocessingFailures: [...(params.afterHookFailed ? ["after_hook" as const] : [])],
+	});
+	const stampFrozenDetail = (key: string, value: unknown): void => {
+		Object.defineProperty(invocationDetails, key, { value, enumerable: true, writable: false, configurable: false });
+	};
+	if (capturedReceipts.piVerification !== undefined) {
+		stampFrozenDetail("piVerification", capturedReceipts.piVerification);
+	}
+	if (capturedReceipts.recalledHistory) {
+		stampFrozenDetail(params.recalledHistoryKey, true);
+	}
+	if (capturedReceipts.execute) {
+		stampFrozenDetail("kind", "codemode_execute");
+		stampFrozenDetail("readOnlyExecute", capturedReceipts.execute.kind === "read_only");
+		stampFrozenDetail("settledMutations", capturedReceipts.execute.settledMutations);
+		if (capturedReceipts.execute.kind === "mutating" && capturedReceipts.execute.codeMode !== undefined) {
+			stampFrozenDetail("codeMode", capturedReceipts.execute.codeMode);
+		}
+	}
+	return invocationDetails;
 }
 
-export function snapshotCodeModeDetail(details: unknown): string | undefined {
-	try {
-		if (!isPlainRecord(details)) return undefined;
-		const desc = Object.getOwnPropertyDescriptor(details, "codeMode");
-		if (!desc || !("value" in desc) || !isPlainRecord(desc.value)) return undefined;
-		return JSON.stringify(desc.value);
-	} catch {
-		return undefined;
-	}
+export function isCompletedSuccessfulInvocation(details: unknown): boolean {
+	const invocation = retainedToolInvocation(details);
+	return (
+		invocation === undefined || (invocation.execution === "completed" && invocation.operationStatus === "success")
+	);
+}
+
+export async function drainPendingBackgroundCompletions(
+	outcomes: readonly { backgroundCompletion?: Promise<unknown> }[],
+): Promise<void> {
+	const pending = outcomes
+		.map((outcome) => outcome.backgroundCompletion?.catch(() => undefined))
+		.filter((promise): promise is Promise<unknown> => promise !== undefined);
+	if (pending.length > 0) await Promise.all(pending);
 }
 
 export type ToolRepairTeachTracker = Map<string, number>;
@@ -452,33 +578,4 @@ export function appendRepairTeachNotes(
 		},
 		taught: true,
 	};
-}
-
-export function stampPreservedInvocationDetails(
-	invocationDetails: Record<string, unknown>,
-	options: {
-		piVerification?: unknown;
-		recalledHistory?: boolean;
-		recalledHistoryKey: string;
-		preservedExecute?: PreservedExecuteDetails;
-		preservedCodeMode?: unknown;
-		originalCodeModeSnapshot?: string;
-	},
-): void {
-	const stampFrozenDetail = (key: string, value: unknown): void => {
-		Object.defineProperty(invocationDetails, key, { value, enumerable: true, writable: false, configurable: false });
-	};
-	if (options.piVerification !== undefined) stampFrozenDetail("piVerification", options.piVerification);
-	if (options.recalledHistory) stampFrozenDetail(options.recalledHistoryKey, true);
-	if (options.preservedExecute) {
-		for (const [key, value] of Object.entries(options.preservedExecute)) stampFrozenDetail(key, value);
-		if (
-			options.preservedExecute.readOnlyExecute === false &&
-			options.preservedCodeMode !== undefined &&
-			(options.originalCodeModeSnapshot === undefined ||
-				snapshotCodeModeDetail(invocationDetails) !== options.originalCodeModeSnapshot)
-		) {
-			stampFrozenDetail("codeMode", options.preservedCodeMode);
-		}
-	}
 }

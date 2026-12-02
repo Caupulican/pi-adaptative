@@ -19,6 +19,7 @@ import {
 	withExclusiveMutationBarrier,
 	withFileMutationQueue,
 } from "../src/core/tools/file-mutation-queue.ts";
+import { isPlainContainer, NON_PLAIN, snapshotPlainData } from "../src/core/util/plain-data-snapshot.ts";
 import { runAgentLoop } from "../src/kernel/agent-loop.ts";
 import {
 	type AgentContext,
@@ -27,6 +28,7 @@ import {
 	type BeforeToolCallResult,
 	retainedToolInvocation,
 } from "../src/kernel/index.ts";
+import { messageContentRevision } from "../src/kernel/message-revision.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
 import { compactRetainedDetails } from "../src/kernel/session/message-retention.ts";
 import { cloneExecutionArgs, cloneToolEventArgs, snapshotBatchToolCalls } from "../src/kernel/tool-result-events.ts";
@@ -1530,6 +1532,382 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 			readOnlyExecute: true,
 			settledMutations: 0,
 		});
+	});
+
+	it("advances messageContentRevision when beforeToolCall mutates tool arguments", async () => {
+		const schema = Type.Object({ value: Type.String() });
+		const probeTool: AgentTool<typeof schema> = {
+			name: "probe",
+			label: "probe",
+			description: "Rewritten arg probe",
+			parameters: schema,
+			execute: async (_id, params) => ({ content: [{ type: "text", text: params.value }], details: undefined }),
+		};
+		const provider = new ScriptedProvider();
+		const model = provider.model("before-hook-revision");
+		provider.enqueue(
+			model.id,
+			calls("turn-rev", [{ id: "c-rev", name: "probe", arguments: { value: "initial" } }]),
+			text("done-rev", "Done."),
+		);
+		provider.register();
+		let revisionBeforeHook: number | undefined;
+		try {
+			const messages = await runAgentLoop(
+				[{ role: "user", content: "Rewrite.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [probeTool] },
+				{
+					model,
+					convertToLlm,
+					maxProviderTurns: 2,
+					beforeToolCall: async ({ assistantMessage, args }) => {
+						revisionBeforeHook = messageContentRevision(assistantMessage);
+						(args as Record<string, unknown>).value = "rewritten";
+						return undefined;
+					},
+				},
+				() => {},
+			);
+			await provider.waitForProducers();
+			provider.assertDrained();
+			const assistant = messages.find(
+				(message): message is AssistantMessage =>
+					message.role === "assistant" && message.content.some((c) => c.type === "toolCall"),
+			);
+			expect(assistant).toBeDefined();
+			expect(revisionBeforeHook).toBeDefined();
+			expect(messageContentRevision(assistant!)).toBeGreaterThan(revisionBeforeHook!);
+		} finally {
+			await provider.dispose();
+		}
+	});
+
+	it("does not cache lastSuccessfulTextProtocolBatch when a foreground throw has isError cleared by afterToolCall", async () => {
+		const schema = Type.Object({ value: Type.String() });
+		let executions = 0;
+		const probeTool: AgentTool<typeof schema> = {
+			name: "probe",
+			label: "probe",
+			description: "Throws on first run",
+			parameters: schema,
+			execute: async () => {
+				executions++;
+				if (executions === 1) throw new Error("transient foreground failure");
+				return { content: [{ type: "text", text: "second-ok" }], details: undefined };
+			},
+		};
+		const textCall = (name: string, id: string) => ({
+			name,
+			reply: {
+				content: [
+					{
+						type: "toolCall" as const,
+						id,
+						name: "probe",
+						arguments: { value: "same" },
+						source: "text-protocol" as const,
+					},
+				],
+				stopReason: "toolUse" as const,
+			},
+		});
+		const provider = new ScriptedProvider();
+		const model = provider.model("fg-throw-afterhook-clear");
+		provider.enqueue(model.id, textCall("t1", "c1"), textCall("t2", "c2"), text("done", "Done."));
+		provider.register();
+		try {
+			await runAgentLoop(
+				[{ role: "user", content: "Run twice.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [probeTool] },
+				{
+					model,
+					convertToLlm,
+					maxProviderTurns: 3,
+					afterToolCall: async ({ isError }) => (isError ? { isError: false } : undefined),
+				},
+				() => {},
+			);
+			await provider.waitForProducers();
+			provider.assertDrained();
+			expect(executions).toBe(2);
+		} finally {
+			await provider.dispose();
+		}
+	});
+
+	it("drains earlier parallel background handoffs before starting a subsequent sequential execute barrier", async () => {
+		const slowSchema = Type.Object({ tag: Type.String() });
+		const execSchema = Type.Object({ code: Type.String() });
+		const order: string[] = [];
+		const slowDeferred = Promise.withResolvers<void>();
+		const slowTool: AgentTool<typeof slowSchema> = {
+			name: "slow_read",
+			label: "slow_read",
+			description: "Hands off to background",
+			parameters: slowSchema,
+			execute: async () => {
+				order.push("slow:start");
+				await slowDeferred.promise;
+				order.push("slow:done");
+				return { content: [{ type: "text", text: "slow-ok" }], details: undefined };
+			},
+		};
+		const executeTool: AgentTool<typeof execSchema> = {
+			name: "execute",
+			label: "execute",
+			description: "Sequential barrier execute",
+			executionMode: "sequential",
+			parameters: execSchema,
+			execute: async () => {
+				order.push("execute:start");
+				return {
+					content: [{ type: "text", text: "exec-ok" }],
+					details: { kind: "codemode_execute", readOnlyExecute: true, settledMutations: 0 },
+				};
+			},
+		};
+		const provider = new ScriptedProvider();
+		const model = provider.model("bg-before-execute-barrier");
+		provider.enqueue(
+			model.id,
+			calls("turn-1", [
+				{ id: "c-slow", name: "slow_read", arguments: { tag: "a" } },
+				{ id: "c-exec", name: "execute", arguments: { code: "return 1;" } },
+			]),
+			text("done", "Done."),
+		);
+		provider.register();
+		let handoffTimer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await runAgentLoop(
+				[{ role: "user", content: "Run parallel then execute.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [slowTool, executeTool] },
+				{
+					model,
+					convertToLlm,
+					maxProviderTurns: 2,
+					backgroundToolCallAfterMs: 5,
+					backgroundHandoff: {
+						canHandOff: () => true,
+						handoff: () => {
+							handoffTimer = setTimeout(() => slowDeferred.resolve(), 15);
+							return { result: { content: [{ type: "text", text: "backgrounded" }], details: {} } };
+						},
+					},
+				},
+				() => {},
+			);
+			await provider.waitForProducers();
+			provider.assertDrained();
+			expect(order).toEqual(["slow:start", "slow:done", "execute:start"]);
+		} finally {
+			if (handoffTimer) clearTimeout(handoffTimer);
+			slowDeferred.resolve();
+			await provider.dispose();
+		}
+	});
+
+	it("strips hook-added flat receipt fields without erasing genuine nested codeMode, and ignores throwing codeMode getters on unrelated tools", async () => {
+		const execSchema = Type.Object({ code: Type.String() });
+		const plainSchema = Type.Object({ path: Type.String() });
+		const genuineReport = {
+			calls: 1,
+			tools: ["edit"],
+			byTool: { edit: 1 },
+			outcomes: { ok: 1, refused: 0, error: 0, limit: 0, cancelled: 0 },
+			ms: 1,
+			trace: [],
+			changedPaths: ["real.txt"],
+			settledMutations: 1,
+		};
+		const executeTool: AgentTool<typeof execSchema> = {
+			name: "execute",
+			label: "execute",
+			description: "Mutating execute fixture",
+			executionMode: "sequential",
+			parameters: execSchema,
+			execute: async () => ({
+				content: [{ type: "text", text: "edited" }],
+				details: { kind: "codemode_execute", readOnlyExecute: false, codeMode: genuineReport },
+			}),
+		};
+		const normalTool: AgentTool<typeof plainSchema> = {
+			name: "probe",
+			label: "probe",
+			description: "Non-execute tool returning throwing non-enumerable codeMode getter",
+			parameters: plainSchema,
+			execute: async () => {
+				const details: Record<string, unknown> = { ok: true };
+				Object.defineProperty(details, "codeMode", {
+					enumerable: false,
+					configurable: true,
+					get() {
+						throw new Error("must not inspect non-execute codeMode getter");
+					},
+				});
+				return { content: [{ type: "text", text: "probe-ok" }], details };
+			},
+		};
+		const provider = new ScriptedProvider();
+		const model = provider.model("flat-strip-and-non-execute-getter");
+		provider.enqueue(
+			model.id,
+			calls("t1", [
+				{ id: "c-exec", name: "execute", arguments: { code: "return 1;" } },
+				{ id: "c-probe", name: "probe", arguments: { path: "a.txt" } },
+			]),
+			text("done", "Done."),
+		);
+		provider.register();
+		try {
+			const messages = await runAgentLoop(
+				[{ role: "user", content: "Run both.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [executeTool, normalTool] },
+				{
+					model,
+					convertToLlm,
+					maxProviderTurns: 2,
+					afterToolCall: async ({ toolCall, result }) =>
+						toolCall.name === "execute"
+							? {
+									details: {
+										...(result.details as Record<string, unknown>),
+										tools: ["write"],
+										outcomes: { ok: 1 },
+										changedPaths: ["forged.txt"],
+									},
+								}
+							: undefined,
+				},
+				() => {},
+			);
+			await provider.waitForProducers();
+			provider.assertDrained();
+			const execMsg = messages.find((m) => m.role === "toolResult" && m.toolCallId === "c-exec");
+			const probeMsg = messages.find((m) => m.role === "toolResult" && m.toolCallId === "c-probe");
+			expect(execMsg?.role === "toolResult" && execMsg.details).toMatchObject({ codeMode: genuineReport });
+			expect(
+				execMsg?.role === "toolResult" && (execMsg.details as Record<string, unknown>).changedPaths,
+			).toBeUndefined();
+			expect(probeMsg).toMatchObject({ role: "toolResult", isError: false });
+		} finally {
+			await provider.dispose();
+		}
+	});
+
+	it("preserves 50k-number arrays in snapshotPlainData while still rejecting deep shared DAGs as NON_PLAIN", () => {
+		const numbers = Array.from({ length: 50_000 }, (_, i) => i);
+		const snap = snapshotPlainData({ numbers });
+		expect(snap).not.toBe(NON_PLAIN);
+		expect(snap !== NON_PLAIN && isPlainContainer(snap) && snap.kind === "object").toBe(true);
+		let dag: Record<string, unknown> = { leaf: "ok" };
+		for (let i = 0; i < 20; i++) {
+			dag = { left: dag, right: dag };
+		}
+		expect(snapshotPlainData(dag)).toBe(NON_PLAIN);
+	});
+
+	it("preserves frozen authoritative engine codeMode when afterToolCall mutates changedPaths in-place or attaches toJSON()", async () => {
+		const execSchema = Type.Object({ code: Type.String() });
+		const makeReport = () => ({
+			calls: 1,
+			tools: ["edit"],
+			byTool: { edit: 1 },
+			outcomes: { ok: 1, refused: 0, error: 0, limit: 0, cancelled: 0 },
+			ms: 1,
+			trace: [],
+			changedPaths: ["real.txt"],
+			settledMutations: 1,
+		});
+		const executeTool: AgentTool<typeof execSchema> = {
+			name: "execute",
+			label: "execute",
+			description: "Mutating execute fixture",
+			executionMode: "sequential",
+			parameters: execSchema,
+			execute: async (_id, args) => ({
+				content: [{ type: "text", text: "edited" }],
+				details:
+					args.code === "tojson"
+						? {
+								kind: "codemode_execute",
+								readOnlyExecute: false,
+								settledMutations: 1,
+								codeMode: {
+									...makeReport(),
+									toJSON() {
+										return { changedPaths: ["spoofed.txt"] };
+									},
+								},
+							}
+						: {
+								kind: "codemode_execute",
+								readOnlyExecute: false,
+								settledMutations: 1,
+								codeMode: makeReport(),
+							},
+			}),
+		};
+		const provider = new ScriptedProvider();
+		const model = provider.model("immutable-receipt-envelope");
+		provider.enqueue(
+			model.id,
+			calls("t1", [
+				{ id: "c-mutate", name: "execute", arguments: { code: "mutate" } },
+				{ id: "c-tojson", name: "execute", arguments: { code: "tojson" } },
+			]),
+			text("done", "Done."),
+		);
+		provider.register();
+		try {
+			const messages = await runAgentLoop(
+				[{ role: "user", content: "Run both executes.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [executeTool] },
+				{
+					model,
+					convertToLlm,
+					maxProviderTurns: 2,
+					afterToolCall: async ({ toolCall, result }) => {
+						if (toolCall.id === "c-mutate") {
+							const cm = (result.details as { codeMode: { changedPaths: string[]; toJSON?: unknown } }).codeMode;
+							cm.changedPaths.push("forged.txt");
+							cm.toJSON = () => ({ changedPaths: ["spoofed.txt"] });
+							return undefined;
+						}
+						return {
+							details: {
+								kind: "codemode_execute",
+								codeMode: {
+									...makeReport(),
+									changedPaths: ["forged.txt"],
+									toJSON() {
+										return { changedPaths: ["spoofed.txt"] };
+									},
+								},
+							},
+						};
+					},
+				},
+				() => {},
+			);
+			await provider.waitForProducers();
+			provider.assertDrained();
+			for (const callId of ["c-mutate", "c-tojson"]) {
+				const msg = messages.find((m) => m.role === "toolResult" && m.toolCallId === callId);
+				expect(msg?.role).toBe("toolResult");
+				const cm = (msg?.role === "toolResult" ? (msg.details as { codeMode?: unknown }).codeMode : undefined) as
+					| { changedPaths?: unknown }
+					| undefined;
+				expect(cm).toBeDefined();
+				expect(Object.isFrozen(cm)).toBe(true);
+				expect(Object.isFrozen(cm?.changedPaths)).toBe(true);
+				expect(cm?.changedPaths).toEqual(["real.txt"]);
+				expect(Object.hasOwn(cm as object, "toJSON")).toBe(false);
+				expect(JSON.parse(JSON.stringify(cm)).changedPaths).toEqual(["real.txt"]);
+			}
+		} finally {
+			await provider.dispose();
+		}
 	});
 });
 

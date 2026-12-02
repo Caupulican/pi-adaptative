@@ -87,21 +87,21 @@ import { ToolProgressDelivery } from "./tool-progress-delivery.ts";
 import { rejectNativeToolProtocolResidue, rejectToolCallsFromToolFreeResponse } from "./tool-protocol-residue.ts";
 import {
 	appendRepairTeachNotes,
+	capturePreHookReceipts,
 	cloneExecutionArgs,
 	cloneToolEventArgs,
-	computeExecuteReceiptRestoration,
 	createToolResultMessage,
 	declineCallsAfterCompletion,
 	detailsWithoutVerification,
+	drainPendingBackgroundCompletions,
 	emitToolExecutionEnd,
 	emitToolExecutionStart,
 	emitToolResultMessage,
+	finalizeToolResultDetails,
+	isCompletedSuccessfulInvocation,
 	READ_ONLY_EXECUTE_MARKER,
-	readPreservedExecuteOutcomeDetails,
 	readPreservedReadOnlyExecuteDetails,
 	snapshotBatchToolCalls,
-	snapshotCodeModeDetail,
-	stampPreservedInvocationDetails,
 	type ToolRepairTeachTracker,
 } from "./tool-result-events.ts";
 import {
@@ -1690,6 +1690,7 @@ async function executeToolCallsPartitioned(
 			messages.push(toolResultMessage);
 		}
 		if (settled.failure) throw settled.failure.cause;
+		if (groupIndex < groups.length - 1) await drainPendingBackgroundCompletions(settled.finalized);
 	}
 
 	return finalizeExecutedToolBatch(messages, orderedFinalizedCalls);
@@ -1866,7 +1867,10 @@ function finalizeExecutedToolBatch(
 		arguments: call.executedArgs ?? call.toolCall.arguments,
 	}));
 	const allCompleted = calls.every(
-		(call) => call.backgroundCompletion === undefined && call.executedArgs !== undefined,
+		(call) =>
+			call.backgroundCompletion === undefined &&
+			call.executedArgs !== undefined &&
+			isCompletedSuccessfulInvocation(call.result.details),
 	);
 	const terminal = calls.at(-1)?.committedReport;
 	const receipt = messages.at(-1);
@@ -2212,8 +2216,9 @@ async function prepareToolCall(
 			executionCall.arguments = cloneExecutionArgs(validatedArgs) as Record<string, unknown>;
 		}
 		if (preparedToolCall.repairNotes || validatedArgs !== detachedInput) {
-			if (config.onMessageContentsEdited) config.onMessageContentsEdited(assistantMessage);
-			else advanceMessageContentRevision(assistantMessage);
+			config.onMessageContentsEdited
+				? config.onMessageContentsEdited(assistantMessage)
+				: advanceMessageContentRevision(assistantMessage);
 		}
 		const hostFilled = hostFilledArguments(tool.sessionIdentity, modelArguments, validatedArgs);
 		if (tool.bindInvocation) binding = await bindToolInvocation(tool, executionCall.id, validatedArgs, signal);
@@ -2297,6 +2302,9 @@ async function prepareToolCall(
 			}
 			originalToolCall.arguments = cloneExecutionArgs(validatedArgs) as Record<string, unknown>;
 			executionCall.arguments = cloneExecutionArgs(validatedArgs) as Record<string, unknown>;
+			config.onMessageContentsEdited
+				? config.onMessageContentsEdited(assistantMessage)
+				: advanceMessageContentRevision(assistantMessage);
 			form = toolCallForm(tool, validatedArgs);
 		}
 		if (signal?.aborted) {
@@ -2706,7 +2714,10 @@ async function executePreparedToolCall(
 		} else {
 			const failureMessage = cancelled ? abortedToolCallText(signal?.reason, message) : message;
 			const failure = cancelled ? undefined : toolFailure;
-			const preservedReadOnly = cancelled ? readPreservedReadOnlyExecuteDetails(toolFailure?.details) : undefined;
+			const preservedReadOnly =
+				cancelled && prepared.toolCall.name === "execute"
+					? readPreservedReadOnlyExecuteDetails(toolFailure?.details)
+					: undefined;
 			const failureCode = cancelled ? "aborted" : failure?.failureCode;
 			executed = {
 				result: createErrorToolResult(failureMessage, failure?.details ?? preservedReadOnly, described.receipt),
@@ -2771,11 +2782,14 @@ async function finalizeExecutedToolCall(
 			: undefined;
 	const verificationDetails = retainedVerificationDetails(result.details);
 	const failureReceipt = readAgentToolFailureReceipt(result.failureReceipt);
-	const preservedExecute = readPreservedExecuteOutcomeDetails(prepared.toolCall.name, result.details);
-	const originalCodeModeSnapshot = snapshotCodeModeDetail(result.details);
 	// Same for the recalled-history marker: a harness failure record that replaces a history read's details
 	// is still that read's result, and history capture must not index it as conversation.
 	const recalledHistory = hasRecalledHistoryMarker(result.details);
+	const capturedReceipts = capturePreHookReceipts(prepared.toolCall.name, result.details, {
+		piVerification: verificationDetails?.piVerification,
+		recalledHistory,
+		failureReceiptCodeMode: failureReceipt?.codeMode,
+	});
 	let isError = executed.isError;
 	const failureMessage = executed.failureMessage ?? "";
 	const { errorClass, failureCode, outputSignature, errorKind } = executed;
@@ -2914,7 +2928,7 @@ async function finalizeExecutedToolCall(
 			const failureResult = createToolFailureResult(record, result.terminate);
 			result = {
 				...failureResult,
-				details: { ...failureReceipt, ...preservedExecute, ...failureResult.details },
+				details: { ...failureReceipt, ...failureResult.details },
 				usage,
 			};
 		}
@@ -2948,38 +2962,17 @@ async function finalizeExecutedToolCall(
 					],
 				}
 			: taught.result;
-	const { shouldRestoreCodeMode, shouldStripHookCodeMode } = computeExecuteReceiptRestoration({
-		preservedExecute,
-		failureReceiptCodeMode: failureReceipt?.codeMode,
-		originalCodeModeSnapshot,
+	const invocationDetails = finalizeToolResultDetails({
 		details: repairedResult.details,
-	});
-	const projectedDetails = detailsWithoutVerification(
-		repairedResult.details,
-		preservedExecute !== undefined,
-		shouldStripHookCodeMode,
-	);
-	const executorFailureIdentity =
-		executed.failureCode === undefined ? {} : { failureCode: boundedFailureCode(executed.failureCode) };
-	const invocationDetails = stampToolInvocation(projectedDetails, {
-		version: 1,
 		requestId,
-		...(executed.timeoutMs === undefined ? {} : { timeoutMs: executed.timeoutMs }),
-		...(prepared.binding ? { executionScope: prepared.binding.executionScope } : {}),
-		...(executed.operationCompleted
-			? executed.isError
-				? { execution: "completed", operationStatus: "error", ...executorFailureIdentity }
-				: { execution: "completed", operationStatus: "success" }
-			: { execution: "unknown", ...executorFailureIdentity }),
-		postprocessingFailures: [...(afterHookFailed ? ["after_hook" as const] : [])],
-	});
-	stampPreservedInvocationDetails(invocationDetails, {
-		piVerification: verificationDetails?.piVerification,
-		recalledHistory,
+		operationCompleted: executed.operationCompleted,
+		isError: executed.isError,
+		failureCode: executed.failureCode === undefined ? undefined : boundedFailureCode(executed.failureCode),
+		timeoutMs: executed.timeoutMs,
+		executionScope: prepared.binding?.executionScope,
+		afterHookFailed,
 		recalledHistoryKey: RECALLED_HISTORY_DETAIL_KEY,
-		preservedExecute,
-		preservedCodeMode: shouldRestoreCodeMode ? failureReceipt?.codeMode : undefined,
-		originalCodeModeSnapshot,
+		capturedReceipts,
 	});
 	const resultWithVerification = { ...repairedResult, details: invocationDetails };
 	if (afterHookFailed) {

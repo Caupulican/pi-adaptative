@@ -1,10 +1,11 @@
 /** Discovery, admitted execution, receipts and cache projection through the native Code Mode surface. */
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
 import { resolveCodeModeToolByName, searchCodeModeCatalog } from "../src/core/codemode/catalog.ts";
+import { CodeModeLedger } from "../src/core/codemode/ledger.ts";
 import {
 	MAX_CODEMODE_CONCURRENT_ADMISSIONS,
 	MAX_CODEMODE_CONCURRENT_CALLS,
@@ -12,7 +13,9 @@ import {
 	MAX_CODEMODE_CONCURRENT_SEARCH_CALLS,
 	MAX_OUTPUT_BYTES,
 } from "../src/core/codemode/limits.ts";
+import { resolveMutationKey, WILDCARD_MUTATION_KEY } from "../src/core/codemode/mutation-key.ts";
 import { readCodeModeChangedPaths } from "../src/core/codemode/receipt.ts";
+import { classifyCallPolicy } from "../src/core/codemode/scheduler.ts";
 import { codeModeOptions } from "../src/core/codemode/wiring.ts";
 import { CacheCustody } from "../src/core/context/cache-custody.ts";
 import type { PathAliasTable } from "../src/core/context/path-alias-table.ts";
@@ -1086,7 +1089,7 @@ it("caps concurrent search tools in the two-tier pool while read calls proceed i
 async function assertSerializedPairWithTools(
 	code: string,
 	options: {
-		cwd: string;
+		cwd?: string;
 		createTools: (
 			wrap: (tool: AgentTool<typeof argumentsSchema>) => AgentTool<typeof argumentsSchema>,
 		) => AgentTool[];
@@ -1134,7 +1137,7 @@ async function assertSerializedPairWithTools(
 	const execute = createCodeModeExecuteTool({
 		getTools: () => tools,
 		getHost: () => host,
-		getCwd: () => options.cwd,
+		...(options.cwd !== undefined ? { getCwd: () => options.cwd as string } : {}),
 	});
 	const run = execute.execute("serialized-pair", { code });
 	try {
@@ -2142,4 +2145,108 @@ it("abandons admission and releases binding if post-admission preparation throws
 	expect(abandonAdmission).toHaveBeenCalledTimes(1);
 	expect(releaseBinding).toHaveBeenCalledTimes(1);
 	expect(start).not.toHaveBeenCalled();
+});
+
+it.skipIf(process.platform === "win32")(
+	"serializes POSIX relative and absolute mutation paths when optional cwd is omitted",
+	async () => {
+		const relPath = `codemode-omitted-cwd-${process.pid}.txt`;
+		const absPath = resolve(relPath);
+		await assertSerializedPairWithTools(
+			`return await Promise.all([tools.custom_mutate({ path: ${JSON.stringify(relPath)} }), tools.custom_mutate({ path: ${JSON.stringify(absPath)} })]);`,
+			{
+				createTools: (wrap) => [
+					wrap({
+						...fixtureTool("custom_mutate", (path) => `mutated:${path}`),
+						mutationTarget: (args: { path?: string }) => args?.path,
+					}),
+				],
+				expectedFirstOrder: [`custom_mutate:${relPath}`],
+				expectedFinalOrder: [`custom_mutate:${relPath}`, `custom_mutate:${absPath}`],
+			},
+		);
+	},
+);
+
+it("resolves canonical mutation keys with wildcards and POSIX omitted-cwd anchoring", () => {
+	expect(resolveMutationKey(undefined)).toBe(WILDCARD_MUTATION_KEY);
+	expect(resolveMutationKey("")).toBe(WILDCARD_MUTATION_KEY);
+	expect(resolveMutationKey("   ", "C:\\work")).toBe(WILDCARD_MUTATION_KEY);
+	if (process.platform !== "win32") {
+		const relPath = "sub/omitted-cwd-target.ts";
+		expect(resolveMutationKey(relPath)).toBe(resolveMutationKey(resolve(relPath)));
+	}
+});
+
+it("classifies CodeMode call policies across pools, admission modes, and mutation locks", () => {
+	expect(classifyCallPolicy("read")).toEqual({
+		kind: "parallel_read",
+		admission: "parallel",
+		pool: "io",
+		locksPath: false,
+	});
+	expect(classifyCallPolicy("repo_read")).toEqual({
+		kind: "parallel_read",
+		admission: "parallel",
+		pool: "process",
+		locksPath: false,
+	});
+	expect(classifyCallPolicy("grep")).toEqual({
+		kind: "parallel_read",
+		admission: "parallel",
+		pool: "search",
+		locksPath: false,
+	});
+	expect(classifyCallPolicy("edit")).toEqual({
+		kind: "mutation",
+		admission: "fifo",
+		pool: "io",
+		locksPath: true,
+	});
+	expect(classifyCallPolicy("bash")).toEqual({
+		kind: "serial_read",
+		admission: "fifo",
+		pool: "process",
+		locksPath: false,
+	});
+});
+
+it("freezes CodeModeLedger after freeze() and ignores subsequent mutation and settlement records", () => {
+	const onProgress = vi.fn();
+	const ledger = new CodeModeLedger(onProgress);
+	const n = ledger.nextCallNumber();
+	ledger.recordToolUse("write");
+	ledger.markNonReadOnly();
+	ledger.recordSettledMutation("first.ts");
+	ledger.recordSettlement(n, "write", "ok", Date.now());
+	expect(onProgress).toHaveBeenCalledTimes(1);
+
+	ledger.freeze(2);
+	expect(ledger.isFrozen()).toBe(true);
+	expect(ledger.snapshot()).toMatchObject({
+		calls: 1,
+		tools: ["write"],
+		byTool: { write: 1 },
+		outcomes: { ok: 1, refused: 0, error: 0, limit: 0, cancelled: 0 },
+		readOnly: false,
+		settledMutations: 1,
+		changedPaths: ["first.ts"],
+		unsettledAfterAbort: 2,
+	});
+
+	ledger.recordToolUse("edit");
+	ledger.recordSettledMutation("second.ts");
+	ledger.recordSettlement(2, "edit", "error", Date.now(), "after freeze");
+	ledger.freeze(99);
+	expect(onProgress).toHaveBeenCalledTimes(1);
+
+	const afterSnapshot = ledger.snapshot();
+	expect(afterSnapshot.calls).toBe(1);
+	expect(afterSnapshot.tools).toEqual(["write"]);
+	expect(afterSnapshot.byTool).toEqual({ write: 1 });
+	expect(afterSnapshot.outcomes).toEqual({ ok: 1, refused: 0, error: 0, limit: 0, cancelled: 0 });
+	expect(afterSnapshot.trace).toHaveLength(1);
+	expect(afterSnapshot.settledMutations).toBe(1);
+	expect(afterSnapshot.changedPaths).toEqual(["first.ts"]);
+	expect(afterSnapshot.unsettledAfterAbort).toBe(2);
 });
