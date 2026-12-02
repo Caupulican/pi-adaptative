@@ -739,7 +739,11 @@ it("reuses execution pane rows across Workbench frames and rebuilds on invalidat
 	}
 });
 
-const renderExecutionText = (view: WorkbenchComponent) => view.render(140).map(stripVTControlCharacters).join("\n");
+const renderExecutionText = (view: WorkbenchComponent) => {
+	const lines = view.render(140).map(stripVTControlCharacters);
+	const divider = lines.findIndex((line) => line.includes("──┬──"));
+	return (divider >= 0 ? lines.slice(0, divider) : lines).join("\n");
+};
 
 it("keeps the Execution pane visible with a receipt for successful execute calls", () => {
 	const { view, controller } = setup(() => 40);
@@ -873,7 +877,7 @@ it("preserves collapsed/expanded state and pinned scroll position across running
 	const tailLines = (extra?: string) =>
 		[...Array.from({ length: 10 }, (_, i) => `tail-line-${i}`), ...(extra ? [extra] : [])].join("\n");
 
-	const { view, controller } = setup(() => 24);
+	const { view, controller } = setup(() => 26);
 	view.toggleExecutionMaximized();
 	view.setMouseMode(true);
 
@@ -900,6 +904,7 @@ it("preserves collapsed/expanded state and pinned scroll position across running
 	expect(initial).not.toContain("bg-progress-1");
 
 	// Pin scroll up so step-0 and run-bg are in view and tail-line-9 is off-screen.
+	controller.handleInput("\x1b[5;5~");
 	controller.handleInput("\x1b[5;5~");
 	const scrolled = renderExecutionText(view);
 	expect(scrolled).toContain("step-0");
