@@ -86,14 +86,20 @@ import { retainedToolInvocation, stampToolInvocation } from "./tool-invocation-r
 import { ToolProgressDelivery } from "./tool-progress-delivery.ts";
 import { rejectNativeToolProtocolResidue, rejectToolCallsFromToolFreeResponse } from "./tool-protocol-residue.ts";
 import {
+	appendRepairTeachNotes,
 	cloneToolEventArgs,
 	createToolResultMessage,
 	declineCallsAfterCompletion,
+	detailsWithoutVerification,
 	emitToolExecutionEnd,
 	emitToolExecutionStart,
 	emitToolResultMessage,
 	READ_ONLY_EXECUTE_MARKER,
+	readPreservedExecuteOutcomeDetails,
 	readPreservedReadOnlyExecuteDetails,
+	snapshotCodeModeDetail,
+	stampPreservedInvocationDetails,
+	type ToolRepairTeachTracker,
 } from "./tool-result-events.ts";
 import {
 	mostRepeatedToolFailure,
@@ -1401,6 +1407,7 @@ async function executeBarrierToolCall(
 	toolCall: AgentToolCall,
 	index: number,
 	foregroundBarrier: boolean,
+	awaitDetached = true,
 ): Promise<{ finalized: FinalizedToolCallOutcome; toolResultMessage: ToolResultMessage }> {
 	let started = await prepareAndStartToolCall(execCtx, toolCall, index);
 	if (started.kind === "prepared") {
@@ -1423,7 +1430,7 @@ async function executeBarrierToolCall(
 	// A handoff may publish a foreground placeholder, but a barrier call still owns the execution
 	// ordering contract. Do not let the caller continue until the detached execution has reached
 	// its normal policy-finalized terminal state.
-	if (finalized.backgroundCompletion) await finalized.backgroundCompletion.catch(() => undefined);
+	if (awaitDetached && finalized.backgroundCompletion) await finalized.backgroundCompletion.catch(() => undefined);
 	return { finalized, toolResultMessage };
 }
 
@@ -1437,7 +1444,13 @@ async function executeToolCallsSequential(
 	for (const [index, toolCall] of toolCalls.entries()) {
 		const tool = execCtx.context.tools?.find((candidate) => candidate.name === toolCall.name);
 		const foreground = toolCallExecutionMode(tool, toolCall) === "foreground_barrier";
-		const { finalized, toolResultMessage } = await executeBarrierToolCall(execCtx, toolCall, index, foreground);
+		const { finalized, toolResultMessage } = await executeBarrierToolCall(
+			execCtx,
+			toolCall,
+			index,
+			foreground,
+			foreground || index < toolCalls.length - 1,
+		);
 		finalizedCalls.push(finalized);
 		messages.push(toolResultMessage);
 		if (finalized.batchFailure) throw finalized.batchFailure.cause;
@@ -1657,7 +1670,7 @@ async function executeToolCallsPartitioned(
 	const orderedFinalizedCalls: FinalizedToolCallOutcome[] = [];
 	const messages = execCtx.messages;
 
-	for (const group of groups) {
+	for (const [groupIndex, group] of groups.entries()) {
 		if (execCtx.signal?.aborted) break;
 		if (group.kind === "barrier") {
 			const { finalized, toolResultMessage } = await executeBarrierToolCall(
@@ -1665,6 +1678,7 @@ async function executeToolCallsPartitioned(
 				group.call,
 				group.index,
 				group.foreground,
+				group.foreground || groupIndex < groups.length - 1,
 			);
 			orderedFinalizedCalls.push(finalized);
 			messages.push(toolResultMessage);
@@ -1769,10 +1783,7 @@ type ValidationFailureHandling = {
 	providerFeedback?: string;
 };
 
-type ToolRepairTeachTracker = Map<string, number>;
-
 const DEFAULT_TOOL_VALIDATION_ESCALATION_THRESHOLD = 3;
-const TOOL_REPAIR_TEACH_EVERY = 5;
 const REPEATED_SUCCESS_RESULT_MAX_CHARS = 2_048;
 const MAX_PROVIDER_PARSE_DIAGNOSTIC_CHARS = 480;
 const MAX_TRACKED_VALIDATION_FAILURE_EPISODES = 8;
@@ -2174,7 +2185,8 @@ async function prepareToolCall(
 	let admitted = false;
 	try {
 		const modelArguments = toolCall.arguments;
-		const preparedToolCall = prepareToolCallArguments(tool, toolCall);
+		const detachedInput = cloneToolEventArgs(modelArguments) as Record<string, unknown>;
+		const preparedToolCall = prepareToolCallArguments(tool, { ...toolCall, arguments: detachedInput });
 		const validatedArgs = validateToolArguments(tool, preparedToolCall, {
 			model: config.model.id,
 			provider: config.model.provider,
@@ -2184,11 +2196,11 @@ async function prepareToolCall(
 			},
 		});
 		if (preparedToolCall.repairNotes) toolCall.repairNotes = preparedToolCall.repairNotes;
-		if (validatedArgs !== toolCall.arguments) {
-			toolCall.rawArguments ??= toolCall.arguments;
-			toolCall.arguments = validatedArgs;
+		if (validatedArgs !== detachedInput) {
+			toolCall.rawArguments ??= modelArguments;
+			toolCall.arguments = cloneToolEventArgs(validatedArgs) as Record<string, unknown>;
 		}
-		if (preparedToolCall.repairNotes || validatedArgs !== modelArguments) {
+		if (preparedToolCall.repairNotes || validatedArgs !== detachedInput) {
 			if (config.onMessageContentsEdited) config.onMessageContentsEdited(assistantMessage);
 			else advanceMessageContentRevision(assistantMessage);
 		}
@@ -2272,6 +2284,7 @@ async function prepareToolCall(
 					validationEvent,
 				};
 			}
+			toolCall.arguments = cloneToolEventArgs(validatedArgs) as Record<string, unknown>;
 			form = toolCallForm(tool, validatedArgs);
 		}
 		if (signal?.aborted) {
@@ -2707,36 +2720,6 @@ async function executePreparedToolCall(
 	};
 }
 
-function repairTeachKey(toolName: string, note: string): string {
-	const repairName = /^\[harness\] ([^:]+):/.exec(note)?.[1] ?? note;
-	return `${toolName}\0${repairName}`;
-}
-
-function shouldEmitRepairTeachNote(toolName: string, note: string, tracker: ToolRepairTeachTracker): boolean {
-	const key = repairTeachKey(toolName, note);
-	const count = (tracker.get(key) ?? 0) + 1;
-	tracker.set(key, count);
-	return count === 1 || count % TOOL_REPAIR_TEACH_EVERY === 0;
-}
-
-function appendRepairTeachNotes(
-	result: AgentToolResult<any>,
-	toolCall: AgentToolCall,
-	tracker: ToolRepairTeachTracker,
-	config: AgentLoopConfig,
-): { result: AgentToolResult<any>; taught: boolean } {
-	if (config.toolArgumentTeachEnabled === false) return { result, taught: false };
-	const notes = (toolCall.repairNotes ?? []).filter((note) => shouldEmitRepairTeachNote(toolCall.name, note, tracker));
-	if (notes.length === 0) return { result, taught: false };
-	return {
-		result: {
-			...result,
-			content: [...result.content, { type: "text", text: notes.join("\n") }],
-		},
-		taught: true,
-	};
-}
-
 async function finalizeExecutedToolCall(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
@@ -2774,7 +2757,8 @@ async function finalizeExecutedToolCall(
 			: undefined;
 	const verificationDetails = retainedVerificationDetails(result.details);
 	const failureReceipt = readAgentToolFailureReceipt(result.failureReceipt);
-	const preservedReadOnlyExecute = readPreservedReadOnlyExecuteDetails(result.details);
+	const preservedExecute = readPreservedExecuteOutcomeDetails(prepared.toolCall.name, result.details);
+	const originalCodeModeSnapshot = snapshotCodeModeDetail(result.details);
 	// Same for the recalled-history marker: a harness failure record that replaces a history read's details
 	// is still that read's result, and history capture must not index it as conversation.
 	const recalledHistory = hasRecalledHistoryMarker(result.details);
@@ -2916,7 +2900,7 @@ async function finalizeExecutedToolCall(
 			const failureResult = createToolFailureResult(record, result.terminate);
 			result = {
 				...failureResult,
-				details: { ...failureReceipt, ...preservedReadOnlyExecute, ...failureResult.details },
+				details: { ...failureReceipt, ...preservedExecute, ...failureResult.details },
 				usage,
 			};
 		}
@@ -2950,7 +2934,7 @@ async function finalizeExecutedToolCall(
 					],
 				}
 			: taught.result;
-	const projectedDetails = detailsWithoutVerification(repairedResult.details, preservedReadOnlyExecute !== undefined);
+	const projectedDetails = detailsWithoutVerification(repairedResult.details, preservedExecute !== undefined);
 	const executorFailureIdentity =
 		executed.failureCode === undefined ? {} : { failureCode: boundedFailureCode(executed.failureCode) };
 	const invocationDetails = stampToolInvocation(projectedDetails, {
@@ -2965,12 +2949,14 @@ async function finalizeExecutedToolCall(
 			: { execution: "unknown", ...executorFailureIdentity }),
 		postprocessingFailures: [...(afterHookFailed ? ["after_hook" as const] : [])],
 	});
-	const stampFrozenDetail = (key: string, value: unknown): void => {
-		Object.defineProperty(invocationDetails, key, { value, enumerable: true, writable: false, configurable: false });
-	};
-	if (verificationDetails) stampFrozenDetail("piVerification", verificationDetails.piVerification);
-	if (recalledHistory) stampFrozenDetail(RECALLED_HISTORY_DETAIL_KEY, true);
-	if (preservedReadOnlyExecute) for (const [k, v] of Object.entries(preservedReadOnlyExecute)) stampFrozenDetail(k, v);
+	stampPreservedInvocationDetails(invocationDetails, {
+		piVerification: verificationDetails?.piVerification,
+		recalledHistory,
+		recalledHistoryKey: RECALLED_HISTORY_DETAIL_KEY,
+		preservedExecute,
+		preservedCodeMode: failureReceipt?.codeMode,
+		originalCodeModeSnapshot,
+	});
 	const resultWithVerification = { ...repairedResult, details: invocationDetails };
 	if (afterHookFailed) {
 		resultWithVerification.content = [
@@ -2996,16 +2982,4 @@ async function finalizeExecutedToolCall(
 		executionGateEffect,
 	};
 	return executed.progressDeliveryFailed ? retainToolDeliveryFailure(finalized, "progress") : finalized;
-}
-
-function detailsWithoutVerification(details: unknown, stripReadOnlyExecute = false): unknown {
-	if (!details || typeof details !== "object" || (!("piVerification" in details) && !stripReadOnlyExecute)) {
-		return details;
-	}
-	const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(details);
-	delete descriptors.piVerification;
-	if (stripReadOnlyExecute) {
-		for (const key of ["kind", "readOnlyExecute", "settledMutations"]) delete descriptors[key];
-	}
-	return Object.defineProperties({}, descriptors);
 }

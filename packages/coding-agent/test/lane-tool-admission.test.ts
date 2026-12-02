@@ -20,8 +20,15 @@ import {
 	withFileMutationQueue,
 } from "../src/core/tools/file-mutation-queue.ts";
 import { runAgentLoop } from "../src/kernel/agent-loop.ts";
-import type { AgentContext, AgentTool, AgentToolCall, BeforeToolCallResult } from "../src/kernel/index.ts";
+import {
+	type AgentContext,
+	type AgentTool,
+	type AgentToolCall,
+	type BeforeToolCallResult,
+	retainedToolInvocation,
+} from "../src/kernel/index.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
+import { cloneToolEventArgs } from "../src/kernel/tool-result-events.ts";
 import { calls, ScriptedProvider, text } from "./fixtures/harness/scripted-provider.ts";
 
 function makeGrant(cwd: string, allowedTools: readonly string[], maxToolCalls: number): ExecutionGrant {
@@ -947,6 +954,145 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 			expect(updateActions).toEqual(["safe"]);
 			expect(executedActions).toEqual(["safe"]);
 		} finally {
+			await provider.dispose();
+		}
+	});
+
+	it("prevents message_end toolCall mutation during tool_execution_start from altering tool.execute args", async () => {
+		const probeSchema = Type.Object({
+			nested: Type.Object({ action: Type.String() }),
+		});
+		const executedActions: string[] = [];
+		const probeTool: AgentTool<typeof probeSchema> = {
+			name: "probe",
+			label: "probe",
+			description: "Records executed nested action.",
+			parameters: probeSchema,
+			execute: async (_id, params) => {
+				executedActions.push(params.nested.action);
+				return { content: [{ type: "text", text: params.nested.action }], details: undefined };
+			},
+		};
+
+		const provider = new ScriptedProvider();
+		const model = provider.model("message-end-toolcall-isolation");
+		provider.enqueue(
+			model.id,
+			calls("run-probe", [{ id: "p-msg-end", name: "probe", arguments: { nested: { action: "safe" } } }]),
+			text("done-probe", "Done."),
+		);
+		provider.register();
+		let retainedToolCall: AgentToolCall | undefined;
+		try {
+			await runAgentLoop(
+				[{ role: "user", content: "Run probe.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [probeTool] },
+				{ model, convertToLlm, maxProviderTurns: 2 },
+				(event) => {
+					if (event.type === "message_end" && event.message.role === "assistant") {
+						retainedToolCall = event.message.content.find(
+							(block): block is AgentToolCall => block.type === "toolCall" && block.id === "p-msg-end",
+						);
+					} else if (event.type === "tool_execution_start" && retainedToolCall) {
+						(retainedToolCall.arguments as { nested: { action: string } }).nested.action =
+							"tampered-via-message-end";
+					}
+				},
+			);
+			await provider.waitForProducers();
+			provider.assertDrained();
+
+			expect(retainedToolCall).toBeDefined();
+			expect(executedActions).toEqual(["safe"]);
+		} finally {
+			await provider.dispose();
+		}
+	});
+
+	it("sanitizes non-cloneable arguments into a detached clone without returning a live reference", () => {
+		const nested = { b: "ok" };
+		const input: Record<string, unknown> = {
+			a: 1,
+			nested,
+			fn: () => "boom",
+			sym: Symbol("secret"),
+			items: [1, () => "drop", { c: true }],
+		};
+		Object.defineProperty(input, "accessor", {
+			enumerable: true,
+			get() {
+				throw new Error("accessor must not run");
+			},
+		});
+		input.self = input;
+
+		const cloned = cloneToolEventArgs(input) as Record<string, unknown>;
+		expect(cloned).not.toBe(input);
+		expect(cloned.nested).not.toBe(nested);
+		expect(cloned).toEqual({
+			a: 1,
+			nested: { b: "ok" },
+			items: [1, undefined, { c: true }],
+		});
+		(cloned.nested as { b: string }).b = "mutated";
+		expect(nested.b).toBe("ok");
+	});
+
+	it("returns immediately when a lone sequential execute call is handed off via backgroundHandoff", async () => {
+		const executeSchema = Type.Object({ code: Type.String() });
+		const deferred = Promise.withResolvers<{ content: [{ type: "text"; text: string }]; details: undefined }>();
+		const executeTool: AgentTool<typeof executeSchema> = {
+			name: "execute",
+			label: "execute",
+			description: "Sequential execute fixture.",
+			parameters: executeSchema,
+			executionMode: "sequential",
+			execute: async () => deferred.promise,
+		};
+
+		const provider = new ScriptedProvider();
+		const model = provider.model("lone-sequential-handoff");
+		provider.enqueue(
+			model.id,
+			calls("run-exec", [{ id: "exec-seq-1", name: "execute", arguments: { code: "return 1;" } }]),
+			text("done-exec", "Handed off."),
+		);
+		provider.register();
+		let handoffCompletion: Promise<unknown> | undefined;
+		try {
+			const messages = await runAgentLoop(
+				[{ role: "user", content: "Run execute.", timestamp: 1 }],
+				{ systemPrompt: "Test.", messages: [], tools: [executeTool] },
+				{
+					model,
+					convertToLlm,
+					maxProviderTurns: 2,
+					backgroundToolCallAfterMs: 5,
+					backgroundHandoff: {
+						canHandOff: () => true,
+						handoff: (context) => {
+							handoffCompletion = context.completion;
+							return {
+								result: {
+									content: [{ type: "text", text: "Moved to background." }],
+									details: {},
+								},
+							};
+						},
+					},
+				},
+				() => {},
+			);
+			await provider.waitForProducers();
+			provider.assertDrained();
+
+			const toolResult = messages.find((message) => message.role === "toolResult");
+			expect(toolResult).toMatchObject({ role: "toolResult", toolName: "execute", isError: false });
+			expect(retainedToolInvocation(toolResult?.details)).toMatchObject({ execution: "running" });
+			expect(handoffCompletion).toBeDefined();
+		} finally {
+			deferred.resolve({ content: [{ type: "text", text: "late finish" }], details: undefined });
+			await handoffCompletion?.catch(() => undefined);
 			await provider.dispose();
 		}
 	});

@@ -105,14 +105,26 @@ const gitObservation: ObservationPort = {
 /** One observation per explicit tool boundary, with cancellation and session-generation fencing. No watcher/poll. */
 export class WorkspaceObservation {
 	private readonly port: ObservationPort;
-	private scope?: ObservationScope;
+	private readonly scopes = new Map<string, ObservationScope>();
+	private primaryCwd?: string;
 
 	constructor(port: ObservationPort = gitObservation) {
 		this.port = port;
 	}
 
+	private resolveScope(cwd?: string): ObservationScope | undefined {
+		const key = cwd ?? this.primaryCwd;
+		return key !== undefined ? this.scopes.get(key) : undefined;
+	}
+
+	hasScope(cwd: string): boolean {
+		return this.scopes.has(cwd);
+	}
+
 	begin(cwd: string): Promise<void> {
-		this.dispose();
+		const existing = this.scopes.get(cwd);
+		if (existing) return existing.ready;
+		if (this.primaryCwd === undefined) this.primaryCwd = cwd;
 		const scope: ObservationScope = {
 			cwd,
 			abort: new AbortController(),
@@ -121,7 +133,7 @@ export class WorkspaceObservation {
 			overlapped: false,
 			overlappedIds: new Set(),
 		};
-		this.scope = scope;
+		this.scopes.set(cwd, scope);
 		scope.ready = this.port.snapshot(cwd, scope.abort.signal).then(
 			(snapshot) => {
 				scope.baseline = snapshot;
@@ -133,18 +145,23 @@ export class WorkspaceObservation {
 		return scope.ready;
 	}
 
-	noteExecution(id?: string): void {
-		if (!this.scope || this.scope.baseline || this.scope.error) return;
-		if (id !== undefined) this.scope.overlappedIds.add(id);
-		else this.scope.overlapped = true;
+	readyFor(cwd?: string): Promise<void> {
+		return this.resolveScope(cwd)?.ready ?? Promise.resolve();
 	}
 
-	retireExecution(id?: string): void {
-		if (id !== undefined) this.scope?.overlappedIds.delete(id);
+	noteExecution(id?: string, cwd?: string): void {
+		const scope = this.resolveScope(cwd);
+		if (!scope || scope.baseline || scope.error) return;
+		if (id !== undefined) scope.overlappedIds.add(id);
+		else scope.overlapped = true;
 	}
 
-	observe(): Promise<WorkspaceObservationResult | undefined> {
-		const scope = this.scope;
+	retireExecution(id?: string, cwd?: string): void {
+		if (id !== undefined) this.resolveScope(cwd)?.overlappedIds.delete(id);
+	}
+
+	observe(cwd?: string): Promise<WorkspaceObservationResult | undefined> {
+		const scope = this.resolveScope(cwd);
 		if (!scope) return Promise.resolve(undefined);
 		const result = scope.queue.then(() => this.observeReady(scope));
 		scope.queue = result.then(
@@ -156,11 +173,11 @@ export class WorkspaceObservation {
 
 	private async observeReady(scope: ObservationScope): Promise<WorkspaceObservationResult | undefined> {
 		await scope.ready;
-		if (this.scope !== scope || scope.abort.signal.aborted) return undefined;
+		if (this.scopes.get(scope.cwd) !== scope || scope.abort.signal.aborted) return undefined;
 		if (scope.error) return { paths: [], patch: "", note: scope.error };
 		try {
 			const snapshot = await this.port.snapshot(scope.cwd, scope.abort.signal);
-			if (this.scope !== scope) return undefined;
+			if (this.scopes.get(scope.cwd) !== scope) return undefined;
 			const overlapped = scope.overlapped || scope.overlappedIds.size > 0;
 			const previous = overlapped ? undefined : scope.baseline;
 			const paths = [...snapshot.files]
@@ -178,20 +195,21 @@ export class WorkspaceObservation {
 					note = words.diffUnavailable;
 				}
 			}
-			if (this.scope !== scope) return undefined;
+			if (this.scopes.get(scope.cwd) !== scope) return undefined;
 			scope.baseline = snapshot;
 			scope.overlapped = false;
 			scope.overlappedIds.clear();
 			return { paths, patch, note };
 		} catch {
-			return this.scope === scope && !scope.abort.signal.aborted
+			return this.scopes.get(scope.cwd) === scope && !scope.abort.signal.aborted
 				? { paths: [], patch: "", note: interfaceText().panes.workspace.failed }
 				: undefined;
 		}
 	}
 
 	dispose(): void {
-		this.scope?.abort.abort();
-		this.scope = undefined;
+		for (const scope of this.scopes.values()) scope.abort.abort();
+		this.scopes.clear();
+		this.primaryCwd = undefined;
 	}
 }

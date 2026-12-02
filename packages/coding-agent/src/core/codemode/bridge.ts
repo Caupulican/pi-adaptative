@@ -104,36 +104,63 @@ function foldNativeCase(filePath: string): string {
 	return process.platform === "win32" || process.platform === "darwin" ? filePath.toLowerCase() : filePath;
 }
 
+function isEnoent(error: unknown): boolean {
+	return Boolean(error && typeof error === "object" && "code" in error && error.code === "ENOENT");
+}
+
 function canonicalizeMutationPath(normalized: string, isWin: boolean): string {
+	try {
+		return foldNativeCase(realpathSync(normalized));
+	} catch (error) {
+		if (!isEnoent(error)) return foldNativeCase(normalized);
+	}
 	const api = isWin ? win32 : posix;
-	const missing: string[] = [];
-	let probe = normalized;
+	const sepPattern = isWin ? /[\\/]/ : /\//;
+	let root = api.parse(normalized).root;
+	const pending = normalized.slice(root.length).split(sepPattern);
+	let resolved: string[] = [];
+	let missingPrefix = false;
 	let hops = 0;
-	while (true) {
+
+	while (pending.length > 0) {
+		const seg = pending.shift();
+		if (seg === undefined || seg === "" || seg === ".") continue;
+		if (seg === "..") {
+			if (resolved.length > 0 && resolved[resolved.length - 1] !== "..") {
+				resolved.pop();
+			} else if (root.length === 0) {
+				resolved.push("..");
+			}
+			continue;
+		}
+		if (missingPrefix) {
+			resolved.push(seg);
+			continue;
+		}
+		const candidate = api.join(root, ...resolved, seg);
 		try {
-			const real = realpathSync(probe);
-			return foldNativeCase(missing.length > 0 ? api.join(real, ...missing.reverse()) : real);
-		} catch (error) {
-			if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT") {
-				return foldNativeCase(normalized);
-			}
-			if (hops < 40) {
-				try {
-					if (lstatSync(probe).isSymbolicLink()) {
-						probe = api.resolve(api.dirname(probe), readlinkSync(probe));
-						hops++;
-						continue;
-					}
-				} catch {
-					// Probe is not a readable symlink; continue walking up to an existing parent.
+			const stat = lstatSync(candidate);
+			if (stat.isSymbolicLink() && hops < 40) {
+				hops++;
+				const target = readlinkSync(candidate);
+				if (api.isAbsolute(target)) {
+					const targetRoot = api.parse(target).root;
+					root = targetRoot;
+					resolved = [];
+					pending.unshift(...target.slice(targetRoot.length).split(sepPattern));
+				} else {
+					pending.unshift(...target.split(sepPattern));
 				}
+				continue;
 			}
-			const parent = api.dirname(probe);
-			if (parent === probe) return foldNativeCase(normalized);
-			missing.push(api.basename(probe));
-			probe = parent;
+			resolved.push(seg);
+		} catch (error) {
+			if (!isEnoent(error)) return foldNativeCase(normalized);
+			missingPrefix = true;
+			resolved.push(seg);
 		}
 	}
+	return foldNativeCase(api.join(root, ...resolved));
 }
 
 function normalizeMutationPathKey(rawPath: string | undefined, cwd?: string): string {

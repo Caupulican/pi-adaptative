@@ -1961,6 +1961,37 @@ it.skipIf(process.platform === "win32")(
 	},
 );
 
+it.skipIf(process.platform === "win32")(
+	"serializes mutations targeting a dangling symlink whose .. traverses a symlinked directory",
+	async () => {
+		const dir = await mkdtemp(join(tmpdir(), "codemode-dangling-dotdot-"));
+		const realDeepDir = join(dir, "real", "deep");
+		const symDir = join(dir, "symDir");
+		const danglingPath = join(dir, "dangling");
+		try {
+			await mkdir(realDeepDir, { recursive: true });
+			await symlink(realDeepDir, symDir);
+			await symlink("symDir/../target.txt", danglingPath);
+			await assertSerializedPairWithTools(
+				'return await Promise.all([tools.custom_mutate({ path: "dangling" }), tools.custom_mutate({ path: "real/target.txt" })]);',
+				{
+					cwd: dir,
+					createTools: (wrap) => [
+						wrap({
+							...fixtureTool("custom_mutate", (path) => `mutated:${path}`),
+							mutationTarget: (args: { path?: string }) => args?.path,
+						}),
+					],
+					expectedFirstOrder: ["custom_mutate:dangling"],
+					expectedFinalOrder: ["custom_mutate:dangling", "custom_mutate:real/target.txt"],
+				},
+			);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	},
+);
+
 it("marks createCodeModeExecuteTool as sequential", () => {
 	const { execute } = surface([fixtureTool("read", (path) => path)]);
 	expect(execute.executionMode).toBe("sequential");

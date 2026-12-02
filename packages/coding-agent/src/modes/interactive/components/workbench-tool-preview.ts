@@ -324,9 +324,12 @@ function codeModeSubject(details: Record<string, unknown>, parameters: Record<st
 			}
 		}
 		if (counts.length > 0) {
-			const changedPaths = Array.isArray(codeMode.changedPaths)
-				? codeMode.changedPaths.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
-				: [];
+			const readOnlyMarker =
+				details.kind === "codemode_execute" && details.readOnlyExecute === true && details.settledMutations === 0;
+			const changedPaths =
+				!readOnlyMarker && Array.isArray(codeMode.changedPaths)
+					? codeMode.changedPaths.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
+					: [];
 			const suffix = changedPaths.length
 				? ` · ${changedPaths.slice(0, 3).join(", ")}${changedPaths.length > 3 ? ` +${changedPaths.length - 3}` : ""}`
 				: "";
@@ -503,6 +506,7 @@ export function isReadOnlyExecuteBatch(details: unknown): boolean {
 	if (details.kind === "codemode_execute" && details.readOnlyExecute === true && details.settledMutations === 0) {
 		return true;
 	}
+	if (details.kind === "codemode_execute" && details.readOnlyExecute === false) return false;
 	if (isRecordObject(details.codeMode) && details.codeMode.readOnly === false) return false;
 	if (isRecordObject(details.codeMode) && details.codeMode.readOnly === true) {
 		return !(typeof details.codeMode.settledMutations === "number" && details.codeMode.settledMutations > 0);

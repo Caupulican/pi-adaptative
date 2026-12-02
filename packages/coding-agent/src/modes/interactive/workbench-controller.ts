@@ -397,20 +397,28 @@ export class WorkbenchController {
 
 	beforeTool(name: string, cwd: string, toolCallId?: string): void {
 		if (name !== "python" && name !== "bash" && name !== "execute") return;
-		this.observationReady ??= this.workspace.begin(cwd);
-		this.workspace.noteExecution(toolCallId);
+		const ready = this.workspace.begin(cwd);
+		this.observationReady ??= ready;
+		this.workspace.noteExecution(toolCallId, cwd);
 	}
 
-	async afterTool(name: string, details?: unknown, toolCallId?: string): Promise<void> {
-		if (!this.observationReady || (name !== "python" && name !== "bash" && name !== "execute")) return;
+	async afterTool(name: string, details?: unknown, toolCallId?: string, cwd?: string): Promise<void> {
+		if (name !== "python" && name !== "bash" && name !== "execute") return;
+		if (cwd === undefined && !this.observationReady) return;
 		if (name === "execute" && isReadOnlyExecuteBatch(details)) {
-			this.workspace.retireExecution(toolCallId);
+			this.workspace.retireExecution(toolCallId, cwd);
 			return;
 		}
+		if (cwd !== undefined) {
+			const hadScope = this.workspace.hasScope(cwd);
+			const ready = this.workspace.begin(cwd);
+			this.observationReady ??= ready;
+			if (!hadScope) this.workspace.noteExecution(toolCallId, cwd);
+		}
 		const turn = this.observationTurn;
-		await this.observationReady;
+		await this.workspace.readyFor(cwd);
 		if (turn !== this.observationTurn || this.disposed) return;
-		const result = await this.workspace.observe();
+		const result = await this.workspace.observe(cwd);
 		if (!result || turn !== this.observationTurn || this.disposed) return;
 		if (result.note && result.note !== this.lastObservationNote) this.ports.notice(result.note, true);
 		this.lastObservationNote = result.note;
@@ -467,7 +475,9 @@ export class WorkbenchController {
 		for (const observation of observations) {
 			this.invocations.record(observation, "background");
 			if (isRecordObject(observation.details) && typeof observation.details.toolName === "string") {
-				void this.afterTool(observation.details.toolName, observation.details, observation.toolCallId);
+				const ec = observation.details.executionContext;
+				const taskCwd = isRecordObject(ec) && typeof ec.cwd === "string" && ec.cwd.length > 0 ? ec.cwd : undefined;
+				void this.afterTool(observation.details.toolName, observation.details, observation.toolCallId, taskCwd);
 			}
 		}
 		if (observations.length) this.refreshExecution();

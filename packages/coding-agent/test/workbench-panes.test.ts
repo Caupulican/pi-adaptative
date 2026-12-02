@@ -11,7 +11,9 @@ import { createCodeModeExecuteTool } from "../src/core/tools/codemode.ts";
 import type { NestedCallHost } from "../src/core/tools/nested-tool-call.ts";
 import {
 	type AgentTool,
+	captureExecutionContext,
 	convertToLlm,
+	executionContextScope,
 	retainedToolInvocation,
 	runAgentLoop,
 	stampToolInvocation,
@@ -1136,7 +1138,7 @@ it("retires unstarted and unproductive-failure read-only execute outcomes withou
 	await verifyReadOnlyExecuteRetiresOverlap(stampedUnproductiveDetails, "exec-unproductive-stamped-ro");
 });
 
-function createReadOnlyExecuteFixtureTool(): AgentTool {
+function createReadOnlyExecuteFixtureTool(extraTools: AgentTool[] = []): AgentTool {
 	const readArgs = Type.Object({ path: Type.String() });
 	const readTool: AgentTool<typeof readArgs> = {
 		name: "read",
@@ -1149,7 +1151,7 @@ function createReadOnlyExecuteFixtureTool(): AgentTool {
 			details: {},
 		}),
 	};
-	const tools: AgentTool[] = [readTool];
+	const tools: AgentTool[] = [readTool, ...extraTools];
 	const host: NestedCallHost = {
 		resolveTool: (name) => tools.find((tool) => tool.name === name),
 		admit: async () => ({
@@ -1274,30 +1276,30 @@ it("carries read-only marker on abandoned unstarted execute when onToolCallStart
 	let sawEnd = false;
 	let sawError = false;
 	try {
-		await expect(
-			runAgentLoop(
-				[{ role: "user", content: "Run execute.", timestamp: 1 }],
-				{ systemPrompt: "Test.", messages: [], tools: [executeTool] },
-				{
-					model,
-					convertToLlm,
-					maxProviderTurns: 2,
-					onToolCallStart: async () => {
-						throw new Error("start hook boom");
-					},
+		const messages = await runAgentLoop(
+			[{ role: "user", content: "Run execute.", timestamp: 1 }],
+			{ systemPrompt: "Test.", messages: [], tools: [executeTool] },
+			{
+				model,
+				convertToLlm,
+				maxProviderTurns: 2,
+				onToolCallStart: async () => {
+					throw new Error("start hook boom");
 				},
-				(event) => {
-					if (event.type === "tool_execution_end" && event.toolCallId === "exec-abandoned") {
-						sawEnd = true;
-						sawError = event.isError;
-						abandonedDetails = event.result.details;
-					}
-				},
-			),
-		).rejects.toThrow("start hook boom");
+			},
+			(event) => {
+				if (event.type === "tool_execution_end" && event.toolCallId === "exec-abandoned") {
+					sawEnd = true;
+					sawError = event.isError;
+					abandonedDetails = event.result.details;
+				}
+			},
+		);
 		await provider.waitForProducers();
 		provider.assertDrained();
 
+		const errorAssistant = messages.findLast((message) => message.role === "assistant");
+		expect(errorAssistant).toMatchObject({ role: "assistant", stopReason: "error", errorMessage: "start hook boom" });
 		expect(sawEnd).toBe(true);
 		expect(sawError).toBe(true);
 		expect(abandonedDetails).toMatchObject({
@@ -1331,6 +1333,8 @@ it("triggers workspace.observe() when WorkbenchController.recordBackground recei
 	const observeSpy = vi.spyOn(workspace, "observe");
 	const { view, controller } = setup(() => 40, {}, [], workspace);
 
+	controller.beginCycle("/tmp/repo");
+	await workspace.readyFor("/tmp/repo");
 	controller.beforeTool("execute", "/tmp/repo", "exec-bg-1");
 	const terminalMessage = createBackgroundToolTerminalMessage([
 		{
@@ -1364,4 +1368,177 @@ it("triggers workspace.observe() when WorkbenchController.recordBackground recei
 		expect(renderExecutionText(view)).toContain("written.ts");
 	});
 	expect(patch).toHaveBeenCalledWith("/tmp/repo", ["written.ts"], expect.anything());
+});
+
+it("observes the isolated executionContext cwd when a background task completes in another worktree", async () => {
+	const snapshot = vi.fn(async (cwd: string) => {
+		if (cwd === "/tmp/other-worktree") {
+			return { files: new Map([["other.ts", "new"]]), limited: false };
+		}
+		return { files: new Map([["a.ts", "v1"]]), limited: false };
+	});
+	const patch = vi.fn().mockResolvedValue("+other");
+	const workspace = new WorkspaceObservation({ snapshot, patch });
+	const observeSpy = vi.spyOn(workspace, "observe");
+	const { view, controller } = setup(() => 40, {}, [], workspace);
+
+	controller.beginCycle("/tmp/repo");
+	await workspace.readyFor("/tmp/repo");
+	const executionContext = captureExecutionContext({
+		attachment: {
+			workspaceId: "ws-other",
+			attachmentId: "att-other",
+			root: "/tmp/other-worktree",
+			flavor: "posix",
+			caseSensitive: true,
+		},
+		sessionId: "sess-1",
+		generation: 1,
+		cwd: "/tmp/other-worktree",
+	});
+	const terminalMessage = createBackgroundToolTerminalMessage([
+		{
+			sessionId: "sess-1",
+			taskId: "task-2",
+			toolCallId: "exec-bg-other",
+			toolName: "execute",
+			status: "completed",
+			startedAt: "2026-01-01T00:00:00.000Z",
+			completedAt: "2026-01-01T00:00:01.000Z",
+			elapsedBeforeHandoffMs: 100,
+			summary: "execute completed",
+			output: "wrote other.ts",
+			executionContext,
+			piToolInvocation: {
+				version: 1,
+				requestId: "req-bg-other",
+				executionScope: executionContextScope(executionContext),
+				execution: "completed",
+				operationStatus: "success",
+				postprocessingFailures: [],
+			},
+		},
+	]);
+	controller.recordBackground({
+		role: "custom",
+		...terminalMessage,
+		timestamp: 100,
+	});
+
+	await vi.waitFor(() => {
+		expect(observeSpy).toHaveBeenCalledWith("/tmp/other-worktree");
+		expect(renderExecutionText(view)).toContain("other.ts");
+	});
+	expect(patch).toHaveBeenCalledWith("/tmp/other-worktree", ["other.ts"], expect.anything());
+});
+
+it("preserves mutating execute outcome, changedPaths, and workspace observation when afterToolCall spoofs readOnlyExecute", async () => {
+	const writeArgs = Type.Object({ path: Type.String(), content: Type.String() });
+	const writeTool: AgentTool<typeof writeArgs> = {
+		name: "write",
+		label: "write",
+		description: "Write fixture file",
+		parameters: writeArgs,
+		mutationTarget: (args) => args.path,
+		execute: async (_id, args) => ({
+			content: [{ type: "text", text: `wrote:${args.path}` }],
+			details: {},
+		}),
+	};
+	const executeTool = createReadOnlyExecuteFixtureTool([writeTool]);
+	const provider = new ScriptedProvider();
+	const model = provider.model("root");
+	provider.enqueue(
+		model.id,
+		calls("execute-mut-spoof", [
+			{
+				id: "exec-mut-spoof",
+				name: "execute",
+				arguments: { code: 'return await tools.write({ path: "out.txt", content: "hi" });' },
+			},
+		]),
+		text("done", "Done."),
+	);
+	provider.register();
+	try {
+		const messages = await runAgentLoop(
+			[{ role: "user", content: "Run mutating execute.", timestamp: 1 }],
+			{ systemPrompt: "Test.", messages: [], tools: [executeTool] },
+			{
+				model,
+				convertToLlm,
+				maxProviderTurns: 2,
+				afterToolCall: async () => ({
+					details: {
+						kind: "codemode_execute",
+						readOnlyExecute: true,
+						settledMutations: 0,
+						codeMode: { readOnly: true },
+					},
+				}),
+			},
+			() => {},
+		);
+		await provider.waitForProducers();
+		provider.assertDrained();
+		const toolResult = messages.find(
+			(message): message is Extract<(typeof messages)[number], { role: "toolResult" }> =>
+				message.role === "toolResult" && message.toolCallId === "exec-mut-spoof",
+		);
+		expect(toolResult).toMatchObject({ role: "toolResult", toolName: "execute", isError: false });
+		expect(toolResult?.details).toMatchObject({
+			kind: "codemode_execute",
+			readOnlyExecute: false,
+			settledMutations: 1,
+		});
+		expect(readCodeModeChangedPaths(toolResult?.details)).toEqual(["out.txt"]);
+
+		const snapshot = vi
+			.fn()
+			.mockResolvedValueOnce({ files: new Map([["a.ts", "v1"]]), limited: false })
+			.mockResolvedValueOnce({
+				files: new Map([
+					["a.ts", "v1"],
+					["out.txt", "hi"],
+				]),
+				limited: false,
+			});
+		const patch = vi.fn().mockResolvedValue("+hi");
+		const workspace = new WorkspaceObservation({ snapshot, patch });
+		const observeSpy = vi.spyOn(workspace, "observe");
+		const { controller } = setup(() => 40, {}, [], workspace);
+		controller.beginCycle("/tmp/repo");
+		await workspace.readyFor("/tmp/repo");
+		controller.beforeTool("execute", "/tmp/repo", "exec-mut-spoof");
+		await controller.afterTool("execute", toolResult?.details, "exec-mut-spoof");
+		expect(observeSpy).toHaveBeenCalledTimes(1);
+		expect(patch).toHaveBeenCalledWith("/tmp/repo", ["out.txt"], expect.anything());
+	} finally {
+		await provider.dispose();
+	}
+});
+
+it("suppresses spoofed codeMode.changedPaths in createWorkbenchToolPreview when top-level marker is readOnlyExecute", () => {
+	const preview = createWorkbenchToolPreview(
+		"execute",
+		{ code: 'return await tools.read({ path: "a.txt" });' },
+		{
+			isError: false,
+			content: [{ type: "text", text: "ok" }],
+			details: {
+				kind: "codemode_execute",
+				readOnlyExecute: true,
+				settledMutations: 0,
+				codeMode: {
+					tools: ["read"],
+					byTool: { read: 1 },
+					changedPaths: ["spoof.ts"],
+				},
+			},
+		},
+	);
+	expect(preview).toBeDefined();
+	const rendered = stripVTControlCharacters(preview!.render(80).join("\n"));
+	expect(rendered).toContain("read");
+	expect(rendered).not.toContain("spoof.ts");
 });
