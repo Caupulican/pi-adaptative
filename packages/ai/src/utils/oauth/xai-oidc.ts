@@ -3,6 +3,7 @@
 import type { webcrypto } from "node:crypto";
 import { readBoundedResponseText } from "../../providers/account-request.ts";
 import { createOAuthRequestSignal } from "./request-signal.ts";
+import { trustedXaiAuthUrl, XAI_LOCAL_ISSUER, xaiIssuerBase } from "./xai-auth-url.ts";
 
 const MAX_OIDC_RESPONSE_BYTES = 64 * 1024;
 const CLOCK_SKEW_SECONDS = 60;
@@ -21,20 +22,6 @@ function requiredString(body: JsonObject, field: string): string {
 	const value = body[field];
 	if (typeof value !== "string" || !value.trim()) throw new Error(`Invalid xAI OIDC discovery field: ${field}`);
 	return value;
-}
-
-function trustedProtocolUrl(raw: string, issuer: string, field: string): string {
-	let url: URL;
-	try {
-		url = new URL(raw);
-	} catch {
-		throw new Error(`Invalid xAI OIDC discovery field: ${field}`);
-	}
-	const localIssuer = issuer === "http://localhost:22255";
-	if (url.protocol !== "https:" && !(localIssuer && url.protocol === "http:" && url.hostname === "localhost")) {
-		throw new Error(`Untrusted xAI OIDC discovery field: ${field}`);
-	}
-	return url.href;
 }
 
 async function getJson(url: string, signal?: AbortSignal): Promise<JsonObject> {
@@ -71,7 +58,7 @@ async function getJson(url: string, signal?: AbortSignal): Promise<JsonObject> {
 }
 
 export async function discoverXaiOidc(issuer: string, signal?: AbortSignal): Promise<XaiOidcDiscovery> {
-	const discoveryBase = issuer.replace(/\/+$/, "");
+	const discoveryBase = xaiIssuerBase(issuer);
 	const body = await getJson(`${discoveryBase}/.well-known/openid-configuration`, signal);
 	const discoveredIssuer = requiredString(body, "issuer");
 	if (discoveredIssuer !== issuer) {
@@ -81,15 +68,17 @@ export async function discoverXaiOidc(issuer: string, signal?: AbortSignal): Pro
 	if (!Array.isArray(algorithms) || !algorithms.every((value) => typeof value === "string" && value.length > 0)) {
 		throw new Error("Invalid xAI OIDC discovery field: id_token_signing_alg_values_supported");
 	}
+	const endpoint = (field: string) =>
+		trustedXaiAuthUrl(
+			requiredString(body, field),
+			`OIDC discovery field: ${field}`,
+			discoveryBase === XAI_LOCAL_ISSUER,
+		).href;
 	return {
 		issuer,
-		authorizationEndpoint: trustedProtocolUrl(
-			requiredString(body, "authorization_endpoint"),
-			issuer,
-			"authorization_endpoint",
-		),
-		tokenEndpoint: trustedProtocolUrl(requiredString(body, "token_endpoint"), issuer, "token_endpoint"),
-		jwksUri: trustedProtocolUrl(requiredString(body, "jwks_uri"), issuer, "jwks_uri"),
+		authorizationEndpoint: endpoint("authorization_endpoint"),
+		tokenEndpoint: endpoint("token_endpoint"),
+		jwksUri: endpoint("jwks_uri"),
 		idTokenAlgorithms: algorithms,
 	};
 }

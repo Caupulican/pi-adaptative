@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### Fixed
+
+- Code Mode checks mandatory verification on each concrete tool call. Reads, repairs and peer-obligation actions can proceed during recovery, and held calls report how to continue.
+- Code Mode reports its deadline when a child call is interrupted and gives recovery guidance for deadline and script syntax failures.
+- Verification batches advisory side questions with its admission judgment to suggest how the agent can gather evidence or continue independent work after a hold.
+
 ## [0.105.12] - 2026-12-02
 
 ## [0.105.11] - 2026-12-02

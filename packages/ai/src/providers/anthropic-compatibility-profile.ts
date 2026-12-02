@@ -24,6 +24,11 @@ export function createAnthropicClientIdentity(version: string): AnthropicClientI
 	});
 }
 
+function createExternalAnthropicClientIdentity(version: string): AnthropicClientIdentity {
+	const identity = createAnthropicClientIdentity(version);
+	return Object.freeze({ ...identity, usageUserAgent: identity.messagesUserAgent });
+}
+
 const inferenceScopes = Object.freeze([
 	"user:profile",
 	"user:inference",
@@ -59,8 +64,9 @@ function reviewedInstallation(
 	version: string,
 	sha256: string,
 	oauth: AnthropicOAuthProtocol,
+	identity: AnthropicClientIdentity = createAnthropicClientIdentity(version),
 ): ReviewedClaudeInstallation {
-	return Object.freeze({ version, sha256, oauth, identity: createAnthropicClientIdentity(version) });
+	return Object.freeze({ version, sha256, oauth, identity });
 }
 
 /** Match the exact image and use only the capabilities covered by its review. */
@@ -154,6 +160,12 @@ export const REVIEWED_CLAUDE_INSTALLATIONS: readonly ReviewedClaudeInstallation[
 		"2.1.332",
 		"a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026",
 		ANTHROPIC_OAUTH_PROTOCOL,
+	),
+	reviewedInstallation(
+		"2.1.334",
+		"38f89b5acce0c658cd0145adb53b27bcd26fa046f068d858f2df98c9f0467b05",
+		ANTHROPIC_OAUTH_PROTOCOL,
+		createExternalAnthropicClientIdentity("2.1.334"),
 	),
 ]);
 

@@ -145,7 +145,11 @@ function classifyExecutionFailure(error: unknown): {
 	message: string;
 } {
 	if (error instanceof CodeModeSyntaxError) {
-		return { failureCode: "codemode_syntax", errorKind: "tool_failure", message: error.message };
+		return {
+			failureCode: "codemode_syntax",
+			errorKind: "tool_failure",
+			message: `${error.message}. Fix the JavaScript before retrying. For nested quoting, write the script to a file before running it.`,
+		};
 	}
 	if (error instanceof CodeModeSecurityError) {
 		return { failureCode: "codemode_security", errorKind: "tool_failure", message: error.message };
@@ -322,7 +326,13 @@ export function createCodeModeExecuteToolDefinition(
 					});
 				};
 
-				deadline = setTimeout(() => timeout.abort(new CodeModeLimitError("Code Mode timed out")), timeoutMs);
+				deadline = setTimeout(() => {
+					timeout.abort(
+						new CodeModeLimitError(
+							`Code Mode exceeded its ${timeoutMs / 1000}s deadline. Check what the child call completed, then continue with a bounded step or a host-managed background task.`,
+						),
+					);
+				}, timeoutMs);
 				const runSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
 				const bridge = createCodeModeBridge({
 					host,
@@ -339,7 +349,7 @@ export function createCodeModeExecuteToolDefinition(
 							tools: bridge.toolsObject,
 							search: bridge.toolsObject.search,
 						},
-						signal,
+						signal: runSignal,
 						timeoutMs,
 					});
 					await bridge.drain(runSignal, 250);
@@ -384,6 +394,9 @@ export function createCodeModeExecuteToolDefinition(
 							...(valuePreview !== undefined ? { valuePreview } : {}),
 						},
 					};
+				} catch (error) {
+					if (timeout.signal.aborted && !signal?.aborted) throw timeout.signal.reason;
+					throw error;
 				} finally {
 					bridge.abort();
 					await bridge.drain(undefined, 250);

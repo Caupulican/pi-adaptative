@@ -29,6 +29,9 @@ import {
 	exactToolsFingerprint,
 	toolsFingerprint,
 } from "../src/core/request-snapshot-fingerprints.ts";
+import { wrapToolWithVerification } from "../src/core/system-one/session-verification-host.ts";
+import { VerificationCoordinator } from "../src/core/system-one/verification-coordinator.ts";
+import type { SemanticVerificationSnapshot } from "../src/core/system-one/verification-obligations.ts";
 import { createCodeModeExecuteTool, createCodeModeSearchTool } from "../src/core/tools/codemode.ts";
 import { createEditTool } from "../src/core/tools/edit.ts";
 import { FileMutationIntentController } from "../src/core/tools/file-mutation-intent.ts";
@@ -78,6 +81,105 @@ function surface(tools: AgentTool[], admit?: NestedCallHost["admit"]) {
 		search: createCodeModeSearchTool(() => tools),
 	};
 }
+
+it("admits native execute recovery through leaf tools and keeps independent leaf refusals", async () => {
+	let stored: SemanticVerificationSnapshot | undefined;
+	const getCandidate = () => ({ id: "candidate", scope: "/work", kind: "repository" as const });
+	const judge = vi.fn(async () => ({
+		id: "low",
+		answers: {
+			verification_operation_safe: { noul: 0.4 },
+			verification_operation_effects_missing: { noul: 0.98 },
+		},
+	}));
+	const coordinator = new VerificationCoordinator(
+		{
+			getReceiverId: () => "receiver",
+			getCandidate,
+			captureCandidate: async () => getCandidate(),
+			captureFence: () => () => true,
+			storage: {
+				getBranchKey: () => "branch",
+				readRecords: () => stored,
+				appendRecord: (_key, snapshot) => {
+					stored = snapshot;
+				},
+			},
+		},
+		judge,
+	);
+	coordinator.require("peer_review", ["Check the recovery path"]);
+	const observe = vi.fn(() => "read result");
+	const edit = vi.fn(() => "edit result");
+	const peer = vi.fn(async () => ({ content: [{ type: "text" as const, text: "finding still open" }], details: {} }));
+	const process = vi.fn(async () => ({ content: [], details: {} }));
+	const verify = <T extends AgentTool>(tool: T, nativeTool = false) =>
+		wrapToolWithVerification(
+			tool,
+			() => coordinator,
+			() => "/work",
+			{ nativeTool },
+		);
+	const { execute } = surface([
+		verify(fixtureTool("read", observe)),
+		verify(fixtureTool("edit", edit)),
+		verify({
+			name: "peer",
+			label: "peer",
+			description: "Fixture peer",
+			parameters: Type.Object({ action: Type.String() }),
+			execute: peer,
+		}),
+		verify({
+			name: "bash",
+			label: "bash",
+			description: "Fixture command",
+			parameters: Type.Object({ command: Type.String() }),
+			execute: process,
+		}),
+	]);
+	const input = {
+		code: `
+			await tools.read({path:"file"});
+			await tools.edit({path:"file"});
+			await tools.peer({action:"obligations"});
+			let held = 0;
+			for (const command of ["node check-source.mjs", "git push"]) {
+				try { await tools.bash({command}); } catch (error) { if (error instanceof ToolRefused) held += 1; }
+			}
+			return "held " + held;
+		`,
+	};
+	const result = await verify(execute, true).execute("native", input);
+	expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("held 2") });
+	expect(observe).toHaveBeenCalledTimes(1);
+	expect(edit).toHaveBeenCalledTimes(1);
+	expect(peer).toHaveBeenCalledTimes(1);
+	expect(process).not.toHaveBeenCalled();
+	expect(judge).toHaveBeenCalledTimes(1);
+	expect(judge).toHaveBeenCalledWith(
+		expect.objectContaining({ operation: expect.objectContaining({ tool: "bash" }) }),
+		expect.objectContaining({
+			verification_operation_safe: expect.objectContaining({ type: "boolean" }),
+			verification_operation_effects_missing: expect.objectContaining({ type: "boolean" }),
+		}),
+		expect.any(AbortSignal),
+	);
+	expect(
+		coordinator
+			.status()
+			.receipts.map((receipt) => receipt.tool)
+			.sort(),
+	).toEqual(["edit", "read"]);
+	expect(coordinator.status().obligations).toHaveLength(1);
+
+	await expect(verify(execute).execute("override", input)).rejects.toMatchObject({
+		name: "AgentToolPolicyDeniedError",
+		message: expect.stringContaining("judgment_confidence_below_threshold"),
+		correction: expect.stringContaining("Inspect the referenced command, script, worker scope or destination"),
+	});
+	expect(observe).toHaveBeenCalledTimes(1);
+});
 
 it("discovers exact TS signatures and detached full schemas by query, category and namespace", async () => {
 	const names = ["read", "edit", "mcp_github__issue", "notes.get"];
@@ -239,7 +341,7 @@ it("returns the complete JSON schema even when its description exceeds a compact
 	expect(result.content[0]).toMatchObject({ text: expect.stringContaining(`schema=${JSON.stringify(schema)}`) });
 });
 
-it("applies the parent deadline while draining a started child after a script returns", async () => {
+it.each(["await", "drain"])("reports the parent deadline with a started child during %s", async (mode) => {
 	vi.useFakeTimers();
 	try {
 		const started = Promise.withResolvers<void>();
@@ -260,10 +362,13 @@ it("applies the parent deadline while draining a started child after a script re
 				}),
 		);
 		const result = surface([wait]).execute.execute("drain", {
-			code: 'tools.wait({path:"f"}); return "queued";',
+			code: mode === "await" ? 'return await tools.wait({path:"f"});' : 'tools.wait({path:"f"}); return "queued";',
 			timeout: 1,
 		});
-		const rejection = expect(result).rejects.toMatchObject({ failureCode: "codemode_limit" });
+		const rejection = expect(result).rejects.toMatchObject({
+			failureCode: "codemode_limit",
+			message: expect.stringContaining("exceeded its 1s deadline"),
+		});
 		await started.promise;
 		await vi.advanceTimersByTimeAsync(1000);
 		await rejection;

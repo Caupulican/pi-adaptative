@@ -1,21 +1,24 @@
 import { get } from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { streamAnthropic } from "../src/providers/anthropic.ts";
+import { getAnthropicOAuthUsage } from "../src/providers/anthropic-account.ts";
 import {
 	ANTHROPIC_OAUTH_PROTOCOL,
 	PACKAGED_ANTHROPIC_IDENTITY,
 	REVIEWED_CLAUDE_INSTALLATIONS,
 } from "../src/providers/anthropic-compatibility-profile.ts";
+import { resolveAnthropicCompatibility } from "../src/providers/anthropic-identity.ts";
 import { resolveAnthropicOAuthAuthentication } from "../src/providers/anthropic-oauth-headers.ts";
 import type { Model } from "../src/types.ts";
 import { anthropicOAuthProvider, loginAnthropic } from "../src/utils/oauth/anthropic.ts";
 import { startAnthropicCallback } from "../src/utils/oauth/anthropic-callback.ts";
 
-vi.mock("../src/providers/anthropic-identity.ts", () => ({
-	resolveAnthropicCompatibility: async () => ({
+vi.mock("../src/providers/anthropic-identity.ts", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../src/providers/anthropic-identity.ts")>()),
+	resolveAnthropicCompatibility: vi.fn(async () => ({
 		oauth: ANTHROPIC_OAUTH_PROTOCOL,
 		identity: PACKAGED_ANTHROPIC_IDENTITY,
-	}),
+	})),
 }));
 beforeEach(() => {
 	vi.stubEnv("PI_OAUTH_CALLBACK_HOST", "127.0.0.1");
@@ -89,6 +92,89 @@ describe("Claude refresh scope migration", () => {
 			scope: stored.scopes.join(" "),
 		});
 		expect(credentials.scopes).toEqual(stored.scopes);
+	});
+
+	it("projects the server-reported refresh lifetime as an absolute deadline", async () => {
+		const now = Date.parse("2026-11-29T00:00:00Z");
+		const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+		try {
+			vi.stubGlobal(
+				"fetch",
+				vi.fn<typeof fetch>().mockResolvedValue(
+					Response.json({
+						access_token: "access",
+						refresh_token: "refresh",
+						expires_in: 3600,
+						refresh_token_expires_in: 7200,
+					}),
+				),
+			);
+			await expect(anthropicOAuthProvider.refreshToken(stored)).resolves.toMatchObject({
+				refreshTokenExpiresAt: now + 7_200_000,
+			});
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
+	it.each([
+		[{}, 2000],
+		[{ refreshTokenExpiresAt: 3000 }, 2000],
+		[{ refreshTokenExpiresAt: 1000 }, 1000],
+		[{ refreshTokenExpiresAt: Number.NaN }, 2000],
+	])("keeps or tightens a known refresh deadline with %j", (reported, expected) => {
+		const current = { ...stored, refreshTokenExpiresAt: 2000 };
+		const received = { access: "new-access", refresh: "new-refresh", expires: 300, ...reported };
+		expect(anthropicOAuthProvider.mergeRefreshCommit!(current, current, received)).toMatchObject({
+			refreshTokenExpiresAt: expected,
+		});
+	});
+});
+
+describe("Claude reviewed request identity", () => {
+	it("uses the resolved usage identity for OAuth usage", async () => {
+		const compatibility = await resolveAnthropicCompatibility();
+		const usageUserAgent = "fixture-usage-agent";
+		vi.mocked(resolveAnthropicCompatibility).mockResolvedValueOnce({
+			...compatibility,
+			identity: { ...compatibility.identity, usageUserAgent },
+		});
+		let request: Request | undefined;
+		const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+			request = new Request(input, init);
+			return Response.json({});
+		});
+
+		await getAnthropicOAuthUsage({ accessToken: "oauth-access", fetch: fetchMock });
+
+		expect(request?.headers.get("user-agent")).toBe(usageUserAgent);
+	});
+
+	it("packages the reviewed external CLI identity for OAuth usage", () => {
+		expect(PACKAGED_ANTHROPIC_IDENTITY.usageUserAgent).toBe("claude-cli/2.1.334 (external, cli)");
+		expect(PACKAGED_ANTHROPIC_IDENTITY.usageUserAgent).toBe(PACKAGED_ANTHROPIC_IDENTITY.messagesUserAgent);
+	});
+
+	it("adopts a received account ID only before a refresh token is established", () => {
+		const merge = anthropicOAuthProvider.mergeRefreshCommit!;
+		const established = {
+			access: "old-access",
+			refresh: "old-refresh",
+			expires: 0,
+			accountId: "stored-account",
+		};
+		const received = {
+			access: "new-access",
+			refresh: "new-refresh",
+			expires: 1,
+			accountId: "received-account",
+		};
+
+		expect(merge(established, established, received)).toMatchObject({ accountId: "stored-account" });
+		const initial = { ...established, refresh: "" };
+		expect(merge(initial, initial, received)).toMatchObject({ accountId: "received-account" });
+		const { accountId: _accountId, ...withoutAccount } = received;
+		expect(merge(initial, initial, withoutAccount)).toMatchObject({ accountId: "stored-account" });
 	});
 });
 
@@ -308,6 +394,25 @@ describe("Claude authorization", () => {
 		expect(result.oauth).toBe(current.oauth);
 		expect(result.identity).toBe(PACKAGED_ANTHROPIC_IDENTITY);
 		expect(result.source).toBe("packaged");
+	});
+
+	it("selects the reviewed 2.1.334 external identity for Messages and usage", async () => {
+		const { AnthropicCompatibilityResolver } = await vi.importActual<
+			typeof import("../src/providers/anthropic-identity.ts")
+		>("../src/providers/anthropic-identity.ts");
+		const current = REVIEWED_CLAUDE_INSTALLATIONS.find((row) => row.version === "2.1.334")!;
+		const resolver = new AnthropicCompatibilityResolver({
+			inspect: async () => ({ status: "inspected", version: current.version, sha256: current.sha256 }),
+		});
+
+		const result = await resolver.resolve("reviewed-2.1.334");
+
+		expect(result).toMatchObject({ inspection: "reviewed", source: "installed" });
+		expect(result.identity).toEqual({
+			version: "2.1.334",
+			messagesUserAgent: "claude-cli/2.1.334 (external, cli)",
+			usageUserAgent: "claude-cli/2.1.334 (external, cli)",
+		});
 	});
 
 	it("requests the privacy grant only for profiles whose interactive login enables it", () => {

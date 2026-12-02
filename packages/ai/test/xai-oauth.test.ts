@@ -261,6 +261,22 @@ describe("bounded xAI OAuth transport", () => {
 		expect(body.get("principal_type")).toBe("");
 		expect(body.get("principal_id")).toBe("team-123");
 	});
+
+	it.each([
+		["device", "http://customer.example"],
+		["oidc", "http://customer.example"],
+		["device", "https://customer.example?"],
+		["oidc", "https://customer.example#"],
+	])("rejects unusable %s issuer %s before sending requests", async (authMethod, issuer) => {
+		const fetchMock = vi.fn();
+		vi.stubGlobal("fetch", fetchMock);
+		await expect(
+			refreshXaiToken("refresh", {
+				previous: { access: "old", refresh: "refresh", expires: 0, authMethod, issuer, clientId: "customer" },
+			}),
+		).rejects.toThrow(/xAI OAuth issuer/);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
 });
 
 describe("Grok browser OIDC login", () => {
@@ -483,6 +499,21 @@ describe("Grok device login", () => {
 		expect(body.get("principal_id")).toBeNull();
 		expect([...body.keys()]).toEqual(["client_id", "scope", "referrer"]);
 		expect(body.get("referrer")).toBe("grok-build");
+	});
+
+	it("keeps a non-JSON token-poll 404 in the device flow", async () => {
+		vi.useFakeTimers();
+		const host = callbacks();
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(Response.json(device))
+			.mockResolvedValueOnce(new Response("Not Found", { status: 404 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const result = expect(loginXai(host)).rejects.toThrow("invalid JSON (HTTP 404)");
+		await vi.advanceTimersByTimeAsync(2_000);
+		await result;
+		expect(host.onAuth).not.toHaveBeenCalled();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
 	it("treats every nonempty GROK_LOCAL_AUTH value except exact zero as enabled", async () => {

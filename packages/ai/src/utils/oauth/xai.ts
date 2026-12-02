@@ -10,12 +10,12 @@ import { OAuthRefreshRejectedError } from "./refresh-rejected-error.ts";
 import { createOAuthRequestSignal } from "./request-signal.ts";
 import { parseOAuthTokenCredentials } from "./token-credentials.ts";
 import type { OAuthCredentials, OAuthLoginCallbacks, OAuthProviderInterface } from "./types.ts";
+import { trustedXaiAuthUrl, XAI_LOCAL_ISSUER, xaiIssuerBase } from "./xai-auth-url.ts";
 import { startXaiCallback } from "./xai-callback.ts";
 import { discoverXaiOidc, verifyXaiIdToken, type XaiOidcDiscovery } from "./xai-oidc.ts";
 
 const XAI_CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828";
 const XAI_ISSUER = "https://auth.x.ai";
-const XAI_LOCAL_ISSUER = "http://localhost:22255";
 const XAI_TEAM_SCOPES = [
 	"profile",
 	"offline_access",
@@ -210,21 +210,11 @@ function browserConfig(): XaiBrowserConfig {
 }
 
 function oauthEndpoint(issuer: string, path: string): string {
-	return `${issuer.replace(/\/+$/, "")}${path}`;
+	return `${xaiIssuerBase(issuer)}${path}`;
 }
 
 function validateVerificationUri(raw: string): string {
-	let url: URL;
-	try {
-		url = new URL(raw);
-	} catch {
-		throw new Error("Untrusted verification URI in xAI OAuth response");
-	}
-	const local = url.protocol === "http:" && url.hostname === "localhost" && enabledEnvironmentValue("GROK_LOCAL_AUTH");
-	if (url.protocol !== "https:" && !local) {
-		throw new Error("Untrusted verification URI in xAI OAuth response");
-	}
-	return url.href;
+	return trustedXaiAuthUrl(raw, "verification URI", enabledEnvironmentValue("GROK_LOCAL_AUTH")).href;
 }
 
 async function postForm(
@@ -402,7 +392,14 @@ async function pollForTokens(
 
 async function loginXaiDevice(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
 	const config = oauth2Config();
-	const device = await requestDeviceCode(config, callbacks.signal);
+	let device: XaiDeviceCode;
+	try {
+		device = await requestDeviceCode(config, callbacks.signal);
+	} catch (error) {
+		if (!(error instanceof XaiOAuthHttpError) || error.status !== 404) throw error;
+		callbacks.onProgress?.("Device-code login isn't available for this SSO provider; using browser sign-in.");
+		return loginXaiBrowser(callbacks);
+	}
 	callbacks.onDeviceCode({
 		userCode: device.userCode,
 		verificationUri: device.verificationUriComplete ?? device.verificationUri,
@@ -553,14 +550,7 @@ async function loginXaiBrowser(callbacks: OAuthLoginCallbacks): Promise<OAuthCre
 }
 
 export async function loginXai(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
-	if (!booleanEnvironmentValue("GROK_LOGIN_DEVICE_FLOW")) return loginXaiBrowser(callbacks);
-	try {
-		return await loginXaiDevice(callbacks);
-	} catch (error) {
-		if (!(error instanceof XaiOAuthHttpError) || error.status !== 404) throw error;
-		callbacks.onProgress?.("Device-code login isn't available for this SSO provider; using browser sign-in.");
-		return loginXaiBrowser(callbacks);
-	}
+	return booleanEnvironmentValue("GROK_LOGIN_DEVICE_FLOW") ? loginXaiDevice(callbacks) : loginXaiBrowser(callbacks);
 }
 
 function refreshIdentity(previous?: OAuthCredentials): Pick<XaiOAuth2Config, "issuer" | "clientId"> {

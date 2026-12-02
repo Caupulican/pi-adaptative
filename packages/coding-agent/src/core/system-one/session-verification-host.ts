@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import type { TSchema } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import { isSessionAppendAnchorCurrent } from "../session-snapshot.ts";
 import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
@@ -95,8 +96,11 @@ export function wrapToolWithVerification<TParameters extends TSchema, TDetails>(
 	tool: AgentTool<TParameters, TDetails>,
 	getVerification: () => VerificationCoordinator | undefined,
 	getCwd: () => string,
-	receiverId?: string,
+	options?: { receiverId?: string; nativeTool?: boolean },
 ): AgentTool<TParameters, TDetails> {
+	// The native confined VM has no independent operation authority. Its nested host resolves
+	// the same guarded executors as direct calls, which also own the verification receipts.
+	if (options?.nativeTool && tool.name === CODEMODE_EXECUTE_TOOL_NAME) return tool;
 	return wrapToolExecution(tool, (executor, context) => ({
 		...executor,
 		async execute(callId, args, signal, onUpdate) {
@@ -104,7 +108,7 @@ export function wrapToolWithVerification<TParameters extends TSchema, TDetails>(
 			if (!verification) return executor.execute(callId, args, signal, onUpdate);
 			const input = structuredClone(args);
 			const invocationCwd = context?.cwd ?? getCwd();
-			const invocationReceiverId = receiverId ?? context?.sessionId;
+			const invocationReceiverId = options?.receiverId ?? context?.sessionId;
 			await verification.checkOperation(
 				{
 					tool: tool.name,

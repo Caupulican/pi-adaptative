@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Changed
+
+- Admitted the reviewed Claude Code `2.1.334` image and packaged its external CLI identity. The OAuth client, endpoints, redirect, and scopes are unchanged.
+
+### Fixed
+
+- Anthropic usage requests now send the Claude CLI user agent. Token refresh adopts a received account ID only when the stored credential has no established refresh token; existing rotations keep their stored account identity.
+- Grok device sign-in falls back to browser sign-in only when the device authorization endpoint returns HTTP 404. Token polling errors surface in the current sign-in flow.
+- Grok validates the issuer before OAuth discovery or token exchange, requiring HTTPS for remote issuers.
+- Anthropic OAuth retains the server-reported refresh-token expiry. Rotation can shorten an existing deadline.
+
 ## [0.105.12] - 2026-12-02
 
 ## [0.105.11] - 2026-12-02

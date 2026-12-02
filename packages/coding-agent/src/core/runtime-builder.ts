@@ -1296,6 +1296,7 @@ export class RuntimeBuilder {
 					scoped,
 					() => this.deps.getSystemOneController?.()?.verification,
 					() => this._taskDirectories.cwd,
+					{ nativeTool: harnessTools.has(tool) },
 				),
 			);
 		}

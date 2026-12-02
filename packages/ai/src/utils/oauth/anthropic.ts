@@ -19,6 +19,7 @@ import { parseOAuthTokenCredentials } from "./token-credentials.ts";
 import type { OAuthCredentials, OAuthLoginCallbacks, OAuthProviderInterface } from "./types.ts";
 
 const MAX_OAUTH_RESPONSE_BYTES = 64 * 1024;
+const MAX_REFRESH_TOKEN_LIFETIME_SECONDS = 315_360_000;
 
 class AnthropicOAuthRequestError extends Error {
 	readonly invalidScope: boolean;
@@ -47,10 +48,19 @@ function parseAnthropicCredentials(
 	const account = response.account;
 	const responseAccountId = isRecord(account) ? account.uuid : undefined;
 	const accountId = isValidAnthropicAccountId(responseAccountId) ? responseAccountId : previousAccountId;
+	const refreshLifetime = response.refresh_token_expires_in;
+	const refreshTokenExpiresAt =
+		typeof refreshLifetime === "number" &&
+		Number.isFinite(refreshLifetime) &&
+		refreshLifetime >= 0 &&
+		refreshLifetime <= MAX_REFRESH_TOKEN_LIFETIME_SECONDS
+			? Date.now() + refreshLifetime * 1000
+			: undefined;
 	return {
 		...credentials,
 		scopes: parsedScopes.length > 0 ? parsedScopes : fallbackScopes ? [...fallbackScopes] : [],
 		...(accountId ? { accountId } : {}),
+		...(refreshTokenExpiresAt !== undefined ? { refreshTokenExpiresAt } : {}),
 	};
 }
 
@@ -445,14 +455,22 @@ export const anthropicOAuthProvider: OAuthProviderInterface = {
 	mergeRefreshCommit(current, posted, received) {
 		if (current.refresh !== "" && current.refresh !== posted.refresh) return undefined;
 		const { refreshRefused: _refreshRefused, ...retained } = current;
+		const adoptReceivedAccountId = current.refresh === "" && Object.hasOwn(received, "accountId");
+		const currentDeadline = current.refreshTokenExpiresAt;
+		const receivedDeadline = received.refreshTokenExpiresAt;
+		// Rotation can shorten a known session deadline. A missing response deadline leaves it intact.
+		const refreshTokenExpiresAt =
+			typeof receivedDeadline === "number" && Number.isFinite(receivedDeadline)
+				? current.refresh && typeof currentDeadline === "number" && Number.isFinite(currentDeadline)
+					? Math.min(currentDeadline, receivedDeadline)
+					: receivedDeadline
+				: currentDeadline;
 		return {
 			...retained,
 			access: received.access,
 			refresh: received.refresh,
 			expires: received.expires,
-			...(Object.hasOwn(received, "refreshTokenExpiresAt")
-				? { refreshTokenExpiresAt: received.refreshTokenExpiresAt }
-				: {}),
+			...(refreshTokenExpiresAt !== undefined ? { refreshTokenExpiresAt } : {}),
 			...(Object.hasOwn(received, "scopes") ? { scopes: received.scopes } : {}),
 			...(Object.hasOwn(received, "subscriptionType") ? { subscriptionType: received.subscriptionType } : {}),
 			...(Object.hasOwn(received, "subscriptionTypeSource")
@@ -463,6 +481,7 @@ export const anthropicOAuthProvider: OAuthProviderInterface = {
 				: {}),
 			...(Object.hasOwn(received, "rateLimitTier") ? { rateLimitTier: received.rateLimitTier } : {}),
 			...(Object.hasOwn(received, "clientId") ? { clientId: received.clientId } : {}),
+			...(adoptReceivedAccountId ? { accountId: received.accountId } : {}),
 		};
 	},
 };

@@ -497,12 +497,10 @@ function createLaneTools(
 			"deny",
 		);
 		const guarded = shared.getVerification
-			? wrapToolWithVerification(
-					privateGuarded,
-					shared.getVerification,
-					() => cwd,
-					`worker:${shellSessionKey ?? mutationScope}`,
-				)
+			? wrapToolWithVerification(privateGuarded, shared.getVerification, () => cwd, {
+					receiverId: `worker:${shellSessionKey ?? mutationScope}`,
+					nativeTool: factory !== undefined,
+				})
 			: privateGuarded;
 		return [guarded];
 	});

@@ -3,6 +3,7 @@
  * Not a second router: composeObjectiveRoute consumes these as one composition input.
  */
 
+import { AgentToolPolicyDeniedError } from "../../kernel/types.ts";
 import type { ObjectiveRouteName } from "../objective-execution/objective-route.ts";
 
 export type SystemOnePreflightRoute = "allow" | "retrieve" | "replan" | "test" | "block" | "escalate";
@@ -67,8 +68,10 @@ export function isSameLaneVerificationDirective(
 /** Execution permission and a completed executor do not settle a mandatory finding. */
 export function assertVerificationResolved(directive: SystemOneControlDirective | undefined): void {
 	if (isSameLaneVerificationDirective(directive))
-		throw new Error(
-			`same_lane_verification_required: ${directive?.reasonCodes.join("; ")}. Use peer obligations and resolve with receiving-lane reproduction, repair when confirmed, and recheck evidence.`,
+		throw new AgentToolPolicyDeniedError(
+			`same_lane_verification_required: ${directive?.reasonCodes.join("; ")}.`,
+			undefined,
+			"Use peer obligations and resolve with receiving-lane reproduction, repair when confirmed, and recheck evidence.",
 		);
 }
 
