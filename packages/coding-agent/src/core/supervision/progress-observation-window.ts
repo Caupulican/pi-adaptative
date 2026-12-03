@@ -4,8 +4,10 @@
  * session turn both build their observations here, so the supervisor judges the same evidence whichever loop ran the
  * calls.
  */
+
 import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage } from "../../kernel/index.ts";
+import { canonicalDigest } from "../steering/canonical.ts";
 import type { WorkerProgressObservation } from "./worker-supervision-coordinator.ts";
 
 const RECENT_SUPERVISION_TOOL_WINDOW = 8;
@@ -42,6 +44,7 @@ export type ProgressWindowFacts = Pick<
 	| "changedFileCount"
 	| "isRepeating"
 	| "isStalled"
+	| "callsSinceLastChangeOrSteer"
 >;
 
 export class ProgressObservationWindow {
@@ -49,6 +52,8 @@ export class ProgressObservationWindow {
 	private readonly recentToolCalls: { name: string; args: unknown }[] = [];
 	private readonly recentToolOutcomes: { name: string; failed: boolean }[] = [];
 	private executed = 0;
+	private callsWithoutProgress = 0;
+	private readonly seenTargets = new Set<string>();
 	private changedAtWindowStart: number;
 
 	/** `changedFileCount`: the files the attempt had changed when the window opened. */
@@ -66,6 +71,13 @@ export class ProgressObservationWindow {
 		issues: ReadonlySet<string>,
 	): ProgressWindowFacts {
 		this.executed++;
+		const key = canonicalDigest([call.name, call.args]);
+		const progressed = changedFiles.size > this.changedAtWindowStart || !this.seenTargets.has(key);
+		this.callsWithoutProgress = progressed ? 0 : this.callsWithoutProgress + 1;
+		// shortcut: bound novelty history per attempt; use persisted observations if long repeating cycles need detection.
+		if (this.seenTargets.size >= 128 && !this.seenTargets.has(key))
+			this.seenTargets.delete(this.seenTargets.values().next().value!);
+		this.seenTargets.add(key);
 		this.recentToolNames.push(call.name);
 		if (this.recentToolNames.length > RECENT_SUPERVISION_TOOL_WINDOW) this.recentToolNames.shift();
 		this.recentToolCalls.push({ name: call.name, args: call.args });
@@ -78,6 +90,7 @@ export class ProgressObservationWindow {
 			this.recentToolOutcomes.slice(-CONSECUTIVE_TOOL_FAILURE_THRESHOLD).every((outcome) => outcome.failed);
 		const facts: ProgressWindowFacts = {
 			toolCalls: this.executed,
+			callsSinceLastChangeOrSteer: this.callsWithoutProgress,
 			changedFiles: [...changedFiles],
 			recentFailures: [
 				...issues,

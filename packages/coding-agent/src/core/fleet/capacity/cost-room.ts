@@ -238,23 +238,25 @@ export class MeteredSpend {
 	}
 
 	/**
-	 * The cost term for one more metered worker, or undefined when nothing binds (no bounded budget and no brake). The
+	 * The cost terms for one more metered worker, or none when there is no bounded budget or brake. The
 	 * brake waits on `budget:brake` until its window ends; an exhausted day budget waits on `budget:day` until local
 	 * midnight; an exhausted goal budget waits on `budget:goal:<id>` with no reopen time (it does not reset).
 	 */
-	term(input: CostRoomInput): RoomTerm | undefined {
+	terms(input: CostRoomInput): RoomTerm[] {
 		this.adoptDisk();
 		const now = this.options.now();
 		const settings = this.options.settings();
 		this.updateBrake(now, settings);
 		if (this.brakeWindow !== undefined)
-			return {
-				reason: "cost_budget",
-				room: 0,
-				waitKey: "budget:brake",
-				retryAt: this.brakeWindow + SPEND_WINDOW_MS,
-				detail: "new paid (API-key) work is paused by the spend-rate brake",
-			};
+			return [
+				{
+					reason: "cost_budget",
+					room: 0,
+					waitKey: "budget:brake",
+					retryAt: this.brakeWindow + SPEND_WINDOW_MS,
+					detail: "new paid (API-key) work is paused by the spend-rate brake",
+				},
+			];
 		const estimate = Math.max(input.estimateUsd, Number.EPSILON);
 		const terms: RoomTerm[] = [];
 		if (settings.meteredUsdPerDay > 0) {
@@ -262,6 +264,7 @@ export class MeteredSpend {
 			terms.push({
 				reason: "cost_budget",
 				room: Math.max(0, Math.floor(remaining / estimate)),
+				projectedUnits: { available: remaining, perStart: estimate },
 				waitKey: "budget:day",
 				retryAt: nextLocalMidnight(now),
 				detail: `today's paid (API-key) worker budget of ${usd(settings.meteredUsdPerDay)} is used up`,
@@ -273,11 +276,12 @@ export class MeteredSpend {
 			terms.push({
 				reason: "cost_budget",
 				room: Math.max(0, Math.floor(remaining / estimate)),
+				projectedUnits: { available: remaining, perStart: estimate },
 				waitKey: `budget:goal:${input.objectiveId}`,
 				detail: `this goal's paid (API-key) worker budget of ${usd(settings.meteredUsdPerGoal)} is used up`,
 			});
 		}
-		return terms.sort((a, b) => a.room - b.room)[0];
+		return terms;
 	}
 
 	/** A metered worker started: its estimate is held against the budgets until it settles. */

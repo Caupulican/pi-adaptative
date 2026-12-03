@@ -6,6 +6,7 @@ import type { SessionManager } from "../../kernel/node.ts";
 import { createExecutionContext, type ExecutionAttachment, type ExecutionContext } from "../../kernel/utils/paths.ts";
 import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
 import { isPathWithinEnvelope } from "../autonomy/envelope-enforcement.ts";
+import { nativeParallelDispatchMetadata } from "../codemode/receipt.ts";
 import { awaitPreflight } from "../preflight.ts";
 import { getToolCapabilityPolicy, isGrantedExtensionToolName } from "../tool-capability-policy.ts";
 import { disposeShellExecutionSession, disposeShellExecutionSessionAndWait } from "../tools/shell-execution-session.ts";
@@ -215,6 +216,7 @@ export class TaskDirectoryRuntime {
 						releaseShell = await this.shells.acquire(key, signal);
 					}
 					return {
+						...nativeParallelDispatchMetadata(executor),
 						executionContext: context,
 						failureRecovery: executor.failureRecovery,
 						pathAuthority: this.backend,

@@ -36,14 +36,25 @@ export class WorkerFanoutError extends Error {
 }
 
 export interface FanoutDeclaration {
-	slices?: readonly { id: string; instructions: string }[];
+	slices?: readonly FanoutSlice[];
 	race?: number;
+}
+
+export interface FanoutSlice {
+	id: string;
+	instructions: string;
+	files?: readonly string[];
+	readOnly?: boolean;
+	model?: string;
+	dependsOn?: readonly string[];
 }
 
 export interface FanoutPlanMember {
 	memberId: string;
 	/** The member's complete dispatch instructions, header first. */
 	instructions: string;
+	slice?: FanoutSlice;
+	dependsOn?: readonly string[];
 }
 
 export interface FanoutPlan {
@@ -72,7 +83,7 @@ export function planFanout(input: {
 		);
 	}
 	const kind: FanoutKind = slices !== undefined ? "partition" : "race";
-	let memberInputs: { memberId: string; brief?: string }[];
+	let memberInputs: { memberId: string; brief?: string; slice?: FanoutSlice }[];
 	if (slices !== undefined) {
 		if (slices.length < 2 || slices.length > MAX_FANOUT_PARTITION_SLICES) {
 			throw new WorkerFanoutError(
@@ -80,12 +91,21 @@ export function planFanout(input: {
 				`delegate slices must declare from 2 through ${MAX_FANOUT_PARTITION_SLICES} slices; a single task is an ordinary start`,
 			);
 		}
-		memberInputs = slices.map((slice) => ({ memberId: slice.id.trim(), brief: slice.instructions }));
+		memberInputs = slices.map((slice) => ({ memberId: slice.id.trim(), brief: slice.instructions, slice }));
 		for (const member of memberInputs) {
 			if (!isFanoutMemberId(member.memberId)) {
 				throw new WorkerFanoutError(
 					"fanout_slice_id_invalid",
 					`delegate slice id '${member.memberId}' must be 1-24 letters, digits, '.', '_' or '-'`,
+				);
+			}
+			if (
+				member.slice?.files &&
+				(member.slice.files.length === 0 || member.slice.files.some((file) => !file.trim()))
+			) {
+				throw new WorkerFanoutError(
+					"fanout_write_scope_invalid",
+					`Slice '${member.memberId}' needs non-empty files.`,
 				);
 			}
 			if (!member.brief?.trim()) {
@@ -108,6 +128,28 @@ export function planFanout(input: {
 	if (new Set(declared).size !== declared.length) {
 		throw new WorkerFanoutError("fanout_slice_id_duplicate", "delegate slice ids must be unique");
 	}
+	const dependencies = new Map(
+		memberInputs.map(({ memberId, slice }) => {
+			const required = slice?.dependsOn?.map((id) => id.trim()) ?? [];
+			if (new Set(required).size !== required.length) {
+				throw new WorkerFanoutError("fanout_dependency_invalid", `Slice '${memberId}' repeats a dependency.`);
+			}
+			return [memberId, required];
+		}),
+	);
+	const complete = new Set<string>();
+	const visit = (id: string, visiting: Set<string>) => {
+		const required = dependencies.get(id);
+		if (visiting.has(id) || id.trim().length === 0 || !required) {
+			throw new WorkerFanoutError("fanout_dependency_invalid", `Invalid or cyclic dependency at slice '${id}'.`);
+		}
+		if (complete.has(id)) return;
+		visiting.add(id);
+		for (const predecessor of required) visit(predecessor, visiting);
+		visiting.delete(id);
+		complete.add(id);
+	};
+	for (const id of declared) visit(id, new Set());
 	const members = memberInputs.map((member): FanoutPlanMember => {
 		const membership: FanoutMembership = { groupId, kind, memberId: member.memberId, declared };
 		const others = declared.filter((id) => id !== member.memberId).join(", ");
@@ -122,7 +164,12 @@ export function planFanout(input: {
 				`delegate fan-out member '${member.memberId}' would exceed ${MAX_WORKER_BRIEF_CHARS} characters of instructions; shorten the shared instructions or the slice`,
 			);
 		}
-		return { memberId: member.memberId, instructions: full };
+		return {
+			memberId: member.memberId,
+			instructions: full,
+			slice: member.slice,
+			dependsOn: dependencies.get(member.memberId),
+		};
 	});
 	return { groupId, kind, declared, members };
 }

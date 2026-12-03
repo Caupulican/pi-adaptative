@@ -107,7 +107,11 @@ import {
 	MAX_WORKER_CLAIM_CHANGED_FILES,
 	MAX_WORKER_CLAIM_TERMINAL_ATTEMPT_ID_CHARS,
 } from "./worker-claim.ts";
-import { type WorkerContextForkSnapshot, WorkerContextForkStore } from "./worker-context-fork-store.ts";
+import {
+	openWorkerBirthContext,
+	readWorkerBirthView,
+	type WorkerContextForkSnapshot,
+} from "./worker-context-fork-store.ts";
 import {
 	advanceWorkerSessionHeadAfterOwnedAppend,
 	readWorkerConversationFileRevision,
@@ -671,15 +675,6 @@ function assertProjectConversationAccess(
 		assertSpecialistContextClaim(metadata.projectContext.ownership, claim);
 }
 
-function openWorkerBirthContext(
-	orchestrationHome: OrchestrationHome,
-	parentSessionId: string,
-	logicalAgentId: string,
-	reference: WorkerContextForkReference,
-): WorkerContextForkSnapshot {
-	return new WorkerContextForkStore({ orchestrationHome, parentSessionId }).open({ logicalAgentId, reference });
-}
-
 /**
  * Verify the immutable message prefix and optionally close only the safe append-prefix crash window.
  * A partial prefix may contain no custom/compaction/attempt state: birth messages must land first.
@@ -940,6 +935,9 @@ export class WorkerConversation {
 	getBirthContextForkReference(): WorkerContextForkReference | undefined {
 		const reference = this.core.metadataState?.birthContextForkReference;
 		return reference ? structuredClone(reference) : undefined;
+	}
+	readBirthView() {
+		return readWorkerBirthView(this.roots?.orchestrationHome, this.core.metadataState);
 	}
 
 	private get providerHistory(): WorkerTranscriptProviderHistory {

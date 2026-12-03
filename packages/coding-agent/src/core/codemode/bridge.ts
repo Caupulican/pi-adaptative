@@ -4,6 +4,7 @@
 
 import type { ImageContent } from "@caupulican/pi-ai";
 import { formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
+import { createAssignBatchBinder } from "../tools/assign-batch-context.ts";
 import { type NestedCallHost, type NestedCallOutcome, startNestedCall } from "../tools/nested-tool-call.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import {
@@ -144,6 +145,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 	const { controller: runAbort, unlink: unlinkParentAbort } = linkParentAbort(options.signal);
 	const ledger = new CodeModeLedger(options.onProgress);
 	const scheduler = new CodeModeScheduler();
+	const bindAssignBatch = createAssignBatchBinder();
 	const inflight = new Set<Promise<void>>();
 	const callTimers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -251,21 +253,26 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 			callTimers.add(callTimer);
 			const callSignal = AbortSignal.any([runAbort.signal, callTimeout.signal]);
 			const id = `${options.parentToolCallId}#${n}`;
-			const policy = classifyCallPolicy(toolName, initialTool);
-
+			const policy = classifyCallPolicy(toolName, initialTool, rawRecord);
+			const executionSignal =
+				policy.kind === "parallel_dispatch" && toolName === "assign"
+					? bindAssignBatch(callSignal, { type: "toolCall", id, name: toolName, arguments: rawRecord })
+					: callSignal;
 			try {
 				return await scheduler.schedule({
 					policy,
 					signal: callSignal,
 					defaultCwd: options.cwd,
-					isParallelReadStillValid: () => {
+					isParallelPolicyStillValid: () => {
 						const currentTool = options.host.resolveTool(toolName);
+						if (policy.kind === "parallel_dispatch")
+							return currentTool !== undefined && currentTool === initialTool;
 						return (
 							isCodeModeReadOnlyTool(toolName, currentTool) && !isCodeModeMutatingTool(toolName, currentTool)
 						);
 					},
 					admitCall: () =>
-						startNestedCall(options.host, options.parentToolCallId, id, toolName, rawRecord, callSignal),
+						startNestedCall(options.host, options.parentToolCallId, id, toolName, rawRecord, executionSignal),
 					onNonReadOnly: () => ledger.markNonReadOnly(),
 					onBodySettled: (started, outcome) => {
 						if (started.isMutation && outcome.bodySucceeded) {

@@ -2,6 +2,7 @@
 
 ### Fixed
 
+- Requests with a shared cache prefix briefly wait for one writer. Failed writes make room for the next request, and slow writers stop holding followers after five seconds.
 - Tool search loads deferred tools on demand. Supported Codex models can use native search.
 - Anthropic can cache tool definitions separately when there is room alongside existing conversation cache markers.
 

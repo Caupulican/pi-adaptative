@@ -4,7 +4,6 @@ import { compact, estimateContextTokens } from "../../kernel/compaction/compacti
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentContextPlan, AgentContextPlanRequest, AgentContextWire } from "../../kernel/index.ts";
 import type { FollowUpState, RequestPreflightContext } from "../../kernel/loop-config.ts";
-import { estimateProviderRequestTokens } from "../../kernel/provider-request-estimator.ts";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import type { SessionRequestSnapshotInput } from "../../kernel/session/session-manager.ts";
 import { sanitizeToolFailureContext } from "../../kernel/tool-failure-memory.ts";
@@ -47,6 +46,7 @@ import { createWorkerHostTools, WORKER_HOST_TOOL_NAMES } from "./worker-host-too
 import { appendWorkerKnowledgeContext } from "./worker-knowledge-context.ts";
 import type { WorkerLifecycle } from "./worker-lifecycle.ts";
 import { type NativeWriteCompletion, WorkerMutationEvidence } from "./worker-mutation-evidence.ts";
+import { estimateWorkerPrefixTokens, markWorkerBirthBoundary, reserveWorkerPrefix } from "./worker-prefix-warmer.ts";
 import { runProviderCompletionWithBackoff } from "./worker-provider-backoff.ts";
 import {
 	callbackEvidencedCompletion,
@@ -895,7 +895,8 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 						const attemptProviderCompletion = async (): Promise<IsolatedCompletionResult> => {
 							const transcriptCommit = options.conversation.beginTranscriptCommit();
 							history = transcriptCommit.history;
-							workerCache = cacheOptions(history, earlierSession !== undefined);
+							const birth = options.conversation.readBirthView();
+							workerCache = cacheOptions(history, earlierSession !== undefined, birth);
 							const historyLength = history.length;
 							const transcriptCursor = transcriptCommit.cursor;
 							const durableCallbackMessages: WorkerTranscriptMessage[] = [];
@@ -1034,6 +1035,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 									}),
 								);
 								let result: IsolatedCompletionResult;
+								let warmup: Awaited<ReturnType<typeof reserveWorkerPrefix>>;
 								const requestPrefix = options.conversation.requestPrefix(history, transcriptCursor);
 								try {
 									result = await runIsolatedCompletion({
@@ -1042,6 +1044,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 										returnMessageSuffix: true,
 										systemPrompt,
 										history,
+										mapProviderMessages: birth ? (rows) => markWorkerBirthBoundary(rows, birth) : undefined,
 										messages: [],
 										model: options.model,
 										thinkingLevel: options.thinkingLevel,
@@ -1053,7 +1056,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 										requestPreflight: (request) => providerTurn.requestPreflight(request),
 										// One durable request_snapshot per accepted provider request, so the worker's
 										// request start and reasoning level survive in its own conversation.
-										onProviderRequestSnapshot: (context) => {
+										onProviderRequestSnapshot: async (context) => {
 											signal.throwIfAborted();
 											assertProviderTurn();
 											if (currentRequest && currentRequest.callIds.size > 0 && !currentRequest.persisted)
@@ -1068,6 +1071,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 											};
 											const firstRequest = lastRequest === undefined;
 											lastRequest = { snapshot, openedAt: Date.now() };
+											if (firstRequest) warmup = await reserveWorkerPrefix(context, signal);
 											lastSent = {
 												model: context.model as Model<Api>,
 												context: context.context,
@@ -1080,13 +1084,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 											options.observeWorkerRequest?.(
 												options.agentId,
 												snapshot,
-												firstRequest
-													? estimateProviderRequestTokens({
-															systemPrompt: context.context.systemPrompt,
-															tools: context.context.tools,
-															messages: [],
-														})
-													: undefined,
+												firstRequest ? estimateWorkerPrefixTokens(context.context) : undefined,
 											);
 										},
 										beforeToolCall: async (context, toolSignal) => {
@@ -1203,6 +1201,10 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 												assertProviderTurn();
 												if (message.role === "assistant" && origin !== "local") {
 													requireRequest(currentRequest?.requestId);
+													warmup?.release(
+														message.stopReason !== "error" && message.stopReason !== "aborted",
+													);
+													warmup = undefined;
 													providerTurn.accountAssistantUsage(message.usage);
 													options.toolSurface.gateway?.flushUsage();
 													// Every provider response, tool use included, against the history its request carried
@@ -1461,6 +1463,8 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 									if (signal.aborted) throw error;
 									if (callbackFailed) throw workerCompletionCallbackFailure(callbackFailure);
 									throw error;
+								} finally {
+									warmup?.release(false);
 								}
 								try {
 									options.toolSurface.assertHealthy();

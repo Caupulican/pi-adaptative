@@ -58,6 +58,14 @@ export type WorktreeSyncCode =
  * refusal is about specific files (dirty files, conflict markers); `holder` identifies the
  * integration-lock holder on `lock_busy`.
  */
+export interface WorktreeSyncEngineOptions {
+	/** Overrides default-branch resolution; unset resolves local `main`, then `master` (D13). */
+	mainBranchOverride?: string;
+	/** Active-lane ceiling; `create_lane` refuses beyond it. */
+	maxLanes: number;
+	linkDependencies?: boolean;
+}
+
 export interface WorktreeSyncRefusal<C extends WorktreeSyncCode = WorktreeSyncCode> {
 	code: C;
 	message: string;

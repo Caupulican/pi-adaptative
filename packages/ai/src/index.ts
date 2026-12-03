@@ -8,6 +8,11 @@ export * from "./image-support.ts";
 export * from "./images.ts";
 export * from "./images-api-registry.ts";
 export * from "./models.ts";
+export {
+	acquirePromptCacheWrite,
+	markSharedWorkerPrefix,
+	type PromptCacheWriteReservation,
+} from "./prompt-cache-reservation.ts";
 export type { BedrockOptions, BedrockThinkingDisplay } from "./providers/amazon-bedrock.ts";
 export type { AnthropicEffort, AnthropicOptions, AnthropicThinkingDisplay } from "./providers/anthropic.ts";
 export * from "./providers/anthropic-account.ts";

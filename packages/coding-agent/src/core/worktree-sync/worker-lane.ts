@@ -9,12 +9,12 @@
  *
  * Eligibility is a precondition of a CORRECT lane, not a policy veto: a lane is a fresh checkout of main, so it
  * is only the same code the worker would have seen when the root's checkout is on main, has no uncommitted or
- * untracked changes (they would be invisible in the lane), and keeps no installed dependencies in the checkout
+ * untracked changes (they would be invisible in the lane), and can use its installed dependencies in the lane
  * (a fresh worktree has none, so the worker could not run the project's checks). Otherwise the worker runs in
  * the shared checkout exactly as before, with attribution (see docs/worktree-sync.md), and the reason is
  * returned so the host can state it.
  *
- * Read-only here, apart from `createLane` (the engine's own call). Nothing in this module deletes anything.
+ * Optional dependency links are admitted only when their targets are demonstrably read-only.
  */
 
 import { existsSync } from "node:fs";
@@ -32,6 +32,7 @@ import {
 import { WORKTREE_LANE_KEY_PATTERN } from "./lane-binding.ts";
 import { bindRegisteredLaneWorker } from "./lane-ownership.ts";
 import { listLanes, readLane, readLaneSync, type SyncStorePaths, syncStorePaths } from "./store.ts";
+import { linkWorkerDependencies, readOnlyDependencies } from "./worker-dependency-links.ts";
 
 /** Directories whose presence in the checkout means the project's dependencies are installed in-tree. */
 const INSTALLED_DEPENDENCY_DIRECTORIES = ["node_modules", ".venv", "venv"] as const;
@@ -96,7 +97,8 @@ export async function createWorkerLane(
 			message: `the checkout is not on ${context.mainBranch}, so a lane would start from different code`,
 		};
 	}
-	if (INSTALLED_DEPENDENCY_DIRECTORIES.some((name) => existsSync(join(context.topLevel, name)))) {
+	const dependencies = INSTALLED_DEPENDENCY_DIRECTORIES.filter((name) => existsSync(join(context.topLevel, name)));
+	if (dependencies.length && !deps.options.linkDependencies) {
 		return {
 			kind: "shared",
 			reason: "dependencies_installed_in_checkout",
@@ -119,8 +121,23 @@ export async function createWorkerLane(
 			message: "the checkout has uncommitted or untracked changes a lane would not contain",
 		};
 	}
+	if (dependencies.length && !(await readOnlyDependencies(context.topLevel, dependencies, deps.signal))) {
+		return {
+			kind: "shared",
+			reason: "dependencies_installed_in_checkout",
+			message: "dependency links require ignored directories on read-only mounts",
+		};
+	}
 	const created = await createLane(deps, { requirementId });
 	if (created.code !== "ok") return { kind: "shared", reason: created.code, message: created.message };
+	try {
+		await linkWorkerDependencies(deps, context.topLevel, created.lane.worktreePath, dependencies);
+	} catch (error) {
+		// Cleanup needs its own lifetime even if the caller stopped during link creation.
+		await discardUnusedWorkerLane({ ...deps, signal: undefined }, created.lane.worktreePath);
+		deps.signal?.throwIfAborted();
+		return { kind: "shared", reason: "git_error", message: error instanceof Error ? error.message : String(error) };
+	}
 	return { kind: "isolated", laneKey: created.lane.laneKey, worktreePath: created.lane.worktreePath };
 }
 

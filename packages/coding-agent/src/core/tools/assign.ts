@@ -1,6 +1,7 @@
 import { Type } from "typebox";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentToolResult } from "../../kernel/types.ts";
+import { markNativeParallelDispatch } from "../codemode/receipt.ts";
 import {
 	MAX_TASK_DONE_CHARS,
 	MAX_TASK_GOAL_CHARS,
@@ -10,6 +11,7 @@ import {
 } from "../comms/comms-records.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../orchestration/worker-brief-attachment.ts";
+import { assignBatchContext } from "./assign-batch-context.ts";
 import { ASSIGN_TOOL_NAME, WORKER_BRIEF_GUIDANCE } from "./assign-tool-name.ts";
 import {
 	type DelegateErrRecord,
@@ -135,7 +137,7 @@ function assignRefusal(result: AgentToolResult<unknown>): AgentToolResult<unknow
  * `start` does, with the host's defaults filled in.
  */
 export function createAssignToolDefinition(delegate: ToolDefinition): ToolDefinition<typeof schema> {
-	return {
+	return markNativeParallelDispatch<ToolDefinition<typeof schema>>({
 		name: ASSIGN_TOOL_NAME,
 		label: "Assign",
 		description:
@@ -154,31 +156,44 @@ export function createAssignToolDefinition(delegate: ToolDefinition): ToolDefini
 			},
 		},
 		async execute(toolCallId, input, signal, onUpdate, ctx) {
-			const files = input.files?.filter((file) => file.trim().length > 0);
-			const goal = goalLineOf(input.task);
-			harnessLog.info("delegation", "work was assigned", {
-				taskChars: input.task.length,
-				files: files?.length ?? 0,
-				deep: input.deep === true,
-			});
-			const result = await delegate.execute(
-				toolCallId,
-				{
-					action: "start",
-					// A one-line task is the brief's goal, so the done-when and out-of-scope lines travel as record fields
-					// the worker reads and the result's proof sheet repeats; a longer task is folded into plain words.
-					...(isBriefGoal(goal) ? { goal } : { instructions: input.task }),
-					...(input.context ? { note: input.context } : {}),
-					...(input.doneWhen ? { doneWhen: input.doneWhen } : {}),
-					...(input.outOfScope && input.outOfScope.length > 0 ? { outOfScope: input.outOfScope } : {}),
-					...(files && files.length > 0 ? { writePaths: files } : { readOnly: true }),
-					...(input.deep === true ? { thinkingLevel: "high" } : {}),
-				},
-				signal,
-				onUpdate,
-				ctx,
-			);
-			return result.isError ? assignRefusal(result) : result;
+			const batch = assignBatchContext(toolCallId, signal);
+			try {
+				const files = input.files?.filter((file) => file.trim().length > 0);
+				const goal = goalLineOf(input.task);
+				harnessLog.info("delegation", "work was assigned", {
+					taskChars: input.task.length,
+					files: files?.length ?? 0,
+					deep: input.deep === true,
+				});
+				const parallelWork = batch && (await batch.intent());
+				signal?.throwIfAborted();
+				const result = await delegate.execute(
+					toolCallId,
+					{
+						action: "start",
+						// A one-line task is the brief's goal, so the done-when and out-of-scope lines travel as record fields
+						// the worker reads and the result's proof sheet repeats; a longer task is folded into plain words.
+						...(isBriefGoal(goal) ? { goal } : { instructions: input.task }),
+						...(input.context ? { note: input.context } : {}),
+						...(input.doneWhen ? { doneWhen: input.doneWhen } : {}),
+						...(input.outOfScope && input.outOfScope.length > 0 ? { outOfScope: input.outOfScope } : {}),
+						...(files && files.length > 0 ? { writePaths: files } : { readOnly: true }),
+						...(input.deep === true ? { thinkingLevel: "high" } : {}),
+						...(parallelWork ? { parallelWork } : {}),
+					},
+					signal,
+					onUpdate,
+					ctx,
+				);
+				const details = result.details as
+					| { started?: boolean; agentId?: string; agentIds?: string[]; laneId?: string }
+					| undefined;
+				const agentId = details?.agentId ?? details?.agentIds?.[0] ?? details?.laneId;
+				if (details?.started && agentId) batch?.settle(agentId);
+				return result.isError ? assignRefusal(result) : result;
+			} finally {
+				batch?.settle();
+			}
 		},
-	};
+	});
 }

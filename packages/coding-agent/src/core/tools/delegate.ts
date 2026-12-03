@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { type Static, Type } from "typebox";
+import type { ExecutionContext } from "../../kernel/index.ts";
 import { stringifySessionJson } from "../../kernel/session/session-json.ts";
 import { formatWallClockCap } from "../autonomy/bounded-completion.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
+import { markNativeParallelDispatch } from "../codemode/receipt.ts";
 import {
 	COMMS_RECORD_VERSION,
 	type CommsResultEnvelope,
@@ -45,10 +47,13 @@ import { MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES } from "../delegation/worker-conver
 import { describeWorkerModelMoves, type WorkerModelMove } from "../delegation/worker-credential-health.ts";
 import {
 	MAX_PARALLEL_WORK_JUSTIFICATION_LENGTH,
+	MAX_WORKER_AUTHORITY_WRITE_PATHS,
 	parseWorkerParallelWorkIntent,
 	type WorkerDelegationRequest,
+	type WorkerFanoutAdmissionMember,
 } from "../delegation/worker-delegation-request.ts";
-import { formatFanoutGroupLine, planFanout, WorkerFanoutError } from "../delegation/worker-fanout.ts";
+import { formatFanoutGroupLine } from "../delegation/worker-fanout.ts";
+import { compactWorkerClaim, UNTRUSTED_WORKER_OUTPUT } from "../delegation/worker-fanout-aggregate.ts";
 import {
 	FANOUT_MEMBER_ID_PATTERN,
 	MAX_FANOUT_MEMBER_ID_CHARS,
@@ -82,6 +87,7 @@ import {
 	type DelegateEventToolDetails,
 	executeDelegateEventAction,
 } from "./delegate-events.ts";
+import { executeDelegateFanoutStart } from "./delegate-fanout-dispatch.ts";
 import { inboxReplyPageJson } from "./delegate-inbox-page.ts";
 import {
 	type DelegateModelResolver,
@@ -111,6 +117,7 @@ import {
 	type DelegateStatusDependencies,
 	type DelegateStatusToolDetails,
 	executeDelegateStatusAction,
+	formatDelegateFanoutStatus,
 } from "./delegate-status.ts";
 import { handoffSummary, handoffWorkerReceipt, interruptWorkerReceipt } from "./delegate-worker-lifecycle.ts";
 import { emptyOrchestrationCall, renderOrchestrationToolResult } from "./orchestration-panel.ts";
@@ -225,7 +232,7 @@ function createDelegateSchema(actions: readonly DelegateAction[]) {
 						maxLength: MAX_WORKER_AUTHORITY_PATH_LENGTH,
 					}),
 					{
-						maxItems: 16,
+						maxItems: MAX_WORKER_AUTHORITY_WRITE_PATHS,
 						description: "Extra absolute roots the worker may write besides its cwd.",
 					},
 				),
@@ -321,6 +328,20 @@ function createDelegateSchema(actions: readonly DelegateAction[]) {
 								minLength: 1,
 								maxLength: MAX_WORKER_BRIEF_CHARS,
 							}),
+							files: Type.Optional(
+								Type.Array(Type.String({ minLength: 1 }), {
+									minItems: 1,
+									maxItems: MAX_WORKER_AUTHORITY_WRITE_PATHS,
+								}),
+							),
+							readOnly: Type.Optional(Type.Boolean()),
+							model: Type.Optional(Type.String({ minLength: 1 })),
+							dependsOn: Type.Optional(
+								Type.Array(Type.String({ minLength: 1 }), {
+									maxItems: MAX_FANOUT_PARTITION_SLICES,
+									uniqueItems: true,
+								}),
+							),
 						},
 						{ additionalProperties: false },
 					),
@@ -1422,6 +1443,12 @@ type DelegateStartOutcome =
 
 export interface DelegateToolDependencies {
 	resolveWorkerModelReference?: DelegateModelResolver;
+	getDispatchCwd?(): string;
+	withFanoutExecutionContext?<T>(
+		operation: (context: ExecutionContext) => Promise<T>,
+		signal?: AbortSignal,
+	): Promise<T>;
+	checkFanoutRoom?(members: readonly WorkerFanoutAdmissionMember[]): string | undefined;
 	startWorkerDelegation?: (
 		args: WorkerDelegationRequest,
 		signal?: AbortSignal,
@@ -1899,153 +1926,6 @@ function buildDelegateStartRequest(input: {
 	};
 }
 
-/**
- * `delegate start` with `slices` or `race`: one ordinary start per member under one fan-out group. Every
- * member passes the same admission as any start (grant, fleet caps, verifier headroom, budgets, the
- * queue); the group only adds the declaration up front, a headroom check for all members before the
- * first starts, and attribution afterwards. A member the host refuses is reported, never retried
- * around, and a partition still lists it as a slice with no result.
- */
-async function executeDelegateFanoutStart(args: {
-	deps: DelegateToolDependencies;
-	caller: DelegateCaller;
-	toolCallId: string;
-	input: ResolvedDelegateToolInput;
-	instructions: string;
-	requirementIds: readonly string[];
-	dependsOnTaskIds: readonly string[] | undefined;
-	signal: AbortSignal | undefined;
-}): Promise<{ content: Array<{ type: "text"; text: string }>; details: DelegateToolDetails; isError?: true }> {
-	const { deps, caller, input } = args;
-	const fail = (text: string, skipReason: string) =>
-		refusalResult(delegateRejection(skipReason, text), { started: false, action: "start" as const, skipReason });
-	if (caller.kind !== "session_root") {
-		return fail("delegate slices/race are available only to the session root", "root_only_action");
-	}
-	const startWorker = deps.startWorkerDelegation;
-	if (!startWorker) {
-		return fail(
-			"delegate slices/race need the asynchronous worker wiring; start the workers one by one instead",
-			"fanout_unavailable",
-		);
-	}
-	const replayScope = deps.resolveMessageReplayScope?.();
-	const groupId = `fo-${createHash("sha256")
-		.update("pi-delegate-fanout-v1\0")
-		.update(replayScope?.sessionId ?? "")
-		.update("\0")
-		.update(args.toolCallId)
-		.digest("hex")
-		.slice(0, 8)}`;
-	let plan: ReturnType<typeof planFanout>;
-	try {
-		plan = planFanout({
-			groupId,
-			instructions: args.instructions,
-			declaration: {
-				...(input.slices ? { slices: input.slices } : {}),
-				...(input.race !== undefined ? { race: input.race } : {}),
-			},
-		});
-	} catch (error) {
-		if (error instanceof WorkerFanoutError) return fail(`delegate not started: ${error.message}`, error.skipReason);
-		throw error;
-	}
-	const started: { memberId: string; record: LaneRecord }[] = [];
-	const refused: { memberId: string; reason: string }[] = [];
-	for (const [index, member] of plan.members.entries()) {
-		args.signal?.throwIfAborted();
-		const base = buildDelegateStartRequest({
-			instructions: member.instructions,
-			toolInput: input,
-			requirementIds: args.requirementIds,
-			...(replayScope
-				? {
-						messageReplayKey: messageIdempotencyKey(
-							caller,
-							replayScope,
-							`${args.toolCallId}#${member.memberId}`,
-							"start",
-							"session",
-						),
-					}
-				: {}),
-			...(args.dependsOnTaskIds ? { dependsOnTaskIds: args.dependsOnTaskIds } : {}),
-		});
-		const request: WorkerDelegationRequest = {
-			...base,
-			// A member is deliberately a separate context beside its siblings and any compatible specialist.
-			parallelWork: {
-				independentOf: started.flatMap(({ record }) => [record.agentId ?? record.laneId]),
-				justification: `fan-out ${groupId} member ${member.memberId}`,
-			},
-			fanoutRemaining: plan.members.length - index,
-		};
-		try {
-			const outcome = await startWorker(request, args.signal);
-			if (outcome.started) started.push({ memberId: member.memberId, record: outcome.record });
-			else refused.push({ memberId: member.memberId, reason: outcome.skipReason });
-		} catch (error) {
-			if (args.signal?.aborted) throw error;
-			refused.push({
-				memberId: member.memberId,
-				reason: (error instanceof Error ? error.message : String(error)).slice(0, 200),
-			});
-		}
-	}
-	const members = plan.members.map(({ memberId }) => {
-		const hit = started.find((entry) => entry.memberId === memberId);
-		const miss = refused.find((entry) => entry.memberId === memberId);
-		return {
-			memberId,
-			...(hit ? { laneId: hit.record.laneId, agentId: hit.record.agentId ?? hit.record.laneId } : {}),
-			...(miss ? { skipReason: miss.reason } : {}),
-		};
-	});
-	if (started.length === 0) {
-		const firstReason = refused[0]?.reason ?? "not_started";
-		return refusalResult(delegateStartRejection(firstReason), {
-			started: false,
-			action: "start",
-			skipReason: firstReason,
-			fanout: { groupId, kind: plan.kind, members },
-		});
-	}
-	const queuedLine = started.some(({ record }) => record.status === "queued")
-		? renderCommsStateLine(["QUEUED"])
-		: undefined;
-	const noun = plan.kind === "partition" ? "slices" : "candidates";
-	const lines = [
-		`fan-out ${groupId} (${plan.kind}, ${plan.members.length} ${noun}): ${started.length} started`,
-		...started.map(
-			({ memberId, record }) =>
-				`- ${memberId}: lane ${record.laneId} agent ${record.agentId ?? record.laneId} (${record.status})`,
-		),
-		...refused.map(({ memberId, reason }) => `- ${memberId}: NOT STARTED (${reason})`),
-		...(refused.length > 0 && plan.kind === "partition"
-			? [
-					"No worker covers the slices that did not start: the group reports each as a coverage gap. Start them separately if the work is still needed.",
-				]
-			: []),
-		plan.kind === "partition"
-			? "Coverage: delegate status lists the group and every terminal handoff carries its line; a slice with no accepted result is a finding, never a block on other work."
-			: "Race: the first accepted result wins and the host cancels the other candidates; each terminal handoff carries the outcome.",
-		...(queuedLine ? [queuedLine] : []),
-	];
-	const first = started[0]?.record;
-	return {
-		content: [{ type: "text", text: lines.join("\n") }],
-		details: {
-			started: true,
-			action: "start",
-			agentIds: started.map(({ record }) => record.agentId ?? record.laneId),
-			...(first ? { laneId: first.laneId, status: first.status } : {}),
-			...(queuedLine ? { h: ["QUEUED" as const] } : {}),
-			fanout: { groupId, kind: plan.kind, members },
-		},
-	};
-}
-
 export function createDelegateToolDefinition(deps: DelegateToolDependencies): ToolDefinition {
 	const caller = normalizeDelegateCaller(deps.caller);
 	const isAsyncWiring = deps.startWorkerDelegation !== undefined;
@@ -2055,7 +1935,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 	const availableActions = availableDelegateActions(caller, deps);
 	// One window of refused calls per session and caller: a definition is built for exactly one of each.
 	const rejections = new RepeatedRejectionDetector();
-	return {
+	return markNativeParallelDispatch<ToolDefinition>({
 		name: "delegate",
 		label: "delegate",
 		description: [
@@ -2136,6 +2016,12 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 							action,
 							skipReason: "worker_status_unavailable",
 						});
+					}
+					if (action === "status" && /^fo-[0-9a-f]{8}$/u.test(input.laneId?.trim() ?? "")) {
+						const group = deps.workerAgentControl
+							?.getWorkerFanoutGroups?.()
+							.find((item) => item.groupId === input.laneId?.trim());
+						if (group) return formatDelegateFanoutStatus(group, deps.status, deps.workerAgentControl);
 					}
 					const readLastText = deps.workerAgentControl?.readWorkerAgentLastText?.bind(deps.workerAgentControl);
 					const status = {
@@ -2502,13 +2388,43 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 									},
 									signal,
 								);
+						const terminal = new Set(waited.terminalAttemptIds);
+						const port = deps.status;
+						const records =
+							port
+								?.getLaneRecords()
+								.filter(({ attemptId }) => attemptId !== undefined && terminal.has(attemptId)) ?? [];
+						const enriched = waited.statuses.map((status) => {
+							const claim =
+								port &&
+								compactWorkerClaim(
+									records.find(
+										(record) =>
+											(record.agentId && record.agentId === status.agentId) ||
+											record.laneId === status.laneId,
+									),
+									port,
+								);
+							return claim
+								? {
+										...status,
+										claimSummary: claim.claimSummary,
+										changedFiles: claim.changedFiles,
+										findingsCount: claim.findingsCount,
+										blockers: claim.blockers,
+									}
+								: status;
+						});
 						return {
 							content: [
 								{
 									type: "text" as const,
-									text: boundedDelegateControlCollectionJson(waited.statuses, (statuses, omittedCount) => {
+									text: boundedDelegateControlCollectionJson(enriched, (statuses, omittedCount) => {
 										const includedAgentIds = new Set(statuses.map(({ agentId }) => agentId));
 										return {
+											...(statuses.some((status) => "claimSummary" in status)
+												? { evidenceBoundary: UNTRUSTED_WORKER_OUTPUT }
+												: {}),
 											statuses,
 											updatedAgentIds: waited.updatedAgentIds.filter((agentId) =>
 												includedAgentIds.has(agentId),
@@ -3123,9 +3039,37 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 						toolCallId,
 						input,
 						instructions,
-						requirementIds,
-						dependsOnTaskIds,
 						signal,
+						buildRequest: (member, dependencies, scope) =>
+							buildDelegateStartRequest({
+								instructions: member.instructions,
+								toolInput: {
+									...input,
+									...member.scope,
+									readOnly:
+										member.slice?.readOnly ?? (member.slice?.files?.length ? undefined : input.readOnly),
+								},
+								requirementIds,
+								dependsOnTaskIds: [...(dependsOnTaskIds ?? []), ...dependencies],
+								...(scope
+									? {
+											messageReplayKey: messageIdempotencyKey(
+												caller,
+												scope,
+												`${toolCallId}#${member.memberId}`,
+												"start",
+												"session",
+											),
+										}
+									: {}),
+							}),
+						refuse: (reason, message, fanout) =>
+							refusalResult(message ? delegateRejection(reason, message) : delegateStartRejection(reason), {
+								started: false,
+								action: "start",
+								skipReason: reason,
+								...(fanout ? { fanout } : {}),
+							}),
 					});
 				}
 				const anonymousReplayScope = deps.resolveMessageReplayScope?.();
@@ -3283,5 +3227,5 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 				);
 			}
 		}),
-	};
+	});
 }

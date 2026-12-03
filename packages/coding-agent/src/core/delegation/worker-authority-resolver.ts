@@ -55,7 +55,7 @@ import { BOT_MESSAGE_TOOL_NAME } from "./bot-message-contract.ts";
 import type { WorkerDelegationAuthorityRequest } from "./worker-delegation-request.ts";
 import { YOLO_WORKER_CAPABILITIES } from "./worker-execution-policy.ts";
 import { LEAF_WORKER_DELEGATION_LIMITS } from "./worker-fleet-limits.ts";
-import { resolveWorkerWorkspacePath } from "./worker-machine-scope.ts";
+import { resolveWorkerWorkspacePath, workerAuthorityPathBase } from "./worker-machine-scope.ts";
 import { workerDelegationLimitsOf } from "./worker-nested-start.ts";
 import type { ResolvedWorkerProfile } from "./worker-profile-resolver.ts";
 
@@ -1000,13 +1000,13 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 	const requestedWorkspacePath = input.authority?.path ?? input.base?.profile.workspacePath;
 	const workspacePath = requestedWorkspacePath
 		? resolveWorkerWorkspacePath(
-				(input.authority?.path ? input.executionCwd : undefined) ?? input.cwd ?? process.cwd(),
+				workerAuthorityPathBase(input.cwd ?? process.cwd(), input.authority?.path, input.executionCwd),
 				requestedWorkspacePath,
 			)
 		: undefined;
 	// Extra write roots are an explicit grant the caller (or an owner profile) names; the worker's own
 	// cwd is always writable, everything else is not unless it appears here.
-	const writeRootBase = (input.authority?.path ? input.executionCwd : undefined) ?? input.cwd ?? process.cwd();
+	const writeRootBase = workerAuthorityPathBase(input.cwd ?? process.cwd(), input.authority?.path, input.executionCwd);
 	const writePaths = [
 		...new Set([
 			...(input.base?.profile.writePaths ?? []),

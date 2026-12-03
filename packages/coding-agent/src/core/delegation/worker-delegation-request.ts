@@ -28,7 +28,7 @@ import type { ResolvedWorkerProfilePreset } from "./worker-profile-resolver.ts";
 import type { WorkerSavedIntent } from "./worker-saved-intent.ts";
 
 /** Upper bound on extra write roots one delegation may name. */
-const MAX_WORKER_AUTHORITY_WRITE_PATHS = 16;
+export const MAX_WORKER_AUTHORITY_WRITE_PATHS = 16;
 /** Upper bound on read roots one delegation may name. */
 const MAX_WORKER_AUTHORITY_READ_PATHS = 16;
 
@@ -375,12 +375,6 @@ export interface WorkerDelegationRequest {
 	 * describe different work, which is refused rather than silently started somewhere else.
 	 */
 	reuseAgentId?: string;
-	/**
-	 * Host-owned: this start is one member of a fan-out whose remaining members (this one included) all
-	 * still need an agent identity and, possibly, a queue slot. Admission judges fleet headroom for all
-	 * of them before this member starts, so a group does not start half of its members and then hit a cap.
-	 */
-	fanoutRemaining?: number;
 }
 
 /**
@@ -419,4 +413,14 @@ export function startsOwnWorker(request: WorkerDelegationRequest): boolean {
 			request.escalationOutcomeId ||
 			request.planStep,
 	);
+}
+
+/**
+ * Host-owned: a fan-out member still needs an agent identity and, possibly, a queue slot.
+ * Admission judges fleet headroom for all members before any starts, so a group does not start
+ * half of its members and then hit a cap. Declared predecessors make the member queue first.
+ */
+export interface WorkerFanoutAdmissionMember {
+	request: WorkerDelegationRequest;
+	dependencyGated: boolean;
 }

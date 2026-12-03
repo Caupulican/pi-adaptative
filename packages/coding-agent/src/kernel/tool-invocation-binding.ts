@@ -5,10 +5,11 @@ import type { Static, TSchema } from "typebox";
 import { captureExecutionContext, type ExecutionContext } from "./execution-context.ts";
 import type { ExecutionPathAuthority } from "./execution-paths.ts";
 import { getToolExecutionKey } from "./tool-failure-memory.ts";
-import type { AgentTool } from "./types.ts";
+import type { AgentTool, AgentToolInvocation } from "./types.ts";
 
 export interface BoundToolInvocation<TParameters extends TSchema = TSchema, TDetails = unknown> {
 	readonly tool: AgentTool<TParameters, TDetails>;
+	readonly invocation: AgentToolInvocation<TParameters, TDetails>;
 	readonly executionContext: ExecutionContext;
 	readonly executionScope: string;
 	readonly pathAuthority?: ExecutionPathAuthority;
@@ -41,6 +42,7 @@ export async function bindToolInvocation<TParameters extends TSchema, TDetails>(
 		const executionContext = captureExecutionContext(invocation.executionContext);
 		return {
 			tool: { ...tool, execute: invocation.execute.bind(invocation), failureRecovery: invocation.failureRecovery },
+			invocation,
 			executionContext,
 			executionScope: executionContextScope(executionContext),
 			pathAuthority: invocation.pathAuthority,

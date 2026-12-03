@@ -2,6 +2,7 @@ import { expect, it, vi } from "vitest";
 import { createSupervision } from "../src/core/agent-session-composition.ts";
 import { OperatorEventController } from "../src/core/operator-projection/operator-event-controller.ts";
 import { OperatorProjectionController } from "../src/core/operator-projection/operator-projection-controller.ts";
+import { ProgressObservationWindow } from "../src/core/supervision/progress-observation-window.ts";
 import {
 	type SteeringPlane,
 	WORKER_SUPERVISION_DECISION_IDS,
@@ -146,4 +147,37 @@ it("treats a new stall after recovery as a fresh steering episode", async () => 
 		"worker_progressing_normally",
 	);
 	expect((await supervisor.observe({ ...attempt, toolCalls: 10, isStalled: true }))?.action).toBe("steer_once");
+});
+
+it("uses a unique reason for a low-progress steer and reroutes a post-steer loop", async () => {
+	const supervisor = new WorkerSemanticSupervisor({ debounceMs: 0 });
+	const steering = await supervisor.observe({ ...attempt, isStalled: true });
+	expect(steering?.reason_codes?.filter((reason) => reason === "meaningful_progress_insufficient")).toHaveLength(1);
+	supervisor.noteSteering(attempt.attemptId, attempt.toolCalls);
+	await expect(
+		supervisor.observe({ ...attempt, toolCalls: 12, callsSinceLastChangeOrSteer: 7 }),
+	).resolves.toMatchObject({
+		action: "stop_and_reroute",
+		reason_codes: ["post_steer_no_new_progress"],
+	});
+});
+
+it.each([
+	["read", (index: number) => ({ path: "example.ts", offset: index * 100 + 1, limit: 100 })],
+	["grep", (index: number) => ({ path: "src", pattern: `export${index}`, glob: "*.ts" })],
+	["find", (index: number) => ({ path: "src", pattern: `**/file${index}.ts` })],
+	["edit", (index: number) => ({ path: "example.ts", oldText: `step ${index}`, newText: `step ${index + 1}` })],
+] as const)("counts distinct %s arguments on the same path as post-steer progress", async (name, args) => {
+	const window = new ProgressObservationWindow(0);
+	const supervisor = new WorkerSemanticSupervisor({ debounceMs: 0 });
+	const changed = new Set<string>();
+	const issues = new Set<string>();
+	for (let index = 0; index < 5; index++) window.record({ name, args: args(index), isError: false }, changed, issues);
+	supervisor.noteSteering(attempt.attemptId, 5);
+	for (let index = 5; index < 13; index++) {
+		const facts = window.record({ name, args: args(index), isError: false }, changed, issues);
+		expect(facts.callsSinceLastChangeOrSteer).toBe(0);
+		const verdict = await supervisor.observe({ ...attempt, ...facts });
+		expect(verdict?.reason_codes ?? []).not.toContain("post_steer_no_new_progress");
+	}
 });

@@ -189,6 +189,7 @@ import {
 	type WorkerAuthorityResolution,
 	type WorkerAuthorityResolutionInput,
 } from "./worker-authority-resolver.ts";
+import { workerBatchHeadroom, workerFleetRoomInput } from "./worker-batch-preflight.ts";
 import { allocateWorkerBirth } from "./worker-birth-allocation.ts";
 import {
 	boundedWorkerClaimStrings,
@@ -224,10 +225,11 @@ import {
 	parseWorkerParallelWorkIntent,
 	startsOwnWorker,
 	type WorkerDelegationRequest,
+	type WorkerFanoutAdmissionMember,
 } from "./worker-delegation-request.ts";
 import type { WorkerDelegationResourceSnapshot } from "./worker-delegation-resource-snapshot.ts";
 import { WORKER_DIRECTORY_PREFLIGHT_TIMEOUT_MS, WorkerDirectoryAdmission } from "./worker-directory-admission.ts";
-import { formatWorkerDispatchWait, WorkerDispatchScheduler } from "./worker-dispatch-scheduler.ts";
+import { WorkerDispatchScheduler } from "./worker-dispatch-scheduler.ts";
 import { admittedRerunPlacement, lanePlacementAt } from "./worker-escalation.ts";
 import {
 	buildWorkerExecutionPlan,
@@ -290,6 +292,7 @@ import {
 import type { WorkerNotificationCoordinator } from "./worker-notification-coordinator.ts";
 import { WorkerOutcomeFollowUp } from "./worker-outcome-follow-up.ts";
 import { workerHostScope } from "./worker-parent-ceiling.ts";
+import { sharedRootWorkerFork } from "./worker-prefix-warmer.ts";
 import { createLocalWorkerProcessOwnerId } from "./worker-process-owner.ts";
 import {
 	type ResolvedWorkerProfile,
@@ -297,6 +300,7 @@ import {
 	WorkerProfileResolver,
 } from "./worker-profile-resolver.ts";
 import { type WorkerProjectAdmission, WorkerProjectDirectory } from "./worker-project-directory.ts";
+import { withLiveWorkerQueue } from "./worker-queue-view.ts";
 import { startWorkerQueueWakes } from "./worker-queue-wakes.ts";
 import { assertQueuedWorkerContextRecoverable } from "./worker-queued-context-recovery.ts";
 import { recordWorkerReceiptAcceptance } from "./worker-receipt-acceptance.ts";
@@ -380,11 +384,6 @@ type PreparedWorkerRun = QueuedWorkerAttemptOutcome & {
 	/** Settles once the running worker's start credentials resolved or failed, with the moves made on the way. */
 	startSettled?: Promise<readonly WorkerModelMove[]>;
 };
-
-interface WorkerContextForkSource {
-	model: { provider: string; model: string };
-	messages: readonly AgentMessage[];
-}
 
 /** What the host knows about a running worker without asking the worker. */
 type InFlightWorkerLedger = {
@@ -700,7 +699,6 @@ export class WorkerDelegationController {
 			laneDirectory: (admission) => admission.executionPlan.cwd,
 			parentCeilingHolds: (admission) => admission.executionPlan.parentCeilingHolds,
 			discardLaneDirectory: (cwd) => this.laneIsolation?.discard(cwd),
-			fanoutHeadroomSkipReason: (request, remaining) => this.fanoutHeadroomSkipReason(request, remaining),
 			similarLaneIds: (request) =>
 				request.verificationOfTaskId || this.independentParallelIntent(request)
 					? []
@@ -2658,15 +2656,16 @@ export class WorkerDelegationController {
 	}
 
 	/** How many more workers on this admission's model the fleet has room for, now. */
-	private fleetRoom(admission: Extract<WorkerAdmission, { ok: true }>): number {
-		const writes = admission.executionContract.worker.authority.writePaths.length > 0;
-		const decision = this.fleet.localRoom({ model: admission.shipment.model, writes });
+	private fleetRoom(admission: FreshWorkerAdmission, objectiveId: string | undefined): number {
+		const decision = this.fleet.localRoom(workerFleetRoomInput(admission, objectiveId));
 		return decision.ok ? decision.room : 0;
 	}
 
 	/** That room for a start that skips the queue: none while the machine-wide emergency stop holds every new lane. */
-	private directStartRoom(admission: Extract<WorkerAdmission, { ok: true }>): number {
-		return isEmergencyStopEngaged(this.deps.getAgentDir()) ? 0 : this.fleetRoom(admission);
+	private directStartRoom(admission: FreshWorkerAdmission, request: WorkerDelegationRequest): number {
+		return isEmergencyStopEngaged(this.deps.getAgentDir())
+			? 0
+			: this.fleetRoom(admission, this.workerGoalBudgetOf(request));
 	}
 
 	/** The session's fleet scheduler, for owners that stop, resume or read its room. */
@@ -2802,14 +2801,15 @@ export class WorkerDelegationController {
 		};
 	}
 
-	/** Attach this generation's dispatch wait state to queued records; durable records never carry it. */
 	private withWaitReasons(records: LaneRecord[]): LaneRecord[] {
-		return records.map((record) => {
-			// A suspended attempt waiting to resume projects as running; only a queue entry has a wait state.
-			if (record.status !== "queued" && record.status !== "running") return record;
-			const wait = this.scheduler.getWaitState(record.laneId);
-			if (!wait) return record;
-			return { ...record, waitReason: formatWorkerDispatchWait(wait) };
+		return withLiveWorkerQueue(records, this.scheduler, this.lifecycle.getTaskRuntimeSnapshot().tasks, (laneId) => {
+			const running = this.inFlightLedgers.get(laneId);
+			return (
+				running && {
+					...running.getUsage(),
+					isolation: this.laneIsolation?.isLaneDirectory(running.cwd) ? "worktree" : "shared",
+				}
+			);
 		});
 	}
 
@@ -2909,7 +2909,11 @@ export class WorkerDelegationController {
 		mode: SanitizedContextForkMode,
 	): { view: boolean; messages: SanitizedContextForkMessage[] } {
 		const forked =
-			mode.kind === "none" ? [] : selectSanitizedContextFork(this.workerContextForkSource(request).messages, mode);
+			mode.kind === "none"
+				? []
+				: request.parentAgentId
+					? selectSanitizedContextFork(this.workerParentForkMessages(request.parentAgentId), mode)
+					: sharedRootWorkerFork(this.deps.getSessionManager(), mode);
 		const chat =
 			request.verificationOfTaskId || request.reviewOf ? undefined : this.deps.getContinuousChatBirthView?.();
 		return chat
@@ -2917,15 +2921,10 @@ export class WorkerDelegationController {
 			: { view: false, messages: forked };
 	}
 
-	private workerContextForkSource(request: WorkerDelegationRequest): WorkerContextForkSource {
-		const model = this.workerContextParentModel(request);
-		if (!request.parentAgentId) {
-			return { model, messages: this.deps.getSessionManager().buildSessionContext().messages };
-		}
-		const parent = this.lifecycle.getAgent(request.parentAgentId);
+	private workerParentForkMessages(agentId: string): AgentMessage[] {
+		const parent = this.lifecycle.getAgent(agentId);
 		if (!parent) throw new Error("Worker parent logical agent is missing.");
-		const conversation = this.conversations.open(agentConversation(this.conversationRoots(), parent));
-		return { model, messages: conversation.getProviderContext().messages };
+		return this.conversations.open(agentConversation(this.conversationRoots(), parent)).getProviderContext().messages;
 	}
 
 	private workerContextForkMode(
@@ -4015,6 +4014,11 @@ export class WorkerDelegationController {
 		return request.objectiveId === undefined ? goal : assertCurrentGoalObjective(request.objectiveId, goal);
 	}
 
+	private workerGoalBudgetOf(request: WorkerDelegationRequest): string | undefined {
+		const goal = this.goalForWorkerRequest(request);
+		return goal ? goalObjectiveId(goal.goalId) : (request.objectiveId ?? undefined);
+	}
+
 	/** Fresh unbound workers choose among profiles compiled by the mandatory host authority owner. */
 	private isWorkerRouteModelAvailable(model: Model<Api> | undefined): model is Model<Api> {
 		return (
@@ -4417,24 +4421,19 @@ export class WorkerDelegationController {
 		};
 	}
 
-	/** Fleet identity and queue headroom for `remaining` fan-out members, judged before any of them starts. */
-	private fanoutHeadroomSkipReason(request: WorkerDelegationRequest, remaining: number): string | undefined {
-		const pendingVerifiers = pendingVerifierSubjectTaskIds(this.lifecycle.getTaskRuntimeSnapshot());
-		if (
-			isCurrentVerificationSubject(
-				this.lifecycle.getTaskRuntimeSnapshot(),
-				request.verificationOfTaskId,
-				request.verificationOfAttemptId,
-			)
-		)
-			pendingVerifiers.delete(request.verificationOfTaskId!);
-		const fleetSkipReason = this.newWorkerFleetSkipReason(request, remaining + pendingVerifiers.size);
-		if (fleetSkipReason) return fleetSkipReason;
-		const admission = this.resolveWorkerAdmission(request);
-		const freeConcurrency = admission.ok ? this.directStartRoom(admission) : 0;
-		const queueSlotsNeeded = Math.max(0, remaining - freeConcurrency) + pendingVerifiers.size;
-		const queueSlotsFree = this.fleet.readyWindow() - this.scheduler.queuedCount;
-		return queueSlotsNeeded > queueSlotsFree ? "worker_dispatch_queue_full" : undefined;
+	/** Fleet identity and queue headroom for the whole fan-out before any member starts. */
+	fanoutHeadroomSkipReason(members: readonly WorkerFanoutAdmissionMember[]): string | undefined {
+		return workerBatchHeadroom(members, {
+			snapshot: this.lifecycle.getTaskRuntimeSnapshot(),
+			willReplay: ({ messageReplayKey }) => this.replayedWorkerAttempt(messageReplayKey) !== undefined,
+			resolve: (request) => this.resolveWorkerAdmission(request),
+			identitySkipReason: (request, slots) => this.newWorkerFleetSkipReason(request, slots),
+			canStartNow: ({ shipment }) => !this.contendsWithLocalForeground(shipment.model),
+			objectiveOf: (request) => this.workerGoalBudgetOf(request),
+			directStarts: (inputs) =>
+				isEmergencyStopEngaged(this.deps.getAgentDir()) ? 0 : this.fleet.localBatchStarts(inputs),
+			freeQueueSlots: this.fleet.readyWindow() - this.scheduler.queuedCount,
+		});
 	}
 
 	private captureWorkerRequest(request: WorkerDelegationRequest, existing = false): WorkerDelegationRequest {
@@ -4722,7 +4721,12 @@ export class WorkerDelegationController {
 
 		const contendsWithLocalForeground = this.contendsWithLocalForeground(shipment.model);
 		const dependencyGated = (request.taskContext?.dependsOnTaskIds.length ?? 0) > 0;
-		if (!preparedAdmission || dependencyGated || contendsWithLocalForeground || this.directStartRoom(admission) < 1) {
+		if (
+			!preparedAdmission ||
+			dependencyGated ||
+			contendsWithLocalForeground ||
+			this.directStartRoom(admission, request) < 1
+		) {
 			// A mandatory verifier is the continuation of an already admitted implementation, not a
 			// new owner request. Reserve its queue admission so a burst of ordinary work cannot strand
 			// the subject behind `independent_verification_required` with no terminal handoff.
@@ -4983,7 +4987,11 @@ export class WorkerDelegationController {
 		const { instructions, verifierShipment } = admission;
 		const { model, modelBinding } = admission.shipment;
 		const { profile: orchestrationProfile } = admission.shipment;
-		if (this.fleetRoom(admission) < 1) return { started: false, skipReason: "worker_delegation_already_running" };
+		const budgetObjectiveId = existingRecord
+			? this.lifecycle.getTask(existingRecord.laneId)?.task.objectiveId
+			: this.workerGoalBudgetOf(request);
+		if (this.fleetRoom(admission, budgetObjectiveId) < 1)
+			return { started: false, skipReason: "worker_delegation_already_running" };
 		const laneCapability = this.laneCapabilityProfile(model);
 		const retentionPolicy = workerConversationRetentionPolicy(
 			model,
@@ -5146,12 +5154,7 @@ export class WorkerDelegationController {
 		}
 		// The account window and metered reservation are taken when the attempt is leased, never while it only queues:
 		// a queued lane counting its own claim against the window it waits on could never be admitted.
-		this.fleet.noteAdmitted(
-			prepared.record.laneId,
-			prepared.attempt.attemptId,
-			model,
-			request.objectiveId ?? undefined,
-		);
+		this.fleet.noteAdmitted(prepared.record.laneId, prepared.attempt.attemptId, model, budgetObjectiveId);
 		// A routed contract whose first binding is exhausted runs on its next candidate: record where.
 		const contractBinding = prepared.attempt.dispatch.executionContract?.worker.modelBinding;
 		if (

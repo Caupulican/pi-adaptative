@@ -1,5 +1,6 @@
 import { type Static, Type } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
+import { markNativeParallelDispatch } from "../codemode/receipt.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { formatArtifactNotice, packToolOutput } from "../context/tool-output-packer.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
@@ -36,7 +37,7 @@ export function createWebFetchToolDefinition(
 	options?: WebFetchOptions,
 ): ToolDefinition<typeof webFetchSchema, WebFetchDetails> {
 	const client = options?.client ?? new PublicWebClient();
-	return {
+	return markNativeParallelDispatch<ToolDefinition<typeof webFetchSchema, WebFetchDetails>>({
 		name: "webfetch",
 		label: "webfetch",
 		readOnly: true,
@@ -88,7 +89,7 @@ export function createWebFetchToolDefinition(
 				},
 			};
 		},
-	};
+	});
 }
 
 export function createWebFetchTool(

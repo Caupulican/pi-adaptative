@@ -10,6 +10,11 @@ export function resolveWorkerWorkspacePath(cwd: string, candidate: string): stri
 	return path.resolve(cwd, candidate);
 }
 
+/** Resolve extra write roots and an explicit workspace focus against the same execution root. */
+export function workerAuthorityPathBase(cwd: string, authorityPath?: string, executionCwd?: string): string {
+	return (authorityPath ? executionCwd : undefined) ?? cwd;
+}
+
 /**
  * Resolve every local filesystem root the host can address without hard-coding POSIX `/` or
  * collapsing Windows authority to the foreground drive. WSL exposes mounted drives below its

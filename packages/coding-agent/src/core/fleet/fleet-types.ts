@@ -324,6 +324,8 @@ export const WEIGHT_CLASS_COST: Readonly<Record<WeightClass, number>> = { probe:
 export interface RoomTerm {
 	readonly reason: FleetWaitReason;
 	readonly room: number;
+	/** Shared units for a mixed-model batch when one admission can spend more than one unit. */
+	readonly projectedUnits?: { readonly available: number; readonly perStart: number };
 	/** The resource a waiter on this term is indexed under: `account:<key>`, `machine:memory`, `ceiling:running`, ... */
 	readonly waitKey: string;
 	readonly retryAt?: number;

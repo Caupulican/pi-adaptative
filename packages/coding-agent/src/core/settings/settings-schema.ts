@@ -533,6 +533,7 @@ export interface ResolvedFleetSettings {
 }
 
 export interface WorktreeSyncSettings {
+	linkDependencies?: boolean; // Opt-in links to ignored, read-only dependency mounts.
 	enabled?: boolean; // default: true -- master switch; explicit false is the hard off-switch (zero behavior change when off)
 	mainBranch?: string; // overrides default-branch resolution (main, then master; never guessed further)
 	syncPolicy?: WorktreeSyncPolicySetting; // default: "on_land_mandatory" -- every land marks every other active lane sync_required

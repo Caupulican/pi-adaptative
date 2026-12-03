@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Added
+
+- Dispatch independent worker assigns in one turn or in Code Mode. Fanout slices can declare their own files, model, read-only scope, and dependencies. Worker status shows aggregate results and live queue position.
+- Worktree lanes can opt in to links to ignored dependencies on verified read-only mounts.
+
 ### Fixed
 
 - Session shutdown stops independent resources together and keeps late cleanup attached to its owner.

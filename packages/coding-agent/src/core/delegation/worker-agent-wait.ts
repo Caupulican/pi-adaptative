@@ -90,11 +90,12 @@ export class WorkerAgentWaiter {
 			const latestAttempts = this.latestAttemptsByAgent(snapshot);
 			return canonicalAgentIds.map((agentId) => {
 				const agent = snapshot.agents[agentId];
+				const attempt = latestAttempts.get(agentId);
+				const laneId = agentTurnBasis(snapshot, agentId)?.taskId;
 				return {
 					agentId,
-					status: agent
-						? this.projectAgentActivity(agent, latestAttempts.get(agent.agentId))
-						: ("unknown" as const),
+					...(laneId ? { laneId } : {}),
+					status: agent ? this.projectAgentActivity(agent, attempt) : ("unknown" as const),
 				};
 			});
 		};

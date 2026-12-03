@@ -138,6 +138,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/tagged-view.ts` | Value primitives of the tagged model views the host renders from its records (the tool-failure ledger, the host injections in `core/comms/host-injection-records.ts`). |
 | `kernel/timer-port.ts` | The clock and timers of a recovery, retry or watchdog alarm. |
 | `kernel/tool-call-arguments.ts` | The arguments a tool call runs with. |
+| `kernel/tool-call-batch.ts` | Carries the assistant batch on the invocation signal without changing arguments or requiring a Node runtime. |
 | `kernel/tool-failure-code.ts` | (no header comment) |
 | `kernel/tool-failure-ledger-record.ts` | (no header comment) |
 | `kernel/tool-failure-memory.ts` | (no header comment) |
@@ -173,7 +174,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/wire-record.ts` | Exact data-only wire shape. |
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 
-139 kernel modules, 81 with a header comment.
+140 kernel modules, 82 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 

@@ -12,6 +12,7 @@ import {
 import {
 	MAX_CODEMODE_CONCURRENT_ADMISSIONS,
 	MAX_CODEMODE_CONCURRENT_CALLS,
+	MAX_CODEMODE_CONCURRENT_DISPATCH_CALLS,
 	MAX_CODEMODE_CONCURRENT_PROCESS_CALLS,
 	MAX_CODEMODE_CONCURRENT_SEARCH_CALLS,
 } from "./limits.ts";
@@ -20,14 +21,21 @@ import {
 	isCodeModeHeavyTool,
 	isCodeModeMutatingTool,
 	isCodeModeParallelAdmitTool,
+	isCodeModeParallelDispatch,
 	isCodeModeReadOnlyTool,
 	isCodeModeSearchTool,
 } from "./receipt.ts";
 
-export type PoolKind = "io" | "search" | "process";
+export type PoolKind = "io" | "search" | "process" | "dispatch";
 
 export type CallPolicy =
 	| Readonly<{ kind: "parallel_read"; admission: "parallel"; pool: PoolKind; locksPath: false }>
+	| Readonly<{
+			kind: "parallel_dispatch";
+			admission: "parallel";
+			pool: "dispatch";
+			locksPath: false;
+	  }>
 	| Readonly<{ kind: "serial_read"; admission: "fifo"; pool: PoolKind; locksPath: false }>
 	| Readonly<{ kind: "mutation"; admission: "fifo"; pool: PoolKind; locksPath: true }>;
 
@@ -37,7 +45,7 @@ export interface ScheduleCallRequest<T> {
 	readonly policy: CallPolicy;
 	readonly signal: AbortSignal;
 	readonly defaultCwd?: string;
-	readonly isParallelReadStillValid: () => boolean;
+	readonly isParallelPolicyStillValid: () => boolean;
 	readonly admitCall: () => Promise<StartedNestedCall>;
 	readonly onNonReadOnly: () => void;
 	readonly onBodySettled: (started: StartedRunCall, outcome: NestedCallOutcome) => T;
@@ -56,6 +64,7 @@ export function assertNever(value: never): never {
 export function classifyCallPolicy(
 	toolName: string,
 	tool?: { readonly readOnly?: boolean; readonly mutationTarget?: unknown },
+	args: Readonly<Record<string, unknown>> = {},
 ): CallPolicy {
 	const pool: PoolKind = isCodeModeHeavyTool(toolName) ? "process" : isCodeModeSearchTool(toolName) ? "search" : "io";
 	if (isCodeModeParallelAdmitTool(toolName) && isCodeModeReadOnlyTool(toolName, tool)) {
@@ -63,6 +72,9 @@ export function classifyCallPolicy(
 	}
 	if (isCodeModeMutatingTool(toolName, tool)) {
 		return { kind: "mutation", admission: "fifo", pool, locksPath: true };
+	}
+	if (isCodeModeParallelDispatch(toolName, args, tool)) {
+		return { kind: "parallel_dispatch", admission: "parallel", pool: "dispatch", locksPath: false };
 	}
 	return { kind: "serial_read", admission: "fifo", pool, locksPath: false };
 }
@@ -142,6 +154,7 @@ export class CodeModeScheduler {
 		io: createConcurrencyLimiter(MAX_CODEMODE_CONCURRENT_CALLS),
 		search: createConcurrencyLimiter(MAX_CODEMODE_CONCURRENT_SEARCH_CALLS),
 		process: createConcurrencyLimiter(MAX_CODEMODE_CONCURRENT_PROCESS_CALLS),
+		dispatch: createConcurrencyLimiter(MAX_CODEMODE_CONCURRENT_DISPATCH_CALLS),
 	} satisfies Record<PoolKind, PoolLimiter>;
 	private readonly admitParallel = createConcurrencyLimiter(MAX_CODEMODE_CONCURRENT_ADMISSIONS);
 
@@ -153,6 +166,7 @@ export class CodeModeScheduler {
 		if (pool === "search") {
 			return this.pools.search(() => this.pools.io(task, signal), signal);
 		}
+		if (pool === "dispatch") return this.pools.dispatch(task, signal);
 		if (pool === "io") {
 			return this.pools.io(task, signal);
 		}
@@ -164,7 +178,7 @@ export class CodeModeScheduler {
 			policy,
 			signal,
 			defaultCwd,
-			isParallelReadStillValid,
+			isParallelPolicyStillValid,
 			admitCall,
 			onNonReadOnly,
 			onBodySettled,
@@ -215,7 +229,7 @@ export class CodeModeScheduler {
 		try {
 			if (policy.admission === "fifo") return await runAtReservedPosition();
 			const pending = this.admitParallel(async () => {
-				if (!isParallelReadStillValid()) return undefined;
+				if (!isParallelPolicyStillValid()) return undefined;
 				return await waitForSignalOrPromise(admitCall(), signal, abandonLateAdmission);
 			}, signal);
 			const started = await waitForSignalOrPromise(pending, signal, abandonLateAdmission);
@@ -224,7 +238,11 @@ export class CodeModeScheduler {
 				return await runAtReservedPosition();
 			}
 			if (!("run" in started)) return onImmediateSettled(started.settled);
-			if (started.isMutation || !started.isReadOnly) {
+			const parallelStillAdmitted =
+				policy.kind === "parallel_dispatch"
+					? isParallelPolicyStillValid() && started.parallelDispatch
+					: started.isReadOnly;
+			if (started.isMutation || !parallelStillAdmitted) {
 				onNonReadOnly();
 				started.abandon();
 				return await runAtReservedPosition();

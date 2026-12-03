@@ -104,7 +104,7 @@ import { WorkerAttemptWaits } from "./delegation/worker-attempt-waits.ts";
 import { stepDownThinkingLevel } from "./delegation/worker-authority-resolver.ts";
 import { WorkerConversationStore } from "./delegation/worker-conversation-store.ts";
 import { WorkerDelegationController } from "./delegation/worker-delegation-controller.ts";
-import type { WorkerDelegationRequest } from "./delegation/worker-delegation-request.ts";
+import type { WorkerDelegationRequest, WorkerFanoutAdmissionMember } from "./delegation/worker-delegation-request.ts";
 import { deriveFanoutGroups, type FanoutGroupReport } from "./delegation/worker-fanout.ts";
 import { cancelTrackedLanes, stopSessionWorkers, type WorkerStopOutcome } from "./delegation/worker-fleet-stop.ts";
 import { WorkerLaneIsolation } from "./delegation/worker-lane-isolation.ts";
@@ -798,9 +798,9 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	}
 
 	/** Live lane records tracked by this process (running and terminal). */
-	getLaneRecords(): LaneRecord[] {
+	getLaneRecords(live = false): LaneRecord[] {
 		this._hydrateManagedLanes();
-		if (this._cachedLaneRecords !== undefined) {
+		if (!live && this._cachedLaneRecords !== undefined) {
 			return this._cachedLaneRecords.map((r) => ({ ...r }));
 		}
 		const workerRecords = this._workers
@@ -1150,11 +1150,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	 * lane's reportId). Explicit calls (e.g. `/autonomy research`) express user intent and bypass the
 	 * enabled/mode/dedupe gates the idle scheduler enforces; budget and capability gates always apply.
 	 */
-	async runResearchLaneOnce(request?: {
-		query?: string;
-		context?: string;
-		goalId?: string;
-	}): Promise<ResearchLaneRunOutcome> {
+	runResearchLaneOnce(request?: Parameters<ResearchLaneController["runOnce"]>[0]): Promise<ResearchLaneRunOutcome> {
 		return this._research.runOnce(request);
 	}
 	/** Start a durable leaf worker with inherited, preset, or model-selected authority. */
@@ -1163,6 +1159,9 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		signal?: AbortSignal,
 	): Promise<{ started: false; skipReason: string } | { started: true; record: LaneRecord }> {
 		return this._getWorkerController().start(request, signal);
+	}
+	checkFanoutRoom(members: readonly WorkerFanoutAdmissionMember[]): string | undefined {
+		return this._getWorkerController().fanoutHeadroomSkipReason(members);
 	}
 
 	/** Effective grant of a lane's selected attempt, read from the durable execution contract. */

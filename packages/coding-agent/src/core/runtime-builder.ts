@@ -96,10 +96,8 @@ import type { ContextGcReport } from "./context-gc.ts";
 import { captureSessionAccountingOrigin } from "./cost/accounting-origin.ts";
 import { DEFAULT_ACTIVE_TOOL_NAMES, mapToolNamesForPlatform } from "./default-tool-surface.ts";
 import type { WorkerClaimSnapshotPayload } from "./delegation/session-worker-claim.ts";
-import { acknowledgeWorkerClaimReview } from "./delegation/session-worker-claim.ts";
 import type { WorkerAgentControlPort, WorkerGrantSummary } from "./delegation/worker-agent-control.ts";
-import type { WorkerDelegationRequest } from "./delegation/worker-delegation-request.ts";
-import { deriveWorkerDispositionFacts } from "./delegation/worker-disposition.ts";
+import type { WorkerDelegationRequest, WorkerFanoutAdmissionMember } from "./delegation/worker-delegation-request.ts";
 import { captureWorkerReceiptAnchor } from "./delegation/worker-receipt-origin.ts";
 import { execCommand } from "./exec.ts";
 import { PeerReviewController } from "./expert-routing/peer-review.ts";
@@ -233,6 +231,7 @@ import { dispatchCollaborationWorker } from "./tools/collaboration-dispatch.ts";
 import { createContextScoutToolDefinition } from "./tools/context-scout.ts";
 import { createDelegateToolDefinition } from "./tools/delegate.ts";
 import { bindDelegateModelResolver } from "./tools/delegate-model-reference.ts";
+import { delegateStatusPort } from "./tools/delegate-status-wiring.ts";
 import type { FileEncodingRule } from "./tools/file-encoding-metadata.ts";
 import { FileMutationIntentController } from "./tools/file-mutation-intent.ts";
 import { mutationScopeForWorktree } from "./tools/file-mutation-queue.ts";
@@ -576,6 +575,7 @@ export interface RuntimeBuilderDeps {
 		| { started: true; record: LaneRecord }
 		| Promise<{ started: false; skipReason: string } | { started: true; record: LaneRecord }>;
 	workerAgentControl?: WorkerAgentControlPort & Partial<TaskProfileWriterPort>;
+	checkFanoutRoom?(members: readonly WorkerFanoutAdmissionMember[]): string | undefined;
 	/** Effective grant compiled for a lane, shown to the parent on delegate start. */
 	describeWorkerGrant?(laneId: string): WorkerGrantSummary | undefined;
 	getOrchestrationProfileCatalog(): Array<{ profileId: string; role: string; description: string }>;
@@ -2136,34 +2136,13 @@ export class RuntimeBuilder {
 						? { describeWorkerGrant: (laneId: string) => this.deps.describeWorkerGrant?.(laneId) }
 						: {}),
 					orchestrationProfiles: this.deps.getOrchestrationProfileCatalog(),
+					checkFanoutRoom: this.deps.checkFanoutRoom,
+					getDispatchCwd: this.deps.getCwd,
+					withFanoutExecutionContext: (operation, signal) => this._taskDirectories.withContext(operation, signal),
 					resolveWorkerModelReference: bindDelegateModelResolver(this.deps),
 					workerModelPinPolicy: settingsManager.getWorkerModelPinPolicy(),
 					...(workerAgentControl ? { workerAgentControl } : {}),
-					status: {
-						getLaneRecords: () => this.deps.getWorkerLaneRecords(),
-						getWorkerClaimSnapshot: (taskId: string, attemptId: string) =>
-							this.deps.getWorkerClaimSnapshot(taskId, attemptId),
-						...(this.deps.getWorkerResult
-							? { getWorkerResult: (attemptId: string) => this.deps.getWorkerResult?.(attemptId) }
-							: {}),
-						acknowledgeWorkerReview: (requestId) => {
-							const result = acknowledgeWorkerClaimReview(
-								this.deps.getSessionManager(),
-								requestId,
-								undefined,
-								(attemptId) => this.deps.getWorkerResult?.(attemptId),
-							);
-							if (result.ok) this.deps.onWorkerReviewAcknowledged?.();
-							return result;
-						},
-						getWorkerDispositionFacts: (taskId: string, attemptId: string) =>
-							deriveWorkerDispositionFacts({
-								snapshot: this.deps.getTaskRuntimeSnapshot?.(),
-								goal: this.deps.getGoalStateSnapshot(),
-								laneId: taskId,
-								attemptId,
-							}),
-					},
+					status: delegateStatusPort(this.deps),
 					...(profileWriter ? { profileWriter } : {}),
 				});
 				this._baseToolDefinitions.set(delegateToolDefinition.name, delegateToolDefinition);

@@ -76,6 +76,7 @@ export function resolveWorktreeSyncSettings(settings: Pick<Settings, "worktreeSy
 	const configured = settings.worktreeSync ?? {};
 	const resolved: ResolvedWorktreeSyncSettings = {
 		enabled: configured.enabled !== false,
+		linkDependencies: configured.linkDependencies === true,
 		syncPolicy:
 			configured.syncPolicy === "overlap_mandatory" || configured.syncPolicy === "land_time_only"
 				? configured.syncPolicy

@@ -116,6 +116,55 @@ describe("Anthropic wire stream", () => {
 		},
 	);
 
+	it("keeps followers reserved after headers and hands off when the body fails before message_start", async () => {
+		const headersSeen = Promise.withResolvers<void>();
+		const encoder = new TextEncoder();
+		const failed = Promise.withResolvers<void>();
+		let requests = 0;
+		vi.stubGlobal("fetch", async () => {
+			requests++;
+			if (requests === 1) {
+				return new Response(
+					new ReadableStream({
+						start: (controller) => {
+							void failed.promise.then(() => controller.enqueue(encoder.encode("event: error\ndata: {}\n\n")));
+							void failed.promise.then(() => controller.close());
+						},
+					}),
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			}
+			return new Response(frame(start) + frame({ type: "message_stop" }), {
+				headers: { "content-type": "text/event-stream" },
+			});
+		});
+		const context: { messages: Message[] } = {
+			messages: [
+				{ role: "user", timestamp: 1, content: [{ type: "text", text: "shared birth", cacheBoundary: true }] },
+			],
+		};
+		const options = { apiKey: "local-key", cacheRetention: "short" } as const;
+		const leader = streamAnthropic(model, context, {
+			...options,
+			onResponse: () => {
+				headersSeen.resolve();
+			},
+		}).result();
+		await headersSeen.promise;
+		const follower = streamAnthropic(model, context, options).result();
+		try {
+			// Let the follower reach the reservation while the leader's 2xx body is still pending.
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(requests).toBe(1);
+		} finally {
+			failed.resolve();
+			await Promise.allSettled([leader, follower]);
+		}
+		expect((await leader).stopReason).toBe("error");
+		expect((await follower).stopReason).toBe("stop");
+		expect(requests).toBe(2);
+	});
+
 	it("reuses history while resolving provisional tool output and preserving historical names", async () => {
 		const bodies: { messages: { content: unknown }[] }[] = [];
 		vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {

@@ -132,6 +132,7 @@ import type { WorkerDelegationRequest } from "./delegation/worker-delegation-req
 import { createWorkerEdgePolicy } from "./delegation/worker-edge-policy.ts";
 import { createWorkerMemoryAccess } from "./delegation/worker-memory-access.ts";
 import type { WorkerTerminalHandoffRecord } from "./delegation/worker-notification-coordinator.ts";
+import { withWorkerSupervision } from "./delegation/worker-queue-view.ts";
 import { createWorkerRequestPlanner } from "./delegation/worker-request-planner.ts";
 import { createWorkerSettlementPolicy } from "./delegation/worker-settlement-policy.ts";
 import { createWorkerSkillAccess } from "./delegation/worker-skill-access.ts";
@@ -2175,10 +2176,12 @@ export class AgentSession {
 			savePipelineRunSnapshot: (run) => this.savePipelineRunSnapshot(run),
 			getContextGcReport: (messages) => this.getContextGcReport(messages),
 			startWorkerDelegation: (request, signal) => this._backgroundLanes.startWorkerDelegation(request, signal),
+			checkFanoutRoom: (members) => this._backgroundLanes.checkFanoutRoom(members),
 			describeWorkerGrant: (laneId) => this._backgroundLanes.describeWorkerGrant(laneId),
 			workerAgentControl: this._backgroundLanes,
 			getOrchestrationProfileCatalog: () => this._backgroundLanes.getOrchestrationProfileCatalog(),
-			getWorkerLaneRecords: () => this._backgroundLanes.getLaneRecords(),
+			getWorkerLaneRecords: () =>
+				withWorkerSupervision(this._backgroundLanes.getLaneRecords(true), this._workerSupervision.getSignals()),
 			getTaskRuntimeSnapshot: () => this._backgroundLanes.getTaskRuntimeSnapshot(),
 			onWorkerReviewAcknowledged: () => {
 				this.recordAcceptedWorkerEvidence();
@@ -3520,12 +3523,9 @@ export class AgentSession {
 	 * Used internally during operations that need to pause event processing.
 	 */
 	private _disconnectFromAgent(): void {
-		if (this._unsubscribeAgent) {
-			this._unsubscribeAgent();
-			this._unsubscribeAgent = undefined;
-		}
+		this._unsubscribeAgent?.();
+		this._unsubscribeAgent = undefined;
 	}
-
 	/**
 	 * Reconnect to agent events after _disconnectFromAgent().
 	 * Preserves all existing listeners.

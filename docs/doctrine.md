@@ -351,7 +351,7 @@ from the unchanged 875-token ceiling for the prior delegate surface. The 4,500-t
 base-tool ceiling stays fixed. This is a deliberate new control for mandatory specialist reuse;
 it does not permit unrelated description growth. Explicit `peer` review has a separate 350-token
 schema allowance, measured at 344 tokens, for independent or stronger review, durable obligation inspection and proof resolution.
-Canonical System One input validation shares one schema with provider projection, replacing the permissive compact rubric. Under identical live runtime framing, the prior schema costs 358 tokens and the canonical schema costs 828; its explicit 470-token delta receives a separate allowance. The root may also list and disposition current advisory uncertainties in its own journal through `systemone`; these owner-model judgments do not prove verification, satisfy mandatory obligations, or authorize actions. The canonical schema now costs 932 tokens, adding a measured 104-token allowance for those uncertainty actions and their validated disposition object. The live default surface measures 6,991 schema tokens
+Canonical System One input validation shares one schema with provider projection, replacing the permissive compact rubric. Under identical live runtime framing, the prior schema costs 358 tokens and the canonical schema costs 828; its explicit 470-token delta receives a separate allowance. The root may also list and disposition current advisory uncertainties in its own journal through `systemone`; these owner-model judgments do not prove verification, satisfy mandatory obligations, or authorize actions. The canonical schema now costs 932 tokens, adding a measured 104-token allowance for those uncertainty actions and their validated disposition object. The pre-Wave C default surface measured 6,991 schema tokens
 against a 7,039-token aggregate ceiling (4,500 base + 350 task_directory + 720 task_automation +
 100 decision_ledger_read + 143 repo_read + 140 self_compact + 162 goal-check growth + 350 peer + 574 canonical System One tool schema, comprising the original 470-token delta and 104-token advisory-uncertainty addition).
 The unchanged 4,500-token base subtotal excludes the actual costs of those separately budgeted
@@ -360,7 +360,12 @@ tools, including `peer`, and the measured growth of `goal` and `create_goal` ove
 ceiling stays unchanged; the peer allowance cannot subsidize unrelated tool growth. The additions address
 reproduced wrong-directory execution and safe task automation without widening worker grants or introducing
 per-turn schema churn.
-Enforced by: prose only
+The four `delegate.slices` scope fields
+have a separate 66-estimated-token allowance, up from 48 after nonempty and uniqueness validation
+adds 74 characters to the original 190-character projection. The disclosure estimator rounds up
+at four characters per token. The aggregate ceiling is 7,105. Same-turn `assign`, batch status
+by group ID, and enriched `wait_many` results require no input schema growth.
+Enforced by: packages/coding-agent/test/tool-schema-budget.test.ts (projects the full root tool surface and checks the delegate, base subtotal, and aggregate budgets)
 
 **Deferred tool schemas remain bound to the model and surface that will execute them.** Any
 request whose final capability-filtered list has at least ten real tools may defer schemas behind
@@ -1337,6 +1342,7 @@ Enforced by: packages/coding-agent/src/kernel/reliability/infra-degradation.ts; 
 
 | Date | Change |
 |---|---|
+| 2026-12-03 | Added bounded parallel worker dispatch, 48 estimated schema tokens for slice scopes and dependencies, live queue and batch status, and bounded warm-up for shared provider prefixes. |
 | 2026-12-03 | Scoped the five-second shutdown wait to producers, tracked context teardown separately, and added transform-cache retention coverage for directories created after startup. |
 | 2026-12-03 | Separated independent shutdown from input-dependent release, set a 20-second signal deadline, and added retention fixtures for on-disk SQLite reclamation, continuous-chat image references, and work-run lease protection. |
 | 2026-11-29 | Added near-duplicate (`>= 0.7`) skill header suppression and top-3 default turn discovery (`DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS = 3` within `8` LRU slots), skill repair hygiene auditing, consecutive empty-turn runaway stop guard (`consecutive_empty_replies`), `infra_degraded` retry/stall timeout attribution, and read continuation `nextOffset` hints. |

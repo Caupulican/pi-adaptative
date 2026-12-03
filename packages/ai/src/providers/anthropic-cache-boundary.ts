@@ -128,8 +128,14 @@ export function cacheBoundaryPrefixKey(
 	params: MessageCreateParamsStreaming,
 	boundary: AnthropicCacheBoundary | undefined,
 	accountScope?: string,
+	fallbackToSystem = false,
 ): string | undefined {
-	if (boundary === undefined) return undefined;
+	const providerScope = JSON.stringify([model.provider, model.api, model.id, model.baseUrl, accountScope ?? ""]);
+	if (boundary === undefined) {
+		if (!fallbackToSystem || !Array.isArray(params.system) || !params.system.some((block) => block.cache_control))
+			return undefined;
+		return `${providerScope}|system|${shortHash(JSON.stringify([params.system, params.tools]))}`;
+	}
 	const boundaryMessage = params.messages[boundary.messageIndex];
 	if (boundaryMessage === undefined || !Array.isArray(boundaryMessage.content)) return undefined;
 	const boundaryBlock = boundaryMessage.content[boundary.blockIndex];
@@ -137,7 +143,6 @@ export function cacheBoundaryPrefixKey(
 		return undefined;
 	}
 	const receipt = providerInputPrefix(params.messages);
-	const providerScope = [model.provider, model.id, accountScope ?? ""].join("|");
 	const header = receipt ? JSON.stringify([params.system, params.tools]) : undefined;
 	if (receipt?.previous && receipt.count > boundary.messageIndex) {
 		const prior = prefixCacheKeys.get(receipt.previous);

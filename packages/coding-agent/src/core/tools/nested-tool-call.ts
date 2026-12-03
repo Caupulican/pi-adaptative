@@ -10,7 +10,7 @@ import {
 } from "../../kernel/index.ts";
 import { prepareToolCallArguments, toolCallForm } from "../../kernel/tool-call-arguments.ts";
 import { type BoundToolInvocation, bindToolInvocation } from "../../kernel/tool-invocation-binding.ts";
-import { isCodeModeMutationTool, isCodeModeReadOnlyTool } from "../codemode/receipt.ts";
+import { isCodeModeMutationTool, isCodeModeParallelDispatch, isCodeModeReadOnlyTool } from "../codemode/receipt.ts";
 import { PATH_ALIAS_EXPANDER_SYMBOL, type PathAliasExpandableTool } from "../context/path-alias-tool-wrap.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import type { ReadToolDetails } from "./schemas/read.ts";
@@ -150,6 +150,7 @@ export type StartedNestedCall =
 			readonly cwd?: string;
 			readonly isMutation: boolean;
 			readonly isReadOnly: boolean;
+			readonly parallelDispatch?: boolean;
 			readonly mutationTarget?: string;
 			run: () => Promise<NestedCallOutcome>;
 			/** Release the pre-acquired admission and binding if `run()` will never execute. */
@@ -357,6 +358,7 @@ export async function startNestedCall(
 		...(binding?.executionContext.cwd ? { cwd: binding.executionContext.cwd } : {}),
 		isMutation,
 		isReadOnly,
+		parallelDispatch: isCodeModeParallelDispatch(toolName, args, binding?.invocation ?? executor),
 		...(mutationTarget ? { mutationTarget } : {}),
 		abandon,
 		run: async () => {

@@ -842,3 +842,30 @@ export class WorkerContextForkStore {
 		return parseEnvelope(raw, this.parentSessionId, logicalAgentId, reference);
 	}
 }
+
+export function openWorkerBirthContext(
+	orchestrationHome: OrchestrationHome,
+	parentSessionId: string,
+	logicalAgentId: string,
+	reference: WorkerContextForkReference,
+): WorkerContextForkSnapshot {
+	return new WorkerContextForkStore({ orchestrationHome, parentSessionId }).open({ logicalAgentId, reference });
+}
+
+/** Read the fork's immutable leading ICM view when the declaration pins one. */
+export function readWorkerBirthView(
+	orchestrationHome: OrchestrationHome | undefined,
+	state:
+		| { parentSessionId?: string; logicalAgentId: string; birthContextForkReference?: WorkerContextForkReference }
+		| undefined,
+) {
+	if (!orchestrationHome || !state?.parentSessionId || !state.birthContextForkReference) return undefined;
+	const snapshot = openWorkerBirthContext(
+		orchestrationHome,
+		state.parentSessionId,
+		state.logicalAgentId,
+		state.birthContextForkReference,
+	);
+	const first = snapshot.messages[0];
+	return snapshot.declaration?.view && first?.role === "user" ? first : undefined;
+}

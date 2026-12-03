@@ -76,8 +76,7 @@ export class FleetLocalClaims {
 			terms.push(this.windows.term(accountKey, this.deps.providerLimit?.(model.provider), this.caller));
 		const estimateUsd = this.meteredEstimate(model, estimatedTokens);
 		if (estimateUsd !== undefined) {
-			const cost = this.spend.term({ estimateUsd, ...(objectiveId ? { objectiveId } : {}) });
-			if (cost) terms.push(cost);
+			terms.push(...this.spend.terms({ estimateUsd, ...(objectiveId ? { objectiveId } : {}) }));
 		}
 		return terms;
 	}

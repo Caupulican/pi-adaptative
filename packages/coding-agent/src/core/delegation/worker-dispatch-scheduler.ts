@@ -10,6 +10,8 @@ import { RetainedReleases } from "../util/resource-release.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 
+import { workerQueueRanks } from "./worker-queue-view.ts";
+
 export type WorkerDispatchWaitReason =
 	| "capacity"
 	| "dependencies"
@@ -63,10 +65,7 @@ export interface WorkerDispatchResourceSnapshot {
 	readonly queueCapacityNotificationPending: boolean;
 }
 
-/** One line for status views: `write_reservation: … (since 2026-09-08T08:14:26.000Z)`. */
-export function formatWorkerDispatchWait(state: WorkerDispatchWaitState): string {
-	return `${state.reason}${state.detail ? `: ${state.detail}` : ""} (since ${state.since})`;
-}
+export { formatWorkerDispatchWait } from "./worker-queue-view.ts";
 
 export interface WorkerDispatchSchedulerOptions {
 	agentDir: string;
@@ -172,6 +171,10 @@ export class WorkerDispatchScheduler {
 					`Worker cancellation retry wake failed: ${error instanceof Error ? error.message : String(error)}`,
 				),
 		});
+	}
+
+	queueRanks() {
+		return workerQueueRanks(this.queued.ordered());
 	}
 
 	get queuedCount(): number {

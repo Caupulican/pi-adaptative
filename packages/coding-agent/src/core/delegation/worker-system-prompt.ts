@@ -6,6 +6,7 @@ import {
 	type Model,
 	planToolSchemaDisclosure,
 	TOOL_SCHEMA_SEARCH_NAME,
+	type UserMessage,
 } from "@caupulican/pi-ai";
 import { estimateCharacterTokens } from "../../kernel/compaction/compaction.ts";
 import { projectToolsForProvider } from "../../kernel/provider-tool-projection.ts";
@@ -317,9 +318,14 @@ export function prepareWorkerAttemptPrompt(
 	return {
 		systemPrompt,
 		promptCacheKey,
-		cacheOptions(history: readonly Message[], reused: boolean) {
+		cacheOptions(history: readonly Message[], reused: boolean, birth?: UserMessage) {
 			return {
-				promptCacheKey,
+				promptCacheKey:
+					typeof birth?.content !== "string"
+						? promptCacheKey
+						: createHash("sha256")
+								.update(JSON.stringify([promptCacheKey, birth.content]))
+								.digest("hex"),
 				cacheRetention: workerCacheRetention(systemPrompt, tools, history, reused),
 			};
 		},

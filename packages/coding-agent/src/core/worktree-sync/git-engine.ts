@@ -37,6 +37,7 @@ import {
 	type ReleaseLaneResult,
 	type SyncLaneResult,
 	type SyncStatusResult,
+	type WorktreeSyncEngineOptions,
 	type WorktreeSyncPolicy,
 	type WorktreeSyncRefusal,
 } from "./codes.ts";
@@ -72,12 +73,7 @@ export type WorktreeSyncExec = (
 	options: { cwd: string; timeout?: number; signal?: AbortSignal; maxBuffer?: number; env?: NodeJS.ProcessEnv },
 ) => Promise<ExecResult>;
 
-export interface WorktreeSyncEngineOptions {
-	/** Overrides default-branch resolution; unset resolves local `main`, then `master` (D13). */
-	mainBranchOverride?: string;
-	/** Active-lane ceiling; `create_lane` refuses beyond it. */
-	maxLanes: number;
-}
+export type { WorktreeSyncEngineOptions } from "./codes.ts";
 
 /**
  * `host` and `observe` are the lane- and lock-owner judgement's injection seams (`judgeOwner`): deterministic hosts

@@ -105,7 +105,6 @@ export interface WorkerStartPhasePort<A> {
 	/** What the starting session's ceiling withheld from a fresh admission's request, said to the parent; undefined when nothing. */
 	parentCeilingHolds(admission: A): readonly string[] | undefined;
 	discardLaneDirectory(cwd: string): Promise<void> | undefined;
-	fanoutHeadroomSkipReason(request: WorkerDelegationRequest, remaining: number): string | undefined;
 	similarLaneIds(request: WorkerDelegationRequest): readonly string[];
 	currentRecord(laneId: string): LaneRecord | undefined;
 	/** The record with this generation's dispatch wait reason attached. */
@@ -405,10 +404,6 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 		request: WorkerDelegationRequest,
 		signal?: AbortSignal,
 	): Promise<QueuedWorkerAttemptOutcome> {
-		if (request.fanoutRemaining !== undefined && request.fanoutRemaining > 1) {
-			const headroomSkipReason = this.port.fanoutHeadroomSkipReason(request, request.fanoutRemaining);
-			if (headroomSkipReason) return { started: false, skipReason: headroomSkipReason };
-		}
 		const selected = await this.port.prepare(request, signal);
 		if (selected.kind === "refused") return { started: false, skipReason: selected.skipReason };
 		// A reused specialist's turn or a replayed start can be queued too: its record says why, like a fresh lane's.

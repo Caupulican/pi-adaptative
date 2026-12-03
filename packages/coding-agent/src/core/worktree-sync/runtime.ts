@@ -59,6 +59,7 @@ export function buildWorktreeSyncEngineDeps(config: WorktreeSyncEngineConfig): W
 		worktreesBaseDir: settings.worktreesRoot ?? worktreesDir(config.agentDir),
 		options: {
 			maxLanes: settings.maxLanes,
+			linkDependencies: settings.linkDependencies,
 			...(mainBranchOverride !== undefined ? { mainBranchOverride } : {}),
 		},
 		...(config.sessionId !== undefined ? { sessionId: config.sessionId } : {}),

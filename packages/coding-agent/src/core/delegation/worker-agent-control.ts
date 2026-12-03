@@ -375,6 +375,8 @@ export type WorkerAgentWaitMode = "any" | "all";
 
 export interface WorkerAgentWaitStatus {
 	agentId: string;
+	/** Task lane for the selected generation, even if its record lacks an agent binding. */
+	laneId?: string;
 	status: WorkerAgentActivity;
 }
 

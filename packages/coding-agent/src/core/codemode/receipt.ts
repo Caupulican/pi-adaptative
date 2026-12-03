@@ -27,6 +27,34 @@ export function isForegroundFileOrRepoToolName(name: string): boolean {
 }
 
 export const CODEMODE_MUTATION_TOOL_NAMES: ReadonlySet<string> = new Set(["edit", "write"]);
+export const CODEMODE_PARALLEL_DISPATCH_TOOL_NAMES: ReadonlySet<string> = new Set([
+	"assign",
+	"delegate",
+	"web_search",
+	"webfetch",
+]);
+const NATIVE_PARALLEL_DISPATCH = Symbol("nativeParallelDispatch");
+
+export function markNativeParallelDispatch<T extends object>(tool: T): T {
+	return Object.assign(tool, { [NATIVE_PARALLEL_DISPATCH]: true });
+}
+
+export function nativeParallelDispatchMetadata(tool: object): { [NATIVE_PARALLEL_DISPATCH]?: true } {
+	return NATIVE_PARALLEL_DISPATCH in tool ? { [NATIVE_PARALLEL_DISPATCH]: true } : {};
+}
+
+export function isCodeModeParallelDispatch(
+	toolName: string,
+	args: Readonly<Record<string, unknown>>,
+	tool?: object,
+): boolean {
+	return (
+		tool !== undefined &&
+		NATIVE_PARALLEL_DISPATCH in tool &&
+		CODEMODE_PARALLEL_DISPATCH_TOOL_NAMES.has(toolName) &&
+		(toolName !== "delegate" || ((args.action ?? "start") === "start" && args.agentId === undefined))
+	);
+}
 
 export function isCodeModeMutationTool(name: string): boolean {
 	return CODEMODE_MUTATION_TOOL_NAMES.has(name);
@@ -55,6 +83,7 @@ export const CODEMODE_READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"repo_read",
 	"webfetch",
 	"websearch",
+	"web_search",
 	"search",
 	"artifact_retrieve",
 	"decision_ledger_read",

@@ -3,6 +3,7 @@ import { normalizeEvidenceFinding } from "../autonomy/evidence-finding-projectio
 import { isLaneTerminalStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import { type CommsErrRecord, commsErr, renderCommsErrView, renderCommsStateLine } from "../comms/comms-records.ts";
 import type { WorkerClaimSnapshotPayload } from "../delegation/session-worker-claim.ts";
+import type { WorkerAgentControlPort } from "../delegation/worker-agent-control.ts";
 import { workerClaimSettlementLines } from "../delegation/worker-claim.ts";
 import {
 	deriveWorkerDispositionForClaim,
@@ -16,6 +17,8 @@ import {
 	workerHostVerdictView,
 	workerLaneStateCodes,
 } from "../delegation/worker-disposition.ts";
+import type { FanoutGroupReport } from "../delegation/worker-fanout.ts";
+import { aggregateWorkerFanout } from "../delegation/worker-fanout-aggregate.ts";
 import { workerTerminalOutputArtifact } from "../delegation/worker-terminal-output-artifact.ts";
 import type { WorkerResultContract } from "../orchestration/contracts.ts";
 import type { CommsStateCode } from "../provider-prompt-contracts.ts";
@@ -29,6 +32,7 @@ import {
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { boundedUtf8Text } from "../util/bounded-line.ts";
 import { utf8PrefixByBytes } from "../util/bounded-value.ts";
+import { formatDelegateStatusLive } from "./delegate-status-live.ts";
 import type { OrchestrationPanelModel, OrchestrationPanelRow } from "./orchestration-panel.ts";
 
 const MAX_WORKER_CONTROL_ID_CHARS = 512;
@@ -109,6 +113,7 @@ export interface DelegateStatusToolDetails {
 	unreviewedCount?: number;
 	unreviewedLaneIds?: readonly string[];
 	lanes?: readonly DelegateStatusLaneView[];
+	fanoutAggregate?: ReturnType<typeof aggregateWorkerFanout>;
 	laneId?: string;
 	status?: LaneRecord["status"];
 	unreviewed?: boolean;
@@ -293,7 +298,9 @@ function formatRecord(
 ): FormattedRecordResult {
 	const builder = new RecordTextBudgetBuilder(maxRecordBytes);
 	const boundedLaneId = record.laneId.slice(0, MAX_WORKER_CONTROL_ID_CHARS);
-	const headerLines: string[] = [`${boundedLaneId}: ${formattedRecordStatus(record)}`];
+	const headerLines: string[] = [
+		`${boundedLaneId}: ${formattedRecordStatus(record)}${formatDelegateStatusLive(record)}`,
+	];
 	if (record.reasonDetail)
 		headerLines.push(
 			`diagnostic (untrusted):\n${wrapUntrustedText(record.reasonDetail, `worker-diagnostic:${boundedLaneId}`)}`,
@@ -308,7 +315,6 @@ function formatRecord(
 			`effective model: ${record.modelRef.slice(0, 256)}; thinking: ${record.thinkingLevel ?? "unknown"}`,
 		);
 	}
-	if (record.status === "queued" && record.waitReason) headerLines.push(`waiting: ${record.waitReason.slice(0, 512)}`);
 	const stateLine = renderCommsStateLine(laneStateCodes(record, claim));
 	if (stateLine) headerLines.push(stateLine);
 	const outputArtifact = workerTerminalOutputArtifact(result);
@@ -485,6 +491,32 @@ function laneView(
 		...(stateCodes.length > 0 ? { h: stateCodes } : {}),
 		unreviewed: isUnreviewed(claim),
 	};
+}
+
+export function formatDelegateFanoutStatus(
+	group: FanoutGroupReport,
+	deps: DelegateStatusDependencies,
+	control: WorkerAgentControlPort | undefined,
+) {
+	const records = deps.getLaneRecords();
+	const aggregate = aggregateWorkerFanout(group, records, deps);
+	const exposed = new Set(
+		aggregate.members.flatMap((member, index) =>
+			"claimSummary" in member ? (group.members[index]?.laneId ?? []) : [],
+		),
+	);
+	const members = new Set(group.members.map(({ laneId }) => laneId));
+	control?.observeWorkerTerminalRecords?.(records.filter(({ laneId }) => exposed.has(laneId)));
+	const details: DelegateStatusToolDetails = {
+		started: true,
+		action: "status",
+		kind: "overview",
+		fanoutAggregate: aggregate,
+		lanes: records
+			.filter(({ laneId }) => members.has(laneId))
+			.map((record) => laneView(record, undefined, undefined)),
+	};
+	return { content: [{ type: "text" as const, text: JSON.stringify(aggregate) }], details };
 }
 
 function lanePanelRow(view: DelegateStatusLaneView, details?: DelegateStatusToolDetails): OrchestrationPanelRow {

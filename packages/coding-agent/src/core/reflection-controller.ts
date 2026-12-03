@@ -1574,7 +1574,8 @@ export class ReflectionController {
 				// identical tool calls, so legitimate long-running work can continue until completion.
 				maxStallTurns: agent.maxStallTurns,
 				onRunawayStop: undefined,
-				toolExecution: "sequential",
+				toolExecution: opts.toolExecution ?? (opts.laneKind === "worker" ? "parallel" : "sequential"),
+				toolConcurrency: opts.laneKind === "worker" ? 8 : undefined,
 				toolArgumentTeachEnabled: agent.toolArgumentTeachEnabled,
 				onToolArgumentValidation: usesForegroundModel ? agent.onToolArgumentValidation : undefined,
 				toolValidationEscalationThreshold: agent.toolValidationEscalationThreshold,
@@ -1594,7 +1595,9 @@ export class ReflectionController {
 				maxRetries: opts.maxRetries,
 				onProviderRequestSnapshot: opts.onProviderRequestSnapshot,
 				borrowProviderSnapshotSource: opts.borrowProviderSnapshotSource,
-				convertToLlm: agent.convertToLlm,
+				convertToLlm: opts.mapProviderMessages
+					? async (rows) => opts.mapProviderMessages!(await agent.convertToLlm(rows))
+					: agent.convertToLlm,
 			};
 
 			// An explicitly supplied surface owns a child tool loop even when it is empty: a model may

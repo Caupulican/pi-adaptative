@@ -21,6 +21,7 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import { observeMachine, registerMachine } from "../../kernel/machine-spec.ts";
 import type { SessionStorageRoots } from "../../kernel/session/session-bundle-paths.ts";
 import { alarmAt, type TimerPort, type WallAlarm } from "../../kernel/timer-port.ts";
+import { MAX_LIVE_WORKER_AGENTS_PER_SESSION } from "../delegation/worker-fleet-limits.ts";
 import type { PlacementCapacitySource } from "../placement/capacity-source.ts";
 import { type Placement, placementCapacityKey } from "../placement/placement-types.ts";
 import type { ResolvedFleetSettings } from "../settings/settings-schema.ts";
@@ -326,6 +327,31 @@ export class SessionFleetScheduler implements FleetScheduler {
 		return decision;
 	}
 
+	/** Simulate sequential admissions in one facts pass without consuming live slots. */
+	localBatchStarts(inputs: readonly LocalRoomInput[]): number {
+		const running = this.local?.runningCount() ?? 0;
+		const writers = this.runningWriters();
+		const consumed = new Map<string, number>();
+		let starts = 0;
+		for (const input of inputs) {
+			const terms = this.localTerms(input, running, writers);
+			if (
+				terms.some(
+					({ room, waitKey, projectedUnits }) =>
+						(projectedUnits?.available ?? room) - (consumed.get(waitKey) ?? 0) < (projectedUnits?.perStart ?? 1),
+				)
+			)
+				continue;
+			// Account allowance and concurrency can describe the same slot. Charge each resource once.
+			for (const [key, quantity] of new Map(
+				terms.map(({ waitKey, projectedUnits }) => [waitKey, projectedUnits?.perStart ?? 1]),
+			))
+				consumed.set(key, (consumed.get(key) ?? 0) + quantity);
+			starts++;
+		}
+		return starts;
+	}
+
 	/** Free ready-window slots for one more queued node; ordinary work leaves the last slot to a verifier. */
 	readyWindowFree(queued: number, priority: boolean): number {
 		return Math.max(0, this.readyWindow() - queued - (priority ? 0 : 1));
@@ -334,7 +360,7 @@ export class SessionFleetScheduler implements FleetScheduler {
 	/** The fleet's ready window: the running ceiling plus a buffer, so a slot that frees always has a queued successor. */
 	readyWindow(): number {
 		const running = this.deps.settings().ceiling.running;
-		return running + Math.max(8, Math.floor(running / 4));
+		return Math.min(MAX_LIVE_WORKER_AGENTS_PER_SESSION, running + Math.max(8, Math.floor(running / 4)));
 	}
 
 	/**

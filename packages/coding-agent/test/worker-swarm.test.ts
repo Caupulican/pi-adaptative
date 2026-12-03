@@ -1,0 +1,139 @@
+import type { UserMessage } from "@caupulican/pi-ai";
+import { expect, it, vi } from "vitest";
+import type { LaneRecord } from "../src/core/autonomy/lane-tracker.ts";
+import { preflightWorkerBatch } from "../src/core/delegation/worker-batch-conflict-guard.ts";
+import type { WorkerDelegationRequest } from "../src/core/delegation/worker-delegation-request.ts";
+import { aggregateWorkerFanout } from "../src/core/delegation/worker-fanout-aggregate.ts";
+import { markWorkerBirthBoundary } from "../src/core/delegation/worker-prefix-warmer.ts";
+import { assignBatchContext, createAssignBatchBinder } from "../src/core/tools/assign-batch-context.ts";
+import { createDelegateToolDefinition, type DelegateToolDependencies } from "../src/core/tools/delegate.ts";
+import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
+import { bindToolCallBatch } from "../src/kernel/tool-call-batch.ts";
+import type { AgentToolCall } from "../src/kernel/types.ts";
+
+const assignCall = (id: string): AgentToolCall => ({ type: "toolCall", id, name: "assign", arguments: {} });
+
+it("rotates a refused first assign and gives its first admitted sibling the specialist route", async () => {
+	const calls = ["a", "b", "c"].map(assignCall);
+	const signal = new AbortController().signal;
+	const bound = bindToolCallBatch(signal, calls);
+	const first = assignBatchContext("a", bound)!;
+	const second = assignBatchContext("b", bound)!;
+	const third = assignBatchContext("c", bound)!;
+	const secondIntent = second.intent();
+	const thirdIntent = third.intent();
+	await expect(first.intent()).resolves.toBeUndefined();
+	first.settle();
+	await expect(secondIntent).resolves.toBeUndefined();
+	second.settle("worker-b");
+	await expect(thirdIntent).resolves.toEqual({
+		independentOf: ["worker-b"],
+		justification: "same-turn parallel assign batch",
+	});
+	third.settle("worker-c");
+	expect(assignBatchContext("a", bindToolCallBatch(signal, calls.slice(0, 1)))).toBeUndefined();
+	expect(assignBatchContext("b", signal)).toBeUndefined();
+});
+
+it("does not join later Code Mode assigns to an earlier pending cohort", async () => {
+	const bind = createAssignBatchBinder();
+	const signal = () => new AbortController().signal;
+	const firstSignal = bind(signal(), assignCall("a"));
+	const siblingSignal = bind(signal(), assignCall("b"));
+	const first = assignBatchContext("a", firstSignal)!;
+	const sibling = assignBatchContext("b", siblingSignal)!;
+	await Promise.resolve();
+	expect(assignBatchContext("c", bind(signal(), assignCall("c")))).toBeUndefined();
+	first.settle("worker-a");
+	await expect(sibling.intent()).resolves.toMatchObject({ independentOf: ["worker-a"] });
+	sibling.settle();
+});
+
+it("admits ready slices together and resolves a dependent slice to the admitted predecessor lane", async () => {
+	const gate = Promise.withResolvers<void>();
+	const ready = Promise.withResolvers<void>();
+	const calls: WorkerDelegationRequest[] = [];
+	const headroom = vi.fn<NonNullable<DelegateToolDependencies["checkFanoutRoom"]>>(() => undefined);
+	const tool = createDelegateToolDefinition({
+		caller: { kind: "session_root" },
+		checkFanoutRoom: headroom,
+		startWorkerDelegation: async (request) => {
+			calls.push(request);
+			const match = /\| slice ([a-z]) \|/u.exec(request.instructions)?.[1];
+			if (calls.length === 2) ready.resolve();
+			await gate.promise;
+			return { started: true, record: { laneId: `lane-${match}`, type: "worker", status: "queued" } };
+		},
+		runWorkerDelegation: async () => ({ started: false }),
+	});
+	const { execute } = wrapToolDefinition(tool);
+	const pending = execute("fanout-fixture", {
+		action: "start",
+		instructions: "Review the contract",
+		readOnly: true,
+		slices: [
+			{ id: "a", instructions: "Review inputs" },
+			{ id: "b", instructions: "Review outputs" },
+			{ id: "c", instructions: "Review both reports", dependsOn: ["a", "b"] },
+		],
+	});
+	try {
+		await Promise.race([ready.promise, pending]);
+		expect(headroom).toHaveBeenCalledOnce();
+		expect(headroom.mock.calls[0]?.[0].map(({ dependencyGated }) => dependencyGated)).toEqual([false, false, true]);
+		expect(calls).toHaveLength(2);
+	} finally {
+		gate.resolve();
+	}
+	expect((await pending).details).toMatchObject({ started: true, agentIds: ["lane-a", "lane-b", "lane-c"] });
+	expect(calls[2]?.taskContext?.dependsOnTaskIds).toEqual(["lane-a", "lane-b"]);
+});
+
+it("rejects concurrent overlapping scopes and accepts an explicit serialization edge", () => {
+	const a = { memberId: "a", authority: { writePaths: ["src"] } };
+	const b = { memberId: "b", authority: { writePaths: ["src/item.ts"] } };
+	expect(() => preflightWorkerBatch(process.cwd(), [a, b])).toThrow(/a.*src.*b.*src\/item\.ts/u);
+	expect(() => preflightWorkerBatch(process.cwd(), [a, { ...b, dependsOn: ["a"] }])).not.toThrow();
+	expect(() => preflightWorkerBatch(process.cwd(), [a, { memberId: "unscoped" }])).toThrow(/need files/u);
+	expect(() =>
+		preflightWorkerBatch(process.cwd(), [
+			{ memberId: "focused", executionCwd: "/fixture/task", authority: { path: "project", writePaths: ["src"] } },
+			{ memberId: "absolute", authority: { writePaths: ["/fixture/task/src/item.ts"] } },
+		]),
+	).toThrow(/overlap/u);
+});
+
+it("includes every declared status under the aggregate byte cap", () => {
+	const records: LaneRecord[] = Array.from({ length: 24 }, (_, index) => ({
+		type: "worker",
+		laneId: `lane-${index}`,
+		attemptId: `attempt-${index}`,
+		status: "succeeded",
+	}));
+	const members = records.map(({ laneId }) => ({ memberId: laneId, laneId, state: "accepted" as const }));
+	const aggregate = aggregateWorkerFanout(
+		{
+			groupId: "fo-12345678",
+			kind: "partition",
+			declared: members.map(({ memberId }) => memberId),
+			members,
+			settled: true,
+			covered: true,
+		},
+		records,
+		{ getWorkerClaimSnapshot: () => undefined },
+	);
+	expect(aggregate.summaryCounts).toEqual({ accepted: 24 });
+	expect(aggregate.members).toHaveLength(24);
+	expect(Buffer.byteLength(JSON.stringify(aggregate))).toBeLessThanOrEqual(16 * 1024);
+});
+
+it("marks the birth row without changing the original history or the unique task", () => {
+	const birth: UserMessage = { role: "user", content: "Pinned view", timestamp: 1 };
+	const task: UserMessage = { role: "user", content: "Task", timestamp: 2 };
+	expect(markWorkerBirthBoundary([birth, task], birth)).toEqual([
+		{ ...birth, content: [{ type: "text", text: "Pinned view", cacheBoundary: true }] },
+		task,
+	]);
+	expect(birth.content).toBe("Pinned view");
+});

@@ -36,6 +36,7 @@ export interface LiveWorkerAttempt {
 	readonly changedFiles?: readonly string[];
 	readonly isRepeating?: boolean;
 	readonly isStalled?: boolean;
+	readonly callsSinceLastChangeOrSteer?: number;
 	readonly evidenceRevision?: number;
 }
 

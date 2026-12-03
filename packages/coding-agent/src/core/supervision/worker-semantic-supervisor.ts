@@ -251,6 +251,24 @@ export class WorkerSemanticSupervisor {
 
 	async observe(attempt: LiveWorkerAttempt, signal?: AbortSignal): Promise<WorkerSupervisionSignal | undefined> {
 		signal?.throwIfAborted();
+		const steeredAt = this.steeredAtToolCalls.get(attempt.attemptId);
+		if (
+			steeredAt !== undefined &&
+			Math.min(attempt.toolCalls - steeredAt, attempt.callsSinceLastChangeOrSteer ?? 0) > STEER_GRACE_TOOL_CALLS * 2
+		) {
+			return {
+				schema_version: "1.0",
+				signal_id: `sig-${randomUUID().slice(0, 8)}`,
+				objective_id: attempt.objectiveId,
+				task_id: attempt.taskId,
+				attempt_id: attempt.attemptId,
+				action: "stop_and_reroute",
+				certificate_id: "deterministic:post_steer_spin",
+				reason_codes: ["post_steer_no_new_progress"],
+				created_at: new Date().toISOString(),
+				explanation: "Worker repeated known targets or commands without progress after steering.",
+			};
+		}
 
 		if (this.openBreakers.has(attempt.attemptId)) {
 			return undefined;
@@ -397,11 +415,7 @@ export class WorkerSemanticSupervisor {
 						answers.meaningful_progress.noul < 0.3
 							? "Worker steering initiated · insufficient meaningful progress"
 							: "Worker steering initiated · progress stalled or strategy repeating";
-					reasonCodes.push(
-						answers.meaningful_progress.noul < 0.3
-							? "meaningful_progress_insufficient"
-							: "worker_stuck_steer_once",
-					);
+					if (!adverse("meaningful_progress")) reasonCodes.push("worker_stuck_steer_once");
 				} else if (!this.steerGraceElapsed(attempt.attemptId, attempt.toolCalls)) {
 					// The worker has not yet had a window to act on the steer it was sent.
 					action = "continue";
@@ -430,6 +444,7 @@ export class WorkerSemanticSupervisor {
 					this.steerGraceElapsed(attempt.attemptId, attempt.toolCalls) &&
 					!attempt.isStalled &&
 					!attempt.isRepeating &&
+					!(attempt.callsSinceLastChangeOrSteer ?? 0) &&
 					answers.meaningful_progress.band !== "ambiguous"
 				) {
 					this.clearSteeringEpisode(attempt.attemptId);

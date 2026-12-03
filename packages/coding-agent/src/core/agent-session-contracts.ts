@@ -487,6 +487,7 @@ export interface IsolatedCompletionOptions {
 	maxTokens?: number;
 	/** Fresh child-owned tool instances. Omission preserves one-shot behavior. */
 	tools?: AgentTool[];
+	toolExecution?: AgentLoopConfig["toolExecution"];
 	/** Explicit child-loop turn cap. */
 	maxTurns?: number;
 	/** Optional tool-free finalization prompt after the bounded tool loop. */
@@ -515,6 +516,7 @@ export interface IsolatedCompletionOptions {
 	 */
 	planContext?: AgentLoopConfig["planContext"];
 	/** Request-local budget/authority check, invoked immediately before every child provider transport. */
+	mapProviderMessages?: (messages: Message[]) => Message[];
 	requestPreflight?: AgentLoopConfig["requestPreflight"];
 	/** Final synchronous policy check after harness admission/auth waits, before provider handoff. */
 	requestGuard?: AgentLoopConfig["requestGuard"];

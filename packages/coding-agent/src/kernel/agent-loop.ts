@@ -48,6 +48,7 @@ import {
 	toolCallHandoff,
 	validationFailureCorrection,
 } from "./tool-call-arguments.ts";
+import { bindToolCallBatch } from "./tool-call-batch.ts";
 import { boundedFailureCode } from "./tool-failure-code.ts";
 import {
 	assessToolFailure,
@@ -2527,7 +2528,7 @@ async function executeAndFinalizePreparedToolCall(
 	// Where a call runs, and when the body may start, is decided at its handoff (see toolCallHandoff).
 	const callForm = toolCallHandoff(prepared.form, config, prepared.foregroundBarrier);
 	const executionAbort = callForm.canHandOff ? createLinkedToolAbort(foregroundSignal) : undefined;
-	const executionSignal = executionAbort?.signal ?? foregroundSignal;
+	const executionSignal = bindToolCallBatch(executionAbort?.signal ?? foregroundSignal, assistantMessage.content);
 	const startedAt = Date.now();
 	let emitForegroundUpdates = true;
 	const completion = (async (): Promise<FinalizedToolCallOutcome> => {

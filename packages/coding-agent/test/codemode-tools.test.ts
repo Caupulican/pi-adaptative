@@ -14,7 +14,7 @@ import {
 	MAX_OUTPUT_BYTES,
 } from "../src/core/codemode/limits.ts";
 import { resolveMutationKey, WILDCARD_MUTATION_KEY } from "../src/core/codemode/mutation-key.ts";
-import { readCodeModeChangedPaths } from "../src/core/codemode/receipt.ts";
+import { markNativeParallelDispatch, readCodeModeChangedPaths } from "../src/core/codemode/receipt.ts";
 import { classifyCallPolicy } from "../src/core/codemode/scheduler.ts";
 import { codeModeOptions } from "../src/core/codemode/wiring.ts";
 import { CacheCustody } from "../src/core/context/cache-custody.ts";
@@ -2303,6 +2303,15 @@ it("resolves canonical mutation keys with wildcards and POSIX omitted-cwd anchor
 });
 
 it("classifies CodeMode call policies across pools, admission modes, and mutation locks", () => {
+	expect(
+		classifyCallPolicy(
+			"assign",
+			fixtureTool("assign", (path) => path),
+		).kind,
+	).toBe("serial_read");
+	const nativeDelegate = markNativeParallelDispatch(fixtureTool("delegate", (path) => path));
+	expect(classifyCallPolicy("delegate", nativeDelegate).kind).toBe("parallel_dispatch");
+	expect(classifyCallPolicy("delegate", nativeDelegate, { action: "cancel" }).kind).toBe("serial_read");
 	expect(classifyCallPolicy("read")).toEqual({
 		kind: "parallel_read",
 		admission: "parallel",
@@ -2373,4 +2382,31 @@ it("freezes CodeModeLedger after freeze() and ignores subsequent mutation and se
 	expect(afterSnapshot.settledMutations).toBe(1);
 	expect(afterSnapshot.changedPaths).toEqual(["first.ts"]);
 	expect(afterSnapshot.unsettledAfterAbort).toBe(2);
+});
+
+it("adopts parallel assign dispatch without admitting either call as read-only", async () => {
+	const bothAdmitting = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let admissions = 0;
+	const { execute } = surface([markNativeParallelDispatch(fixtureTool("assign", (path) => path))], async () => {
+		if (++admissions === 2) bothAdmitting.resolve();
+		await release.promise;
+		return {
+			kind: "admitted",
+			start() {},
+			finish: async (result, isError) => ({ ...result, isError }),
+			abandon() {},
+			consume() {},
+		};
+	});
+	const run = execute.execute("assign-batch", {
+		code: 'return await Promise.all([tools.assign({path:"a"}), tools.assign({path:"b"})]);',
+	});
+	try {
+		await Promise.race([bothAdmitting.promise, run]);
+		expect(admissions).toBe(2);
+	} finally {
+		release.resolve();
+	}
+	expect((await run).details.codeMode?.readOnly).toBe(false);
 });

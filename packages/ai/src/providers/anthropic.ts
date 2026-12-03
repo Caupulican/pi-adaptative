@@ -8,7 +8,11 @@ import type {
 	ToolResultBlockParam,
 } from "@anthropic-ai/sdk/resources/messages.js";
 import { canReuseProviderInput } from "../history-work.ts";
-import { acquirePromptCacheWrite, type PromptCacheWriteReservation } from "../prompt-cache-reservation.ts";
+import {
+	acquirePromptCacheWrite,
+	hasSharedWorkerPrefix,
+	type PromptCacheWriteReservation,
+} from "../prompt-cache-reservation.ts";
 import {
 	isToolSchemaSearchDetails,
 	measureToolSchemaDisclosureRequest,
@@ -603,7 +607,14 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 				);
 
 			// Identical prefixes wait for the request that writes this cache entry to start.
-			let cachePrefixKey = cacheBoundaryPrefixKey(model, params, built.cacheBoundary, options?.providerAccountKey);
+			const sharedWorkerPrefix = hasSharedWorkerPrefix(context);
+			let cachePrefixKey = cacheBoundaryPrefixKey(
+				model,
+				params,
+				built.cacheBoundary,
+				options?.providerAccountKey,
+				sharedWorkerPrefix,
+			);
 			if (cachePrefixKey !== undefined) {
 				cacheWriteReservation = await acquirePromptCacheWrite(cachePrefixKey, options?.signal);
 			}
@@ -617,7 +628,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 						context.tools ?? [],
 						isOAuth ? { normalizeName: toClaudeCodeName } : undefined,
 					);
-					cacheWriteReservation?.release();
+					cacheWriteReservation?.release(false);
 					cacheWriteReservation = undefined;
 					built = buildParams(model, context, isOAuth, toolNameMap, toolDisclosure, options);
 					params = await applyProviderPayloadHook(built.params, model, options?.onPayload, {
@@ -626,15 +637,19 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 						cacheControlFormat: "anthropic",
 						supportsLongCacheRetention: getAnthropicCompat(model).supportsLongCacheRetention,
 					});
-					cachePrefixKey = cacheBoundaryPrefixKey(model, params, built.cacheBoundary, options?.providerAccountKey);
+					cachePrefixKey = cacheBoundaryPrefixKey(
+						model,
+						params,
+						built.cacheBoundary,
+						options?.providerAccountKey,
+						sharedWorkerPrefix,
+					);
 					if (cachePrefixKey !== undefined) {
 						cacheWriteReservation = await acquirePromptCacheWrite(cachePrefixKey, options?.signal);
 					}
 				}
 				return executeCreate(client, params);
 			});
-			cacheWriteReservation?.release();
-			cacheWriteReservation = undefined;
 			appendAnthropicSubscriptionRateLimitDiagnostics(output, response.headers);
 			await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);
 
@@ -662,6 +677,9 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 					output.responseId = event.message.id;
 					// Initial input/cache counts remain available if this response aborts early.
 					usageAccumulator.update(event.message.usage);
+					options?.signal?.throwIfAborted();
+					cacheWriteReservation?.release(true);
+					cacheWriteReservation = undefined;
 				} else if (event.type === "content_block_start") {
 					if (event.content_block.type === "text") {
 						const block: Block = {
@@ -818,7 +836,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 				scratchFields: ["index", "partialJson"],
 			});
 		} finally {
-			cacheWriteReservation?.release();
+			cacheWriteReservation?.release(false);
 			// Cover response-hook failures before the SSE iterator acquires a reader as well.
 			await response?.body?.cancel().catch(() => {});
 		}
