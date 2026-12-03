@@ -2,6 +2,7 @@
 
 import { CodeModeLimitError } from "./limits.ts";
 import { BoundedText } from "./native-bounds.ts";
+import { scriptScalar } from "./tool-result-value.ts";
 
 interface Options {
 	maxBytes: number;
@@ -43,7 +44,7 @@ export function boundedJson(value: unknown, options: Options): string | undefine
 	};
 	const prepare = (holder: object, key: string, raw: unknown) => {
 		visit();
-		const converted = raw instanceof Date || raw instanceof URL ? raw.toJSON() : raw;
+		const converted = raw instanceof Date || raw instanceof URL ? raw.toJSON() : scriptScalar(raw);
 		return options.replace ? options.replace(holder, key, converted) : converted;
 	};
 	const absent = (item: unknown) => item === undefined || typeof item === "function" || typeof item === "symbol";

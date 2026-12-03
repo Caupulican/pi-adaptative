@@ -18,6 +18,7 @@ import {
 import { promiseValue } from "./builtins-methods.ts";
 import { CodeModeLimitError, CodeModeRuntimeError, CodeModeSecurityError, CodeModeSyntaxError } from "./limits.ts";
 import { scriptString } from "./native-bounds.ts";
+import { scriptScalar } from "./tool-result-value.ts";
 
 export type MaybePromise<T> = T | PromiseLike<T>;
 
@@ -60,6 +61,7 @@ export interface ExecContext extends BuiltinsBudget {
 	aborted: boolean;
 	abortReason: Error | null;
 	abortPromise: Promise<never>;
+	readonly signal: AbortSignal;
 	rejectAbort: (err: Error) => void;
 }
 
@@ -240,6 +242,7 @@ export function hoistVarStatements(stmts: readonly Statement[], fnEnv: Env): voi
 }
 
 export function toArrayForDestructuring(value: unknown, neededMin: number, budget: BuiltinsBudget): unknown[] {
+	value = scriptScalar(value);
 	if (Array.isArray(value)) return value;
 	if (value === null || value === undefined) {
 		throw new CodeModeRuntimeError(`Cannot destructure ${value} as iterable`);
@@ -259,6 +262,7 @@ export function toArrayForDestructuring(value: unknown, neededMin: number, budge
 }
 
 export function appendSpread(iterable: unknown, out: unknown[], budget: BuiltinsBudget): void {
+	iterable = scriptScalar(iterable);
 	if (iterable === null || iterable === undefined) {
 		throw new CodeModeRuntimeError(`Cannot spread ${iterable}`);
 	}
@@ -276,6 +280,7 @@ export function appendSpread(iterable: unknown, out: unknown[], budget: Builtins
 }
 
 export function copyOwnSpread(src: unknown, out: Record<string, unknown>, budget: BuiltinsBudget): void {
+	src = scriptScalar(src);
 	if (src === null || src === undefined || typeof src !== "object") return;
 	const keys = Object.keys(src);
 	budget.trackAlloc(keys.length);
@@ -310,6 +315,8 @@ export function createClosureRecord(
 }
 
 export function applyBinaryOp(op: BinaryOperator, left: unknown, right: unknown, ctx: ExecContext): unknown {
+	left = scriptScalar(left);
+	right = scriptScalar(right);
 	if (op !== "===" && op !== "!==" && op !== "in" && op !== "instanceof") {
 		const bothObjects = left !== null && right !== null && typeof left === "object" && typeof right === "object";
 		if (!(bothObjects && (op === "==" || op === "!="))) {

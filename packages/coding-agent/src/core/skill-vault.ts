@@ -147,6 +147,7 @@ export interface SkillVaultControllerOptions {
 	 * live: two refusals 45 minutes apart for a skill that existed on disk the whole time).
 	 */
 	refreshSkills?: () => void;
+	requestLiveRefresh?: (apply: () => void) => boolean;
 	getSemanticEngine?(): SemanticDecisionEngine | undefined;
 	getSemanticProvider?(): string | undefined;
 	getSearchOrigin?(): AccountingOrigin | undefined;
@@ -219,6 +220,7 @@ export function resolveActiveSkillBodyByteLimit(contextWindow: number | undefine
 export class SkillVaultController {
 	private readonly getSkills: () => readonly Skill[];
 	private readonly getFullSkills: (() => readonly Skill[]) | undefined;
+	private readonly requestLiveRefresh: SkillVaultControllerOptions["requestLiveRefresh"];
 	private readonly refreshSkills: (() => void) | undefined;
 	private readonly discovery: SkillDiscovery;
 	private readonly getSemanticEngine?: SkillVaultControllerOptions["getSemanticEngine"];
@@ -253,6 +255,7 @@ export class SkillVaultController {
 		this.getSkills = options.getSkills;
 		this.getFullSkills = options.getFullSkills;
 		this.refreshSkills = options.refreshSkills;
+		this.requestLiveRefresh = options.requestLiveRefresh;
 		this.getSemanticEngine = options.getSemanticEngine;
 		this.getSemanticProvider = options.getSemanticProvider;
 		this.getSearchOrigin = options.getSearchOrigin;
@@ -473,7 +476,11 @@ export class SkillVaultController {
 		}
 		const result = repairSkillFile(skill.filePath, input, skill.description);
 		if (result.ok) {
-			this.refreshSkills?.();
+			const refresh = () => {
+				this.refreshSkills?.();
+				this.reconcile(this.now());
+			};
+			if (!this.requestLiveRefresh?.(refresh)) refresh();
 		}
 		return result;
 	}
@@ -919,11 +926,51 @@ export class SkillVaultController {
 	private reconcile(now: number, skills?: readonly Skill[], checkFiles = true): void {
 		if (this.slots.size === 0) return;
 		const maxBodyBytes = this.resolveMaxBodyBytes();
-		const inventory = skills ?? this.getSkills();
+		let inventory = skills ?? this.getSkills();
+		let rescanned = false;
 		let next: Map<string, SkillSlotState> | undefined;
 		let reason: SkillVaultUnloadReason | undefined;
 		for (const [name, slot] of this.slots) {
-			const slotReason = this.reconcileSlot(slot, inventory, maxBodyBytes, now, checkFiles);
+			const slotReason = this.reconcileSlot(slot, inventory, maxBodyBytes, now, false);
+			if (!slotReason && checkFiles && !this.isCurrentSkillFile(slot)) {
+				const refresh = () => {
+					this.refreshSkills?.();
+					this.reconcile(this.now());
+				};
+				if (this.requestLiveRefresh?.(refresh)) continue;
+				if (!rescanned && this.refreshSkills) {
+					this.refreshSkills();
+					inventory = this.getSkills();
+					rescanned = true;
+				}
+				const skill = inventory.find(
+					(candidate) =>
+						candidate.name === name &&
+						candidate.filePath === slot.skill.filePath &&
+						candidate.baseDir === slot.skill.baseDir &&
+						this.isEligible(candidate, slot.requester, false),
+				);
+				const result = skill && this.readSkillBody(skill, maxBodyBytes, "load");
+				next ??= new Map(this.slots);
+				if (skill && result?.ok) {
+					const { body, bodyBytes, file } = result;
+					next.set(name, {
+						...slot,
+						skill,
+						bodyBytes,
+						promptSection: Object.freeze({ name, section: activeSkillContext(skill, body) }),
+						fileDevice: file.dev,
+						fileInode: file.ino,
+						fileSize: file.size,
+						fileModifiedAtMs: file.mtimeMs,
+						fileChangedAtMs: file.ctimeMs,
+					});
+				} else {
+					next.delete(name);
+					reason = "resource_unavailable";
+				}
+				continue;
+			}
 			if (slotReason !== undefined) {
 				next ??= new Map(this.slots);
 				next.delete(name);

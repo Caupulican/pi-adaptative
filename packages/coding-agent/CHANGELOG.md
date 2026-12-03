@@ -2,12 +2,19 @@
 
 ### Added
 
+- Code Mode exposes structured tool-result data, bounded concurrent mapping, and local YAML, diff, and SHA-256 helpers.
+
 - Search public sources with one query or a batch. Filter by domain or date and see which provider returned each result.
 - Fetch several pages in parallel, read supported PDFs as text, and use heading outlines, sections, or cursors to navigate long pages.
 - Dispatch independent worker assigns in one turn or in Code Mode. Fanout slices can declare their own files, model, read-only scope, and dependencies. Worker status shows aggregate results and live queue position.
 - Worktree lanes can opt in to links to ignored dependencies on verified read-only mounts.
 
 ### Fixed
+
+- Verification calibrates from accepted and rejected receipts and host-grounded holds, and avoids repeated fits on nearly identical samples.
+- Live resource reloads wait for a safe turn boundary and refresh changed skills in place.
+- Autonomous skill evolution checks exact proposed changes and retains a digest-guarded rollback.
+- Brazilian Portuguese interface text loads on demand.
 
 - Web fetch identifies itself consistently, validates every resolved address, and honors bounded retry delays. Repeated reads can reuse a cached response or revalidate it without downloading the body again.
 - Session shutdown stops independent resources together and keeps late cleanup attached to its owner.

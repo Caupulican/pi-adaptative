@@ -1,6 +1,42 @@
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import type { OutcomeEvidenceRow } from "./completion-evidence-gaps.ts";
 import type { ExecutionState } from "./types.ts";
 import { hasRepositoryOutcome, WORK_DIFF_PATCH_LIMIT, type WorkDiff } from "./work-diff.ts";
+
+export const MAX_PROJECTION_BYTES = 24 * 1024;
+
+function compact(value: unknown, items: number, bytes: number): unknown {
+	if (typeof value === "string") return utf8PrefixByBytes(value, bytes);
+	if (Array.isArray(value)) return value.slice(0, items).map((item) => compact(item, items, bytes));
+	if (value && typeof value === "object")
+		return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, compact(item, items, bytes)]));
+	return value;
+}
+
+function boundedProjection(
+	required: Record<string, unknown>,
+	evidence: Record<string, unknown>,
+): Record<string, unknown> {
+	const fits = (value: unknown) => Buffer.byteLength(JSON.stringify(value)) < MAX_PROJECTION_BYTES;
+	const full = { ...evidence, ...required };
+	if (fits(full)) return full;
+	for (const [items, bytes] of [
+		[16, 1024],
+		[8, 512],
+		[4, 128],
+	] as const) {
+		const projected = {
+			...(compact(evidence, items, bytes) as Record<string, unknown>),
+			...required,
+			projection_compacted: true,
+		};
+		if (fits(projected)) return projected;
+	}
+	const projected: Record<string, unknown> = { ...required, projection_compacted: true };
+	if (!fits(projected))
+		throw new Error("Required constraints and proof scope exceed the System One projection budget.");
+	return projected;
+}
 
 /**
  * Secret redaction patterns.
@@ -93,6 +129,7 @@ export class StateProjector {
 			goal: "Execute current plan step",
 			action_class: "inspect",
 			proof_obligations: [],
+			allowed_paths: undefined,
 		};
 
 		// Filter fresh observations relevant to the step
@@ -121,20 +158,26 @@ export class StateProjector {
 					: {}),
 			}));
 
-		return {
-			objective: {
-				normalized_goal: this.redactText(state.objective.normalized_goal),
-				non_goals: state.objective.non_goals.map((ng) => this.redactText(ng)),
+		return boundedProjection(
+			{
+				objective: {
+					normalized_goal: utf8PrefixByBytes(this.redactText(state.objective.normalized_goal), 2000),
+					constraints: this.constraints(state),
+					non_goals: state.objective.non_goals.map((ng) => this.redactText(ng)),
+				},
+				current_step: {
+					id: step.id,
+					goal: utf8PrefixByBytes(this.redactText(step.goal), 2000),
+					action_class: step.action_class,
+					proof_obligations: step.proof_obligations.map((obligation) => this.redactText(obligation)),
+					allowed_paths: step.allowed_paths?.map((path) => this.redactText(path)),
+				},
 			},
-			current_step: {
-				id: step.id,
-				goal: this.redactText(step.goal),
-				action_class: step.action_class,
-				proof_obligations: step.proof_obligations.map((obligation) => this.redactText(obligation)),
+			{
+				evidence_view: freshObservations,
+				hypotheses: activeHypotheses,
 			},
-			evidence_view: freshObservations,
-			hypotheses: activeHypotheses,
-		};
+		);
 	}
 
 	/**
@@ -164,22 +207,33 @@ export class StateProjector {
 			ownership: ch.ownership,
 		}));
 
-		return {
-			current_step: {
-				id: step.id,
-				goal: this.redactText(step.goal),
+		return boundedProjection(
+			{
+				constraints: this.constraints(state),
+				current_step: {
+					id: step.id,
+					goal: utf8PrefixByBytes(this.redactText(step.goal), 2000),
+					...("proof_obligations" in step
+						? {
+								proof_obligations: step.proof_obligations.map((proof) => this.redactText(proof)),
+								allowed_paths: step.allowed_paths?.map((path) => this.redactText(path)),
+							}
+						: {}),
+				},
 			},
-			last_action: lastToolEvent
-				? {
-						tool: this.redactText(lastToolEvent.tool),
-						intent: this.redactText(lastToolEvent.intent),
-						status: lastToolEvent.status,
-					}
-				: "none",
-			new_evidence: recentObservations,
-			worker_claims: workerClaims,
-			diff_view: diffSummary,
-		};
+			{
+				last_action: lastToolEvent
+					? {
+							tool: this.redactText(lastToolEvent.tool),
+							intent: this.redactText(lastToolEvent.intent),
+							status: lastToolEvent.status,
+						}
+					: "none",
+				new_evidence: recentObservations,
+				worker_claims: workerClaims,
+				diff_view: diffSummary,
+			},
+		);
 	}
 
 	/**
@@ -191,20 +245,32 @@ export class StateProjector {
 			goal: state.objective.normalized_goal,
 		};
 
-		return {
-			current_step: {
-				goal: this.redactText(activeStep.goal),
+		return boundedProjection(
+			{
+				constraints: this.constraints(state),
+				current_step: {
+					goal: utf8PrefixByBytes(this.redactText(activeStep.goal), 2000),
+					...("id" in activeStep
+						? {
+								id: activeStep.id,
+								proof_obligations: activeStep.proof_obligations.map((proof) => this.redactText(proof)),
+								allowed_paths: activeStep.allowed_paths?.map((path) => this.redactText(path)),
+							}
+						: {}),
+				},
+				architecture_context: {
+					allowed_paths: state.repo.allowed_paths.map((filePath) => this.redactText(filePath)),
+					protected_paths: state.repo.protected_paths.map((filePath) => this.redactText(filePath)),
+				},
 			},
-			diff_view: changes.map((c) => ({
-				path: this.redactText(c.path),
-				kind: c.kind,
-				...(c.diff_hash !== undefined ? { diff_hash: c.diff_hash } : {}),
-			})),
-			architecture_context: {
-				allowed_paths: state.repo.allowed_paths.map((filePath) => this.redactText(filePath)),
-				protected_paths: state.repo.protected_paths.map((filePath) => this.redactText(filePath)),
+			{
+				diff_view: changes.map((c) => ({
+					path: this.redactText(c.path),
+					kind: c.kind,
+					...(c.diff_hash !== undefined ? { diff_hash: c.diff_hash } : {}),
+				})),
 			},
-		};
+		);
 	}
 
 	/**
@@ -296,7 +362,6 @@ export class StateProjector {
 			}));
 
 		// Store each observation body once, bounded to prevent HTTP 400 max_tokens_exceeded on long-horizon goals.
-		const MAX_COMPLETION_PROJECTION_CHARS = 48_000;
 		const MAX_OBSERVATION_TEXT_CHARS = 1_200;
 		const MAX_OBSERVATIONS_COUNT = 24;
 		const outcomeEvidence = this.outcomeEvidence(state).map((row) => ({
@@ -323,16 +388,26 @@ export class StateProjector {
 			...state.observations.filter((obs) => !referencedObservationIds.has(obs.id)),
 		].slice(0, MAX_OBSERVATIONS_COUNT);
 
-		const buildPayload = (patchLimit: number, obsTextLimit: number, maxClaims: number) => ({
+		const required = {
 			objective: {
 				normalized_goal: this.redactText(state.objective.normalized_goal).slice(0, 2_000),
 				non_goals: state.objective.non_goals.slice(0, 16).map((ng) => this.redactText(ng).slice(0, 500)),
-				constraints: this.constraints(state).slice(0, 24),
+				constraints: this.constraints(state),
 			},
+			active_steps: state.plan.steps
+				.filter(({ status }) => status === "active")
+				.map(({ id, proof_obligations, allowed_paths }) => ({
+					id,
+					proof_obligations: proof_obligations.map((proof) => this.redactText(proof)),
+					allowed_paths: allowed_paths?.map((path) => this.redactText(path)),
+				})),
 			acceptance_matrix: acceptanceMatrix,
-			outcome_evidence: outcomeEvidence,
 			evidence_reference_contract:
 				"Resolve each outcome evidence or check observation reference by its id in the evidence table. An unresolved reference supplies no evidence. Constraint verified flags are recorded status, not independent proof.",
+		};
+		const patch = work && this.redactText(work.patch);
+		const buildPayload = (patchLimit: number, obsTextLimit: number, maxClaims: number) => ({
+			outcome_evidence: outcomeEvidence,
 			claim_matrix: claimMatrix.slice(0, maxClaims).map((c) => ({
 				...c,
 				text: c.text.slice(0, 600),
@@ -345,7 +420,7 @@ export class StateProjector {
 						final_diff: work
 							? {
 									base_commit: this.redactText(work.base),
-									patch: this.redactText(work.patch.slice(0, patchLimit)),
+									patch: patch?.slice(0, patchLimit),
 									...(work.diagnostic ? { evidence_unavailable: this.redactText(work.diagnostic) } : {}),
 									...(work.repositories
 										? {
@@ -380,14 +455,17 @@ export class StateProjector {
 			open_risks: openRisks.slice(0, 16),
 		});
 
-		let projected = buildPayload(WORK_DIFF_PATCH_LIMIT, MAX_OBSERVATION_TEXT_CHARS, 32);
-		if (JSON.stringify(projected).length > MAX_COMPLETION_PROJECTION_CHARS) {
-			projected = buildPayload(12_000, 600, 16);
+		for (const args of [
+			[WORK_DIFF_PATCH_LIMIT, MAX_OBSERVATION_TEXT_CHARS, 32],
+			[12_000, 600, 16],
+			[4_000, 300, 8],
+		] as const) {
+			const evidence = buildPayload(args[0], args[1], args[2]);
+			const projected = { ...required, ...evidence };
+			if (Buffer.byteLength(JSON.stringify(projected)) < MAX_PROJECTION_BYTES) return projected;
+			if (args[0] === 4_000) return boundedProjection(required, evidence);
 		}
-		if (JSON.stringify(projected).length > MAX_COMPLETION_PROJECTION_CHARS) {
-			projected = buildPayload(4_000, 300, 8);
-		}
-		return projected;
+		return boundedProjection(required, {});
 	}
 
 	/**

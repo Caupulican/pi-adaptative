@@ -60,16 +60,23 @@ export function wrapUntrustedText(
 	return `<${UNTRUSTED_BOUNDARY_TAG} id="${nonce}" source="${escapeAttr(source)}" policy="${escapeAttr(UNTRUSTED_FENCE_POLICY)}"${freshnessAttr}>\n${neutralized}\n</${UNTRUSTED_BOUNDARY_TAG}>`;
 }
 
-const fencedText = new WeakMap<TextContent, string>();
+const fencedText = new WeakMap<TextContent, { original: string; wrapped: string }>();
 export const UNTRUSTED_WEB_OUTPUT = "UNTRUSTED web output";
 
 /** Render and mark an exact host-owned block. Untrusted markup cannot establish this provenance. */
 export function fencedUntrustedBlock(block: TextContent, source: string): TextContent {
 	const known = fencedText.get(block);
-	if (known !== undefined && known === block.text) return block;
+	if (known?.wrapped === block.text) return block;
 	const wrapped = { ...block, text: wrapUntrustedText(block.text, source) };
-	fencedText.set(wrapped, wrapped.text);
+	fencedText.set(wrapped, { original: block.text, wrapped: wrapped.text });
 	return wrapped;
+}
+
+/** A host fence retains the original evidence text, without trusting lookalike markup or edits to the block. */
+export function isUnchangedToolText(block: TextContent, original: string): boolean {
+	if (block.text === original) return true;
+	const fence = fencedText.get(block);
+	return fence?.wrapped === block.text && fence.original === original;
 }
 
 /** Fence tool-origin text once, preserving images and already-fenced host blocks. */

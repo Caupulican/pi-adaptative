@@ -15,8 +15,11 @@ export type StandaloneScreenSettings = Pick<SettingsManager, "getTheme" | "getPl
  * Applies the theme and the language. With `watchTheme` the theme file is watched while the screen is open; the
  * returned function stops that watch.
  */
-export function prepareStandaloneScreen(settings: StandaloneScreenSettings, watchTheme = false): () => void {
+export async function prepareStandaloneScreen(
+	settings: StandaloneScreenSettings,
+	watchTheme = false,
+): Promise<() => void> {
 	initTheme(settings.getTheme(), watchTheme);
-	applyInterfaceLanguage(settings, process.env);
+	await applyInterfaceLanguage(settings, process.env);
 	return stopThemeWatcher;
 }

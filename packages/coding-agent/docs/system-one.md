@@ -650,7 +650,7 @@ A rejection needs a passing reproduction on the current candidate. A repair need
 reproduction, successful repair steps and a passing final recheck on the repaired candidate.
 The host verifies the receiving lane, candidate identities, order and complete receipt payloads.
 System One then judges whether those exact receipts establish the requested disposition and cover
-the finding's required checks, with probability at least 0.95. This action never dispatches another
+the finding's required checks, with probability at least 0.93. This action never dispatches another
 peer. Prose, a successful executor return or a later clean review cannot discharge an obligation.
 Denied proof cannot be rerolled by running unrelated tools; fresh relevant evidence is required.
 

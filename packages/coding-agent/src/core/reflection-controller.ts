@@ -2,8 +2,6 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { ProviderResponseAccountScope, streamSimple } from "@caupulican/pi-ai/stream";
 import type { Api, AssistantMessage, Message, Model, SimpleStreamOptions, Usage } from "@caupulican/pi-ai/types";
@@ -26,6 +24,7 @@ import {
 import type { LearningDecision } from "./autonomy/contracts.ts";
 import { AUTONOMY_TELEMETRY_EVENT_TYPES, type AutonomyTelemetryEvent } from "./autonomy/telemetry-events.ts";
 import { sessionSemanticUsageOf } from "./cost/semantic-usage-delivery.ts";
+import type { SemanticDecisionEngine } from "./decision/engine.ts";
 import { isCurrentSessionReflectionEnabled, resolveAutoLearnSettings } from "./learning/auto-learn-settings.ts";
 import {
 	type DurableLearningClaimToken,
@@ -35,6 +34,8 @@ import {
 	isDurableLearningClaimToken,
 	isDurableLearningReviewMetadata,
 } from "./learning/durable-learning-state.ts";
+import { applyAuditedSkillEvolution } from "./learning/evolution-application.ts";
+import { EvolutionGate } from "./learning/evolution-gate.ts";
 import {
 	APPLY_WRITE_REFUSED_REASON_CODE,
 	contradictionsForReflectionWrite,
@@ -46,7 +47,8 @@ import {
 	rollbackPlanForReflectionWrite,
 } from "./learning/learning-audit.ts";
 import { type DurableChangeLayer, evaluateLearningDecision } from "./learning/learning-gate.ts";
-import { LearningRollbackController, type PreparedLearningRollback } from "./learning/learning-rollback-controller.ts";
+import { LearningRollbackController } from "./learning/learning-rollback-controller.ts";
+import { executeLearningInverse, type LearningExtensionInverse } from "./learning/learning-rollback-executor.ts";
 import { type LearningApplicationGuard, LearningWriteJournal } from "./learning/learning-write-journal.ts";
 import { type EvidenceReceipt, ObservationStore, observationKey } from "./learning/observation-store.ts";
 import { locateOwnerQuote, OwnerEvidenceLedger, type OwnerTextRange } from "./learning/owner-evidence-ledger.ts";
@@ -64,6 +66,7 @@ import {
 	EXPLICIT_DURABLE_SIGNAL,
 	type ReflectionTurnAnalysis,
 } from "./learning/reflection-turn-analysis.ts";
+import { prepareSkillPromotion, promoteReflectionSkill } from "./learning/skill-promotion.ts";
 import {
 	type KnowledgeCollectionHost,
 	type KnowledgeCollectionOutcome,
@@ -108,13 +111,10 @@ import type {
 	MemorySystem,
 	ResolvedLearningPolicySettings,
 } from "./settings/settings-schema.ts";
-import { withSkillDefinitionLock } from "./skill-mutation.ts";
-import { computeSkillDigest } from "./skill-repair.ts";
-import { MAX_SKILL_NAME_LENGTH, type Skill } from "./skills.ts";
+import type { Skill } from "./skills.ts";
 import type { ReportingRequirementClassifier } from "./system-one/reporting-requirement-admission.ts";
 import { boundedTextPreview } from "./text-preview.ts";
 import { DEFAULT_BOUNDED_SKILL_AUDIT_LIMITS, runSkillAudit } from "./tools/skill-audit.ts";
-import { withFileLockSync } from "./util/atomic-file.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
@@ -127,6 +127,9 @@ export interface ReflectionControllerSettingsSource {
 }
 
 export interface ReflectionControllerDeps {
+	getEvolutionEngine?(): SemanticDecisionEngine | undefined;
+	getEvolutionUserKeys?(): Promise<readonly string[]> | readonly string[] | undefined;
+	changeLearningExtension?: LearningExtensionInverse;
 	/** Current session model (fallback for an isolated call that omits its own model). */
 	getModel(): Model<Api> | undefined;
 	/** The underlying agent — its `streamFn` runs the isolated completion. */
@@ -409,6 +412,37 @@ export class ReflectionController {
 	readonly ownerEvidence: OwnerEvidenceLedger;
 	private readonly rollbacks: LearningRollbackController;
 	private readonly writes: LearningWriteJournal;
+	private readonly evolution: EvolutionGate;
+	readonly assessEvolution: EvolutionGate["decide"] = async (proposal, signal) => {
+		let keys: readonly string[] | undefined;
+		try {
+			keys = await this.deps.getEvolutionUserKeys?.();
+		} catch {
+			signal?.throwIfAborted();
+			return {
+				disposition: "refine",
+				reasons: ["review_redaction_unavailable"],
+				guidance: ["Retain the draft and retry review once the credential redactor is available."],
+			};
+		}
+		return this.evolution.decide(proposal, signal, keys);
+	};
+	readonly applySkillEvolution = (
+		input: Pick<
+			Parameters<typeof applyAuditedSkillEvolution>[0],
+			"baseline" | "update" | "proposalId" | "eligible" | "guard" | "apply"
+		>,
+	) =>
+		applyAuditedSkillEvolution({
+			...input,
+			assess: this.assessEvolution,
+			journal: this.writes,
+			signal: this.deps.getReflectionSignal(),
+			scope: {
+				cwd: this.deps.getCwd?.() ?? this.deps.getSessionManager().getCwd(),
+				agentDir: this.deps.getAgentDir(),
+			},
+		});
 	private readonly applicationContext = new AsyncLocalStorage<{
 		guard?: LearningApplicationGuard;
 		explicit: boolean;
@@ -421,6 +455,7 @@ export class ReflectionController {
 			warn: (message) => this.warnOnce("owner-evidence-persist-failed", message),
 		});
 		this.writes = new LearningWriteJournal(deps);
+		this.evolution = new EvolutionGate(() => deps.getEvolutionEngine?.());
 		this.userPreferenceLearning = {
 			admit: (request) => this.admitUserPreference(request),
 			settle: (reference, report) => this.settleUserPreference(reference, report),
@@ -429,7 +464,26 @@ export class ReflectionController {
 			getSessionManager: deps.getSessionManager,
 			getContextGeneration: deps.getContextGeneration,
 			isDisposed: deps.isDisposed,
-			execute: (rollback) => this.executeLearningRollback(rollback),
+			blocked: ({ kind }) =>
+				this.isIcmMode() && (kind.startsWith("memory_") || kind.startsWith("okf_"))
+					? "icm_memory_offline"
+					: undefined,
+			execute: (rollback, current) =>
+				executeLearningInverse(
+					rollback,
+					{
+						cwd: deps.getCwd?.() ?? deps.getSessionManager().getCwd(),
+						agentDir: deps.getAgentDir(),
+						extensionChange: deps.changeLearningExtension,
+						current,
+					},
+					{
+						apply: (write, signal, explicit) => this._applyReflectionWrite(write, signal, explicit),
+						rollbackStructuredReflectionWrite: deps.rollbackStructuredReflectionWrite,
+						archivePromotedSkill: deps.archivePromotedSkill,
+						refreshLiveSkills: deps.refreshLiveSkills,
+					},
+				),
 			warn: deps.warn,
 		});
 		this.unsubscribeSettingsChanges = deps.getSettingsManager().subscribeChanges(() => {
@@ -1904,7 +1958,11 @@ export class ReflectionController {
 				else if (write.kind === "promote_skill" && !checkSkillEvolutionEligibility(mode, autoLearn).eligible)
 					learnerBlock = "skill_evolution_ineligible";
 			}
-			const plannedRollback = rollbackPlanForReflectionWrite(write);
+			const skill =
+				write.kind === "promote_skill"
+					? prepareSkillPromotion(write.name, write.description, write.body)
+					: undefined;
+			const plannedRollback = skill?.rollback ?? rollbackPlanForReflectionWrite(write);
 			let observations = 1;
 			if (policy.enabled && !learnerBlock) {
 				try {
@@ -1982,10 +2040,41 @@ export class ReflectionController {
 			// skill_audit overlap check the model-invoked `skillify` tool enforces — otherwise reflection
 			// can silently write a near-duplicate SKILL.md. A non-overlapping skill is unaffected
 			// (skillPromotionBlock stays undefined) and promotes exactly as before.
-			const skillPromotionBlock =
+			let skillPromotionBlock =
 				write.kind === "promote_skill" && decision.kind === "apply"
 					? this._checkSkillPromotionOverlap(write)
 					: undefined;
+			if (skill && !skillPromotionBlock && decision.kind === "apply" && this.deps.getEvolutionEngine) {
+				const review = await this.assessEvolution(
+					{
+						kind: "promote_skill",
+						summary: proposal.summary,
+						evidence: skill.content,
+						target: plannedRollback.target,
+						expectedDigest: plannedRollback.expectedDigest,
+						rollback: plannedRollback,
+					},
+					context.signal,
+				);
+				if (review.disposition !== "admit")
+					skillPromotionBlock = { reasonCode: `evolution_${review.disposition}`, note: review.guidance.join(" ") };
+				else if (!isDeepStrictEqual(settingsManager.getLearningPolicySettings(), policy))
+					skillPromotionBlock = {
+						reasonCode: "skill_evolution_ineligible",
+						note: "Learning policy changed during review.",
+					};
+				else if (
+					context.fromLearner &&
+					!checkSkillEvolutionEligibility(
+						settingsManager.getAutonomySettings().mode,
+						settingsManager.getAutoLearnSettings(),
+					).eligible
+				)
+					skillPromotionBlock = {
+						reasonCode: "skill_evolution_ineligible",
+						note: "Skill authority changed during review.",
+					};
+			}
 			const audit: LearningAuditRecord = {
 				id: createLearningAuditId(),
 				proposalId,
@@ -2076,6 +2165,7 @@ export class ReflectionController {
 				reasonCode: storedReasonCode,
 				summary: proposal.summary,
 				...(applyResult.partial ? { partial: true, detail: applyResult.detail } : {}),
+				...(skillPromotionBlock ? { detail: skillPromotionBlock.note } : {}),
 			});
 			// Observers may synchronously change policy. Publish only after this admitted effect
 			// and its audit; the next proposal reads their updated policy before making its decision.
@@ -2127,23 +2217,23 @@ export class ReflectionController {
 		| { applied: true; entries: Array<{ index: number; outcome?: GatedWriteOutcome }> }
 		| { applied: false; reason: "icm_memory_offline" | "child_session" | "session_disposed" }
 	> {
-		if (this.isIcmMode()) return { applied: false, reason: "icm_memory_offline" };
+		const icmMode = this.isIcmMode();
 		if (!this.deps.standing.ownsLearning) return { applied: false, reason: "child_session" };
 		if (this.deps.isDisposed()) return { applied: false, reason: "session_disposed" };
 		const guard = options.guard ?? this.captureLearningContext();
-		const existingMemory = [
-			this.deps.getMemoryManager().buildSystemPromptBlockFresh(),
-			this.deps.getFreshOkfMemoryForReflection(),
-		]
-			.filter((block) => block.trim().length > 0)
-			.join("\n\n");
+		const existingMemory = icmMode
+			? ""
+			: [this.deps.getMemoryManager().buildSystemPromptBlockFresh(), this.deps.getFreshOkfMemoryForReflection()]
+					.filter((block) => block.trim().length > 0)
+					.join("\n\n");
 		const accepted: Array<{ index: number; write: ReflectionWrite }> = [];
 		const entries: Array<{ index: number; outcome?: GatedWriteOutcome }> = [];
 		rawWrites.forEach((raw, index) => {
 			const [write] = parseReflectionWrites([raw], existingMemory);
-			if (write) accepted.push({ index, write });
+			if (write && (!icmMode || write.kind === "promote_skill")) accepted.push({ index, write });
 			else entries.push({ index });
 		});
+		if (icmMode && !accepted.length) return { applied: false, reason: "icm_memory_offline" };
 		const outcomes = await this._applyGatedWrites(
 			accepted.map((entry) => entry.write),
 			{
@@ -2178,74 +2268,7 @@ export class ReflectionController {
 	 * rollback receipt prevents later replay. An inverse whose receipt failed remains uncertain.
 	 */
 	rollbackLearningWrite(auditId: string): Promise<{ ok: boolean; reason: string }> {
-		if (this.isIcmMode()) return Promise.resolve({ ok: false, reason: "icm_memory_offline" });
 		return this.rollbacks.rollback(auditId);
-	}
-
-	private async executeLearningRollback(rollback: PreparedLearningRollback): Promise<{ ok: boolean; reason: string }> {
-		if (this.isIcmMode()) return { ok: false, reason: "icm_memory_offline" };
-		if (this.deps.isDisposed()) return { ok: false, reason: "session_disposed" };
-
-		// Only a positive storage acknowledgement can authorize a completed rollback receipt.
-		// False or thrown results may follow partial effects and remain inspection-required.
-		switch (rollback.kind) {
-			case "memory_remove": {
-				const result = await this._applyReflectionWrite({ kind: "memory_remove", target: rollback.target });
-				if (!result.applied || result.partial || result.outcomeUnknown) {
-					return { ok: false, reason: "rollback_apply_failed" };
-				}
-				break;
-			}
-			case "memory_restore": {
-				const applied = await this._applyReflectionWrite({
-					kind: "memory_replace",
-					target: rollback.target,
-					text: rollback.previous,
-				});
-				if (!applied.applied || applied.partial || applied.outcomeUnknown)
-					return { ok: false, reason: "rollback_apply_failed" };
-				break;
-			}
-			case "memory_add": {
-				const applied = await this._applyReflectionWrite(
-					{
-						kind: "memory_add",
-						section: rollback.section,
-						text: rollback.previous,
-					},
-					undefined,
-					true,
-				);
-				if (!applied.applied || applied.partial || applied.outcomeUnknown)
-					return { ok: false, reason: "rollback_apply_failed" };
-				break;
-			}
-			case "okf_remove":
-			case "okf_organize": {
-				const organize = rollback.kind === "okf_organize";
-				const applied = await this.deps.rollbackStructuredReflectionWrite({
-					type: rollback.type,
-					title: rollback.title,
-					expectedDigest: rollback.plan.expectedDigest,
-					sourceText: organize ? rollback.plan.previous : undefined,
-					...(organize && (rollback.plan.previousTarget === "memory" || rollback.plan.previousTarget === "project")
-						? { sourceTarget: rollback.plan.previousTarget }
-						: {}),
-					removeRecord: !organize || rollback.plan.removeOkf === true,
-				});
-				if (!applied) return { ok: false, reason: "rollback_apply_failed" };
-				break;
-			}
-			case "archive_skill": {
-				if (!this.deps.archivePromotedSkill(rollback.target, rollback.expectedDigest)) {
-					return { ok: false, reason: "skill_archive_failed" };
-				}
-				this.deps.refreshLiveSkills?.();
-				break;
-			}
-		}
-
-		return { ok: true, reason: "rollback_applied" };
 	}
 
 	/**
@@ -2289,7 +2312,7 @@ export class ReflectionController {
 		// R7 memory-to-behavior: a recurring procedure is compiled into an executable skill file rather
 		// than stored as a flat fact. Written under the agent skills dir so it loads like any user skill.
 		if (write.kind === "promote_skill") {
-			const promoted = this._promoteReflectionSkill(write.name, write.description, write.body);
+			const promoted = promoteReflectionSkill(this.deps.getAgentDir(), write.name, write.description, write.body);
 			if (promoted.applied) {
 				try {
 					this.deps.refreshLiveSkills?.();
@@ -2515,54 +2538,6 @@ export class ReflectionController {
 				reasonCode: SKILL_AUDIT_UNAVAILABLE_REASON_CODE,
 				note: "skill overlap audit failed; promotion held rather than written unaudited",
 			};
-		}
-	}
-
-	/**
-	 * R7: write a reflection-promoted skill as `<agentDir>/skills/<name>/SKILL.md` so it loads like any
-	 * user skill. Best-effort; never clobbers an existing (hand-authored) skill of the same name. The
-	 * overlap audit runs at the call site in {@link runReflectionPass} — a write only reaches here
-	 * once the draft has already cleared it.
-	 */
-	private _promoteReflectionSkill(rawName: string, description: string, body: string): ReflectionApplyResult {
-		const name = rawName
-			.trim()
-			.toLowerCase()
-			.replace(/[^a-z0-9-]+/g, "-")
-			.replace(/^-+|-+$/g, "")
-			.slice(0, MAX_SKILL_NAME_LENGTH);
-		if (!name || !body.trim()) return { applied: false };
-		try {
-			const skillsDir = join(this.deps.getAgentDir(), "skills");
-			mkdirSync(skillsDir, { recursive: true });
-			return withFileLockSync(
-				skillsDir,
-				() => {
-					const dir = join(skillsDir, name);
-					const file = join(dir, "SKILL.md");
-					if (existsSync(file)) return { applied: false };
-					mkdirSync(dir, { recursive: true });
-					const safeDescription = description.replace(/[\r\n]+/g, " ").trim();
-					const content = `---\nname: ${name}\ndescription: ${safeDescription}\npromoted: true\n---\n\n<!-- Auto-generated by the reflection engine (R7 memory-to-behavior). Review and refine. -->\n\n${body.trim()}\n`;
-					withSkillDefinitionLock(file, skillsDir, (canonicalFile) => {
-						writeFileSync(canonicalFile, content, { encoding: "utf-8", flag: "wx" });
-					});
-					return {
-						applied: true,
-						rollback: {
-							kind: "archive_skill",
-							target: name,
-							expectedDigest: computeSkillDigest(content),
-							instructions:
-								"Archive only the exact promoted SKILL.md definition; retain other files in its directory.",
-						},
-					};
-				},
-				{ retries: 0, realpath: true },
-			);
-		} catch {
-			// promotion must never break a turn
-			return { applied: false };
 		}
 	}
 }

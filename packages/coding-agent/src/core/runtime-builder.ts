@@ -2639,6 +2639,27 @@ export class RuntimeBuilder {
 		);
 	}
 
+	/** Keep unload, compare-and-restore, and optional reload under one runtime writer. */
+	async rollbackExtensionLive(
+		path: string,
+		verify: () => boolean,
+		restore: () => boolean,
+		reload: boolean,
+		begin: () => void,
+	): Promise<void> {
+		if (!verify()) throw new Error("Extension rollback target changed");
+		if (reload) this._assertExtensionLoadAllowed(path, "explicit");
+		const writer = this._beginMutation("roll back extension");
+		return this._settleLiveExtensionMutation(writer, async () => {
+			begin();
+			await this._unloadExtensionLive(path, true, false, writer);
+			writer.assertCurrent();
+			if (!restore()) throw new Error("Extension rollback context or target changed");
+			if (reload) await this._loadExtensionLive(path, "explicit", false, writer);
+			this.deps.notifyExtensionsChanged();
+		});
+	}
+
 	/** One recovery/release path for live mutations after their import authority has been validated. */
 	private async _settleLiveExtensionMutation(
 		writer: RuntimeMutationLease,

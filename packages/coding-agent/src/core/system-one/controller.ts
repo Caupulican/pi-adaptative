@@ -46,7 +46,7 @@ import {
 	USER_AUTHORIZATION_QUESTIONS,
 } from "./catalog.ts";
 import { type AnswerClaimScope, projectAnswerClaimScope } from "./claim-delivery.ts";
-import { type CodeUnit, duplicateQuestionId } from "./code-duplicates.ts";
+import { type CodeUnit, duplicateQuestionId, planCodeDuplicateBatches } from "./code-duplicates.ts";
 import {
 	type AccountClaim,
 	type AccountPassStore,
@@ -847,53 +847,43 @@ export class SystemOneController {
 	readonly evaluateOrdinaryWorkStop = this.ordinaryJudge.assess.bind(this.ordinaryJudge);
 
 	/**
-	 * Every (new unit, candidate) pair in ONE request: System One evaluates the questions in parallel, so a
-	 * change adding three functions with five candidates each costs one call, not three. Each unit and
+	 * Independent (new unit, candidate) pairs are grouped within each request budget. Each unit and
 	 * candidate rides in the state under the key its question names.
 	 */
 	async evaluateCodeDuplicates(
 		pairs: readonly { readonly unit: CodeUnit; readonly candidates: readonly CodeUnit[] }[],
 		signal?: AbortSignal,
 	): Promise<Record<string, unknown>> {
-		const state: Record<string, unknown> = {};
-		const questions: QuestionPack = {};
-		const view = (unit: CodeUnit) => ({
-			path: unit.path,
-			name: unit.name,
-			code: this.projector.redactText(unit.code),
-		});
-		pairs.forEach(({ unit, candidates }, unitIndex) => {
-			state[`u${unitIndex}`] = view(unit);
-			candidates.forEach((candidate, candidateIndex) => {
-				const key = `u${unitIndex}c${candidateIndex}`;
-				state[key] = view(candidate);
-				questions[duplicateQuestionId(unitIndex, candidateIndex)] = {
-					type: "boolean",
-					instructions: `Does \`u${unitIndex}\` do the same job as \`${key}\` (the same inputs lead to the same results or effects), even if written differently?`,
-					criteria: {
-						true: "Same responsibility: either one could replace the other without changing behavior",
-						false: "Different responsibility, or only shares names, types or a few helper calls",
-					},
-				};
+		const answers: Record<string, unknown> = {};
+		const evidence = pairs.flatMap(({ unit, candidates }, unitIndex) =>
+			candidates.map((candidate, candidateIndex) => ({
+				unit,
+				candidate,
+				id: duplicateQuestionId(unitIndex, candidateIndex),
+			})),
+		);
+		const batches = planCodeDuplicateBatches(pairs, this.config.model.production || SYSTEM_ONE_PINNED_MODEL, (text) =>
+			this.projector.redactText(text),
+		);
+		for (const batch of batches) {
+			signal?.throwIfAborted();
+			const result = await this.runStageValidation(
+				"code_duplicate",
+				batch.state,
+				"read_only",
+				[],
+				batch.questions,
+				signal,
+			);
+			Object.assign(answers, result.answers);
+			// What the ledger keeps: every judged pair and the probability it is the same job, so a scan or a
+			// later review can track duplicates the way a clone report does.
+			const reasons = batch.indexes.map((index) => {
+				const { unit, candidate, id } = evidence[index]!;
+				return `${unit.name} (${unit.path}:${unit.line}) vs ${candidate.name} (${candidate.path}:${candidate.line}) P(same job)=${probabilityText(answers[id])}`;
 			});
-		});
-		const { decision, answers, evaluationId } = await this.runStageValidation(
-			"code_duplicate",
-			state,
-			"read_only",
-			[],
-			questions,
-			signal,
-		);
-		// What the ledger keeps: every judged pair and the probability it is the same job, so a scan or a
-		// later review can track duplicates the way a clone report does.
-		const reasons = pairs.flatMap(({ unit, candidates }, unitIndex) =>
-			candidates.map(
-				(candidate, candidateIndex) =>
-					`${unit.name} (${unit.path}:${unit.line}) vs ${candidate.name} (${candidate.path}:${candidate.line}) P(same job)=${probabilityText(answers[duplicateQuestionId(unitIndex, candidateIndex)])}`,
-			),
-		);
-		this.sealDecision(decision, "evaluated", evaluationId, reasons);
+			this.sealDecision(result.decision, "evaluated", result.evaluationId, reasons);
+		}
 		return answers;
 	}
 

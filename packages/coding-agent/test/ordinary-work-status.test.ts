@@ -83,7 +83,7 @@ it("does not open or initialize storage just to report unavailable, disabled or 
 	}
 });
 
-it("reports a held branch's reason and spent limit without leaking its request, reopening or changing the row", () => {
+it("reports a held branch's reason and spent limit without leaking its request, reopening or changing the row", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-ordinary-status-held-"));
 	const ledger = new DecisionLedgerStore({ databasePath: join(dir, "decisions.sqlite") });
 	try {
@@ -123,12 +123,12 @@ it("reports a held branch's reason and spent limit without leaking its request, 
 				"The independent reviewer returned an invalid decision.",
 			);
 			expect(formatSessionAutonomyStatus(statusWith(snapshot))).toContain("1/3 spent");
-			setInterfaceLanguage("pt-BR");
+			await setInterfaceLanguage("pt-BR");
 			expect(formatSessionAutonomyStatus(statusWith(snapshot))).toContain(
 				"O revisor independente retornou uma decisão inválida.",
 			);
 		} finally {
-			setInterfaceLanguage(language);
+			await setInterfaceLanguage(language);
 		}
 		manager.branch(opening.openingEntryId);
 		manager.appendCustomEntry("sibling-frontier");
@@ -276,7 +276,7 @@ it.each([
 				expect(formatSessionAutonomyStatus(statusWith(snapshot))).toContain(
 					"An answer is recorded; the available evidence has not verified that it fulfills the request.",
 				);
-				setInterfaceLanguage("pt-BR");
+				await setInterfaceLanguage("pt-BR");
 				expect(formatSessionAutonomyStatus(statusWith(snapshot))).toContain(
 					"Uma resposta foi registrada; as evidências disponíveis ainda não confirmaram que ela atende ao pedido.",
 				);
@@ -286,7 +286,7 @@ it.each([
 				});
 			}
 		} finally {
-			setInterfaceLanguage(language);
+			await setInterfaceLanguage(language);
 			ledger.close();
 			rmSync(dir, { recursive: true, force: true });
 		}

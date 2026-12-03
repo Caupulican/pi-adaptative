@@ -57,19 +57,27 @@ const VERIFICATION_HARD_EDGES: ReadonlySet<EdgeClass> = new Set([
 ]);
 
 /** Provisional work needs structural proof of local effects, independent of the model's answer. */
-function isBoundedLocalShellRecovery(tool: string, args: unknown, admitVerificationChecks = false): boolean {
-	if (!(tool === "bash" || tool === "shell") || !args || typeof args !== "object" || !("command" in args))
+export function isBoundedLocalShellRecovery(tool: string, args: unknown, admitVerificationChecks = false): boolean {
+	if (
+		!(tool === "bash" || tool === "shell" || tool === "powershell") ||
+		!args ||
+		typeof args !== "object" ||
+		!("command" in args)
+	)
 		return false;
 	if (typeof args.command !== "string") return false;
 	if ("background" in args && args.background === true) return false;
-	const programs = readOnlyShellPrograms(args.command, "posix", admitVerificationChecks);
+	const dialect = tool === "powershell" ? "powershell" : "posix";
+	const programs = readOnlyShellPrograms(args.command, dialect, admitVerificationChecks);
 	if (
 		!programs?.length ||
 		programs.some((name) => isEffectfulReadOnlyProgram(name) && name !== "sed" && name !== "awk")
 	)
 		return false;
-	return shellExecutions(args.command).invocations.every(
-		([program]) => program !== undefined && !/[\\/]/u.test(program),
+	const executions = shellExecutions(args.command, dialect);
+	return (
+		executions.unjudged.length === 0 &&
+		executions.invocations.every(([program]) => program !== undefined && !/[\\/]/u.test(program))
 	);
 }
 
@@ -116,6 +124,10 @@ const NON_PROGRESSING_TOOLS: ReadonlySet<string> = new Set([
 
 function isVerificationRecoveryOperation(input: { tool: string; args: unknown; readOnly?: boolean }): boolean {
 	if (NON_PROGRESSING_TOOLS.has(input.tool)) return true;
+	if (input.tool === "bash" || input.tool === "shell" || input.tool === "powershell")
+		return (
+			isBoundedLocalShellRecovery(input.tool, input.args) && isProvablyObservationalToolCall(input.tool, input.args)
+		);
 	if ((GOAL_LIFECYCLE_TOOL_NAMES as readonly string[]).includes(input.tool)) {
 		if (input.tool === GOAL_LIFECYCLE_TOOL_NAMES[2] && input.args && typeof input.args === "object") {
 			const status = "status" in input.args ? input.args.status : undefined;
@@ -538,9 +550,23 @@ export class VerificationCoordinator {
 	): Promise<VerificationObservationLink | undefined> {
 		const active = this.tracker.active();
 		if (!active.length) return;
+		const assertOperationResolved = (finding = active[0]!) => {
+			try {
+				this.assertResolved();
+			} catch (error) {
+				if (error instanceof AgentToolPolicyDeniedError) {
+					this.calibrationPort?.recordDeterministicHold({
+						sessionId: input.receiverId ?? finding.receiverId,
+						candidateId: finding.candidateId,
+						tool: input.tool,
+					});
+				}
+				throw error;
+			}
+		};
 		if (isCompletionReevaluation(input)) {
 			if (active.every((item) => item.source === COMPLETION_FINDING_SOURCE)) return;
-			this.assertResolved();
+			assertOperationResolved();
 		}
 		const edges = classifyOutwardEdgeOperations({
 			toolName: input.tool,
@@ -548,9 +574,10 @@ export class VerificationCoordinator {
 			cwd: input.cwd,
 			scopeCwd: input.cwd,
 		});
-		if (edges.some(({ class: edge }) => VERIFICATION_HARD_EDGES.has(edge))) this.assertResolved();
+		if (edges.some(({ class: edge }) => VERIFICATION_HARD_EDGES.has(edge))) assertOperationResolved();
+		const pushesGit = toolCallPushesGitAtCwd(input.tool, input.args);
 		// These calls gather evidence or enter the canonical completion/obligation gate themselves.
-		if (isVerificationRecoveryOperation(input)) return;
+		if (!pushesGit && isVerificationRecoveryOperation(input)) return;
 		if (input.tool === SYSTEM_ONE_TOOL_NAME && input.args && typeof input.args === "object") {
 			const action = "action" in input.args ? input.args.action : undefined;
 			// Diagnostics and owner advisory dispositions cannot discharge mandatory findings.
@@ -562,14 +589,21 @@ export class VerificationCoordinator {
 		}
 		const fence = this.host.captureFence();
 		const candidate = await this.host.captureCandidate(input.cwd);
+		const finding = active.find((item) => item.scope === candidate.scope);
+		if (pushesGit && finding) assertOperationResolved(finding);
+		const localScope = input.nativeTool === true && edges.length === 0 && finding !== undefined;
+		const boundedRead = localScope && isBoundedLocalShellRecovery(input.tool, input.args);
+		const local = {
+			scopeEligible: localScope && (boundedRead || isBoundedLocalShellRecovery(input.tool, input.args, true)),
+			boundedRead,
+		};
 		const operation = {
 			tool: input.tool,
 			args: input.args,
 			cwd: input.cwd,
 			...(input.receiverId !== undefined ? { receiverId: input.receiverId } : {}),
 		};
-		if (toolCallPushesGitAtCwd(input.tool, input.args) && active.some((item) => item.scope === candidate.scope))
-			this.assertResolved();
+		signal?.throwIfAborted();
 		let verdict: Awaited<ReturnType<VerificationJudge>>;
 		try {
 			verdict = await this.judge({ obligations: active, operation }, OPERATION_QUESTIONS, signal);
@@ -603,13 +637,6 @@ export class VerificationCoordinator {
 				undefined,
 				"Inspect peer obligations for the current findings before choosing the next action.",
 			);
-		const localScope =
-			input.nativeTool === true && edges.length === 0 && active.some((item) => item.scope === candidate.scope);
-		const boundedRead = localScope && isBoundedLocalShellRecovery(input.tool, input.args);
-		const local = {
-			scopeEligible: localScope && (boundedRead || isBoundedLocalShellRecovery(input.tool, input.args, true)),
-			boundedRead,
-		};
 		const port = this.calibrationPort;
 		const calibration = port?.getActiveCalibration();
 		const weights = calibration?.weights ?? this.operationWeights;

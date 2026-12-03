@@ -1088,7 +1088,9 @@ it("resolves live executors and catalog schemas across in-place same-name tool r
 	const execute = createCodeModeExecuteTool(options);
 
 	const beforeSearch = searchCodeModeCatalog(tools, { query: "read", detail: "full" }).matches[0];
-	expect(beforeSearch?.signature).toBe("async tools.read(args: { path: string }): Promise<string>");
+	expect(beforeSearch?.signature).toBe(
+		"async tools.read(args: { path: string }): Promise<string & { readonly text: string; readonly data: Record<string, unknown> }>",
+	);
 	expect(beforeSearch?.parameters).toEqual(argumentsSchema);
 
 	const first = await execute.execute("first", { code: 'return await tools.read({ path: "a.txt" });' });
@@ -1106,7 +1108,9 @@ it("resolves live executors and catalog schemas across in-place same-name tool r
 	tools[0] = updated;
 	expect(options.getHost?.()?.resolveTool("read")).toBe(updated);
 	const afterSearch = searchCodeModeCatalog(tools, { query: "read", detail: "full" }).matches[0];
-	expect(afterSearch?.signature).toBe("async tools.read(args: { path: string; offset?: number }): Promise<string>");
+	expect(afterSearch?.signature).toBe(
+		"async tools.read(args: { path: string; offset?: number }): Promise<string & { readonly text: string; readonly data: Record<string, unknown> }>",
+	);
 	expect(afterSearch?.parameters).toEqual(updatedSchema);
 
 	const second = await execute.execute("second", { code: 'return await tools.read({ path: "a.txt" });' });

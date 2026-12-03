@@ -14,6 +14,7 @@ import {
 	resolveCodeModeToolBindings,
 	searchCodeModeCatalog,
 } from "./catalog.ts";
+import { projectToolArgumentScalars } from "./clone-data.ts";
 import { CodeModeLedger } from "./ledger.ts";
 import {
 	MAX_CODEMODE_TIMEOUT_SECONDS,
@@ -33,6 +34,7 @@ import {
 	isCodeModeReadOnlyTool,
 } from "./receipt.ts";
 import { CodeModeScheduler, classifyCallPolicy } from "./scheduler.ts";
+import { toolResultValue } from "./tool-result-value.ts";
 
 export interface CodeModeBridgeOptions {
 	readonly host: NestedCallHost;
@@ -89,7 +91,7 @@ function createToolsObject(
 	bindings: ReturnType<typeof resolveCodeModeToolBindings>,
 	grantedMap: ReadonlyMap<string, CodeModeSourceTool>,
 	runSearch: (queryOrOpts?: unknown) => CodeModeSearchResult,
-	invokeTool: (requested: string, rawArgs: unknown) => Promise<string>,
+	invokeTool: (requested: string, rawArgs: unknown) => Promise<unknown>,
 ): Record<string, unknown> {
 	const toolsObject: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
 	toolsObject.search = runSearch;
@@ -176,11 +178,11 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 		startedCallMs: number,
 		outcome: NestedCallOutcome,
 		callTimedOut: boolean,
-	): string => {
+	): unknown => {
 		if (outcome.status === "ok") {
 			ledger.retainImages(outcome.images);
 			ledger.recordSettlement(n, toolName, "ok", startedCallMs, undefined, outcome.producer);
-			return boundResultText(outcome.text);
+			return toolResultValue(boundResultText(outcome.text), outcome.data);
 		}
 		if (runAbort.signal.aborted) {
 			return failWith(
@@ -200,14 +202,14 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 		return failWith(n, toolName, outcome.status, startedCallMs, outcome.reason ?? outcome.text);
 	};
 
-	const invokeTool = (requested: string, rawArgs: unknown): Promise<string> => {
+	const invokeTool = (requested: string, rawArgs: unknown): Promise<unknown> => {
 		const available = grantedMap.has(requested);
 		const toolName = available ? requested : requested.slice(0, MAX_CODEMODE_TRACE_REASON_CHARS);
 		const n = ledger.nextCallNumber();
 		const startedCallMs = Date.now();
 		if (n <= options.maxCalls) ledger.recordToolUse(toolName);
 
-		const runPromise = (async (): Promise<string> => {
+		const runPromise = (async (): Promise<unknown> => {
 			if (!available || toolName === CODEMODE_EXECUTE_TOOL_NAME || toolName === "tool_search") {
 				ledger.markNonReadOnly();
 			}
@@ -240,7 +242,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 			}
 			let rawRecord: Record<string, unknown>;
 			try {
-				rawRecord = structuredClone(provided);
+				rawRecord = projectToolArgumentScalars(provided);
 			} catch {
 				return failWith(n, toolName, "error", startedCallMs, "tool arguments must contain only data");
 			}

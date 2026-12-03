@@ -6,6 +6,7 @@ import type { AgentTool } from "../../kernel/index.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME, CODEMODE_SEARCH_TOOL_NAME, isCodeModeMutatingTool } from "./receipt.ts";
+import { hasStructuredToolData } from "./tool-data.ts";
 
 export const CODEMODE_EXCLUDED_META_TOOLS: ReadonlySet<string> = new Set([
 	CODEMODE_SEARCH_TOOL_NAME,
@@ -16,6 +17,7 @@ export const CODEMODE_EXCLUDED_META_TOOLS: ReadonlySet<string> = new Set([
 
 const RESERVED_TOOL_SURFACE_KEYS: ReadonlySet<string> = new Set([
 	"call",
+	"mapLimit",
 	"search",
 	"execute",
 	"__proto__",
@@ -358,7 +360,10 @@ function buildCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeMo
 		const paramType = isEmptyObjectParameters(tool.parameters)
 			? "args?: {}"
 			: `args: ${renderTsType(tool.parameters, 0)}`;
-		const signature = `async ${callPath}(${needsDispatcher ? `name: ${exactName}, ` : ""}${paramType}): Promise<string>`;
+		const result = hasStructuredToolData(tool.name)
+			? "string & { readonly text: string; readonly data: Record<string, unknown> }"
+			: "string";
+		const signature = `async ${callPath}(${needsDispatcher ? `name: ${exactName}, ` : ""}${paramType}): Promise<${result}>`;
 
 		return {
 			tool,

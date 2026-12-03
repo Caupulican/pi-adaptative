@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
 import { isNoulProbability } from "../decision/noul.ts";
 import type {
+	DeterministicVerificationHold,
 	GroundedVerificationObservation,
 	VerificationCalibration,
 	VerificationCalibrationRepository,
@@ -45,6 +46,8 @@ export function initializeVerificationCalibrationSchema(database: SqliteDatabase
 const TOOL_CATEGORIES = new Set(["bash", "shell", "powershell", "run_process", "python", "read", "write", "edit"]);
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const DIGEST = /^[a-f0-9]{64}$/u;
+// Existing ledgers require a primary value. An out-of-domain marker encodes no model observation.
+const UNOBSERVED_NOUL = -1;
 
 function opaqueId(domain: "session" | "candidate", value: string): string {
 	return createHash("sha256").update(`${domain}\0`).update(value).digest("hex");
@@ -73,8 +76,28 @@ export class VerificationCalibrationStore implements VerificationCalibrationRepo
 	}
 
 	recordObservation(observation: VerificationObservation): string {
-		const [primary, mixed, missing, independence] = observation.probabilities;
-		if (!isNoulProbability(primary)) throw new Error("Invalid primary observation probability");
+		return this.insertObservation(observation);
+	}
+
+	recordDeterministicHold(hold: DeterministicVerificationHold): void {
+		this.insertObservation({
+			...hold,
+			decision: "deterministic_hold",
+			local: { scopeEligible: false, boundedRead: false },
+			probabilities: [],
+			baselineAdmitted: false,
+		});
+	}
+
+	private insertObservation(
+		observation: Omit<VerificationObservation, "decision"> & {
+			decision: VerificationOperationDecision | "deterministic_hold";
+		},
+	): string {
+		const [observedPrimary, mixed, missing, independence] = observation.probabilities;
+		const deterministic = observation.decision === "deterministic_hold";
+		const primary = deterministic ? UNOBSERVED_NOUL : observedPrimary;
+		if (!deterministic && !isNoulProbability(primary)) throw new Error("Invalid primary observation probability");
 		const id = randomUUID();
 		const now = Date.now();
 		withSqliteTransaction(
@@ -84,8 +107,9 @@ export class VerificationCalibrationStore implements VerificationCalibrationRepo
 					.prepare(`
 				INSERT INTO verification_operation_observations
 				(id, session_id, candidate_id, tool, local_recovery, bounded_local_read, baseline_admitted,
-				 primary_noul, mixed_noul, effects_missing_noul, independence_noul, decision, calibration_id, observed_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 primary_noul, mixed_noul, effects_missing_noul, independence_noul, decision, calibration_id, observed_at,
+				 expected_allow, label_provenance, labeled_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`)
 					.run(
 						id,
@@ -95,7 +119,7 @@ export class VerificationCalibrationStore implements VerificationCalibrationRepo
 						Number(observation.local.scopeEligible),
 						Number(observation.local.boundedRead),
 						Number(observation.baselineAdmitted),
-						primary,
+						primary ?? UNOBSERVED_NOUL,
 						isNoulProbability(mixed) ? mixed : null,
 						isNoulProbability(missing) ? missing : null,
 						isNoulProbability(independence) ? independence : null,
@@ -104,6 +128,9 @@ export class VerificationCalibrationStore implements VerificationCalibrationRepo
 							? observation.calibrationId
 							: null,
 						now,
+						deterministic ? 0 : null,
+						deterministic ? "host_deterministic_hold" : null,
+						deterministic ? now : null,
 					);
 				pruneDecisionLedgerTable(this.database, VERIFICATION_OBSERVATION_RETENTION, now);
 			},
@@ -134,7 +161,8 @@ export class VerificationCalibrationStore implements VerificationCalibrationRepo
 	}
 
 	labelObservationsByReceipts(sessionId: string, receiptIds: readonly string[], label: VerificationLabel): number {
-		if (label === "host_verified_hold" || !receiptIds.length) return 0;
+		if (!receiptIds.length || (label !== "host_verified_resolution" && label !== "host_verified_resolution_rejected"))
+			return 0;
 		const accepted = label === "host_verified_resolution";
 		return withSqliteTransaction(
 			this.database,
@@ -142,14 +170,14 @@ export class VerificationCalibrationStore implements VerificationCalibrationRepo
 				const stmt = this.database.prepare(`
 				UPDATE verification_operation_observations SET expected_allow = ?, label_provenance = ?, labeled_at = ?
 				WHERE session_id = ? AND receipt_id = ? AND expected_allow IS NULL
-				  AND (decision = 'provisional' OR (? = 1 AND decision = 'allow'))
+				  AND decision IN ('allow', 'provisional')
 			`);
 				const owner = opaqueId("session", sessionId);
 				const now = Date.now();
 				let changed = 0;
 				for (const receiptId of new Set(receiptIds)) {
 					if (!UUID.test(receiptId)) continue;
-					const result = stmt.run(Number(accepted), label, now, owner, receiptId, Number(accepted)) as {
+					const result = stmt.run(Number(accepted), label, now, owner, receiptId) as {
 						changes: number | bigint;
 					};
 					changed += Number(result.changes);
@@ -164,14 +192,21 @@ export class VerificationCalibrationStore implements VerificationCalibrationRepo
 		return this.database
 			.prepare(`
 			SELECT id, local_recovery, bounded_local_read, baseline_admitted, primary_noul, mixed_noul,
-				effects_missing_noul, independence_noul, decision, expected_allow, calibration_id
+				effects_missing_noul, independence_noul, decision, expected_allow, calibration_id, labeled_at
 			FROM verification_operation_observations
-			WHERE observed_at >= ? AND receipt_id IS NOT NULL AND label_provenance IN ('host_verified_resolution','host_verified_resolution_rejected')
+			WHERE observed_at >= ? AND (
+				(receipt_id IS NOT NULL AND expected_allow IN (0, 1)
+					AND label_provenance IN ('host_verified_resolution', 'host_verified_resolution_rejected'))
+				OR (expected_allow = 0 AND label_provenance = 'host_deterministic_hold')
+			)
 			ORDER BY observed_at DESC, id LIMIT ?
 		`)
 			.all(Date.now() - VERIFICATION_OBSERVATION_RETENTION.maxAgeMs, VERIFICATION_OBSERVATION_RETENTION.maxRows)
 			.flatMap((row) => {
-				const probabilities = [row.primary_noul, row.mixed_noul, row.effects_missing_noul, row.independence_noul];
+				const probabilities =
+					row.decision === "deterministic_hold"
+						? []
+						: [row.primary_noul, row.mixed_noul, row.effects_missing_noul, row.independence_noul];
 				if (!probabilities.every(isNoulProbability)) return [];
 				return [
 					{
@@ -179,8 +214,9 @@ export class VerificationCalibrationStore implements VerificationCalibrationRepo
 						local: { scopeEligible: row.local_recovery === 1, boundedRead: row.bounded_local_read === 1 },
 						baselineAdmitted: row.baseline_admitted === 1,
 						probabilities,
-						decision: row.decision as VerificationOperationDecision,
+						decision: row.decision as GroundedVerificationObservation["decision"],
 						expectedAllow: row.expected_allow === 1,
+						...(typeof row.labeled_at === "number" ? { labeledAt: row.labeled_at } : {}),
 						...(typeof row.calibration_id === "string" ? { calibrationId: row.calibration_id } : {}),
 					},
 				];

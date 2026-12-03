@@ -58,7 +58,7 @@ export function codeModePrompt(
 	const sections: string[] = [];
 	if (CODEMODE_PROMPT_TOOL_NAMES.every((name) => names.includes(name))) {
 		sections.push(
-			"CODE MODE is your primary native tool interface. Use search by query, category or namespace for exact TypeScript signatures. Use execute for async JS/TS calling tools.name(args) or tools.ns.name(args). Batch independent reads, searches, and disjoint-file edits with Promise.all or Promise.allSettled (same-file mutations auto-serialize). Return a concise value or log the values you need. Catch ToolRefused, ToolFailed and ToolLimit.",
+			"CODE MODE is your primary native tool interface. Use search by query, category or namespace for exact TypeScript signatures. Use execute for async JS/TS calling tools.name(args) or tools.ns.name(args). Batch independent reads, searches, and disjoint-file edits with Promise.all or Promise.allSettled (same-file mutations auto-serialize). Typed results expose .data and retain their text behavior. Use tools.mapLimit(items, concurrency, fn) for bounded batches. YAML, diff, and sha256 are pure local helpers. Return a concise value or log the values you need. Catch ToolRefused, ToolFailed and ToolLimit.",
 		);
 		let index = "";
 		for (const line of buildCodeModePromptIndex(tools).split("\n")) {

@@ -142,7 +142,7 @@ it("fits and promotes only a strict held-out improvement from grounded split dat
 	);
 	const candidate = promoteCalibration.mock.calls[0]![0];
 	repository.listCalibrations = () => [{ ...candidate, rolledBack: true }];
-	expect(refreshVerificationCalibration(repository, true)).toMatchObject({ status: "weights_unchanged" });
+	expect(refreshVerificationCalibration(repository, true)).toMatchObject({ status: "calibration_cooldown" });
 });
 
 it("links the exact host receipt and rolls back a calibration-only admission on contradicted proof", async () => {

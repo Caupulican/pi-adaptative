@@ -449,7 +449,10 @@ async function runServiceBotDaemon(agentDir: string, options: BotDaemonCommandOp
 			// becomes its first report, as on POSIX.
 			if (launch.token !== undefined && launch.previousEnd?.reason === "failed") {
 				// Written for the owner in the language of the owner's global settings, as the daemon writes its own.
-				applyInterfaceLanguage(SettingsManager.create(agentDir, agentDir, { projectTrusted: false }), process.env);
+				await applyInterfaceLanguage(
+					SettingsManager.create(agentDir, agentDir, { projectTrusted: false }),
+					process.env,
+				);
 				try {
 					store.recordDaemonReports(launch.token, [
 						{ at: clock.now(), message: previousDaemonFailureReport(launch.previousEnd) },
@@ -480,11 +483,12 @@ async function runServiceBotDaemon(agentDir: string, options: BotDaemonCommandOp
 	});
 }
 
-function runClaimedBotDaemon(
+async function runClaimedBotDaemon(
 	agentDir: string,
 	token: string,
 	options: BotDaemonCommandOptions & { readonly previousEnd?: BotDaemonEnd },
 ): Promise<number> {
+	await applyInterfaceLanguage(SettingsManager.create(agentDir, agentDir, { projectTrusted: false }), process.env);
 	// One credential owner for the whole process: every parent hosted away shares this store and registry.
 	const authStorage = AuthStorage.create(configFile(agentDir, "auth.json"));
 	const modelRegistry = ModelRegistry.create(authStorage, configFile(agentDir, "models.json"));

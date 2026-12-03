@@ -19,6 +19,7 @@ import {
 	transformBoundedString,
 	walkArray,
 } from "./native-bounds.ts";
+import { scriptScalar, toolResultMetadata } from "./tool-result-value.ts";
 
 export const BLOCKED_PROPERTY_KEYS = new Set([
 	"__proto__",
@@ -186,11 +187,24 @@ function mapFilterArray(
 				budget.trackAlloc(res.length);
 				for (let j = 0; j < res.length; j++) if (Object.hasOwn(res, j)) out.push(res[j]);
 			} else out.push(res);
-		} else if (res) {
+		} else if (scriptScalar(res)) {
 			out.push(arr[i]);
 		}
 	}
 	return out;
+}
+
+function arrayResultIndex(arr: unknown[], args: readonly unknown[], budget: BuiltinsBudget, includes: boolean): number {
+	const value = scriptScalar(args[0]);
+	const offset = Math.trunc(scriptNumber(args[1] ?? 0, budget)) || 0;
+	const first = offset < 0 ? Math.max(0, arr.length + offset) : offset;
+	budget.trackWork(Math.max(0, arr.length - first));
+	for (let index = first; index < arr.length; index++) {
+		if (!includes && !(index in arr)) continue;
+		const entry = scriptScalar(arr[index]);
+		if (entry === value || (includes && Number.isNaN(entry) && Number.isNaN(value))) return index;
+	}
+	return -1;
 }
 
 function resolveArrayMethod(arr: unknown[], method: string, args: readonly unknown[], budget: BuiltinsBudget): unknown {
@@ -208,11 +222,18 @@ function resolveArrayMethod(arr: unknown[], method: string, args: readonly unkno
 		case "at":
 			return arr.at(scriptNumber(args[0] ?? 0, budget));
 		case "includes":
-			return arr.includes(args[0], args[1] !== undefined ? scriptNumber(args[1], budget) : undefined);
+			return arrayResultIndex(arr, args, budget, true) >= 0;
 		case "indexOf":
-			return arr.indexOf(args[0], args[1] !== undefined ? scriptNumber(args[1], budget) : undefined);
-		case "lastIndexOf":
-			return args.length > 1 ? arr.lastIndexOf(args[0], scriptNumber(args[1], budget)) : arr.lastIndexOf(args[0]);
+			return arrayResultIndex(arr, args, budget, false);
+		case "lastIndexOf": {
+			const last = args.length > 1 ? Math.trunc(scriptNumber(args[1], budget)) || 0 : arr.length - 1;
+			const start = last < 0 ? arr.length + last : Math.min(last, arr.length - 1);
+			const value = scriptScalar(args[0]);
+			budget.trackWork(Math.max(0, start + 1));
+			for (let index = start; index >= 0; index--)
+				if (index in arr && scriptScalar(arr[index]) === value) return index;
+			return -1;
+		}
 		case "join":
 			return boundedJoin(arr, args[0] === undefined ? "," : scriptString(args[0], budget), budget);
 		case "slice":
@@ -289,7 +310,7 @@ function resolveArrayMethod(arr: unknown[], method: string, args: readonly unkno
 			const thisArg = args[1];
 			for (let i = 0; i < arr.length; i++) {
 				if (!(i in arr)) continue;
-				const matched = Boolean(callCallableSync(cb, thisArg, [arr[i], i, arr]));
+				const matched = Boolean(scriptScalar(callCallableSync(cb, thisArg, [arr[i], i, arr])));
 				if (method === "every" && !matched) return false;
 				if (method !== "every" && matched) {
 					return method === "find" ? arr[i] : method === "findIndex" ? i : true;
@@ -302,7 +323,7 @@ function resolveArrayMethod(arr: unknown[], method: string, args: readonly unkno
 			const cb = args[0];
 			const thisArg = args[1];
 			for (let i = arr.length - 1; i >= 0; i--) {
-				if (i in arr && callCallableSync(cb, thisArg, [arr[i], i, arr])) {
+				if (i in arr && scriptScalar(callCallableSync(cb, thisArg, [arr[i], i, arr]))) {
 					return method === "findLast" ? arr[i] : i;
 				}
 			}
@@ -477,7 +498,7 @@ export function invokeBuiltinMethod(
 	budget: BuiltinsBudget,
 ): { handled: true; value: unknown } | { handled: false } {
 	assertAllowedPropertyKey(prop);
-	target = promiseValue(target);
+	target = scriptScalar(promiseValue(target));
 
 	if (Array.isArray(target) && ARRAY_METHODS.has(prop)) {
 		return { handled: true, value: resolveArrayMethod(target, prop, args, budget) };
@@ -512,6 +533,7 @@ export function invokeBuiltinMethod(
 		(target instanceof Map || target instanceof Set || target instanceof URLSearchParams) &&
 		COLLECTION_METHODS.has(prop)
 	) {
+		if (target instanceof Map || target instanceof Set) args = [scriptScalar(args[0]), ...args.slice(1)];
 		if (
 			(target instanceof Map && prop === "set" && !target.has(args[0])) ||
 			(target instanceof Set && prop === "add" && !target.has(args[0])) ||
@@ -559,6 +581,12 @@ export function invokeBuiltinMethod(
 
 export function getMemberProperty(target: unknown, prop: string, budget: BuiltinsBudget): unknown {
 	assertAllowedPropertyKey(prop);
+	const result = toolResultMetadata(target);
+	if (result) {
+		if (prop === "data") return result.data;
+		if (prop === "text") return result.text;
+		target = result.text;
+	}
 	if (target === null || target === undefined) {
 		throw new CodeModeRuntimeError(`Cannot read properties of ${target} (reading '${prop}')`);
 	}
@@ -629,6 +657,7 @@ export function getMemberProperty(target: unknown, prop: string, budget: Builtin
 
 export function writeMemberProperty(target: unknown, key: string, value: unknown, budget: BuiltinsBudget): void {
 	assertAllowedPropertyKey(key);
+	target = scriptScalar(target);
 	if (target === null || target === undefined) {
 		throw new CodeModeRuntimeError(`Cannot set properties of ${target} (setting '${key}')`);
 	}

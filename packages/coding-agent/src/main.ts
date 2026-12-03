@@ -49,7 +49,7 @@ import type { ExtensionFactory } from "./core/extensions/types.ts";
 import { dropSessionSecretsFromProcess } from "./core/harness-environment.ts";
 import { configureHttpDispatcher, disposeHttpDispatcher } from "./core/http-dispatcher.ts";
 import { KeybindingsManager } from "./core/keybindings.ts";
-import { bindInterfaceLanguage } from "./core/language/language-binding.ts";
+import { applyInterfaceLanguage, bindInterfaceLanguage } from "./core/language/language-binding.ts";
 import { configureTuiDiagnosticWorkDir } from "./core/log/debug-work-run.ts";
 import { formatLaneWorkerRefusal } from "./core/model-capability.ts";
 import {
@@ -371,7 +371,7 @@ async function createSessionManager(
 			refuseInvocation("Error: --resume requires --session-mode user; use --session <id> for workers.");
 		}
 		const { prepareStandaloneScreen } = await import("./cli/standalone-screen.ts");
-		const stopThemeWatcher = prepareStandaloneScreen(settingsManager, true);
+		const stopThemeWatcher = await prepareStandaloneScreen(settingsManager, true);
 		try {
 			const selectedPath = await selectSession(
 				(onProgress) => listSessions(cwd, sessionDir, onProgress),
@@ -555,7 +555,7 @@ async function showStartupSelector<T>(
 		import("./modes/interactive/components/extension-selector.ts"),
 		import("./cli/standalone-screen.ts"),
 	]);
-	prepareStandaloneScreen(settingsManager);
+	await prepareStandaloneScreen(settingsManager);
 	setKeybindings(KeybindingsManager.create());
 
 	return new Promise((resolve) => {
@@ -1278,6 +1278,7 @@ export async function main(args: string[], options?: MainOptions) {
 				? new CiSessionResource((message) => terminalWarnings.write([message]))
 				: undefined;
 		if (ciEvents) runtime.registerSessionResource(ciEvents);
+		await applyInterfaceLanguage(settingsManager, process.env);
 		bindInterfaceLanguage(settingsManager, process.env);
 		const { InteractiveMode } = await import("./modes/interactive/interactive-mode.ts");
 		const interactiveMode = new InteractiveMode(runtime, {

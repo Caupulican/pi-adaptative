@@ -118,7 +118,7 @@ const kernelRows = walkTypeScript(kernel).map((path) => ({
 
 const coreFiles = readdirSync(core)
 	.filter((name) => name.endsWith(".ts") && !name.endsWith(".d.ts"))
-	.filter((name) => name.endsWith("-controller.ts") || name.startsWith("agent-session") || name === "capability-tier.ts")
+	.filter((name) => name.endsWith("-controller.ts") || name.startsWith("agent-session") || ["capability-tier.ts", "live-reload-custody.ts"].includes(name))
 	.sort();
 
 const coreRows = coreFiles.map((name) => {

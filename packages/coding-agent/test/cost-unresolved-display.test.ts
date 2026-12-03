@@ -17,8 +17,8 @@ afterEach(() => setInterfaceLanguage(previousLanguage));
 
 it.each(["en", "pt-BR"] as const)(
 	"explains unresolved request costs without blaming historical accounting in %s",
-	(language) => {
-		setInterfaceLanguage(language);
+	async (language) => {
+		await setInterfaceLanguage(language);
 		const summary: SessionCostSummary = {
 			ownCost: 0,
 			subagentCost: 0,

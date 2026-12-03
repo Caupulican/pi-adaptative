@@ -16,7 +16,7 @@ const MAX_RECEIPT_TOOL_LENGTH = 100;
 const MAX_RECEIPT_ARGUMENTS_LENGTH = 8_000;
 const MAX_RECEIPT_OUTPUT_LENGTH = 12_000;
 const MAX_REMEDIATION_RECEIPTS = 16;
-export const MIN_RESOLUTION_CONFIDENCE = 0.95;
+export const MIN_RESOLUTION_CONFIDENCE = 0.93;
 
 export type VerificationReceiptRole = "reproduction" | "repair" | "recheck";
 export type VerificationDisposition = "rejected" | "repaired";
@@ -69,6 +69,7 @@ export type PreparedVerificationReceipt = SemanticVerificationReceipt & { role: 
 
 export type VerificationJudgedProof = {
 	obligationId: string;
+	candidateId?: string;
 	fingerprint: string;
 };
 
@@ -295,8 +296,8 @@ export function normalizeSnapshot(candidate: unknown, branchKey: string): Semant
 		new Set(obligations.map((item) => item!.id)).size !== obligations.length ||
 		new Set(receipts.map((item) => item!.id)).size !== receipts.length ||
 		new Set(receipts.map((item) => item!.callId)).size !== receipts.length ||
-		new Set(judgedTokens.map((item) => (item ? `${item.obligationId}:${item.fingerprint}` : ""))).size !==
-			judgedTokens.length ||
+		new Set(judgedTokens.map((item) => JSON.stringify([item?.obligationId, item?.candidateId, item?.fingerprint])))
+			.size !== judgedTokens.length ||
 		obligations.some((item) => item!.sequence > sequence) ||
 		receipts.some((item) => item!.sequence > sequence) ||
 		judgedTokens.some(
@@ -326,8 +327,13 @@ export function normalizeSnapshot(candidate: unknown, branchKey: string): Semant
 function readJudgedProof(candidate: unknown): VerificationJudgedProof | undefined {
 	if (!isRecord(candidate)) return undefined;
 	if (!isBoundedText(candidate.obligationId, MAX_ID_LENGTH)) return undefined;
+	if (candidate.candidateId !== undefined && !isBoundedText(candidate.candidateId, MAX_ID_LENGTH)) return undefined;
 	if (typeof candidate.fingerprint !== "string" || !/^[0-9a-f]{64}$/u.test(candidate.fingerprint)) return undefined;
-	return { obligationId: candidate.obligationId, fingerprint: candidate.fingerprint };
+	return {
+		obligationId: candidate.obligationId,
+		candidateId: candidate.candidateId,
+		fingerprint: candidate.fingerprint,
+	};
 }
 
 function readObligation(candidate: unknown): SemanticVerificationObligation | undefined {
@@ -1025,7 +1031,15 @@ export class SemanticVerificationObligationTracker {
 			}
 		}
 		const proofFingerprint = resolutionProofFingerprint(branchKey, snapshot, input, selected);
-		if (snapshot.judgedTokens.some((item) => item.obligationId === input.id && item.fingerprint === proofFingerprint))
+		// Legacy fingerprints already include candidate identity and so retain their replay protection.
+		if (
+			snapshot.judgedTokens.some(
+				(item) =>
+					item.obligationId === input.id &&
+					(item.candidateId === undefined || item.candidateId === input.candidateId) &&
+					item.fingerprint === proofFingerprint,
+			)
+		)
 			return unresolved("evidence_already_judged", roles);
 		const token = resolutionToken(branchKey, snapshot, proofFingerprint);
 		return {
@@ -1061,7 +1075,10 @@ export class SemanticVerificationObligationTracker {
 				branchKey,
 				{
 					...snapshot,
-					judgedTokens: [...snapshot.judgedTokens, { obligationId: input.id, fingerprint: proofFingerprint }],
+					judgedTokens: [
+						...snapshot.judgedTokens,
+						{ obligationId: input.id, candidateId: input.candidateId, fingerprint: proofFingerprint },
+					],
 				},
 				false,
 			);

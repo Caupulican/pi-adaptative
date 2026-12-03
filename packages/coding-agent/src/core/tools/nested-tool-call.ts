@@ -11,7 +11,9 @@ import {
 import { prepareToolCallArguments, toolCallForm } from "../../kernel/tool-call-arguments.ts";
 import { type BoundToolInvocation, bindToolInvocation } from "../../kernel/tool-invocation-binding.ts";
 import { isCodeModeMutationTool, isCodeModeParallelDispatch, isCodeModeReadOnlyTool } from "../codemode/receipt.ts";
+import { projectToolData } from "../codemode/tool-data.ts";
 import { PATH_ALIAS_EXPANDER_SYMBOL, type PathAliasExpandableTool } from "../context/path-alias-tool-wrap.ts";
+import { isUnchangedToolText } from "../security/untrusted-boundary.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import type { ReadToolDetails } from "./schemas/read.ts";
 import {
@@ -124,6 +126,7 @@ export type NestedCallStatus = "ok" | "error" | "refused";
 
 interface NestedOutputEvidence {
 	producer?: ToolOutputFidelity;
+	data?: Record<string, unknown>;
 	readContinuation?: string;
 	readSourceLines?: ReadToolDetails["sourceLines"];
 	completeReadRangeFooter?: ReadToolDetails["completeRangeFooter"];
@@ -191,12 +194,24 @@ function finalizedEvidence(
 	tool: string,
 	details: unknown,
 	content: AgentToolResult<unknown>["content"],
-	originalText: string | undefined,
+	originalBlocks: readonly (string | Pick<ImageContent, "data" | "mimeType">)[],
 	originalRangeFooter: unknown,
 ): NestedOutputEvidence {
 	const producer = toolOutputFidelityFromResult(tool, details);
-	const evidence: NestedOutputEvidence = producer ? { producer } : {};
+	const evidence: NestedOutputEvidence = { ...(producer ? { producer } : {}) };
+	const text = content[0]?.type === "text" ? content[0].text : undefined;
+	const unchanged =
+		originalBlocks.length === content.length &&
+		originalBlocks.every((original, index) => {
+			const block = content[index];
+			return typeof original === "string"
+				? block?.type === "text" && isUnchangedToolText(block, original)
+				: block?.type === "image" && block.data === original.data && block.mimeType === original.mimeType;
+		});
+	evidence.data = projectToolData(tool, unchanged ? details : undefined, text);
 	if (tool !== "read") return evidence;
+	const original = originalBlocks[0];
+	const originalText = typeof original === "string" ? original : undefined;
 	if (content.some((block) => block.type === "image")) {
 		return {
 			...evidence,
@@ -205,6 +220,7 @@ function finalizedEvidence(
 		};
 	}
 	if (
+		!unchanged ||
 		content[0]?.type !== "text" ||
 		originalText !== content[0].text ||
 		!isPlainRecord(details) ||
@@ -392,7 +408,9 @@ export async function startNestedCall(
 					thrown = outcomeFromThrown(error, signal);
 					result = { content: [{ type: "text", text: thrown.text }], details: undefined, isError: true };
 				}
-				const originalText = result.content[0]?.type === "text" ? result.content[0].text : undefined;
+				const originalBlocks = result.content.map((block) =>
+					block.type === "text" ? block.text : { data: block.data, mimeType: block.mimeType },
+				);
 				const originalRangeFooter = isPlainRecord(result.details) ? result.details.completeRangeFooter : undefined;
 				let content = result.content;
 				const bodySucceeded = thrown === undefined && result.isError !== true;
@@ -404,7 +422,7 @@ export async function startNestedCall(
 				try {
 					const finished = await admission.finish(result, isError, signal);
 					({ content, isError } = finished);
-					evidence = finalizedEvidence(toolName, finished.details, content, originalText, originalRangeFooter);
+					evidence = finalizedEvidence(toolName, finished.details, content, originalBlocks, originalRangeFooter);
 					finishedImages = content.filter((block): block is ImageContent => block.type === "image");
 				} catch (error) {
 					if (signal?.aborted) {

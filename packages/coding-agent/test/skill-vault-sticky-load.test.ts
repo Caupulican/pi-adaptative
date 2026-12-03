@@ -33,9 +33,10 @@ it("keeps the accepted skill body, pin and usage across repeated loads", () => {
 		expect(onSkillUsed).toHaveBeenCalledTimes(1);
 
 		writeSkill(root, "fixture", "The file now contains different guidance.");
-		expect(vault.previewSkillSections()).toEqual([]);
-		expect(vault.load("fixture", "model")).toMatchObject({ state: "loaded_pending" });
 		expect(vault.previewSkillSections()[0]?.section).toContain("different guidance");
+		expect(vault.load("fixture", "model")).toMatchObject({ state: "active", pinned: true });
+		expect(vault.status().slots[0]).toMatchObject({ loadedAtMs: 0, useCount: 2 });
+		expect(onSkillUsed).toHaveBeenCalledTimes(1);
 		expect(vault.getContextRevision()).toBeGreaterThan(revision);
 	} finally {
 		rmSync(root, { recursive: true, force: true });

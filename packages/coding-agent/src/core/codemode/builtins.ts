@@ -3,6 +3,7 @@
  */
 
 import { boundedJson } from "./bounded-json.ts";
+import { installCodecBuiltins } from "./builtins-codecs.ts";
 import {
 	assertAllowedPropertyKey,
 	BLOCKED_PROPERTY_KEYS,
@@ -23,6 +24,7 @@ import {
 	type VMHostFn,
 	writeMemberProperty,
 } from "./builtins-methods.ts";
+import { clonePlainData } from "./clone-data.ts";
 import { exceedsUtf8Limit } from "./lexer.ts";
 import {
 	CodeModeLimitError,
@@ -35,6 +37,7 @@ import {
 	ToolRefusedError,
 } from "./limits.ts";
 import { BoundedText, safeRegExp, scriptNumber, scriptString } from "./native-bounds.ts";
+import { scriptScalar } from "./tool-result-value.ts";
 
 export {
 	assertAllowedPropertyKey,
@@ -60,9 +63,12 @@ export function createSafeRegExp(pattern: string, flags: string, budget: Builtin
 }
 
 function sanitizeJsonValue(value: unknown, budget: BuiltinsBudget, depth = 0): unknown {
+	value = scriptScalar(value);
+	if (typeof value === "string") return budget.trackString(value);
 	if (value === null || typeof value !== "object") return value;
 	if (depth > 256) throw new CodeModeLimitError("JSON nesting depth exceeded");
 	budget.trackAlloc(Array.isArray(value) ? value.length + 1 : 1);
+	budget.trackWork(1);
 	if (Array.isArray(value)) {
 		const out = new Array<unknown>(value.length);
 		for (let i = 0; i < value.length; i++) out[i] = sanitizeJsonValue(value[i], budget, depth + 1);
@@ -76,48 +82,11 @@ function sanitizeJsonValue(value: unknown, budget: BuiltinsBudget, depth = 0): u
 	return out;
 }
 
-function clonePlainData(value: unknown, budget: BuiltinsBudget, seen: WeakMap<object, unknown>): unknown {
-	if (value === null || typeof value !== "object") return value;
-	if (isVMClosure(value) || isVMHostFn(value)) {
-		throw new CodeModeRuntimeError("Functions cannot be cloned by structuredClone");
-	}
-	const existing = seen.get(value);
-	if (existing !== undefined) return existing;
-
-	budget.trackAlloc(1);
-	if (value instanceof Date) return new Date(value.getTime());
-	if (value instanceof RegExp) return safeRegExp(value.source, value.flags);
-	if (value instanceof Map) {
-		const m = new Map<unknown, unknown>();
-		seen.set(value, m);
-		for (const [k, v] of value.entries()) m.set(clonePlainData(k, budget, seen), clonePlainData(v, budget, seen));
-		return m;
-	}
-	if (value instanceof Set) {
-		const s = new Set<unknown>();
-		seen.set(value, s);
-		for (const item of value.values()) s.add(clonePlainData(item, budget, seen));
-		return s;
-	}
-	if (Array.isArray(value)) {
-		const arr: unknown[] = new Array(value.length);
-		seen.set(value, arr);
-		for (let i = 0; i < value.length; i++) arr[i] = clonePlainData(value[i], budget, seen);
-		return arr;
-	}
-	const obj = createNullObject();
-	seen.set(value, obj);
-	for (const key of Object.keys(value)) {
-		assertAllowedPropertyKey(key);
-		obj[key] = clonePlainData((value as Record<string, unknown>)[key], budget, seen);
-	}
-	return obj;
-}
-
 export function formatConsoleLine(args: readonly unknown[], byteLimit: number): string | undefined {
 	const out = new BoundedText(byteLimit);
 	const seen = new Set<object>();
-	const write = (value: unknown, depth: number) => {
+	const write = (input: unknown, depth: number) => {
+		const value = scriptScalar(input);
 		if (typeof value === "string") {
 			if (value.length > byteLimit) throw new CodeModeLimitError("Console output limit exceeded");
 			out.append(depth ? JSON.stringify(value) : value);
@@ -168,6 +137,7 @@ export function formatConsoleLine(args: readonly unknown[], byteLimit: number): 
 }
 
 function inspectOwnKeys(obj: unknown): string[] {
+	obj = scriptScalar(obj);
 	if (obj === null || obj === undefined) {
 		throw new CodeModeRuntimeError("Cannot convert undefined or null to object");
 	}
@@ -205,6 +175,7 @@ function createPromiseFromExecutor(args: readonly unknown[], budget?: BuiltinsBu
 
 export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknown> {
 	const globals = createNullObject();
+	installCodecBuiltins(globals, budget, sanitizeJsonValue);
 
 	const makeLog = (level: string) =>
 		makeHostFn(level, (_t, args) => {
@@ -296,13 +267,13 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			values: makeHostFn("values", (_t, args) => {
 				const keys = inspectOwnKeys(args[0]);
 				budget.trackAlloc(1 + keys.length);
-				const obj = args[0] as Record<string, unknown>;
+				const obj = scriptScalar(args[0]) as Record<string, unknown>;
 				return keys.map((k) => obj[k]);
 			}),
 			entries: makeHostFn("entries", (_t, args) => {
 				const keys = inspectOwnKeys(args[0]);
 				budget.trackAlloc(1 + keys.length * 2);
-				const obj = args[0] as Record<string, unknown>;
+				const obj = scriptScalar(args[0]) as Record<string, unknown>;
 				return keys.map((k) => [k, obj[k]]);
 			}),
 			fromEntries: makeHostFn("fromEntries", (_t, args) => {
@@ -323,7 +294,7 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 					throw new CodeModeRuntimeError("Cannot convert undefined or null to object");
 				}
 				for (let i = 1; i < args.length; i++) {
-					const src = args[i];
+					const src = scriptScalar(args[i]);
 					if (src === null || src === undefined) continue;
 					const keys = inspectOwnKeys(src);
 					budget.trackAlloc(keys.length);
@@ -334,14 +305,14 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 				return target;
 			}),
 			hasOwn: makeHostFn("hasOwn", (_t, args) => {
-				const obj = args[0];
+				const obj = scriptScalar(args[0]);
 				if (obj === null || obj === undefined) {
 					throw new CodeModeRuntimeError("Cannot convert undefined or null to object");
 				}
 				const key = toPropertyKey(args[1], budget);
 				return typeof obj === "object" && Object.hasOwn(obj, key);
 			}),
-			is: makeHostFn("is", (_t, args) => Object.is(args[0], args[1])),
+			is: makeHostFn("is", (_t, args) => Object.is(scriptScalar(args[0]), scriptScalar(args[1]))),
 		},
 	});
 
@@ -367,7 +338,7 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			}),
 			from: makeHostFn("from", (_t, args) => {
 				budget.trackAlloc(1);
-				const src = args[0] as Iterable<unknown> | ArrayLike<unknown>;
+				const src = scriptScalar(args[0]) as Iterable<unknown> | ArrayLike<unknown>;
 				const mapFn = args[1];
 				const thisArg = args[2];
 				if (src != null && typeof (src as Iterable<unknown>)[Symbol.iterator] !== "function") {
@@ -433,7 +404,7 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			},
 		},
 	);
-	globals.Boolean = makeHostFn("Boolean", (_t, args) => Boolean(args[0]));
+	globals.Boolean = makeHostFn("Boolean", (_t, args) => Boolean(scriptScalar(args[0])));
 
 	const makeRegExp = (args: readonly unknown[]) => {
 		const pattern =
@@ -453,9 +424,9 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			construct: (args) => {
 				budget.trackAlloc(1);
 				const map = new Map<unknown, unknown>();
-				for (const [key, value] of (args[0] ?? []) as Iterable<[unknown, unknown]>) {
+				for (const [key, value] of (scriptScalar(args[0]) ?? []) as Iterable<[unknown, unknown]>) {
 					budget.trackAlloc(1);
-					map.set(key, value);
+					map.set(scriptScalar(key), value);
 				}
 				return map;
 			},
@@ -472,9 +443,9 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 			construct: (args) => {
 				budget.trackAlloc(1);
 				const set = new Set<unknown>();
-				for (const value of (args[0] ?? []) as Iterable<unknown>) {
+				for (const value of (scriptScalar(args[0]) ?? []) as Iterable<unknown>) {
 					budget.trackAlloc(1);
-					set.add(value);
+					set.add(scriptScalar(value));
 				}
 				return set;
 			},
@@ -552,7 +523,7 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 		{
 			construct: (args) => {
 				budget.trackAlloc(1);
-				const input = args[0];
+				const input = scriptScalar(args[0]);
 				if (input === undefined) return new URLSearchParams();
 				if (typeof input === "string") {
 					budget.trackWork(input.length + 1);
@@ -609,7 +580,7 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 	globals.isNaN = makeHostFn("isNaN", (_t, args) => Number.isNaN(scriptNumber(args[0], budget)));
 	globals.isFinite = makeHostFn("isFinite", (_t, args) => Number.isFinite(scriptNumber(args[0], budget)));
 	globals.structuredClone = makeHostFn("structuredClone", (_t, args) =>
-		clonePlainData(args[0], budget, new WeakMap()),
+		clonePlainData(args[0], (count) => budget.trackAlloc(count)),
 	);
 
 	const registerCtor = (

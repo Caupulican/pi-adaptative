@@ -27,18 +27,23 @@ export type LearningRollbackKind =
 	| "memory_add"
 	| "okf_remove"
 	| "okf_organize"
-	| "archive_skill";
+	| "archive_skill"
+	| "skill_restore"
+	| "script_or_automation_remove"
+	| "extension_unload_restore";
 
 export interface LearningRollbackPlan {
 	kind: LearningRollbackKind;
 	/** Text currently present because of the change (to remove/replace), or the skill name to archive. */
 	target?: string;
-	/** Original text to restore (memory_restore/memory_add). */
+	/** Original bytes to restore for a memory or file inverse. */
 	previous?: string;
 	/** Organization/memory rollback: the hot file `previous` was removed from; absent means the general file. */
 	previousTarget?: "memory" | "project" | "user";
 	/** Compare-and-delete guard for a structured record created by this exact audited write. */
 	expectedDigest?: string;
+	/** Extension inverse only: the previous definition was loaded. */
+	restoreLoaded?: boolean;
 	/** Organization rollback only: false when the OKF record predated this hot-memory move. */
 	removeOkf?: boolean;
 	instructions: string;
@@ -172,6 +177,9 @@ const ROLLBACK_KINDS: readonly string[] = [
 	"okf_remove",
 	"okf_organize",
 	"archive_skill",
+	"skill_restore",
+	"script_or_automation_remove",
+	"extension_unload_restore",
 ];
 const LAYERS: readonly string[] = ["memory", "skill", "prompt", "extension", "tool", "script", "settings", "source"];
 
@@ -193,6 +201,11 @@ function isLearningRollbackPlan(value: unknown): value is LearningRollbackPlan {
 		return false;
 	}
 	if (!isOptionalString(plan.expectedDigest)) return false;
+	if (
+		plan.restoreLoaded !== undefined &&
+		(plan.kind !== "extension_unload_restore" || typeof plan.restoreLoaded !== "boolean")
+	)
+		return false;
 	if (plan.removeOkf !== undefined && typeof plan.removeOkf !== "boolean") return false;
 	return typeof plan.instructions === "string";
 }

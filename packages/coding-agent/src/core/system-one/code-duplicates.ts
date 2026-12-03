@@ -9,14 +9,16 @@
  */
 
 import { execFile } from "node:child_process";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { availableParallelism, freemem } from "node:os";
-import { extname, isAbsolute, join, relative } from "node:path";
+import { extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { isDecisivelyTrue, type NoulBand, noulBand, settledAnswer } from "../decision/noul.ts";
 import { defaultFffSearchBackend, type FffSearchBackend } from "../tools/fff-search-backend.ts";
 import { resolveManagedSearchTool } from "../tools/managed-search-tool.ts";
+import { createConcurrencyLimiter } from "../tools/search-tool-runtime.ts";
+import { SYSTEM_ONE_PINNED_MODEL } from "./catalog.ts";
 import {
 	type ArenaBuffers,
 	arenaUnitFeatures,
@@ -26,6 +28,8 @@ import {
 	scoreProbe,
 	type UnitFeatures,
 } from "./code-unit-arena.ts";
+import { planEvaluationBatches } from "./model-evaluation-batches.ts";
+import { redactSecrets } from "./projector.ts";
 
 export interface CodeUnit {
 	readonly path: string;
@@ -199,7 +203,8 @@ export function newCodeUnits(toolName: string, args: unknown, cwd: string): Code
 	const record = args as Record<string, unknown>;
 	const rawPath = record.path ?? record.file_path;
 	if (typeof rawPath !== "string") return [];
-	const path = isAbsolute(rawPath) ? relative(cwd, rawPath) : rawPath;
+	const path = scopedDuplicatePath(cwd, rawPath);
+	if (!path) return [];
 	const pieces: { oldText: string; newText: string }[] = [];
 	if (/write/.test(toolName) && typeof record.content === "string")
 		pieces.push({ oldText: "", newText: record.content });
@@ -242,6 +247,14 @@ function globToFffPattern(glob: string): string {
  */
 function toPosixPath(value: string): string {
 	return value.replaceAll("\\", "/");
+}
+
+function scopedDuplicatePath(root: string, raw: string): string | undefined {
+	const provided = toPosixPath(raw);
+	const path = toPosixPath(relative(root, resolve(root, raw)));
+	if (!path || isAbsolute(path) || /^[A-Za-z]:/u.test(path)) return undefined;
+	if (provided.split("/").includes("..") || path.split("/").includes("..")) return undefined;
+	return path;
 }
 
 /**
@@ -470,31 +483,54 @@ export class SemanticUnitIndex {
 		this.lister = lister;
 	}
 
+	private refreshGeneration = 0;
+
 	async refresh(signal?: AbortSignal): Promise<void> {
-		const listed = new Set(await this.lister(this.root, this.glob, signal));
+		const generation = ++this.refreshGeneration;
+		signal?.throwIfAborted();
+		const root = await realpath(this.root);
+		const listed = new Set(
+			(await this.lister(this.root, this.glob, signal)).flatMap((raw) => scopedDuplicatePath(this.root, raw) ?? []),
+		);
+		const run = createConcurrencyLimiter(16);
+		const entries = await Promise.all(
+			[...listed].map((path) =>
+				run(async () => {
+					try {
+						const absolute = await realpath(join(root, path));
+						if (!scopedDuplicatePath(root, absolute)) return undefined;
+						const { mtimeMs } = await stat(absolute);
+						const previous = this.files.get(path);
+						if (previous?.mtimeMs === mtimeMs) return { path, previous };
+						const text = await readFile(absolute, { encoding: "utf8", signal });
+						signal?.throwIfAborted();
+						const tokens = tokenizeFile(text);
+						const units = locateCodeUnits(path, text, tokens);
+						const features = units.map((unit) => unitFeatures(unit, tokens, this.vocabularies, true));
+						return { path, file: { mtimeMs, units, features } };
+					} catch {
+						signal?.throwIfAborted();
+						return undefined;
+					}
+				}, signal),
+			),
+		);
+		signal?.throwIfAborted();
+		if (generation !== this.refreshGeneration) return;
 		let changed = false;
+		const retained = new Set<string>();
+		for (const entry of entries) {
+			if (!entry) continue;
+			retained.add(entry.path);
+			if (!entry.file) continue;
+			this.files.set(entry.path, entry.file);
+			changed = true;
+		}
 		for (const path of this.files.keys())
-			if (!listed.has(path)) {
+			if (!retained.has(path)) {
 				this.files.delete(path);
 				changed = true;
 			}
-		await Promise.all(
-			[...listed].map(async (path) => {
-				const absolute = isAbsolute(path) ? path : join(this.root, path);
-				try {
-					const { mtimeMs } = await stat(absolute);
-					if (this.files.get(path)?.mtimeMs === mtimeMs) return;
-					const text = await readFile(absolute, "utf8");
-					const tokens = tokenizeFile(text);
-					const units = locateCodeUnits(path, text, tokens);
-					const features = units.map((unit) => unitFeatures(unit, tokens, this.vocabularies, true));
-					this.files.set(path, { mtimeMs, units, features });
-					changed = true;
-				} catch {
-					if (this.files.delete(path)) changed = true;
-				}
-			}),
-		);
 		if (!changed && this.units.length > 0) return;
 		const units: LocatedUnit[] = [];
 		const features: UnitFeatures[] = [];
@@ -672,15 +708,55 @@ export interface SemanticDuplicateScan {
 
 /** Candidate pairs below this similarity are not worth a judgment in a whole-repository scan. */
 const SCAN_MIN_SIMILARITY = 0.5;
-/** Questions per System One request in a scan: System One evaluates them in parallel, so a request carries many. */
-const SCAN_QUESTIONS_PER_REQUEST = 25;
+/** One atomic question and two complete, redacted units per pair. */
+export function planCodeDuplicateBatches(
+	pairs: readonly { readonly unit: CodeUnit; readonly candidates: readonly CodeUnit[] }[],
+	model: string,
+	redact: (text: string) => string,
+) {
+	const view = ({ path, name, code }: CodeUnit) => ({ path: redact(path), name: redact(name), code: redact(code) });
+	const items = pairs.flatMap(({ unit, candidates }, index) => {
+		const key = `u${index}`;
+		const original = view(unit);
+		return candidates.map((candidate, offset) => ({
+			key,
+			candidateKey: `${key}c${offset}`,
+			id: duplicateQuestionId(index, offset),
+			original,
+			candidate: view(candidate),
+		}));
+	});
+	return planEvaluationBatches<Record<string, unknown>>({
+		count: items.length,
+		model,
+		empty: () => ({}),
+		withItem: (state, index) => {
+			const { key, candidateKey, original, candidate } = items[index]!;
+			return { ...state, [key]: original, [candidateKey]: candidate };
+		},
+		questionId: (index) => items[index]!.id,
+		question: (index) => {
+			const { key, candidateKey } = items[index]!;
+			return {
+				type: "boolean",
+				instructions: `Does \`${key}\` do the same job as \`${candidateKey}\` (the same inputs lead to the same results or effects), even if written differently?`,
+				criteria: {
+					true: "Same responsibility: either one could replace the other without changing behavior",
+					false: "Different responsibility, or only shares names, types or a few helper calls",
+				},
+			};
+		},
+	});
+}
 
 /** Score every indexed unit as a probe across worker threads that share the arena without copies. */
 async function scoreAllUnits(
 	arena: ArenaBuffers,
 	candidatesPerUnit: number,
 	threads: number,
+	signal?: AbortSignal,
 ): Promise<{ probe: number; candidate: number; similarity: number }[]> {
+	signal?.throwIfAborted();
 	const parameters: ScoringParameters = { ...SCORING, limit: candidatesPerUnit };
 	const count = arena.unitCount;
 	const workers = Math.max(1, Math.min(threads, Math.ceil(count / 256)));
@@ -696,9 +772,15 @@ async function scoreAllUnits(
 						workerData: { arena, parameters, from, to },
 					},
 				);
+				const abort = () => {
+					reject(signal?.reason);
+					void worker.terminate();
+				};
+				signal?.addEventListener("abort", abort, { once: true });
 				worker.once("message", (packed: Float64Array) => resolve(packed));
 				worker.once("error", reject);
 				worker.once("exit", (code) => {
+					signal?.removeEventListener("abort", abort);
 					if (code !== 0) reject(new Error(`duplicate scan worker exited with code ${code}`));
 				});
 			});
@@ -733,6 +815,7 @@ export async function scanSemanticDuplicates(options: {
 		arena,
 		options.candidatesPerUnit ?? 3,
 		options.threads ?? Math.max(1, availableParallelism() - 1),
+		options.signal,
 	);
 	const seen = new Set<number>();
 	const pairs: { unit: CodeUnit; candidate: CodeUnit }[] = [];
@@ -743,14 +826,18 @@ export async function scanSemanticDuplicates(options: {
 		seen.add(key);
 		pairs.push({ unit: units[probe]!, candidate: units[candidate]! });
 	}
-	const batches: (typeof pairs)[] = [];
-	for (let index = 0; index < pairs.length; index += SCAN_QUESTIONS_PER_REQUEST)
-		batches.push(pairs.slice(index, index + SCAN_QUESTIONS_PER_REQUEST));
+	options.signal?.throwIfAborted();
+	const batches = planCodeDuplicateBatches(
+		pairs.map(({ unit, candidate }) => ({ unit, candidates: [candidate] })),
+		SYSTEM_ONE_PINNED_MODEL,
+		redactSecrets,
+	).map(({ indexes }) => indexes.map((index) => pairs[index]!));
 	const verdicts: SemanticDuplicateVerdict[] = [];
 	let failedRequests = 0;
 	let next = 0;
 	const worker = async () => {
 		while (next < batches.length) {
+			options.signal?.throwIfAborted();
 			const batch = batches[next++];
 			if (!batch) break;
 			try {
@@ -768,11 +855,16 @@ export async function scanSemanticDuplicates(options: {
 					});
 				});
 			} catch {
+				options.signal?.throwIfAborted();
 				failedRequests += 1;
 			}
 		}
 	};
-	await Promise.all(Array.from({ length: options.concurrency ?? SYSTEM_ONE_SCAN_CONCURRENCY }, worker));
+	const concurrency = Math.min(
+		SYSTEM_ONE_SCAN_CONCURRENCY,
+		Math.max(1, Math.floor(options.concurrency || SYSTEM_ONE_SCAN_CONCURRENCY)),
+	);
+	await Promise.all(Array.from({ length: Math.min(concurrency, batches.length) }, worker));
 	verdicts.sort((a, b) => (b.probability || 0) - (a.probability || 0));
 	return { units: units.length, pairs: pairs.length, requests: batches.length, failedRequests, verdicts };
 }

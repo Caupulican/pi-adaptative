@@ -792,6 +792,15 @@ export class AgentSession {
 			getContextUsage: () => this.getContextUsage(),
 			getDecisionLedger: () => this.getDecisionLedger(),
 			advancePromptDate: () => this._systemPromptBuilder.advancePromptDate(),
+			isLiveReloadBusy: () => this._disposed || this._isForegroundPhaseBusy(),
+			isLiveReloadCompacting: () => this.isCompacting,
+			getLiveReloadGeneration: () => this._branchGeneration,
+			prepareLiveReload: () => this._compaction.cancelIdlePreparationAndWait(),
+			liveExtensionChange: async (path, action) => {
+				if (action === "reconcile") return this._runtimeBuilder.reconcileLoadedExtensions();
+				if (path && action === "unload") return this._runtimeBuilder.unloadExtensionLive(path);
+				if (path) return this._runtimeBuilder.loadExtensionLive(path);
+			},
 			refreshBaseSystemPrompt: () => this._refreshBaseSystemPrompt(),
 			resetSanitizerPrefixHorizon: () => this.agent.resetSanitizerPrefixHorizon(),
 			previewWorkerModel: () => this._backgroundLanes.previewWorkerModel(),
@@ -1021,6 +1030,7 @@ export class AgentSession {
 			getSkills: () => skillsForSessionRole(this._resourceLoader.getActiveSkills()),
 			getFullSkills: () => skillsForSessionRole(this._resourceLoader.getSkills().skills),
 			refreshSkills: () => this._resourceLoader.refreshSkills?.(),
+			requestLiveRefresh: (apply) => this._cache.liveReload.deferWhileBusy("skills-vault", apply),
 			getSemanticEngine: () => this._semanticPlane.recordingSemanticEngine(),
 			getSemanticProvider: () => config.systemOne?.provider ?? this.settingsManager.getSystemOneSettings().provider,
 			getSearchOrigin: () => this._semanticUsage.captureOrigin(),
@@ -1820,6 +1830,7 @@ export class AgentSession {
 		// event; the end of `prompt()` is only one of the paths that reach it.
 		const unsubscribeQueuedWorkers = this._foregroundRecovery.subscribeActivity(() => {
 			if (this._isForegroundPhaseBusy()) return;
+			this._cache.atColdMoment("foreground turn boundary");
 			this._backgroundLanes.drainQueuedWorkerDelegations();
 			this._observeKnowledgeCollection(); // model, judge and memory activation change without a collector signal
 		});
@@ -2003,7 +2014,16 @@ export class AgentSession {
 			getReflectionSignal: () => this._reflectionAbort.signal,
 			resolveTextToolCallProtocol: (model) => this._resolveModelToolProtocol(model).protocol,
 			archivePromotedSkill: (name, expectedDigest) => this.archivePromotedSkill(name, expectedDigest),
-			refreshLiveSkills: () => this._resourceLoader.refreshSkills?.(),
+			refreshLiveSkills: () => {
+				const refresh = () => this._resourceLoader.refreshSkills?.();
+				if (!this._cache.liveReload.deferWhileBusy("skills", refresh)) refresh();
+			},
+			getEvolutionEngine: () => this._semanticPlane.recordingSemanticEngine(),
+			getEvolutionUserKeys: () => this.credentialExposureBoundary.getSensitiveValues?.(),
+			changeLearningExtension: (...args) =>
+				this._cache.liveReload.requestExactRuntime(args[0], () =>
+					this._runtimeBuilder.rollbackExtensionLive(...args),
+				),
 			emitAutonomyTelemetry: (event) => this._emitAutonomyTelemetry(event),
 			ensureModelReady: (model) => this._localRuntimeController.ensureIsolatedModelReady(model),
 			addSpawnedUsage: (usage, opts) => this.addSpawnedUsage(usage, opts),
@@ -2603,7 +2623,7 @@ export class AgentSession {
 		});
 		this._unsubscribeSettingsChanges = this.settingsManager.subscribeChanges(() => {
 			this._compaction.reconcileIdlePreparationSettings();
-			this._refreshBaseSystemPrompt();
+			this._cache.refreshSettingsPrompt();
 			this._observeKnowledgeCollection();
 		});
 		this._localPrefixWarm.schedule(this.agent.state.model);
@@ -2802,7 +2822,9 @@ export class AgentSession {
 	 * This is the owner that makes `extension` an activatable capability kind (ACT-009).
 	 */
 	async reloadExtension(extensionPath: string): Promise<void> {
-		await this._runtimeBuilder.reloadExtension(extensionPath);
+		await this._cache.liveReload.requestExactRuntime(extensionPath, () =>
+			this._runtimeBuilder.reloadExtension(extensionPath),
+		);
 		this._notifyExtensionsChanged();
 	}
 
@@ -4546,11 +4568,11 @@ export class AgentSession {
 	}
 
 	async reload(): Promise<void> {
-		return this._reloadWithAuthority();
+		return this._cache.liveReload.requestExactRuntime("resources", () => this._reloadWithAuthority());
 	}
 
 	private async _reloadWithAuthority(options?: RuntimeReloadOptions): Promise<void> {
-		await this._compaction.cancelIdlePreparationAndWait();
+		if (options) await this._compaction.cancelIdlePreparationAndWait();
 		return this._runtimeBuilder.reload({
 			...options,
 			beforeReload: () => {
@@ -4564,36 +4586,14 @@ export class AgentSession {
 		});
 	}
 
-	/**
-	 * Unload a single extension without full reload.
-	 * Runs the extension's session_shutdown lifecycle, unregisters its providers,
-	 * disposes its event subscriptions, and rebuilds the runtime.
-	 * Falls back to full reload on error.
-	 */
-	async unloadExtensionLive(extensionPath: string): Promise<void> {
-		await this._compaction.cancelIdlePreparationAndWait();
-		return this._runtimeBuilder.unloadExtensionLive(extensionPath);
+	unloadExtensionLive(extensionPath: string): Promise<void> {
+		return this._cache.liveReload.extensionChange(extensionPath, "unload");
 	}
-
-	/**
-	 * Load a single extension without full reload.
-	 * Loads the extension with fresh import, rebuilds the runtime,
-	 * and runs the extension's session_start lifecycle.
-	 * Falls back to full reload on error.
-	 */
-	async loadExtensionLive(extensionPath: string): Promise<void> {
-		await this._compaction.cancelIdlePreparationAndWait();
-		return this._runtimeBuilder.loadExtensionLive(extensionPath);
+	loadExtensionLive(extensionPath: string): Promise<void> {
+		return this._cache.liveReload.extensionChange(extensionPath, "load");
 	}
-
-	/**
-	 * Reconcile loaded extensions with the active profile.
-	 * Loads extensions that should be enabled but aren't, and unloads extensions that shouldn't be.
-	 * Falls back to full reload if any individual load/unload fails.
-	 */
-	async reconcileLoadedExtensions(): Promise<void> {
-		await this._compaction.cancelIdlePreparationAndWait();
-		return this._runtimeBuilder.reconcileLoadedExtensions();
+	reconcileLoadedExtensions(): Promise<void> {
+		return this._cache.liveReload.extensionChange(undefined, "reconcile");
 	}
 
 	// =========================================================================

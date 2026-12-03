@@ -36,6 +36,8 @@ import {
 	evaluateAutoLearnSkillEvidence,
 	prepareAutoLearnSkillEvidence,
 } from "./auto-learn-skill-evidence.ts";
+import type { applyAuditedSkillEvolution } from "./evolution-application.ts";
+import type { EvolutionGate } from "./evolution-gate.ts";
 import type { LearningApplicationGuard } from "./learning-write-journal.ts";
 import { MAX_REFLECTION_WRITES } from "./reflection-engine.ts";
 import {
@@ -115,7 +117,7 @@ export interface AutoLearnAgentsMdProposal extends StewardshipLessonInput {
 /** A proposal whose owner is the orchestrator (extension or source changes have no host write path). */
 export interface AutoLearnForwardedProposal {
 	index: number;
-	kind: "extension_spec" | "source_patch";
+	kind: "extension_spec" | "source_patch" | "reusable_script" | "automation";
 	title: string;
 	detail: string;
 }
@@ -296,7 +298,12 @@ export function parseAutoLearnProposals(output: string): AutoLearnParseResult {
 			});
 			return;
 		}
-		if (entry.kind === "extension_spec" || entry.kind === "source_patch") {
+		if (
+			entry.kind === "extension_spec" ||
+			entry.kind === "source_patch" ||
+			entry.kind === "reusable_script" ||
+			entry.kind === "automation"
+		) {
 			const title = boundedString(entry.title, 256);
 			const detail = boundedString(entry.detail, MAX_AUTO_LEARN_FORWARDED_DETAIL_BYTES);
 			if (!title?.trim() || !detail?.trim()) {
@@ -339,6 +346,13 @@ export interface AutoLearnReportEntry {
 }
 
 export interface AutoLearnApplyPorts {
+	applySkillEvolution?(
+		input: Pick<
+			Parameters<typeof applyAuditedSkillEvolution>[0],
+			"baseline" | "update" | "proposalId" | "eligible" | "guard" | "apply"
+		>,
+	): ReturnType<typeof applyAuditedSkillEvolution>;
+	assessEvolution?: EvolutionGate["decide"];
 	/** Set only by the native owner-invoked reoffer, never by learner JSON. */
 	reviewedSkillComparison?: boolean;
 	skillContext?(): AutoLearnSkillContext | undefined;
@@ -593,22 +607,47 @@ export async function applyAutoLearnProposals(
 			});
 			continue;
 		}
-		const repaired = ports.skillVault.repairSkill({
+		const repair: SkillRepairInput = {
 			name: update.name,
 			body: update.body,
 			expectedVersion: inspected.version,
 			...(measured.canonicalFile ? { expectedCanonicalFile: measured.canonicalFile } : {}),
 			...(update.description ? { description: update.description } : {}),
-		});
+		};
+		const proposalId = `auto-learn-${runId}-skill${update.index}`;
+		const repaired = ports.applySkillEvolution
+			? await ports.applySkillEvolution({
+					baseline: inspected,
+					update: repair,
+					proposalId,
+					guard: ports.context,
+					eligible: () =>
+						checkSkillEvolutionEligibility(
+							ports.settingsManager.getAutonomySettings().mode,
+							ports.settingsManager.getAutoLearnSettings(),
+							{ name: update.name, loadedSkillNames: ports.skillVault.getLoadedSkillNames() },
+						).eligible,
+					apply: (input) => ports.skillVault.repairSkill(input),
+				})
+			: ports.skillVault.repairSkill(repair);
 		report.push(
 			repaired.ok
 				? {
 						...base,
 						outcome: "applied",
 						reasonCode: "skill_repaired",
+						...(ports.applySkillEvolution ? { proposalId } : {}),
 						...(repaired.warnings && repaired.warnings.length > 0 ? { detail: repaired.warnings.join(" ") } : {}),
 					}
-				: { ...base, outcome: "failed", reasonCode: repaired.reason, detail: repaired.message },
+				: repaired.reason === "evolution_held"
+					? {
+							...base,
+							outcome: "proposed",
+							reasonCode: repaired.reason,
+							detail: repaired.message,
+							suggestion: { body: update.body, description: update.description },
+						}
+					: { ...base, outcome: "failed", reasonCode: repaired.reason, detail: repaired.message },
 		);
 	}
 
@@ -648,13 +687,23 @@ export async function applyAutoLearnProposals(
 	}
 
 	for (const item of set.forwarded) {
+		if (recordIfContextChanged(item.index, item.kind, item.title)) continue;
+		const review =
+			item.kind === "source_patch"
+				? undefined
+				: await ports.assessEvolution?.({
+						kind: item.kind === "extension_spec" ? "extension" : item.kind,
+						summary: item.title,
+						evidence: item.detail,
+					});
 		report.push({
 			index: item.index,
 			kind: item.kind,
 			subject: item.title,
-			outcome: "forwarded",
-			reasonCode: "orchestrator_owned",
-			detail: "No host write path: the orchestrator evaluates this and acts under owner authority.",
+			outcome: review?.disposition === "reject" ? "rejected" : "forwarded",
+			reasonCode: review ? `evolution_${review.disposition}` : "orchestrator_owned",
+			detail:
+				review?.guidance.join(" ") || "The orchestrator evaluates this proposal and acts under owner authority.",
 		});
 	}
 
@@ -803,6 +852,7 @@ export function formatAutoLearnHandoffNote(record: AutoLearnHandoffRecord): stri
 		lines.push(
 			`- #${entry.index} ${entry.kind}${entry.subject ? ` "${entry.subject.replace(/[\r\n]+/g, " ")}"` : ""}: ${entry.outcome} (${entry.reasonCode})${entry.proposalId ? ` audit=${entry.proposalId}` : ""}${entry.routeFailure !== undefined ? ` lesson not recorded in the structural backlog: ${entry.routeFailure}` : ""}`,
 		);
+		if (entry.detail && entry.reasonCode.startsWith("evolution_")) lines.push(`  ${entry.detail}`);
 		if (entry.kind === "skill_update" && entry.outcome === "proposed" && entry.skillEvidence) {
 			lines.push(`  Export comparison inputs with /auto-learn export-comparison ${record.runId} ${entry.index}`);
 		}

@@ -48,6 +48,8 @@ export interface DeferredBreak {
 	readonly reason: string;
 	/** Makes the change when the break is allowed; called once. */
 	readonly apply: () => void;
+	/** An asynchronous publisher sanctions at its own commit admission, after preparation. */
+	readonly sanctionOnApply?: false;
 }
 
 interface Token {
@@ -94,14 +96,19 @@ export class CacheCustody {
 		},
 	): "applied" | "deferred" {
 		if (input.mandatory || input.admitted) {
-			this.sanction(input.kind, input.reason, input.target);
+			if (input.sanctionOnApply !== false) this.sanction(input.kind, input.reason, input.target);
 			input.apply();
 			return "applied";
 		}
 		// One waiting change per kind: a newer request of the same kind supersedes the one waiting.
 		const waiting = this.queue.findIndex((pending) => pending.kind === input.kind);
 		if (waiting >= 0) this.queue.splice(waiting, 1);
-		this.queue.push({ kind: input.kind, reason: input.reason, apply: input.apply });
+		this.queue.push({
+			kind: input.kind,
+			reason: input.reason,
+			apply: input.apply,
+			sanctionOnApply: input.sanctionOnApply,
+		});
 		return "deferred";
 	}
 
@@ -109,7 +116,8 @@ export class CacheCustody {
 	flushColdMoment(reason: string): string[] {
 		const flushed = this.queue.splice(0);
 		for (const pending of flushed) {
-			this.sanction(pending.kind, `${pending.reason} (at a cold moment: ${reason})`);
+			if (pending.sanctionOnApply !== false)
+				this.sanction(pending.kind, `${pending.reason} (at a cold moment: ${reason})`);
 			pending.apply();
 		}
 		return flushed.map((pending) => pending.kind);

@@ -4,7 +4,7 @@
  * reaches the next frame.
  */
 
-import { EN, PT_BR } from "./catalogue.ts";
+import { EN, loadPortugueseCatalogue } from "./catalogue.ts";
 import type { Language } from "./language.ts";
 import type { AGENTS_OVERLAY } from "./text-en/agents-overlay.ts";
 import type { AUTO_LEARN } from "./text-en/auto-learn.ts";
@@ -85,17 +85,29 @@ export interface InterfaceText {
 	status: typeof STATUS;
 }
 
-const CATALOGUES: Record<Language, InterfaceText> = { en: EN, "pt-BR": PT_BR };
+const CATALOGUES: Partial<Record<Language, InterfaceText>> = { en: EN };
 
 const listeners = new Set<() => void>();
 
 let active: Language = "en";
+let requested: Language = active;
 
 /** Set the language the interface draws in. Listeners run only when the language actually changes. */
-export function setInterfaceLanguage(language: Language): void {
-	if (language === active) return;
-	active = language;
-	for (const listener of [...listeners]) listener();
+export function setInterfaceLanguage(language: Language): void | Promise<void> {
+	requested = language;
+	const publish = () => {
+		if (requested !== language || active === language) return;
+		active = language;
+		for (const listener of [...listeners]) listener();
+	};
+	if (CATALOGUES[language]) {
+		publish();
+		return;
+	}
+	return loadPortugueseCatalogue().then((catalogue) => {
+		CATALOGUES[language] = catalogue;
+		publish();
+	});
 }
 
 /** The language the interface draws in now. */
@@ -105,7 +117,7 @@ export function interfaceLanguage(): Language {
 
 /** The catalogue of the active language. */
 export function interfaceText(): InterfaceText {
-	return CATALOGUES[active];
+	return CATALOGUES[active] ?? EN;
 }
 
 /**
@@ -114,7 +126,7 @@ export function interfaceText(): InterfaceText {
  * sentence is written once per language and only the caller chooses which.
  */
 export function englishText(): InterfaceText {
-	return CATALOGUES.en;
+	return EN;
 }
 
 /** Listen for a language change. The returned function removes the listener. */

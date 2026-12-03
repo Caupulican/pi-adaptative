@@ -15,7 +15,10 @@ import {
 	type LearningRollbackPlan,
 } from "./learning-audit.ts";
 
+import { type FileLearningRollback, isFileLearningRollback } from "./learning-rollback-executor.ts";
+
 export type PreparedLearningRollback =
+	| FileLearningRollback
 	| { kind: "memory_remove"; target: string }
 	| { kind: "memory_restore"; target: string; previous: string }
 	| { kind: "memory_add"; previous: string; section: "USER" | "MEMORY" }
@@ -25,6 +28,8 @@ export type PreparedLearningRollback =
 export interface LearningRollbackResult {
 	ok: boolean;
 	reason: string;
+	/** The mutation owner proved that the inverse never began. */
+	unchanged?: true;
 }
 
 interface RollbackSnapshot {
@@ -33,15 +38,16 @@ interface RollbackSnapshot {
 	auditId: string;
 	auditDigest: string;
 	anchor: SessionAppendAnchor;
-	phase: "intent" | "applied" | "unknown";
+	phase: "intent" | "applied" | "unknown" | "unchanged";
 	receipt: LearningAuditRecord;
 }
 
 interface RetainedRollback {
 	manager: SessionManager;
 	snapshot: RollbackSnapshot;
-	stage: "prepared" | "unknown" | "applied";
+	stage: "prepared" | "unknown" | "applied" | "unchanged";
 	intentEntryId?: string;
+	unchangedEntryId?: string;
 	appliedEntryId?: string;
 	receiptEntryId?: string;
 }
@@ -50,7 +56,8 @@ export interface LearningRollbackControllerDeps {
 	getSessionManager(): SessionManager;
 	isDisposed(): boolean;
 	getContextGeneration?(): number;
-	execute(rollback: PreparedLearningRollback): Promise<LearningRollbackResult>;
+	blocked?(rollback: PreparedLearningRollback): string | undefined;
+	execute(rollback: PreparedLearningRollback, current: () => boolean): Promise<LearningRollbackResult>;
 	warn?(message: string): void;
 }
 
@@ -59,8 +66,12 @@ const MAX_PENDING_ROLLBACKS = 64;
 // Reserve room for the session entry envelope within the shared physical-row reader's bound.
 const MAX_SNAPSHOT_BYTES = MAX_PERSISTED_CUSTOM_ENTRY_BYTES - 1024;
 
-function prepareRollback(plan: LearningRollbackPlan): PreparedLearningRollback | undefined {
+export function prepareRollback(plan: LearningRollbackPlan): PreparedLearningRollback | undefined {
 	switch (plan.kind) {
+		case "skill_restore":
+		case "script_or_automation_remove":
+		case "extension_unload_restore":
+			return isFileLearningRollback(plan) ? plan : undefined;
 		case "memory_remove":
 			return plan.target ? { kind: plan.kind, target: plan.target } : undefined;
 		case "archive_skill":
@@ -126,7 +137,10 @@ function parseSnapshot(value: unknown): RollbackSnapshot {
 		!hasOnlyKeys(value.anchor, ["sessionId", "leafId"]) ||
 		typeof value.anchor.sessionId !== "string" ||
 		(value.anchor.leafId !== null && typeof value.anchor.leafId !== "string") ||
-		(value.phase !== "intent" && value.phase !== "applied" && value.phase !== "unknown") ||
+		(value.phase !== "intent" &&
+			value.phase !== "applied" &&
+			value.phase !== "unknown" &&
+			value.phase !== "unchanged") ||
 		!isLearningAuditRecord(value.receipt) ||
 		value.receipt.action !== "rollback" ||
 		value.receipt.rollbackOf !== value.auditId
@@ -174,6 +188,8 @@ export class LearningRollbackController {
 			if (!audit.rollback) return { ok: false, reason: "no_rollback_plan" };
 			const prepared = prepareRollback(audit.rollback);
 			if (!prepared) return { ok: false, reason: "invalid_rollback_plan" };
+			const blocked = this.deps.blocked?.(prepared);
+			if (blocked) return { ok: false, reason: blocked };
 			const digest = auditDigest(audit);
 			let retained = this.retained.get(auditId);
 			if (!retained) {
@@ -183,18 +199,21 @@ export class LearningRollbackController {
 					if (entry.type !== "custom" || entry.customType !== ROLLBACK_CUSTOM_TYPE) continue;
 					const snapshot = parseSnapshot(entry.data);
 					if (snapshot.auditId !== auditId) continue;
-					if (!previous) {
-						if (snapshot.phase !== "intent") throw new Error("Learning rollback outcome has no preceding intent");
-						intentEntryId = entry.id;
-					}
+					if (!previous && snapshot.phase !== "intent")
+						throw new Error("Learning rollback outcome has no preceding intent");
 					if (
 						previous &&
 						(!isDeepStrictEqual({ ...previous.snapshot, phase: snapshot.phase }, snapshot) ||
-							(previous.snapshot.phase !== "intent" && previous.snapshot.phase !== snapshot.phase))
+							(previous.snapshot.phase === "intent"
+								? snapshot.phase === "intent"
+								: previous.snapshot.phase === "unchanged"
+									? snapshot.phase !== "intent"
+									: previous.snapshot.phase !== snapshot.phase))
 					)
 						throw new Error("Conflicting learning rollback records");
-					if (!manager.getBranch(entry.id).some((ancestor) => ancestor.id === intentEntryId))
+					if (previous && !manager.getBranch(entry.id).some((ancestor) => ancestor.id === previous?.entryId))
 						throw new Error("Learning rollback outcome left its intent branch");
+					if (snapshot.phase === "intent") intentEntryId = entry.id;
 					previous = { snapshot, entryId: entry.id };
 				}
 				if (previous && previous.snapshot.auditDigest !== digest)
@@ -211,8 +230,13 @@ export class LearningRollbackController {
 					)
 				)
 					throw new Error("Learning rollback receipt does not match its source audit");
-				if (previous && previous.snapshot.phase !== "applied")
+				if (previous && (previous.snapshot.phase === "unknown" || previous.snapshot.phase === "intent"))
 					return { ok: false, reason: "rollback_outcome_unknown" };
+				if (
+					previous?.snapshot.phase === "unchanged" &&
+					!this.confirm(manager, previous.entryId, ROLLBACK_CUSTOM_TYPE, previous.snapshot)
+				)
+					return { ok: false, reason: "rollback_receipt_pending" };
 				if (this.retained.size >= MAX_PENDING_ROLLBACKS) return { ok: false, reason: "rollback_journal_capacity" };
 				const snapshot =
 					previous?.snapshot ??
@@ -228,9 +252,10 @@ export class LearningRollbackController {
 				canonicalSnapshot({ ...snapshot, phase: "applied" });
 				retained = {
 					manager,
-					snapshot,
-					stage: previous ? "applied" : "prepared",
-					...(previous ? { intentEntryId, appliedEntryId: previous.entryId } : {}),
+					snapshot: snapshot.phase === "unchanged" ? { ...snapshot, phase: "intent" } : snapshot,
+					stage: snapshot.phase === "applied" ? "applied" : "prepared",
+					...(previous?.snapshot.phase === "applied" ? { intentEntryId, appliedEntryId: previous.entryId } : {}),
+					...(previous?.snapshot.phase === "unchanged" ? { unchangedEntryId: previous.entryId } : {}),
 				};
 				this.retained.set(auditId, retained);
 			}
@@ -243,7 +268,7 @@ export class LearningRollbackController {
 					this.deps.getContextGeneration?.() !== generation ||
 					!isSessionAppendAnchorCurrent(manager, {
 						...retained.snapshot.anchor,
-						leafId: retained.intentEntryId ?? retained.snapshot.anchor.leafId,
+						leafId: retained.intentEntryId ?? retained.unchangedEntryId ?? retained.snapshot.anchor.leafId,
 					})
 				)
 					return false;
@@ -256,14 +281,23 @@ export class LearningRollbackController {
 			if (audits.some((candidate) => candidate.id === retained.snapshot.receipt.id))
 				throw new Error("Learning rollback receipt identity is already used");
 			if (retained.stage === "unknown") return { ok: false, reason: "rollback_outcome_unknown" };
+			if (retained.stage === "unchanged" && !this.confirmUnchanged(retained))
+				return { ok: false, reason: "rollback_receipt_pending" };
 			if (retained.stage === "prepared") {
 				retained.intentEntryId ??= manager.appendCustomEntry(ROLLBACK_CUSTOM_TYPE, retained.snapshot);
 				if (!this.confirm(manager, retained.intentEntryId, ROLLBACK_CUSTOM_TYPE, retained.snapshot))
 					return { ok: false, reason: "rollback_intent_pending" };
 				if (!current()) return { ok: false, reason: "rollback_context_changed" };
-				// Any false/throw may follow partial effects. Only a positive acknowledgement proves completion.
+				// A refusal permits retry only when the mutation owner proves that nothing changed.
+				retained.unchangedEntryId = undefined;
 				retained.stage = "unknown";
-				const result = await this.deps.execute(prepared);
+				const result = await this.deps.execute(prepared, current);
+				if (!result.ok && result.unchanged === true) {
+					retained.stage = "unchanged";
+					retained.snapshot = canonicalSnapshot({ ...retained.snapshot, phase: "unchanged" });
+					if (!current()) return { ok: false, reason: "rollback_context_changed" };
+					return this.confirmUnchanged(retained) ? result : { ok: false, reason: "rollback_receipt_pending" };
+				}
 				retained.stage = result.ok ? "applied" : "unknown";
 				retained.snapshot = canonicalSnapshot({ ...retained.snapshot, phase: retained.stage });
 				if (!result.ok) {
@@ -312,6 +346,17 @@ export class LearningRollbackController {
 						: "rollback_journal_unavailable",
 			};
 		}
+	}
+
+	private confirmUnchanged(retained: RetainedRollback): boolean {
+		const { manager, snapshot } = retained;
+		retained.unchangedEntryId ??= manager.appendCustomEntry(ROLLBACK_CUSTOM_TYPE, snapshot);
+		if (!this.confirm(manager, retained.unchangedEntryId, ROLLBACK_CUSTOM_TYPE, snapshot)) return false;
+		// The next attempt appends a fresh intent on the branch that contains this acknowledgement.
+		retained.snapshot = { ...snapshot, phase: "intent" };
+		retained.intentEntryId = undefined;
+		retained.stage = "prepared";
+		return true;
 	}
 
 	private confirm(manager: SessionManager, entryId: string, customType: string, data: unknown): boolean {

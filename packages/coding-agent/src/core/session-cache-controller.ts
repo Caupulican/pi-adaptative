@@ -1,7 +1,7 @@
 /**
  * A session's prompt-cache controller: the foreground's side of the lane guard (`CacheLaneGuard` holds custody,
  * knowledge, observations and worker conversations' guard), cold-moment transitions, and cache-priced objective
- * executor selection.
+ * executor selection. Live resource changes pass through LiveReloadCustody before replacing the prompt or tool surface.
  */
 
 import type { Api, AssistantMessage, Model } from "@caupulican/pi-ai";
@@ -32,6 +32,7 @@ import type { WorkerDelegationRequest } from "./delegation/worker-delegation-req
 import type { ContextUsage } from "./extensions/index.ts";
 import { buildObjectiveRoutePrompt } from "./goals/goal-continuation-prompt.ts";
 import type { GoalState } from "./goals/goal-state.ts";
+import { LiveReloadCustody } from "./live-reload-custody.ts";
 import {
 	formatGatheredEvidence,
 	GATHERED_EVIDENCE_CUSTOM_TYPE,
@@ -66,6 +67,11 @@ export interface SessionCacheControllerDeps {
 	getModel(): Model<Api> | undefined;
 	getContextUsage(): ContextUsage | undefined;
 	getDecisionLedger(): DecisionLedgerStore | undefined;
+	isLiveReloadBusy?(): boolean;
+	isLiveReloadCompacting?(): boolean;
+	getLiveReloadGeneration?(): number;
+	prepareLiveReload?(): Promise<void>;
+	liveExtensionChange?(path: string | undefined, action: "unload" | "load" | "reconcile"): Promise<void>;
 	advancePromptDate(): boolean;
 	refreshBaseSystemPrompt(): void;
 	resetSanitizerPrefixHorizon(): void;
@@ -95,6 +101,7 @@ export class SessionCacheController {
 	readonly guard: CacheLaneGuard;
 	readonly custody: CacheCustody;
 	readonly knowledge: CacheKnowledge;
+	readonly liveReload: LiveReloadCustody;
 	lastSentRequest: LastSentRequest | undefined;
 
 	constructor(deps: SessionCacheControllerDeps) {
@@ -106,6 +113,22 @@ export class SessionCacheController {
 		});
 		this.custody = this.guard.custody;
 		this.knowledge = this.guard.knowledge;
+		this.liveReload = new LiveReloadCustody(
+			this.custody,
+			() =>
+				deps.isLiveReloadCompacting?.()
+					? "context compaction or branch summarization is active"
+					: (deps.isLiveReloadBusy?.() ?? false),
+			() => deps.getLiveReloadGeneration?.() ?? 0,
+			deps.warn,
+			deps.liveExtensionChange,
+			deps.prepareLiveReload,
+		);
+	}
+
+	refreshSettingsPrompt(): void {
+		const refresh = this.deps.refreshBaseSystemPrompt;
+		if (!this.liveReload.deferWhileBusy("settings-prompt", refresh)) refresh();
 	}
 
 	recordLastSentRequest({

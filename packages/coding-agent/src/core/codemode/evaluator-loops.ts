@@ -32,6 +32,7 @@ import {
 	tick,
 } from "./evaluator-env.ts";
 import { CodeModeRuntimeError } from "./limits.ts";
+import { scriptScalar } from "./tool-result-value.ts";
 
 export interface LoopEvalOps {
 	evalExpr(expr: Expression, env: Env, ctx: ExecContext): MaybePromise<unknown>;
@@ -97,10 +98,12 @@ export function evalForStmt(
 			const testRes = stmt.test ? ops.evalExpr(stmt.test, iterEnv, ctx) : true;
 			if (isPromiseLike(testRes)) {
 				return testRes.then((cond) =>
-					!cond ? NORMAL : chain(ops.evalStmt(stmt.body, iterEnv, ctx), (s) => afterBody(s, iterEnv)),
+					!scriptScalar(cond)
+						? NORMAL
+						: chain(ops.evalStmt(stmt.body, iterEnv, ctx), (s) => afterBody(s, iterEnv)),
 				);
 			}
-			if (!testRes) return NORMAL;
+			if (!scriptScalar(testRes)) return NORMAL;
 			const bodyRes = ops.evalStmt(stmt.body, iterEnv, ctx);
 			if (isPromiseLike(bodyRes)) return bodyRes.then((s) => afterBody(s, iterEnv));
 			const exit = exitSyncLoopSignal(bodyRes, activeLabel);
@@ -125,6 +128,7 @@ export function evalForInOfStmt(
 	ops: LoopEvalOps,
 ): MaybePromise<StmtSignal> {
 	return chain(ops.evalExpr(stmt.right, env, ctx), (rhs) => {
+		rhs = scriptScalar(rhs);
 		if (stmt.kind === "in") {
 			const keys: string[] = [];
 			if (rhs !== null && rhs !== undefined && typeof rhs === "object") {
@@ -235,8 +239,9 @@ export function evalSwitchStmt(
 				}
 				const idx = i++;
 				const tRes = ops.evalExpr(c.test, switchEnv, ctx);
-				if (isPromiseLike(tRes)) return tRes.then((val) => (val === disc ? idx : findMatch()));
-				if (tRes === disc) return idx;
+				if (isPromiseLike(tRes))
+					return tRes.then((val) => (scriptScalar(val) === scriptScalar(disc) ? idx : findMatch()));
+				if (scriptScalar(tRes) === scriptScalar(disc)) return idx;
 			}
 			return defaultIdx;
 		};
@@ -344,8 +349,8 @@ export function evalWhileStmt(
 			tick(ctx);
 			if (testFirst || !first) {
 				const tRes = ops.evalExpr(test, env, ctx);
-				if (isPromiseLike(tRes)) return tRes.then((cond) => (cond ? runBody() : NORMAL));
-				if (!tRes) return NORMAL;
+				if (isPromiseLike(tRes)) return tRes.then((cond) => (scriptScalar(cond) ? runBody() : NORMAL));
+				if (!scriptScalar(tRes)) return NORMAL;
 			}
 			first = false;
 			const bRes = ops.evalStmt(body, env, ctx);

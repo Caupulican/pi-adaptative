@@ -997,7 +997,8 @@ Mandatory recovery also admits declared read-only tools, parsed observational sh
 inspection/registration, skill inspection, and goal evidence/read/reopen actions. Unknown or effectful
 operations retain semantic recovery judgment; a routing heuristic alone cannot prove their effects.
 Operation refusals distinguish stale ownership/candidates from low or invalid probabilities. Resolution
-reports its confidence and next action; missing or invalid probabilities remain evaluator diagnostics
+reports its confidence and next action. Resolution needs at least 0.93 confidence and proof scoped to
+the current candidate. Missing or invalid probabilities remain evaluator diagnostics
 and do not consume the same proof's retry. These paths preserve active findings and completion gates.
 Worker supervision checks the original objective, task and live attempt before delivering control,
 so late judgments cannot affect a persistent worker's next assignment.

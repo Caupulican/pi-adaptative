@@ -75,8 +75,10 @@ import {
 	MAX_STRING_BYTES,
 	MAX_VM_STEPS,
 } from "./limits.ts";
+import { mapLimitBuiltin } from "./map-limit.ts";
 import { scriptNumber, scriptString } from "./native-bounds.ts";
 import { parseScript } from "./parser.ts";
+import { scriptScalar } from "./tool-result-value.ts";
 
 export interface ConfinedExecutionOptions {
 	readonly globals?: Record<string, unknown>;
@@ -291,12 +293,19 @@ function bindPattern(
 				}
 				if (pattern.rest) {
 					const restObj = createNullObject();
-					if (typeof value === "object") {
-						const keys = Object.keys(value);
+					const source = scriptScalar(value);
+					if (typeof source === "string") {
+						ctx.trackAlloc(1 + source.length);
+						for (let index = 0; index < source.length; index++) {
+							const key = String(index);
+							if (!usedKeys.has(key)) restObj[key] = source[index];
+						}
+					} else if (typeof source === "object" && source !== null) {
+						const keys = Object.keys(source);
 						ctx.trackAlloc(1 + keys.length);
 						for (const k of keys) {
 							assertAllowedPropertyKey(k);
-							if (!usedKeys.has(k)) restObj[k] = (value as Record<string, unknown>)[k];
+							if (!usedKeys.has(k)) restObj[k] = (source as Record<string, unknown>)[k];
 						}
 					} else {
 						ctx.trackAlloc(1);
@@ -393,8 +402,8 @@ function evalAssignment(expr: AssignmentExpression, env: Env, ctx: ExecContext):
 		);
 	}
 	const applyAssign = (current: unknown, write: (nextVal: unknown) => void): MaybePromise<unknown> => {
-		if (op === "&&=" && !current) return current;
-		if (op === "||=" && current) return current;
+		if (op === "&&=" && !scriptScalar(current)) return current;
+		if (op === "||=" && scriptScalar(current)) return current;
 		if (op === "??=" && current !== null && current !== undefined) return current;
 		return chain(evalExpr(expr.right, env, ctx), (rhs) => {
 			const nextVal =
@@ -534,6 +543,7 @@ function evalExpr(expr: Expression, env: Env, ctx: ExecContext): MaybePromise<un
 			if (expr.operator === "typeof") {
 				if (expr.argument.type === "Identifier" && !findBinding(env, expr.argument.name)) return "undefined";
 				return chain(evalExpr(expr.argument, env, ctx), (val) => {
+					val = scriptScalar(val);
 					if (val === null) return "object";
 					if (isVMClosure(val) || isVMHostFn(val) || typeof val === "function") return "function";
 					return typeof val;
@@ -544,6 +554,7 @@ function evalExpr(expr: Expression, env: Env, ctx: ExecContext): MaybePromise<un
 				const target = expr.argument;
 				return chain(evalExpr(target.object, env, ctx), (obj) =>
 					chain(resolvePropName(target.computed, target.property, env, ctx), (key) => {
+						obj = scriptScalar(obj);
 						if (obj === null || typeof obj !== "object") return true;
 						if (isVMClosure(obj) || isVMHostFn(obj)) return false;
 						return delete (obj as Record<string, unknown>)[key];
@@ -553,7 +564,7 @@ function evalExpr(expr: Expression, env: Env, ctx: ExecContext): MaybePromise<un
 			return chain(evalExpr(expr.argument, env, ctx), (val) => {
 				switch (expr.operator) {
 					case "!":
-						return !val;
+						return !scriptScalar(val);
 					case "~":
 						return ~scriptNumber(val, ctx);
 					case "+":
@@ -577,13 +588,13 @@ function evalExpr(expr: Expression, env: Env, ctx: ExecContext): MaybePromise<un
 			);
 		case "LogicalExpression":
 			return chain(evalExpr(expr.left, env, ctx), (left) => {
-				if (expr.operator === "&&") return left ? evalExpr(expr.right, env, ctx) : left;
-				if (expr.operator === "||") return left ? left : evalExpr(expr.right, env, ctx);
+				if (expr.operator === "&&") return scriptScalar(left) ? evalExpr(expr.right, env, ctx) : left;
+				if (expr.operator === "||") return scriptScalar(left) ? left : evalExpr(expr.right, env, ctx);
 				return left !== null && left !== undefined ? left : evalExpr(expr.right, env, ctx);
 			});
 		case "ConditionalExpression":
 			return chain(evalExpr(expr.test, env, ctx), (cond) =>
-				cond ? evalExpr(expr.consequent, env, ctx) : evalExpr(expr.alternate, env, ctx),
+				scriptScalar(cond) ? evalExpr(expr.consequent, env, ctx) : evalExpr(expr.alternate, env, ctx),
 			);
 		case "AssignmentExpression":
 			return evalAssignment(expr, env, ctx);
@@ -733,7 +744,11 @@ function evalStmt(
 			});
 		case "IfStatement":
 			return chain(evalExpr(stmt.test, env, ctx), (cond) =>
-				cond ? evalStmt(stmt.consequent, env, ctx) : stmt.alternate ? evalStmt(stmt.alternate, env, ctx) : NORMAL,
+				scriptScalar(cond)
+					? evalStmt(stmt.consequent, env, ctx)
+					: stmt.alternate
+						? evalStmt(stmt.alternate, env, ctx)
+						: NORMAL,
 			);
 		case "WhileStatement":
 			return evalWhileStmt(stmt.test, stmt.body, true, env, ctx, activeLabel, LOOP_EVAL_OPS);
@@ -765,10 +780,8 @@ export async function runConfinedScript(
 	const timeoutMs = Math.max(1, Math.min(rawTimeoutMs, MAX_CODEMODE_TIMEOUT_SECONDS * 1000));
 	const program: Program = parseScript(code);
 
-	let rejectAbort!: (err: Error) => void;
-	const abortPromise = new Promise<never>((_resolve, reject) => {
-		rejectAbort = reject;
-	});
+	const { promise: abortPromise, reject: rejectAbort } = Promise.withResolvers<never>();
+	const lifetime = new AbortController();
 	abortPromise.catch(() => {});
 
 	const ctx: ExecContext = {
@@ -788,6 +801,7 @@ export async function runConfinedScript(
 		aborted: false,
 		abortReason: null,
 		abortPromise,
+		signal: lifetime.signal,
 		rejectAbort,
 		trackWork(count) {
 			tick(this, count);
@@ -822,6 +836,7 @@ export async function runConfinedScript(
 		ctx.aborted = true;
 		ctx.abortReason = err;
 		ctx.rejectAbort(err);
+		lifetime.abort(err);
 	};
 
 	const timeoutId = setTimeout(() => {
@@ -842,7 +857,11 @@ export async function runConfinedScript(
 				if (k === "eval" || k === "Function") {
 					throw new CodeModeSecurityError(`Cannot bind forbidden global '${k}'`);
 				}
-				programEnv.bindings.set(k, { kind: "readonly", value: v, initialized: true });
+				const value =
+					k === "tools" && v && typeof v === "object"
+						? Object.freeze(Object.assign(createNullObject(), v, { mapLimit: mapLimitBuiltin(ctx) }))
+						: v;
+				programEnv.bindings.set(k, { kind: "readonly", value, initialized: true });
 			}
 		}
 
@@ -855,7 +874,10 @@ export async function runConfinedScript(
 			throw new CodeModeSyntaxError(`Illegal '${sig.kind}' statement at top level`);
 		}
 		return {
-			value: sig.kind === "return" ? await raceWithAbort(Promise.resolve(promiseValue(sig.value)), ctx) : undefined,
+			value:
+				sig.kind === "return"
+					? scriptScalar(await raceWithAbort(Promise.resolve(promiseValue(sig.value)), ctx))
+					: undefined,
 			logs: ctx.logs,
 			logsTruncated: ctx.logsTruncated,
 			steps: ctx.steps,

@@ -17,9 +17,11 @@ import { resolveLanguage } from "./language.ts";
 export function applyInterfaceLanguage(
 	settings: Pick<SettingsManager, "getPlain">,
 	env: Readonly<Record<string, string | undefined>>,
-): void {
-	setInterfaceLanguage(resolveLanguage(settings.getPlain("language"), env));
-	setLibraryText(interfaceText().library);
+): void | Promise<void> {
+	const change = setInterfaceLanguage(resolveLanguage(settings.getPlain("language"), env));
+	const updateLibrary = () => setLibraryText(interfaceText().library);
+	if (change) return change.then(updateLibrary);
+	updateLibrary();
 }
 
 /** Sets the language and follows the setting. The caller keeps the returned function and calls it to stop following. */
@@ -27,7 +29,11 @@ export function bindInterfaceLanguage(
 	settingsManager: SettingsManager,
 	env: Readonly<Record<string, string | undefined>>,
 ): () => void {
-	const apply = (): void => applyInterfaceLanguage(settingsManager, env);
+	const apply = (): void => {
+		void applyInterfaceLanguage(settingsManager, env)?.catch((error) => {
+			console.error(`Interface language could not be loaded: ${String(error)}`);
+		});
+	};
 	apply();
 	return settingsManager.subscribeChanges(apply);
 }

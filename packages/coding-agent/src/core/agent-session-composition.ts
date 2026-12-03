@@ -985,7 +985,10 @@ export function createSessionAutoLearnPorts(
 	},
 	agentDir: string,
 	cwd: string,
-	reflection: Pick<ReflectionController, "captureLearningContext" | "applyLearnerWrites">,
+	reflection: Pick<
+		ReflectionController,
+		"captureLearningContext" | "applyLearnerWrites" | "applySkillEvolution" | "assessEvolution"
+	>,
 	engine: () => SemanticDecisionEngine | undefined,
 	reviewedSkillComparison: boolean,
 ): AutoLearnApplyPorts {
@@ -995,6 +998,8 @@ export function createSessionAutoLearnPorts(
 		context: reflection.captureLearningContext(),
 		settingsManager,
 		skillVault: session.skillVault,
+		applySkillEvolution: reflection.applySkillEvolution,
+		assessEvolution: reflection.assessEvolution,
 		applyWrites: (rawWrites, id, guard) => reflection.applyLearnerWrites(rawWrites, { runId: id, guard }),
 		routeLesson: createLessonRoutePort({ agentDir: () => agentDir, engine }),
 		agentsMdStewardship: {

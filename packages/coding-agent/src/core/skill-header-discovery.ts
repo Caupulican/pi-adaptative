@@ -121,13 +121,14 @@ interface SkillCatalog {
 	readonly digest: string;
 }
 
-function matchesSkillSource(previous: Skill, current: Skill): boolean {
+function sameSkillLocation(previous: Skill, current: Skill): boolean {
 	return (
-		previous.name === current.name &&
-		previous.filePath === current.filePath &&
-		previous.baseDir === current.baseDir &&
-		previous.description === current.description
+		previous.name === current.name && previous.filePath === current.filePath && previous.baseDir === current.baseDir
 	);
+}
+
+function matchesSkillSource(previous: Skill, current: Skill): boolean {
+	return sameSkillLocation(previous, current) && previous.description === current.description;
 }
 
 function matchesCatalogSkill({ skill }: CatalogSkill, current: Skill): boolean {
@@ -354,7 +355,17 @@ export class SkillDiscovery {
 		const current = new Set<string>();
 		for (const skill of skills) {
 			const selected = this.selected.get(skill.name);
-			if (selected && matchesSkillSource(selected.skill, skill) && (!isEligible || isEligible(skill))) {
+			if (selected && sameSkillLocation(selected.skill, skill) && (!isEligible || isEligible(skill))) {
+				if (selected.skill.description !== skill.description) {
+					const header = skillHeader(skill);
+					const order = selected.section.discovery?.order ?? ++this.latestOrder;
+					this.selected.set(skill.name, {
+						skill: { ...skill },
+						header,
+						section: headerSection(skill, header, skillHeaderId(skill.name), order),
+					});
+					this.headerProjection = undefined;
+				}
 				current.add(skill.name);
 				if (current.size === this.selected.size) break;
 			}

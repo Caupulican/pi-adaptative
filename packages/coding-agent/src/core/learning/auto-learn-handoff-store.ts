@@ -156,7 +156,10 @@ function isHandoffRecord(value: unknown): value is AutoLearnHandoffRecord {
 			(entry) =>
 				isPlainRecord(entry) &&
 				Number.isSafeInteger(entry.index) &&
-				(entry.kind === "extension_spec" || entry.kind === "source_patch") &&
+				(entry.kind === "extension_spec" ||
+					entry.kind === "source_patch" ||
+					entry.kind === "reusable_script" ||
+					entry.kind === "automation") &&
 				typeof entry.title === "string" &&
 				typeof entry.detail === "string",
 		)

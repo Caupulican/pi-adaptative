@@ -34,7 +34,7 @@ export interface ConfigSelectorOptions {
 /** Show TUI config selector and return when closed */
 export async function selectConfig(options: ConfigSelectorOptions): Promise<void> {
 	// The theme and the language are set before the screen is drawn.
-	const stopThemeWatcher = prepareStandaloneScreen(options.settingsManager, true);
+	const stopThemeWatcher = await prepareStandaloneScreen(options.settingsManager, true);
 
 	return new Promise((resolve) => {
 		const ui = new TUI(new ProcessTerminal());

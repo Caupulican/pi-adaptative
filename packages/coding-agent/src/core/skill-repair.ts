@@ -107,6 +107,7 @@ export type SkillRepairResult =
 				| "body_too_large"
 				| "not_found"
 				| "stale_source"
+				| "evolution_held"
 				| "write_failed"
 				| "evolution_disallowed";
 			message: string;
@@ -162,25 +163,60 @@ export function inspectSkillFile(filePath: string, name: string): SkillInspectRe
 	};
 }
 
-export function repairSkillFile(
+type SkillRepairFailure = Extract<SkillRepairResult, { ok: false }>;
+
+export interface PreparedSkillRepair {
+	ok: true;
+	filePath: string;
+	previous: string;
+	content: string;
+	expectedDigest: string;
+	warnings: readonly string[];
+}
+
+export function prepareSkillRepairFile(
 	filePath: string,
 	input: SkillRepairInput,
 	fallbackDescription?: string,
-): SkillRepairResult {
+): PreparedSkillRepair | SkillRepairFailure {
 	try {
 		return withSkillDefinitionLock(filePath, undefined, (canonicalFile) =>
-			repairSkillFileLocked(canonicalFile, input, fallbackDescription),
+			prepareSkillRepairLocked(canonicalFile, input, fallbackDescription),
 		);
 	} catch (error) {
 		return { ok: false, reason: "write_failed", message: `Skill mutation lock failed: ${String(error)}` };
 	}
 }
 
-function repairSkillFileLocked(
+export function repairSkillFile(
 	filePath: string,
 	input: SkillRepairInput,
 	fallbackDescription?: string,
 ): SkillRepairResult {
+	try {
+		return withSkillDefinitionLock(filePath, undefined, (canonicalFile) => {
+			const prepared = prepareSkillRepairLocked(canonicalFile, input, fallbackDescription);
+			if (!prepared.ok) return prepared;
+			writeFileAtomicSync(canonicalFile, prepared.content);
+			const { mtimeMs } = statSync(canonicalFile);
+			return {
+				ok: true,
+				name: input.name,
+				filePath: canonicalFile,
+				version: `${mtimeMs}:${prepared.expectedDigest}`,
+				...(prepared.warnings.length ? { warnings: prepared.warnings } : {}),
+			};
+		});
+	} catch (error) {
+		return { ok: false, reason: "write_failed", message: `Failed to write skill file: ${String(error)}` };
+	}
+}
+
+function prepareSkillRepairLocked(
+	filePath: string,
+	input: SkillRepairInput,
+	fallbackDescription?: string,
+): PreparedSkillRepair | SkillRepairFailure {
 	if (input.expectedCanonicalFile !== undefined && input.expectedCanonicalFile !== filePath) {
 		return {
 			ok: false,
@@ -284,22 +320,12 @@ function repairSkillFileLocked(
 		};
 	}
 
-	try {
-		writeFileAtomicSync(filePath, newContent);
-		const newStat = statSync(filePath);
-		const newDigest = computeSkillDigest(newContent);
-		return {
-			ok: true,
-			name: input.name,
-			filePath,
-			version: `${newStat.mtimeMs}:${newDigest}`,
-			...(hygiene.warnings.length > 0 ? { warnings: hygiene.warnings } : {}),
-		};
-	} catch (error) {
-		return {
-			ok: false,
-			reason: "write_failed",
-			message: `Failed to write skill file: ${error instanceof Error ? error.message : String(error)}`,
-		};
-	}
+	return {
+		ok: true,
+		filePath,
+		previous: raw,
+		content: newContent,
+		expectedDigest: computeSkillDigest(newContent),
+		warnings: hygiene.warnings,
+	};
 }

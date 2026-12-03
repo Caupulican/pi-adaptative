@@ -1,9 +1,11 @@
 /** Bounds string, array, and regular-expression work using static linearity analysis and a linear-time PikeVM fallback. */
+
 import type { BuiltinsBudget } from "./builtins-methods.ts";
 import { utf8ByteLength } from "./lexer.ts";
 import { CodeModeLimitError, CodeModeRuntimeError, CodeModeSecurityError, CodeModeSyntaxError } from "./limits.ts";
 import { isProvablyLinearAst, parseRegExp } from "./regex-parser.ts";
 import { type CompiledPikeProgram, compilePikeProgram, execPikeVM, type SafeRegExpMatch } from "./regex-vm.ts";
+import { scriptScalar } from "./tool-result-value.ts";
 
 export type BoundedRegExpMatch = RegExpExecArray | SafeRegExpMatch;
 
@@ -510,7 +512,7 @@ export function boundedJoin(array: unknown[], separator: string, budget: Builtin
 		budget,
 		(value, level, index) => {
 			if (index) out.append(level ? "," : separator);
-			if (value != null) out.append(String(value));
+			if (value != null) out.append(String(scriptScalar(value)));
 		},
 		true,
 	);
@@ -518,11 +520,11 @@ export function boundedJoin(array: unknown[], separator: string, budget: Builtin
 }
 
 export function scriptString(value: unknown, budget: BuiltinsBudget): string {
-	return Array.isArray(value) ? boundedJoin(value, ",", budget) : String(value);
+	return Array.isArray(value) ? boundedJoin(value, ",", budget) : String(scriptScalar(value));
 }
 
 export function scriptNumber(value: unknown, budget: BuiltinsBudget): number {
-	return Number(Array.isArray(value) ? boundedJoin(value, ",", budget) : value);
+	return Number(Array.isArray(value) ? boundedJoin(value, ",", budget) : scriptScalar(value));
 }
 
 const SAFE_TRANSFORM_CHUNK = 64 * 1024;
