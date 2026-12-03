@@ -223,8 +223,8 @@ it.each(["disabled", "failed", "unresponsive", "cancelled"] as const)(
 			expect(evaluate).toHaveBeenCalledTimes(mode === "disabled" ? 0 : 1);
 			const headers = vault.previewSkillHeaders();
 			expect(headers).toMatchObject([
-				{ name: "chart-review", recordId: "1" },
-				{ name: "release-notes", recordId: "2" },
+				{ name: "chart-review", recordId: "skill-chart-review" },
+				{ name: "release-notes", recordId: "skill-release-notes" },
 			]);
 			await vault.search("chart-review");
 			expect(vault.previewSkillHeaders()).toEqual(headers);
@@ -280,7 +280,7 @@ it("asks for an eligible header, makes it sticky, and loads its body only on dem
 		});
 		expect(evaluate).toHaveBeenCalledOnce();
 		const headers = vault.previewSkillHeaders();
-		expect(headers).toMatchObject([{ name: "catalog-b", recordId: "1" }]);
+		expect(headers).toMatchObject([{ name: "catalog-b", recordId: "skill-catalog-b" }]);
 		expect(headers[0]?.section).not.toContain("PRIVATE BODY");
 		expect(vault.previewSkillSections()).toEqual([]);
 		await vault.search("catalog-b");
@@ -360,7 +360,7 @@ it("shares an identical in-flight judgment without letting one caller cancel the
 	}
 });
 
-it("uses bounded record identities for headers and keeps worker selections separate", async () => {
+it("keeps stable record identities for a bounded set of headers and keeps worker selections separate", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-skill-header-slots-"));
 	try {
 		for (let i = 0; i < 9; i++) writeSkill(root, `skill-${i}`, "Specialist guidance.");
@@ -377,7 +377,9 @@ it("uses bounded record identities for headers and keeps worker selections separ
 		for (let i = 0; i < 9; i++) await vault.search(`skill-${i}`);
 		const headers = vault.previewSkillHeaders();
 		expect(headers).toHaveLength(8);
-		expect(headers.find((header) => header.recordId === "1")?.name).toBe("skill-8");
+		expect(headers.map(({ recordId }) => recordId)).toEqual(
+			Array.from({ length: 8 }, (_, index) => `skill-skill-${index + 1}`),
+		);
 		expect(worker.headers?.previewSkillHeaders()).toMatchObject([{ name: "skill-0" }]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
@@ -408,7 +410,7 @@ it("retains the accepted header across worker attempts without appending a dupli
 		const plan = await first.planner.plan([], 0);
 		const { slots } = adaptHostTransients(plan.transientMessages ?? []);
 		const { records } = reconcileTransientRecords([], slots, []);
-		expect(records).toMatchObject([{ customType: `${DISCOVERED_SKILL_RECORD_KIND_PREFIX}1` }]);
+		expect(records).toMatchObject([{ customType: `${DISCOVERED_SKILL_RECORD_KIND_PREFIX}skill-worker-guide` }]);
 
 		const next = newAttempt();
 		const nextPlan = await next.planner.plan(records, records.length);
@@ -421,7 +423,9 @@ it("retains the accepted header across worker attempts without appending a dupli
 		const stalePlan = await stale.planner.plan(records, records.length);
 		expect(stale.worker.headers?.previewSkillHeaders()).toEqual([]);
 		const clears = adaptHostTransients(stalePlan.transientMessages ?? []).slots;
-		expect(clears).toMatchObject([{ kind: `${DISCOVERED_SKILL_RECORD_KIND_PREFIX}1`, content: undefined }]);
+		expect(clears).toMatchObject([
+			{ kind: `${DISCOVERED_SKILL_RECORD_KIND_PREFIX}skill-worker-guide`, content: undefined },
+		]);
 
 		await next.worker.search("worker-guide");
 		const replacement = await next.planner.plan(records, records.length);

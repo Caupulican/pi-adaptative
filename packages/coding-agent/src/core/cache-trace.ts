@@ -234,10 +234,17 @@ function prefixChange(
 	if (system && system.model === current.model && system.system[1] !== current.system[1]) {
 		return `system prompt changed (${system.system[2]} to ${current.system[2]} chars) ${describeTextChange(system.systemText, current.systemText)}`;
 	}
-	// A deferred tool the harness activated (or dropped with the search that loaded it) is not prefix churn.
-	const deferred = current.harnessDeferred ?? previous.harnessDeferred;
-	const previousTools = deferred ? previous.tools.filter(([name]) => !deferred.has(name)) : previous.tools;
-	const currentTools = deferred ? current.tools.filter(([name]) => !deferred.has(name)) : current.tools;
+	// A verified append from the resident search catalog is expected. Dropped or edited grants still churn.
+	const previousTools = previous.tools;
+	const deferred = previous.harnessDeferred;
+	const appended =
+		deferred &&
+		current.tools.length > previousTools.length &&
+		previousTools.every(
+			([name, hash], index) => name === current.tools[index]?.[0] && hash === current.tools[index]?.[1],
+		) &&
+		current.tools.slice(previousTools.length).every(([name]) => deferred.has(name));
+	const currentTools = appended ? current.tools.slice(0, previousTools.length) : current.tools;
 	if (
 		previousTools.length !== currentTools.length ||
 		previousTools.some(([name], i) => name !== currentTools[i]?.[0])

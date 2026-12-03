@@ -53,6 +53,16 @@ function withAnthropicCacheMarkers(
 	return marked;
 }
 
+/** Reserve existing explicit history markers before adding an optional tools breakpoint. */
+export function hasMultipleCacheBoundaries(rows: readonly AnthropicWireRow[]): boolean {
+	let count = 0;
+	for (const row of rows) {
+		count += row.boundaries?.length ?? 0;
+		if (count > 1) return true;
+	}
+	return false;
+}
+
 /** Allocate request-local markers, keeping shared history rows free of request-specific cache policy. */
 export function placeCacheBoundaryMarkers(
 	params: MessageCreateParamsStreaming,

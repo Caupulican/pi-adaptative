@@ -5602,6 +5602,7 @@ export class WorkerDelegationController {
 			thinkingLevel: modelBinding.thinkingLevel,
 			laneCapability,
 			soul: workerPromptSoul(admission.shipment),
+			workerPromptOwner: this,
 			workerResourceSystemPrompt,
 			workerContextFiles,
 			initialUsage,

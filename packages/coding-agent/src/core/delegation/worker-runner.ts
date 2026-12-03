@@ -530,11 +530,7 @@ export async function runWorker(options: WorkerRunnerOptions): Promise<WorkerRun
 				options
 					.complete({
 						systemPrompt: options.verificationSubjectTaskId
-							? buildVerifierSystemPrompt(
-									options.verificationSubjectTaskId,
-									options.systemOneCapable === true,
-									options.reportTool === true,
-								)
+							? buildVerifierSystemPrompt(options.systemOneCapable === true, options.reportTool === true)
 							: buildWorkerSystemPrompt({
 									write: writeCapable,
 									process: options.processCapable === true,

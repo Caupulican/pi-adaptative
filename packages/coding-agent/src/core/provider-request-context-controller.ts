@@ -51,6 +51,7 @@ import {
 	clearedDiscoveredSkillText,
 	DISCOVERED_SKILL_RECORD_KIND,
 	DISCOVERED_SKILL_RECORD_KIND_PREFIX,
+	replayableDiscoveredSkill,
 } from "./skill-header-record.ts";
 import type { SkillVaultController } from "./skill-vault.ts";
 import {
@@ -84,6 +85,7 @@ export interface ProviderRequestContextControllerDeps {
 		writePayloads: boolean,
 		/** Already-sent boundary packing must not rewrite below (see `frozenPrefixLength`). */
 		frozenBelow: number,
+		frame?: AgentContextWire,
 	): ContextGcResult;
 	correlatePromptPolicyWithContextGc?(report: ContextGcReport, shadow: PromptPolicyShadowReport): void;
 	runPromptEnforcement?(
@@ -418,7 +420,6 @@ function resolveAuthorityContext(
 export function isCarriedRecordKind(kind: string): boolean {
 	return (
 		kind.startsWith(ACTIVE_SKILL_RECORD_KIND_PREFIX) ||
-		kind.startsWith(DISCOVERED_SKILL_RECORD_KIND_PREFIX) ||
 		kind === AUTHORITY_CONTEXT_CUSTOM_TYPE ||
 		kind === TASK_DIRECTORY_CONTEXT_CUSTOM_TYPE
 	);
@@ -525,7 +526,10 @@ export class ProviderRequestContextController {
 		const requestRecords: readonly AgentMessage[] =
 			carriedSubset.length === 0 ? messages : [...carriedSubset, ...messages];
 		const recorded = recordedTransientKinds(requestRecords);
-		this.deps.skillDiscovery?.restoreSkillHeaders((slot) => recorded.get(DISCOVERED_SKILL_RECORD_KIND_PREFIX + slot));
+		const recordedHeaders = wire.discoveredSkillRecords ?? recorded;
+		this.deps.skillDiscovery?.restoreSkillHeaders((id) =>
+			recordedHeaders.get(DISCOVERED_SKILL_RECORD_KIND_PREFIX + id),
+		);
 		// The view's facts come from one pass over the view, run by the first question that reaches the view and reused for the
 		// rest of this plan. A plan that asks neither question (a granted authority, no directory to judge) runs no pass.
 		let viewScan: RequestViewScan | undefined;
@@ -610,6 +614,7 @@ export class ProviderRequestContextController {
 			extensionPlan.messages,
 			this.deps.getGoalState?.(),
 			goalContextProjection,
+			frozenPrefixLength(messages, sentPrefixCount, extensionPlan.messages),
 		).filtered;
 		inheritHistoryWork(messages, durableMessages);
 		// `sentPrefixCount` indexes `messages` as received above; `durableMessages` is the same
@@ -624,7 +629,7 @@ export class ProviderRequestContextController {
 		const memoryReport = this.deps.runMemoryRetrieval
 			? await this.deps.runMemoryRetrieval(extensionMessages)
 			: undefined;
-		const previewGc = this.deps.applyContextGc(durableMessages, false, frozenBelow);
+		const previewGc = this.deps.applyContextGc(durableMessages, false, frozenBelow, wire);
 		inheritHistoryWork(messages, previewGc.messages);
 		const pathAliasPlan = this.deps.applyPathAliases(previewGc.messages);
 		inheritHistoryWork(messages, pathAliasPlan.messages);
@@ -669,7 +674,7 @@ export class ProviderRequestContextController {
 				? this.deps.appendMemoryEvidence(beforeMemory, memoryReport, wire.messages ?? [])
 				: undefined;
 		const withMemory = memoryPlan?.messages ?? beforeMemory;
-		const beforeSkill = injectCompactGoalContext(withMemory, goalState, goalContextProjection);
+		const beforeSkill = injectCompactGoalContext(withMemory, goalState, goalContextProjection, frozenBelow);
 		if (!sameMessagePrefix(beforeSkill, compactableMessages)) {
 			throw new Error("Provider request transient contributors changed compactable history");
 		}
@@ -689,7 +694,7 @@ export class ProviderRequestContextController {
 				if (text && turnKey !== this.lastDiscoveredUserTurnKey) {
 					this.lastDiscoveredUserTurnKey = turnKey;
 					const discovery = await this.deps.discoverTurnSkillHeaders(text, signal);
-					if (discovery.changed) {
+					if (discovery.changed && wire.carry !== true) {
 						this.deps.onSkillHeadersUpdated?.("turn-start automatic skill discovery", modelScope);
 					}
 				}
@@ -710,12 +715,21 @@ export class ProviderRequestContextController {
 			skillContext || workerDiscovery
 				? skillSectionRecords(
 						skillHeaders,
-						recorded,
+						recordedHeaders,
 						DISCOVERED_SKILL_RECORD_KIND_PREFIX,
 						DISCOVERED_SKILL_RECORD_KIND,
 						clearedDiscoveredSkillText,
 					)
 				: [];
+
+		const discoveredSkillReplay = wire.discoveredSkillRecords
+			? skillHeaders.flatMap((section) => {
+					const kind = DISCOVERED_SKILL_RECORD_KIND_PREFIX + (section.recordId ?? section.name);
+					const previous = recordedHeaders.get(kind)?.message;
+					if (!previous || recorded.has(kind) || section.discovery?.digest === undefined) return [];
+					return replayableDiscoveredSkill(previous) === section.discovery.digest ? [previous] : [];
+				})
+			: undefined;
 
 		// The history is a separate array from the view only when it is not the view itself; a view that is the history was scanned above.
 		const authorityContext = resolveAuthorityContext(
@@ -793,6 +807,7 @@ export class ProviderRequestContextController {
 					if (committed) history.acceptProviderHistory!();
 				}),
 			transientMessages,
+			discoveredSkillReplay,
 			verifyPathAliases: pathAliasPlan.verifyPathAliases,
 			...(carriedRecords === undefined ? {} : { carriedRecords }),
 			isCurrent: () => dependenciesCurrent() && skillContextCurrent(false),

@@ -59,15 +59,49 @@ boundary, every packable message below the mark (what aged out, plus deep supers
 older read of a re-read file) is offered as one batch, and it packs only when the tokens it saves at
 the cache-read price over the remaining requests (the fewer of the requests left before the compaction
 trigger and the median further requests recorded lineages of this length went on to make, learned from
-the decision ledger; the lineage's own elapsed requests when none that long has ended) exceed
-re-prefilling the suffix behind it at the cold price, on the executing model's catalog prices. Every
-verdict is recorded as a `gc_pack` cache decision. Without prices the sent prefix stays as sent. A
+the decision ledger; the lineage's own elapsed requests when none that long has ended) cover
+at least 150% of the positive re-prefill cost and save at least $0.01 net, on the executing model's
+catalog prices. A leading continuous-chat frame counts toward capacity, while turn growth is
+estimated from turn messages alone. The re-prefill price includes the frame when the request has no
+proof that the same frame is already present on its provider lane.
+Workers price at most 12 remaining requests. A superseded host record below the sent mark must
+save at least 2,000 characters and meet the configured minimum savings before it can move the
+batch's earliest index. Every verdict is recorded as a `gc_pack` cache decision. Without
+established positive re-prefill cost the sent prefix stays as sent. A
 declined batch stays as sent and is offered again, larger, at the next crossing; a message packed once
 stays packed while frozen. Rewrites therefore happen at most once per stride, never per turn and never
 because a run started; the long-session gate counts them against the number of crossings instead of a
 flat append share. Compaction summarizes the packed projection, and a deterministic checkpoint is
 recorded as `fallback` with its cause, never `success`.
 Enforced by: packages/coding-agent/src/core/context-gc.ts; packages/coding-agent/src/core/memory/continuous-chat-projection.ts; packages/coding-agent/test/continuous-chat-provider-history.test.ts
+
+**Continuous-chat extensions preserve delivered skill records and prior arrivals.** A discovered
+skill has a stable record identity and rides in the turn body. A fresh frame can replay the
+exact unchanged journal record after the turn opens without adding another journal row. An accepted
+extension carries its prior headers forward and appends only changes or clears. An unexplained
+disappearance or authority change requires a fresh frame. A tail-only parent-input wake can
+extend an accepted frame. An empty error or abort can retain it only with the same provider and
+terminal identity and either its exact durable terminal or the accepted input endpoint.
+A prior request-only suffix, a partial reply, or a tool call disqualifies empty-failure recovery. Goal triggers and tool-failure directives preserve frozen rows.
+Enforced by: packages/coding-agent/test/continuous-chat-provider-history.test.ts; packages/coding-agent/test/skill-header-discovery.test.ts; packages/coding-agent/src/core/goals/compact-goal-context.ts; packages/coding-agent/src/kernel/tool-failure-memory.ts
+
+**Tool discovery follows the provider's declaration contract.** Native search defers schemas on
+the provider. With foreground harness search, a native function caller receives declarations
+when tools are activated. Cache custody sanctions a proven append of activated declarations on
+the same granted surface and history. A text tool protocol loads deferred definitions from
+search results without changing its primer. Workers with a harness catalog of at most three
+deferred tools keep their granted declarations eager and omit the synthetic search tool.
+Enforced by: packages/coding-agent/test/request-snapshot-fingerprints.test.ts; packages/coding-agent/test/worker-conversation-cache-retention.test.ts
+
+**Worker cache routing is shared independently of transcript ownership.** Sibling workers share
+a cache routing key only for the same parent, model, static system prompt and ordered tool surface.
+Provider session-affinity headers use the shared cache routing key. Codex keeps continuation
+state keyed by the worker's own transport identity. Model guidance is snapshotted for the parent
+session. Task instructions, admitted resources and scoped guidance ride with the worker's task
+message. A lean or minimal capability budget also bounds admitted task context. Existing attempts without that task-context record retain their
+guidance in the system prompt. A reusable or tool-enabled worker whose opening prefix exceeds
+4,096 estimated tokens requests extended retention when the provider supports it.
+Enforced by: packages/coding-agent/src/core/delegation/worker-system-prompt.ts; packages/coding-agent/test/worker-conversation-cache-retention.test.ts
 
 **A cache break passes the custody gate, or it is a defect.** Every foreground and worker request is
 classified against its lane's previous one: an append, the lane's first request, a break the gate
@@ -337,7 +371,8 @@ it. A verified native surface (Anthropic `defer_loading`, Codex client tool sear
 through the provider; every other provider gets harness disclosure at the shared request boundary:
 the search tool lists each deferred tool by name and one line, a search result carries the full
 schemas, and a loaded, called or forced tool is appended after the resident tools in first-use
-order, so activation extends the tool list and never reorders it. Disclosure is recomputed per
+order for native function calls. Text-tool protocols keep deferred schemas out of the primer.
+Workers can use eager declarations for a small deferred catalog. Disclosure is recomputed per
 request against the model that will execute it, so worker routing and quota fallback re-plan it
 and a native surface cannot lend native search to another provider. Search results reference only
 the exact current request's deferred set. `/context` reports the latest accepted native disclosure

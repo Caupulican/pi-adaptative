@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolResultMessage } from "@caupulican/pi-ai";
 import { observeHistoryWork } from "@caupulican/pi-ai/history-work";
+import { createEmptyUsage } from "@caupulican/pi-ai/usage";
 import { expect, it } from "vitest";
+import { priceSentPrefixRewrite } from "../src/core/compaction/early-compaction-economics.ts";
 import { AcceptedPromptPreviews } from "../src/core/context/accepted-prompt-previews.ts";
 import { createInMemoryArtifactStore } from "../src/core/context/context-artifacts.ts";
 import { ContextAuditHistory, runContextAudit } from "../src/core/context/context-audit.ts";
@@ -18,10 +20,13 @@ import { correlateWithContextGc, planPromptPolicy } from "../src/core/context/co
 import { applyContextGc, packSupersededHostRecords } from "../src/core/context-gc.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { projectParentInputs } from "../src/core/parent-input-projection.ts";
+import type { AgentProviderHistoryPlan } from "../src/kernel/loop-config.ts";
 import { createVersionedMessageHistory, immutableHistoryMessage } from "../src/kernel/message-revision.ts";
+import { createCustomMessage } from "../src/kernel/messages.ts";
 import { parentInputMessage, parentInputMetadataOfMessage } from "../src/kernel/session/parent-input-ledger.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { SettledSessionPayloadReleaser } from "../src/kernel/session/session-payload-retention.ts";
+import type { AgentMessage } from "../src/kernel/types.ts";
 
 function record(
 	messageIndex: number,
@@ -340,3 +345,81 @@ it("retries the same settled payload after its cold-storage handoff fails", () =
 	expect(releaser.release()).toBe(1);
 	expect(attempts).toEqual(["entry-1", "entry-1"]);
 });
+
+it("requires a positive priced re-prefill and both saving margins before rewriting a sent batch", () => {
+	const batch = { savedTokens: 10_000, rewrittenTokens: 20_000, remainingRequests: 4 };
+	expect(priceSentPrefixRewrite({ ...batch, cacheReadUsdPerMillion: 1, coldUsdPerMillion: 1 }).admit).toBe(false);
+	expect(priceSentPrefixRewrite({ ...batch, cacheReadUsdPerMillion: 1, coldUsdPerMillion: 3.9 }).admit).toBe(false);
+	expect(priceSentPrefixRewrite({ ...batch, cacheReadUsdPerMillion: 0.1, coldUsdPerMillion: 0.2 }).admit).toBe(false);
+	expect(priceSentPrefixRewrite({ ...batch, cacheReadUsdPerMillion: 1, coldUsdPerMillion: 3 }).admit).toBe(true);
+});
+
+it("omits tiny superseded host records from a frozen rewrite batch", () => {
+	const makeRecord = (kind: string, content: string) =>
+		createCustomMessage(kind, content, false, { superseding: true }, new Date(0).toISOString());
+	const tiny = makeRecord("small-context", "t".repeat(880));
+	const large = makeRecord("large-context", "l".repeat(4200));
+	const result = applyContextGc(
+		[tiny, large, makeRecord("small-context", "Current"), makeRecord("large-context", "Current")],
+		{
+			enabled: true,
+			preserveRecentMessages: 0,
+			packStrideMessages: 2,
+			minToolResultChars: 200,
+			frozenBelow: 2,
+			writePayloads: false,
+			admitSentPrefixRewrite: (batch) => {
+				expect(batch).toMatchObject({ earliestIndex: 1, packCount: 1 });
+				return { admit: true, reason: "fixture" };
+			},
+		},
+	);
+	expect(result.messages[0]).toBe(tiny);
+	expect(result.messages[1]).not.toBe(large);
+	expect(result.report.records).toHaveLength(1);
+});
+
+it.each([false, true])(
+	"keeps the provider history offer for an unrestricted tail wake (restricted=%s)",
+	async (restricted) => {
+		const messages: AgentMessage[] = [
+			{
+				role: "assistant",
+				api: "openai-responses",
+				provider: "openai",
+				model: "fixture",
+				timestamp: 1,
+				stopReason: "stop",
+				usage: createEmptyUsage(),
+				content: [{ type: "text", text: "Previous reply." }],
+			},
+		];
+		const providerHistory: AgentProviderHistoryPlan = {
+			offer: () => undefined,
+			accept() {},
+			observeAssistant() {},
+		};
+		const wake = {
+			entryId: "wake-entry",
+			wakeId: "wake",
+			inputs: [],
+			content: "Continue the saved task.",
+			window: { hasExcludedHistory: restricted, admitsPriorEntry: () => true },
+		};
+		const plan = projectParentInputs(
+			async ({ messages }) => ({ messages, providerHistory }),
+			{
+				captureParentNotes: () => undefined,
+				getPendingParentInputs: () => [],
+				getActiveParentInputWake: () => wake,
+				getSkippedParentInputIds: () => new Set(),
+				getMessageEntryId: () => undefined,
+			},
+			() => 1,
+		);
+		const request = await plan({ messages, attempt: 0, sentPrefixCount: 1 });
+		expect(request.messages.at(-1)).toMatchObject({ role: "user", content: wake.content });
+		expect(request.hasRequestOnlySuffix).toBe(true);
+		expect(request.providerHistory?.offer === providerHistory.offer).toBe(!restricted);
+	},
+);

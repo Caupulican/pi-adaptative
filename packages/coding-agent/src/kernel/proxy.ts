@@ -59,6 +59,8 @@ type ProxySerializableStreamOptions = Pick<
 	| "reasoning"
 	| "cacheRetention"
 	| "sessionId"
+	| "promptCacheKey"
+	| "transportSessionId"
 	| "headers"
 	| "metadata"
 	| "transport"
@@ -102,6 +104,8 @@ function buildProxyRequestOptions(options: ProxyStreamOptions): ProxySerializabl
 		reasoning: options.reasoning,
 		cacheRetention: options.cacheRetention,
 		sessionId: options.sessionId,
+		promptCacheKey: options.promptCacheKey,
+		transportSessionId: options.transportSessionId,
 		headers: options.headers,
 		metadata: options.metadata,
 		transport: options.transport,

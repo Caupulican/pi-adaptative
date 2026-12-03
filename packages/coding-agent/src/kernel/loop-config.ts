@@ -17,6 +17,7 @@ import type { ExecutionContext, ExecutionPathAuthority } from "./execution-conte
 import type { MessageHistoryMirror } from "./message-revision.ts";
 import type { ToolFailureContextMemory } from "./tool-failure-memory.ts";
 import type { ToolFailureRecoveryHistory } from "./tool-failure-recovery-gate.ts";
+import type { recordedTransientKinds } from "./transient-records.ts";
 import type {
 	AgentMessage,
 	AgentRequestId,
@@ -394,6 +395,7 @@ export interface AgentContextPlanRequest {
 	requestOpening?: AgentMessage;
 	/** Effective model captured with this request's authentication before planning. */
 	model?: Model<Api>;
+	providerAccountKey?: string;
 	/** Sanitized durable history used as the compactable portion of this request. */
 	messages: AgentMessage[];
 	/** Find the durable source of a message replaced by sanitation, without scanning history. */
@@ -440,6 +442,10 @@ export interface AgentContextWire {
 	 * immutable and reused for as long as its content holds, so a reader may key what it derives by identity.
 	 */
 	readonly messages?: readonly AgentMessage[];
+	/** Durable branch used to restore and clear discovered-skill records across frame boundaries. */
+	readonly discoveredSkillRecords?: ReturnType<typeof recordedTransientKinds>;
+	/** The same leading frame is already present on this request lane. */
+	readonly frameReused?: boolean;
 	/** Text that may change on every request: the kernel's trailing records (the tool-failure ledger, the verification obligation). */
 	readonly texts?: readonly string[];
 	/**
@@ -456,6 +462,8 @@ export interface ProviderHistoryCandidate {
 	readonly accountKey?: string;
 	readonly requestOnly: { readonly start: number; readonly count: number };
 	readonly transientTail: readonly AgentMessage[];
+	/** The wire includes trailing content outside the durable turn. */
+	readonly hasRequestOnlySuffix?: boolean;
 	readonly compressionPolicy?: string;
 	/** Effective message conversion options when the kernel owns materialization. */
 	readonly blockImages?: boolean;
@@ -472,7 +480,7 @@ export interface AgentProviderHistoryPlan {
 	offer(
 		candidate: ProviderHistoryCandidate,
 	): { messages: Message[]; requestOnly: ProviderHistoryCandidate["requestOnly"] } | undefined;
-	accept(candidate: ProviderHistoryCandidate, messages: readonly Message[]): void;
+	accept(candidate: ProviderHistoryCandidate, messages: readonly Message[], lastSource?: AgentMessage): void;
 	observeAssistant(provider: AssistantMessage, final: AssistantMessage): void;
 }
 
@@ -492,6 +500,10 @@ export interface AgentContextPlan {
 	/** The path projection's live proof that a retained mapping still names the same path. */
 	verifyPathAliases?: (entries: readonly { id: string; path: string }[]) => boolean;
 	transientMessages?: AgentMessage[];
+	/** Existing skill records to replay after the turn opening if this view starts a fresh window. */
+	readonly discoveredSkillReplay?: readonly AgentMessage[];
+	/** This projection appended an unpersisted request-only suffix. */
+	hasRequestOnlySuffix?: boolean;
 	/** Host-owned instructions appended to the system channel for this request only. */
 	transientSystemPrompt?: string;
 	/**
@@ -539,6 +551,7 @@ export type AgentContextPlanPayload = Pick<
 	AgentContextPlan,
 	| "messages"
 	| "transientMessages"
+	| "hasRequestOnlySuffix"
 	| "transientSystemPrompt"
 	| "transientReconciliationBase"
 	| "nonCompactableHead"

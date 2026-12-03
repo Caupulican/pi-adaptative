@@ -18,6 +18,7 @@ import {
 } from "../src/core/comms/host-injection-records.ts";
 import { CacheCustody } from "../src/core/context/cache-custody.ts";
 import { cacheLaneKey } from "../src/core/context/cache-observation-recorder.ts";
+import { applyContextGc } from "../src/core/context-gc.ts";
 import {
 	liveWorkerHandoffOf,
 	recordLiveWorkerHandoff,
@@ -38,23 +39,16 @@ import {
 } from "../src/core/memory/continuous-chat-projection.ts";
 import type { ProviderHistoryContinuation } from "../src/core/memory/continuous-chat-provider-history.ts";
 import { IcmTurnCoordinator } from "../src/core/memory/continuous-chat-turn-coordinator.ts";
-import {
-	clearedDiscoveredSkillText,
-	DISCOVERED_SKILL_RECORD_KIND,
-	DISCOVERED_SKILL_RECORD_KIND_PREFIX,
-	discoveredSkillDigest,
-} from "../src/core/skill-header-record.ts";
+import { ProviderRequestContextController } from "../src/core/provider-request-context-controller.ts";
+import type { SkillPromptSection } from "../src/core/skill-header-discovery.ts";
+import { DISCOVERED_SKILL_RECORD_KIND_PREFIX, discoveredSkillDigest } from "../src/core/skill-header-record.ts";
 import type { AgentContext, AgentLoopConfig } from "../src/kernel/loop-config.ts";
 import { advanceMessageContentRevision, immutableHistoryMessage } from "../src/kernel/message-revision.ts";
 import { convertToLlm, createCustomMessage } from "../src/kernel/messages.ts";
 import { estimateProviderRequestTokens } from "../src/kernel/provider-request-estimator.ts";
 import { startPlannedAgentProviderRequestWithId } from "../src/kernel/provider-request-planner.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
-import {
-	HOST_REQUEST_ONLY_DETAILS,
-	HOST_TRANSIENT_CLEARED_DETAILS,
-	transientRecordMessageOf,
-} from "../src/kernel/transient-records.ts";
+import { HOST_REQUEST_ONLY_DETAILS } from "../src/kernel/transient-records.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
 
 const model: Model<Api> = {
@@ -90,6 +84,7 @@ function fixture(certified = false) {
 	const view = "<chat>\n</chat>";
 	const controls = {
 		covered: true,
+		headers: undefined as readonly SkillPromptSection[] | undefined,
 		continuation: {} as ProviderHistoryContinuation,
 		handoff: undefined as AgentMessage | undefined,
 		handoffValid: true,
@@ -135,6 +130,11 @@ function fixture(certified = false) {
 		allowsHistoryTokens: (_model, tokens) => tokens <= controls.budget,
 		onTurnFrameRebuilt: (reason, target) => controls.onTurnFrameRebuilt?.(reason, target),
 	});
+	const headerPlanner = new ProviderRequestContextController({
+		skillDiscovery: { previewSkillHeaders: () => controls.headers ?? [], restoreSkillHeaders() {} },
+		applyContextGc: (messages) => applyContextGc(messages, { enabled: false }),
+		applyPathAliases: (messages) => ({ messages }),
+	});
 	const config: AgentLoopConfig = {
 		model,
 		convertToLlm,
@@ -143,21 +143,26 @@ function fixture(certified = false) {
 		onProviderRequestSnapshot: (snapshot) => {
 			knowledgeRanges.push(snapshot.requestOnlyMessageRange);
 		},
-		planContext: project(async ({ messages }) => ({
-			messages: await controls.transform(messages),
-			carriedRecords: frameRecords.slice(),
-			verifyPathAliases: (entries) => entries.every(({ id, path }) => aliases.get(id) === path),
-			transientMessages: [
-				...transient,
-				createCustomMessage(
-					"knowledge_context",
-					controls.knowledge,
-					false,
-					HOST_REQUEST_ONLY_DETAILS,
-					new Date(0).toISOString(),
-				),
-			],
-		})),
+		planContext: project(async ({ messages, sentPrefixCount, wire }, signal) => {
+			const planned = controls.headers && (await headerPlanner.plan(messages, sentPrefixCount, signal, wire));
+			return {
+				...planned,
+				messages: await controls.transform(planned?.messages ?? messages),
+				carriedRecords: frameRecords.slice(),
+				verifyPathAliases: (entries) => entries.every(({ id, path }) => aliases.get(id) === path),
+				transientMessages: [
+					...(planned?.transientMessages ?? []),
+					...transient,
+					createCustomMessage(
+						"knowledge_context",
+						controls.knowledge,
+						false,
+						HOST_REQUEST_ONLY_DETAILS,
+						new Date(0).toISOString(),
+					),
+				],
+			};
+		}),
 	};
 	const wires: Context[] = [];
 	const inputs: ReturnType<typeof convertResponsesMessages>[] = [];
@@ -171,7 +176,10 @@ function fixture(certified = false) {
 		handle.markStart(user);
 		return handle;
 	}
-	async function send(content: AssistantMessage["content"] = [{ type: "text", text: "Done." }]) {
+	async function send(
+		content: AssistantMessage["content"] = [{ type: "text", text: "Done." }],
+		failure?: { reason: "error" | "aborted"; persist: boolean },
+	) {
 		const started = await startPlannedAgentProviderRequestWithId(source, config, undefined, (_model, context) => {
 			wires.push(context);
 			if (certified) {
@@ -188,18 +196,19 @@ function fixture(certified = false) {
 				model: model.id,
 				responseId: `response-${wires.length}`,
 				content,
-				stopReason,
+				stopReason: failure?.reason ?? stopReason,
 				timestamp: wires.length,
 				usage: createEmptyUsage(),
 			};
-			stream.push({ type: "done", reason: stopReason, message });
+			if (failure) stream.push({ type: "error", reason: failure.reason, error: message });
+			else stream.push({ type: "done", reason: stopReason, message });
 			return stream;
 		});
 		const provider = await started.stream.result();
 		const final = { ...provider, streamEndAt: 42 };
 		controls.beforeObserve();
 		started.observeAssistant?.(provider, final);
-		source.messages.push(final);
+		if (!failure || failure.persist) source.messages.push(final);
 		return provider;
 	}
 	return {
@@ -289,7 +298,49 @@ describe("continuous chat at the native provider boundary", () => {
 		},
 	);
 
-	it.each(["unchanged", "cleared on wire", "revoked between turns", "authority changed"] as const)(
+	it.each([
+		{ reason: "error", persist: false, content: [], retained: true },
+		{ reason: "aborted", persist: true, content: [], retained: true },
+		{ reason: "error", persist: true, content: [{ type: "text", text: "Partial." }], retained: false },
+	] as const)("keeps only empty, attributable failure windows ($reason, persisted=$persist)", async (scenario) => {
+		const f = fixture(true);
+		await f.begin("Make the first request.");
+		await f.send([...scenario.content], scenario);
+		const previous = f.wires.at(-1)!.messages;
+		await f.begin("Continue.");
+		await f.send();
+		const next = f.wires.at(-1)!.messages;
+		expect(providerMessagePrefix(next)?.previous === previous).toBe(scenario.retained);
+		expect(next.some((row) => row.role === "assistant" && row.stopReason !== "stop")).toBe(false);
+	});
+
+	it.each([false, true])(
+		"never recovers an empty terminal with an expired request suffix (persisted=%s)",
+		async (persist) => {
+			const f = fixture(true);
+			const base = f.config.planContext!;
+			let active = true;
+			f.config.planContext = async (request, signal) => {
+				const plan = await base(request, signal);
+				if (!active) return plan;
+				return {
+					...plan,
+					hasRequestOnlySuffix: true,
+					messages: [...plan.messages, { role: "user", content: "Request-only wake.", timestamp: 21 }],
+				};
+			};
+			await f.begin("Make the first request.");
+			await f.send([], { reason: "error", persist });
+			expect(JSON.stringify(f.wires[0]!.messages)).toContain("Request-only wake.");
+			active = false;
+			await f.begin("Continue.");
+			await f.send();
+			expect(providerMessagePrefix(f.wires[1]!.messages)?.count).toBe(0);
+			expect(JSON.stringify(f.wires[1]!.messages)).not.toContain("Request-only wake.");
+		},
+	);
+
+	it.each(["unchanged", "header changed", "cleared on wire", "revoked between turns", "authority changed"] as const)(
 		"retains a learned skill header without moving its accepted wire record when %s",
 		async (variant) => {
 			const f = fixture(true);
@@ -306,16 +357,15 @@ describe("continuous chat at the native provider boundary", () => {
 					new Date(0).toISOString(),
 				);
 			if (variant === "authority changed") f.frameRecords.push(authority("original"));
-			const discovered = createCustomMessage(
-				kind,
-				text,
-				false,
-				{
-					record: { v: 1, k: DISCOVERED_SKILL_RECORD_KIND, name, sourceId, order: 1 },
-					digest: discoveredSkillDigest(text, sourceId, 1),
-				},
-				new Date(0).toISOString(),
-			);
+			const discovered = (section: string, order: number): SkillPromptSection => ({
+				name,
+				recordId: "1",
+				section,
+				discovery: { sourceId, order, digest: discoveredSkillDigest(section, sourceId, order) },
+			});
+			const countRecords = () =>
+				f.source.messages.filter((row) => row.role === "custom" && row.customType === kind).length;
+			f.controls.headers = [];
 
 			await f.begin("Assess this plot.");
 			await f.send([
@@ -329,7 +379,7 @@ describe("continuous chat at the native provider boundary", () => {
 				content: [{ type: "text", text: `skill search: ${name}` }],
 				timestamp: 9,
 			});
-			f.transient.push(discovered);
+			f.controls.headers = [discovered(text, 1)];
 			await f.send(
 				variant === "cleared on wire"
 					? [
@@ -351,28 +401,21 @@ describe("continuous chat at the native provider boundary", () => {
 					content: [{ type: "text", text: "skill excluded" }],
 					timestamp: 10,
 				});
-				f.transient.splice(
-					0,
-					1,
-					createCustomMessage(
-						kind,
-						clearedDiscoveredSkillText("1"),
-						false,
-						HOST_TRANSIENT_CLEARED_DETAILS,
-						new Date(0).toISOString(),
-					),
-				);
+				f.controls.headers = [];
 				await f.send();
 			}
 			const previous = f.wires.at(-1)!.messages;
 			const previousInput = f.inputs.at(-1)!;
 			if (variant === "authority changed") f.frameRecords[0] = authority("changed");
-			if (variant === "unchanged" || variant === "authority changed")
-				f.frameRecords.push(transientRecordMessageOf(discovered)!);
-			else f.transient.length = 0;
+			if (variant === "revoked between turns") f.controls.headers = undefined;
+			if (variant === "header changed") {
+				f.controls.headers = [discovered(text.replace("reviewing plots", "checking axes"), 2)];
+			}
+			const recordsBefore = countRecords();
 			await f.begin("Follow up on that review.");
 			await f.send();
 			const next = f.wires.at(-1)!.messages;
+			expect(countRecords()).toBe(recordsBefore + Number(variant === "header changed"));
 			if (variant === "revoked between turns" || variant === "authority changed") {
 				expect(providerMessagePrefix(next)?.count).toBe(0);
 				const wire = JSON.stringify(next);
@@ -381,6 +424,7 @@ describe("continuous chat at the native provider boundary", () => {
 				else {
 					expect(wire).toContain("Current scope changed");
 					expect(wire).not.toContain("Current scope original");
+					expect(wire.indexOf("Guidance for reviewing plots.")).toBeGreaterThan(wire.indexOf("</chat>"));
 				}
 				return;
 			}
@@ -388,6 +432,15 @@ describe("continuous chat at the native provider boundary", () => {
 			expect(providerMessagePrefix(next)?.count).toBe(previous.length);
 			expect(responsesInputPrefix(f.inputs.at(-1)!)?.previous).toBe(previousInput);
 			expect(JSON.stringify(next).match(/Guidance for reviewing plots\./g)).toHaveLength(1);
+			if (variant === "header changed") {
+				expect(JSON.stringify(next).match(/Guidance for checking axes\./g)).toHaveLength(1);
+			}
+			if (variant === "unchanged") {
+				await f.begin("Check the conclusion.");
+				await f.send();
+				expect(countRecords()).toBe(recordsBefore);
+				expect(providerMessagePrefix(f.wires.at(-1)!.messages)?.previous).toBe(next);
+			}
 		},
 	);
 

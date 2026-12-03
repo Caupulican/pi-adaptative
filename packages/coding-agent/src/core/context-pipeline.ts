@@ -33,7 +33,7 @@ import {
 } from "../kernel/compaction/compaction.ts";
 import { TokenBudget } from "../kernel/compaction/token-budget.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
-import type { AgentContextPlan } from "../kernel/index.ts";
+import type { AgentContextPlan, AgentContextWire } from "../kernel/index.ts";
 import { messageContentRevision } from "../kernel/message-revision.ts";
 import { PrefixFold } from "../kernel/prefix-fold.ts";
 import type { CompactionEntry } from "../kernel/session/session-entries.ts";
@@ -1072,6 +1072,7 @@ export class ContextPipeline {
 		 * custody lane, and never replaces the foreground's report.
 		 */
 		lane?: ContextGcLane,
+		frame?: AgentContextWire,
 	): ContextGcResult {
 		try {
 			const settings = this.deps.getSettingsManager().getContextGcSettings();
@@ -1100,7 +1101,7 @@ export class ContextPipeline {
 				writePayloads: false,
 				deferProviderAcceptance: !writePayloads,
 				frozenBelow,
-				admitSentPrefixRewrite: (batch) => this._priceSentPrefixRewrite(messages, batch, lane),
+				admitSentPrefixRewrite: (batch) => this._priceSentPrefixRewrite(messages, batch, lane, frame),
 				curation: curationSettings.enabled
 					? {
 							resolveDigest: (digestKey) => this._brainCurator.getDigest(digestKey),
@@ -1184,17 +1185,20 @@ export class ContextPipeline {
 		messages: AgentMessage[],
 		batch: SentPrefixRewriteBatch,
 		lane?: ContextGcLane,
+		frame?: AgentContextWire,
 	): SentPrefixRewriteVerdict {
 		const model = lane ? lane.model : this.deps.getModel();
 		if (!model) return { admit: false, reason: "no model; the sent prefix stays as sent" };
-		let currentTokens = 0;
+		const frameTokens = frame?.messages?.reduce((tokens, message) => tokens + estimateTokens(message), 0) ?? 0;
+		let turnTokens = 0;
 		let requests = 0;
 		for (const message of messages) {
-			currentTokens += estimateTokens(message);
+			turnTokens += estimateTokens(message);
 			if (message.role === "assistant") requests++;
 		}
 		const trigger = lane ? lane.compactionTriggerTokens : this.deps.getCompactionTriggerTokens?.();
-		const growthPerRequest = requests > 0 ? currentTokens / requests : 0;
+		const currentTokens = frameTokens + turnTokens;
+		const growthPerRequest = requests > 0 ? turnTokens / requests : 0;
 		const untilCompaction =
 			trigger !== undefined && growthPerRequest > 0
 				? Math.max(0, Math.floor((trigger - currentTokens) / growthPerRequest))
@@ -1203,11 +1207,11 @@ export class ContextPipeline {
 		const lineage = lane ? undefined : this.deps.estimateLineageRemainingRequests?.();
 		const learned = lineage?.remaining;
 		const expected = learned ?? lineage?.elapsed ?? requests;
-		const remainingRequests = Math.min(expected, untilCompaction);
+		const remainingRequests = Math.min(expected, untilCompaction, lane ? 12 : Number.POSITIVE_INFINITY);
 		const pricing = resolveEffectiveModelPricing(model, currentTokens);
 		return priceSentPrefixRewrite({
 			savedTokens: batch.savedTokens,
-			rewrittenTokens: batch.rewrittenTokens,
+			rewrittenTokens: batch.rewrittenTokens + (frame?.frameReused ? 0 : frameTokens),
 			remainingRequests,
 			remainingBasis:
 				remainingRequests === untilCompaction

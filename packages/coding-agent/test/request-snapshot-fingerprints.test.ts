@@ -1,3 +1,6 @@
+import { getModel, Type } from "@caupulican/pi-ai";
+import { materializeProviderRequest } from "@caupulican/pi-ai/stream";
+import type { Model } from "@caupulican/pi-ai/types";
 import { describe, expect, it } from "vitest";
 import { CacheCustody } from "../src/core/context/cache-custody.ts";
 import {
@@ -302,5 +305,29 @@ describe("request prefix proof for replaceable request-only projections", () => 
 			toolDisclosure: { mode: "harness", baseExactTools, activated: ["grep"] },
 		};
 		expect(compareRequestPrefix(previous, mutatedHistory, []).toolSchemaDisclosureExpansion).toBeUndefined();
+	});
+	it("keeps schemas deferred before search and respects the Daybreak capability override", () => {
+		const codexBase = getModel("openai-codex", "gpt-5.3-codex");
+		if (!codexBase) throw new Error("Expected the Codex fixture model.");
+		const codex: Model<"openai-codex-responses"> = {
+			...codexBase,
+			api: "openai-codex-responses",
+			id: "gpt-daybreak-blue-latest",
+			compat: {},
+		};
+		const tools = [
+			{ name: "tool_search", description: "Find tool schemas.", parameters: Type.Object({}) },
+			...Array.from({ length: 12 }, (_, index) => ({
+				name: `tool_${index}`,
+				description: "Inspect the requested record. ".repeat(100),
+				parameters: Type.Object({ key: Type.String() }),
+			})),
+		];
+		const first = materializeProviderRequest({ messages: [], tools }, undefined, codex);
+		expect(first.toolDisclosure?.plan.mode).toBe("native");
+		const overridden = { ...codex, compat: { supportsToolSearch: false } };
+		const harness = materializeProviderRequest({ messages: [], tools }, undefined, overridden);
+		expect(harness.toolDisclosure?.plan.mode).toBe("harness");
+		expect(harness.context.tools?.length).toBeLessThan(tools.length);
 	});
 });

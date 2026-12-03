@@ -442,9 +442,8 @@ export interface SentPrefixRewriteVerdict {
 /**
  * Admit a rewrite of already-sent history only when it pays: the suffix that must be re-prefilled
  * costs its cold price instead of its cache-read price once, and the batch saves its tokens at the
- * cache-read price on every remaining request. Without prices there is no evidence, and the sent
- * prefix stays as sent. A rewrite that costs nothing (a price-free model) is admitted when it saves
- * anything, since a shorter prompt is then free.
+ * cache-read price on every remaining request. Require a positive re-prefill cost, a 50% saving margin,
+ * and at least one cent in net savings before accepting a change to the sent prefix.
  */
 export function priceSentPrefixRewrite(input: SentPrefixRewriteEconomicsInput): SentPrefixRewriteVerdict {
 	const verdict = priceRewriteVerdict(input);
@@ -476,10 +475,10 @@ function priceRewriteVerdict(input: SentPrefixRewriteEconomicsInput): SentPrefix
 	const costUsd = usd(reprefilled, Math.max(0, cold - read));
 	const savingUsd = usd(input.savedTokens, read) * Math.max(0, input.remainingRequests);
 	const requestsText = `${input.remainingRequests} requests${input.remainingBasis ? ` (${input.remainingBasis})` : ""}`;
-	if (costUsd === 0) {
-		return { admit: true, reason: "the rewrite costs nothing on this model", savingUsd, costUsd };
+	if (costUsd <= 0) {
+		return { admit: false, reason: "no positive re-prefill cost was established", savingUsd, costUsd };
 	}
-	return savingUsd > costUsd
+	return savingUsd >= costUsd * 1.5 && savingUsd - costUsd >= 0.01
 		? {
 				admit: true,
 				reason: `saves ${savingUsd.toFixed(6)} USD over ${requestsText} against a ${costUsd.toFixed(6)} USD re-prefill`,
@@ -488,7 +487,7 @@ function priceRewriteVerdict(input: SentPrefixRewriteEconomicsInput): SentPrefix
 			}
 		: {
 				admit: false,
-				reason: `re-prefill ${costUsd.toFixed(6)} USD exceeds ${savingUsd.toFixed(6)} USD saved over ${requestsText}`,
+				reason: `re-prefill ${costUsd.toFixed(6)} USD leaves insufficient margin on ${savingUsd.toFixed(6)} USD saved over ${requestsText}`,
 				savingUsd,
 				costUsd,
 			};

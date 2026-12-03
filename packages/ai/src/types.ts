@@ -223,6 +223,10 @@ export interface StreamOptions {
 	 * session-aware features. Ignored by providers that don't support it.
 	 */
 	sessionId?: string;
+	/** Prompt cache routing key independent of provider conversation and transport state. */
+	promptCacheKey?: string;
+	/** Local continuation state identity when the routing session is shared. */
+	transportSessionId?: string;
 	/**
 	 * Optional callback for inspecting or replacing provider payloads before sending.
 	 * Return undefined to keep the payload unchanged.
@@ -644,8 +648,13 @@ export interface OpenAIResponsesCompat {
 	supportsLongCacheRetention?: boolean;
 }
 
+/** An explicit native tool-search capability override for the model and endpoint. */
+export interface NativeToolSearchCompat {
+	supportsToolSearch?: boolean;
+}
+
 /** Compatibility settings for Anthropic Messages-compatible APIs. */
-export interface AnthropicMessagesCompat {
+export interface AnthropicMessagesCompat extends NativeToolSearchCompat {
 	/** Authentication header shape for Anthropic-compatible endpoints. Default: "api-key". */
 	authFormat?: "api-key" | "bearer";
 	/**
@@ -656,8 +665,6 @@ export interface AnthropicMessagesCompat {
 	 * Default: true.
 	 */
 	supportsEagerToolInputStreaming?: boolean;
-	/** Whether this exact endpoint/model accepts deferred schemas plus `tool_reference` results. Unknown endpoints default false. */
-	supportsToolSearch?: boolean;
 	/** Whether the provider supports Anthropic long cache retention (`cache_control.ttl: "1h"`). Default: true. */
 	supportsLongCacheRetention?: boolean;
 	/**
@@ -869,7 +876,9 @@ export interface Model<TApi extends Api> {
 			? OpenAIResponsesCompat
 			: TApi extends "anthropic-messages"
 				? AnthropicMessagesCompat
-				: never;
+				: TApi extends "openai-codex-responses"
+					? NativeToolSearchCompat
+					: never;
 	/**
 	 * The model family a gateway provider forwards this model to, when the gateway serves several
 	 * (Antigravity serves Google, Anthropic and OpenAI models through one Gemini-shaped API). Request

@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### Fixed
+
+- Continuous chat preserves its cached history when skill guidance changes, when a parent wake appends to the turn, and after recoverable empty replies.
+- Sibling workers with matching prompts and tools can share cache routing while keeping separate conversations.
+- Context packing preserves more of the cached prefix when a rewrite would save too little.
+
 ## [0.105.13] - 2026-12-02
 
 ### Fixed

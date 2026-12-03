@@ -1386,8 +1386,11 @@ function foldToolFailureContext(
 				// The harness has taken ownership of this attempt: the directive replaces it, and the
 				// original arguments must not reappear — a retarget keeps the payload by reference, and a
 				// corrupt payload must never be replayed at all. Either way the call comes out.
-				if (call) omittedCallIds.add(call.id);
-				else omittedResults.add(message);
+				const callIndex = callMessageIndexById.get(message.toolCallId) ?? index;
+				if (erasable(callIndex)) {
+					if (call) omittedCallIds.add(call.id);
+					else omittedResults.add(message);
+				}
 				continue;
 			}
 			const state = retained?.state ?? "failed";

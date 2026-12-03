@@ -532,6 +532,8 @@ export interface IsolatedCompletionOptions {
 	signal?: AbortSignal;
 	/** Required cache policy; isolated calls never inherit a provider default implicitly. */
 	cacheRetention: CacheRetention;
+	/** Provider cache routing shared by matching prefixes, independent of the provider session. */
+	promptCacheKey?: string;
 	/** Stable namespace used to derive provider cache affinity. */
 	laneKind?: string;
 	/**

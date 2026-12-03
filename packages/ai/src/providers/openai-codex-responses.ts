@@ -436,11 +436,12 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			const requestStartedAt = Date.now();
 
 			const accountId = requireOpenAICodexAccountId(apiKey);
-			const cacheSessionId =
+			const affinityId =
 				options?.cacheRetention === "none" ? undefined : clampOpenAIPromptCacheKey(options?.sessionId);
+			const cacheSessionId = affinityId && (clampOpenAIPromptCacheKey(options?.transportSessionId) ?? affinityId);
 			let body: RequestBody | undefined;
 			if (options?.onPayload) {
-				body = buildRequestBody(model, context, options, cacheSessionId);
+				body = buildRequestBody(model, context, options, affinityId);
 				const nextBody = await options.onPayload(body, model);
 				if (nextBody !== undefined) body = nextBody as RequestBody;
 			}
@@ -458,17 +459,17 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				framing.service_tier && framing.service_tier !== "default" ? `;tier=${framing.service_tier}` : ""
 			}`;
 			const getBody = (): RequestBody => {
-				if (!body) body = buildRequestBody(model, context, options, cacheSessionId);
+				if (!body) body = buildRequestBody(model, context, options, affinityId);
 				return body;
 			};
-			const websocketRequestId = cacheSessionId ?? uuidv7();
+			const websocketRequestId = affinityId ?? uuidv7();
 			let sseHeaders = buildSSEHeaders(
 				model.headers,
 				options?.headers,
 				options?.credentialHeaders,
 				accountId,
 				apiKey,
-				cacheSessionId,
+				affinityId,
 				model.openaiResponsesLite === true,
 				routingHint,
 			);
@@ -514,7 +515,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					replacementCredentialHeaders,
 					replacementAccountId,
 					replacementKey,
-					cacheSessionId,
+					affinityId,
 					model.openaiResponsesLite === true,
 					routingHint,
 				);
@@ -894,7 +895,10 @@ function buildRequestBody(
 		input,
 		text: { verbosity: options?.textVerbosity || "low" },
 		include: ["reasoning.encrypted_content"],
-		prompt_cache_key: cacheSessionId,
+		prompt_cache_key:
+			options?.cacheRetention === "none"
+				? undefined
+				: (clampOpenAIPromptCacheKey(options?.promptCacheKey) ?? cacheSessionId),
 		tool_choice: options?.toolChoice ?? "auto",
 		parallel_tool_calls: !lite,
 		...(model.openaiCodexAccessProgram ? { access_programs: { cyber: model.openaiCodexAccessProgram } } : {}),

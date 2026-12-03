@@ -1,8 +1,10 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { observeHistoryWork, registerProviderMessagePrefix } from "../src/history-work.ts";
 import { streamAnthropic, streamSimpleAnthropic } from "../src/providers/anthropic.ts";
 import { registerBuiltInApiProviders } from "../src/providers/register-builtins.ts";
+import { buildBaseOptions } from "../src/providers/simple-options.ts";
 import { getProviderResponseAccount, ProviderResponseAccountScope, stream } from "../src/stream.ts";
 import type { Message, Model, ToolCall } from "../src/types.ts";
 import { createEmptyUsage } from "../src/usage.ts";
@@ -25,6 +27,15 @@ function frame(event: { type: string }): string {
 }
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("preserves independent routing and continuation identities through simple stream options", () => {
+	const identities = {
+		sessionId: "shared-session",
+		promptCacheKey: "cache-affinity",
+		transportSessionId: "worker-session",
+	};
+	expect(buildBaseOptions(model, identities)).toMatchObject(identities);
+});
 
 describe("Anthropic wire stream", () => {
 	it.each(["simple-high", "simple-off", "explicit-effort"] as const)(
@@ -159,6 +170,46 @@ describe("Anthropic wire stream", () => {
 		]);
 		expect(bodies[1]?.messages[3]?.content).toMatchObject([{ name: "a_b_2" }]);
 		expect(work.wireRowsConverted).toBeLessThan(next.length);
+	});
+
+	it.each([1, 2])("balances the tool breakpoint with %i explicit history boundaries", async (boundaryCount) => {
+		const bodies: Anthropic.Messages.MessageCreateParams[] = [];
+		vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+			bodies.push(await new Request(input, init).json());
+			return new Response(frame(start) + frame({ type: "message_stop" }), {
+				headers: { "content-type": "text/event-stream" },
+			});
+		});
+		await streamAnthropic(
+			model,
+			{
+				systemPrompt: "Inspect the records.",
+				tools: [{ name: "read", description: "Read a record.", parameters: Type.Object({}) }],
+				messages: [
+					{
+						role: "user",
+						timestamp: 1,
+						content: [
+							...Array.from({ length: boundaryCount }, (_, index) => ({
+								type: "text" as const,
+								text: `Stable block ${index}`,
+								cacheBoundary: true as const,
+							})),
+							{ type: "text", text: "Current request" },
+						],
+					},
+				],
+			},
+			{ apiKey: "fixture-key", cacheRetention: "long" },
+		).result();
+		expect(bodies).toHaveLength(1);
+		expect(bodies[0]?.system).toMatchObject([{ cache_control: { type: "ephemeral", ttl: "1h" } }]);
+		if (boundaryCount === 1) {
+			expect(bodies[0]?.tools).toMatchObject([{ cache_control: { type: "ephemeral", ttl: "1h" } }]);
+		} else {
+			expect(bodies[0]?.tools?.[0]).not.toHaveProperty("cache_control");
+		}
+		expect(JSON.stringify(bodies[0]).match(/"cache_control":/g)).toHaveLength(4);
 	});
 
 	it("publishes seeded content and replaces the signature", async () => {

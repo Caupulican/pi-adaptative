@@ -8,10 +8,12 @@ import type { AgentContextPlanFn } from "../../kernel/loop-config.ts";
 import { immutableHistoryMessage, messageSourceOf } from "../../kernel/message-revision.ts";
 import { createCustomMessage } from "../../kernel/messages.ts";
 import { isContextPlanDispatchCurrent } from "../../kernel/provider-request-planner.ts";
+import { recordedTransientKinds } from "../../kernel/transient-records.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { cacheLaneKey } from "../context/cache-observation-recorder.ts";
 import { PATH_ALIAS_LEGEND_CUSTOM_TYPE } from "../context/path-alias-table.ts";
 import type { ContinuousChatAudit } from "../extensions/builtin.ts";
+import { isDiscoveredSkillRecord } from "../skill-header-record.ts";
 import type { ContinuousChatCacheTextContent, ContinuousChatViewCache } from "./continuous-chat-cache.ts";
 import { replayableAliasLegend, replayableBodyAliases } from "./continuous-chat-history-aliases.ts";
 import { ContinuousChatMessageDependencies, MAX_RETAINED_MESSAGES } from "./continuous-chat-message-dependencies.ts";
@@ -268,6 +270,10 @@ interface CarriedTurnHead {
 	readonly handle: IcmTurnHandle;
 	readonly records: readonly AgentMessage[];
 	readonly wire: readonly AgentMessage[];
+	readonly skillReplay: readonly AgentMessage[];
+	readonly stateText: string;
+	readonly model: Parameters<AgentContextPlanFn>[0]["model"];
+	readonly account: string | undefined;
 }
 
 /** Whether a record is the path-alias legend, the record a carried head ends with when a frame legend exists. */
@@ -378,6 +384,9 @@ export function createContinuousChatPlanWrapper(
 			dependencies?.add(memoized.wire);
 		}
 		if (request.wire?.messages) dependencies?.add(request.wire.messages);
+		const discoveredSkillRecords = new Map(
+			[...recordedTransientKinds(request.messages)].filter(([, record]) => isDiscoveredSkillRecord(record.message)),
+		);
 		const plan = await base(
 			{
 				...request,
@@ -387,6 +396,13 @@ export function createContinuousChatPlanWrapper(
 					...request.wire,
 					messages: [...(memoized?.wire ?? []), ...frameMessages, ...(request.wire?.messages ?? [])],
 					carry: true,
+					frameReused:
+						memoized?.stateText === stateText &&
+						memoized.model === request.model &&
+						memoized.account === request.providerAccountKey &&
+						request.attempt === 0 &&
+						compaction === undefined,
+					discoveredSkillRecords,
 				},
 			},
 			signal,
@@ -396,7 +412,15 @@ export function createContinuousChatPlanWrapper(
 		const legend = records.at(-1);
 		const legendBlocks =
 			legend !== undefined && isFrameLegend(legend) ? legendBatches(legendSent, carriedText(legend)) : [];
-		const head = memoized ?? { handle, records, wire: carriedHeadWire(records, legendBlocks) };
+		const head = memoized ?? {
+			handle,
+			records,
+			wire: carriedHeadWire(records, legendBlocks),
+			skillReplay: plan.discoveredSkillReplay ?? [],
+			stateText,
+			model: request.model,
+			account: request.providerAccountKey,
+		};
 		const turnTimestamps = new Set(turnMessages.map((message) => message.timestamp));
 		if (plan.messages.some((message) => !turnTimestamps.has(message.timestamp))) {
 			throw new Error("Continuous-chat planned history does not end with the running turn.");
@@ -406,6 +430,13 @@ export function createContinuousChatPlanWrapper(
 			return now?.handle === handle && now.stateText === stateText && handle.latestCompaction === compaction;
 		};
 		const freshFrame = [...head.wire, ...frameMessages];
+		// These existing records are visible to cold requests and reconciliation. The history
+		// window drops identical replay rows when it can retain the already delivered prefix.
+		const body =
+			head.skillReplay.length === 0
+				? plan.messages
+				: [...plan.messages.slice(0, 1), ...head.skillReplay, ...plan.messages.slice(1)];
+		dependencies?.add(head.skillReplay);
 		const frameLegend = legend && isFrameLegend(legend) ? replayableAliasLegend(legend, true) : undefined;
 		dependencies?.add(records);
 		dependencies?.add(head.wire);
@@ -427,7 +458,7 @@ export function createContinuousChatPlanWrapper(
 				{
 					headMessages: head.wire.length,
 					head: head.records,
-					turnMessages: plan.messages,
+					turnMessages: body,
 					legend: frameLegend,
 					bodyAliases: (handoff, retainTerminalReceipt) => {
 						if (!handoff) return replayableBodyAliases(plan.messages, false, retainTerminalReceipt);
@@ -453,12 +484,16 @@ export function createContinuousChatPlanWrapper(
 					if (isTurnCurrent()) handle.noteFrame(frame.length > 0 ? frame : freshFrame, lineage);
 				},
 			);
-		const { carriedRecords: _carriedRecords, ...planWithoutHead } = plan;
+		const { carriedRecords: _carriedRecords, discoveredSkillReplay: _skillReplay, ...planWithoutHead } = plan;
 		return {
 			...planWithoutHead,
-			messages: [...freshFrame, ...plan.messages],
+			messages: [...freshFrame, ...body],
 			nonCompactableHead: freshFrame.length + (plan.nonCompactableHead ?? 0),
-			transientReconciliationBase: [...head.records, ...turnMessages],
+			transientReconciliationBase: [
+				...head.records,
+				...[...discoveredSkillRecords.values()].map(({ message }) => message),
+				...turnMessages,
+			],
 			providerHistory: history,
 			isCurrent: () => isTurnCurrent() && history?.isCurrent() !== false && plan.isCurrent?.() !== false,
 			isDispatchCurrent: () =>
@@ -466,7 +501,7 @@ export function createContinuousChatPlanWrapper(
 			prepareCommit: () => isTurnCurrent() && history?.isCurrent() !== false && plan.prepareCommit?.() !== false,
 			commit: () => {
 				plan.commit?.();
-				carried = head;
+				carried = { ...head, stateText, model: request.model, account: request.providerAccountKey };
 				legendSent = legendBlocks;
 				if (!history) {
 					if (

@@ -82,7 +82,9 @@ export function projectParentInputs(
 			: keep;
 		const filter = (messages: AgentMessage[], projection: VersionedMessageFilter): AgentMessage[] =>
 			hiddenIds.size === 0 && messageHistoryVersion(messages) ? messages : projection.filter(messages);
-		const messages = window ? request.messages.filter(keepInput) : filter(request.messages, inputs);
+		const ordinarilyVisible = filter(request.messages, inputs);
+		const messages = window ? ordinarilyVisible.filter(keepInput) : ordinarilyVisible;
+		const windowNarrowsHistory = window?.hasExcludedHistory === true || messages.length !== ordinarilyVisible.length;
 		// An owner can steer into this wake after it starts. Only the admitted window may select their held notes.
 		const selection = manager.captureParentNotes(messages, epoch);
 		const sourceLength = request.messages.length;
@@ -166,14 +168,16 @@ export function projectParentInputs(
 		inheritHistoryWork(projected, requestMessages);
 		return {
 			...plan,
+			...(resumeWake && !selection ? { hasRequestOnlySuffix: true } : {}),
 			...(transientMessages ? { transientMessages } : {}),
-			// A selection is request-local authority. Admitting this request starts a fresh history window.
-			...((selection || wake) && history
+			// A mid-history selection or a restricted window requires its own history. A tail wake can extend it.
+			...((selection || windowNarrowsHistory || (wake && !resumeWake)) && history
 				? {
 						providerHistory: {
 							...history,
 							offer: () => undefined,
-							accept: (candidate, messages) => history.accept({ ...candidate, nativeHistory: false }, messages),
+							accept: (candidate, messages, lastSource) =>
+								history.accept({ ...candidate, nativeHistory: false }, messages, lastSource),
 						} satisfies typeof history,
 					}
 				: {}),

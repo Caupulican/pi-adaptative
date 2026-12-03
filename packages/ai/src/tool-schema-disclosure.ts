@@ -1,4 +1,4 @@
-import type { Context, Message, Tool, ToolResultMessage } from "./types.ts";
+import type { Context, Message, NativeToolSearchCompat, Tool, ToolResultMessage } from "./types.ts";
 import { isRecord } from "./utils/value-guards.ts";
 
 export const TOOL_SCHEMA_SEARCH_NAME = "tool_search";
@@ -158,17 +158,17 @@ function disclosureMetrics(
 /**
  * ChatGPT Codex serves client-executed `tool_search` (verified against `gpt-6.1-sol`): the request carries only the
  * resident tools plus the search spec, a search answers with a `tool_search_output` item that holds the loaded
- * definitions, and the request's tool list never changes. GPT-6 models are the ones verified; others use the harness.
+ * definitions, and the request's tool list never changes.
  */
 function supportsCodexToolSearch(model: ToolSchemaDisclosureModel): boolean {
-	return model.provider === "openai-codex" && /^gpt-[6-9](?:[.-]|$)/u.test(model.id);
+	return model.provider === "openai-codex" && /^gpt-(?:[6-9]|daybreak)(?:[.-]|$)/u.test(model.id);
 }
 
 /** Native capability gate shared by planning and the provider adapters. Unknown endpoints use the harness. */
 export function supportsToolSchemaDisclosure(model: ToolSchemaDisclosureModel): boolean {
 	if (model.api !== "anthropic-messages" && model.api !== "openai-codex-responses") return false;
-	const override = (model.compat as { supportsToolSearch?: boolean } | undefined)?.supportsToolSearch;
-	if (override !== undefined) return override;
+	const override = (model.compat as NativeToolSearchCompat | undefined)?.supportsToolSearch;
+	if (typeof override === "boolean") return override;
 	if (model.api === "openai-codex-responses") return supportsCodexToolSearch(model);
 	return (
 		model.provider === "anthropic" && isFirstPartyAnthropicHost(model.baseUrl) && supportsToolReferences(model.id)

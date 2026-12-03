@@ -15,6 +15,8 @@ export function buildBaseOptions(_model: Model<Api>, options?: SimpleStreamOptio
 		reasoningContext: options?.reasoningContext,
 		promptCacheOptions: options?.promptCacheOptions,
 		sessionId: options?.sessionId,
+		promptCacheKey: options?.promptCacheKey,
+		transportSessionId: options?.transportSessionId,
 		headers: options?.headers,
 		credentialHeaders: options?.credentialHeaders,
 		credentialHeadersFor: options?.credentialHeadersFor,

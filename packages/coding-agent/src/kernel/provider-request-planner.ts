@@ -394,6 +394,7 @@ async function buildContextPlan(
 				attempt,
 				sentPrefixCount,
 				model: config.model,
+				providerAccountKey: config.providerAccountKey,
 				wire,
 				measureRequest,
 			},
@@ -762,6 +763,7 @@ async function materializeContextPlan(
 		transientDecisions: sourceContext.instructionTail ? [] : reconciliation.decisions,
 		nativeHistory: !materialized.usesTextToolProtocol,
 		transientTail: newTransientMessages,
+		hasRequestOnlySuffix: plan.hasRequestOnlySuffix || hostTransients.passThrough.length > 0 || !!instruction,
 		projected,
 		projectionDisclosure,
 		projectionFinal,
@@ -924,6 +926,7 @@ export async function startPlannedAgentProviderRequestWithId(
 				accountKey: requestAuth.providerAccountKey,
 				requestOnly: fresh.requestOnlyMessageRange,
 				transientTail: fresh.transientTail,
+				hasRequestOnlySuffix: fresh.hasRequestOnlySuffix,
 				compressionPolicy: plan.compressionPolicy,
 				blockImages: fresh.blockImages,
 				conversation: config.conversationId ?? config.sessionId,
@@ -1072,7 +1075,9 @@ export async function startPlannedAgentProviderRequestWithId(
 			);
 			requestAuth.requestGuard?.(config.model, signal);
 			plan.commit?.();
-			if (historyCandidate) plan.providerHistory?.accept(historyCandidate, materialized.context.messages);
+			const lastSource = sourceContext.messages.at(-1);
+			if (historyCandidate)
+				plan.providerHistory?.accept(historyCandidate, materialized.context.messages, lastSource);
 			recordPrefixFoldWork(sourceContext.messages.length, plan.messages.length);
 			// A transient commit produced a private array. The loop keeps its own live array after adoption.
 			const privateSnapshot = sourceContext !== beforeTransientCommit;
@@ -1087,7 +1092,6 @@ export async function startPlannedAgentProviderRequestWithId(
 			if (config.onProviderRequestSnapshot && !privateSnapshot && !config.borrowProviderSnapshotSource) {
 				countHistoryWork(initialContext.messages, "copiedRows", sourceContext.messages.length);
 			}
-			const lastSource = sourceContext.messages.at(-1);
 			await config.onProviderRequestSnapshot?.(
 				{
 					model: config.model,

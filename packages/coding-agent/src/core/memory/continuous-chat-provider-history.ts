@@ -68,6 +68,7 @@ interface HistoryOffer {
 	messages: Message[];
 	requestOnly: ProviderHistoryCandidate["requestOnly"];
 	frameLength: number;
+	skillHeaders: ReadonlyMap<string, string>;
 	handoffs: readonly HandoffEvidence[];
 	model: Model<Api>;
 	tokens: number;
@@ -82,6 +83,7 @@ interface AcceptedRequest {
 	requestOnly: ProviderHistoryCandidate["requestOnly"];
 	fixedHead: readonly Message[];
 	skillHeaders: ReadonlyMap<string, string>;
+	lastInput?: AgentMessage;
 	aliases: readonly PathAliasLegendEntry[];
 	verifyAliases: ProviderHistoryFrame["verifyAliases"];
 	messages: readonly Message[];
@@ -141,7 +143,6 @@ function wasDelivered(record: CustomMessage, delivered: Message): boolean {
 function fixedFrameEvidence(candidate: ProviderHistoryCandidate, frame: ProviderHistoryFrame) {
 	const fixedHead: Message[] = [];
 	const fixedIndices: number[] = [];
-	const headers = new Map<string, string>();
 	const stop = frame.headMessages - (frame.legend ? 1 : 0);
 	for (let index = 0; index < stop; index++) {
 		const record = frame.head[index];
@@ -150,41 +151,40 @@ function fixedFrameEvidence(candidate: ProviderHistoryCandidate, frame: Provider
 		if (record && isDiscoveredSkillRecord(record)) {
 			const digest = replayableDiscoveredSkill(record);
 			if (typeof digest !== "string" || !wasDelivered(record, wire)) return undefined;
-			headers.set(record.customType, digest);
 		} else {
 			fixedHead.push(wire);
 			fixedIndices.push(index);
 		}
 	}
-	return { fixedHead, fixedIndices, headers };
+	return { fixedHead, fixedIndices };
 }
 
-function acceptedSkillHeaders(
-	candidate: ProviderHistoryCandidate,
-	frame: ProviderHistoryFrame,
-	initial: ReadonlyMap<string, string>,
-): ReadonlyMap<string, string> {
-	const latest = new Map<string, CustomMessage>();
-	for (const rows of [frame.turnMessages, candidate.transientTail]) {
-		for (const row of rows) if (isDiscoveredSkillRecord(row)) latest.set(row.customType, row);
+/** Match host-owned skill records to the exact rows about to be delivered. */
+function skillHeaderRows(candidate: ProviderHistoryCandidate, frame: ProviderHistoryFrame) {
+	const records = new Map<number, CustomMessage[]>();
+	for (const rows of [frame.head, frame.turnMessages, candidate.transientTail]) {
+		for (const record of rows) {
+			if (!isDiscoveredSkillRecord(record)) continue;
+			const atTime = records.get(record.timestamp);
+			if (atTime) atTime.push(record);
+			else records.set(record.timestamp, [record]);
+		}
 	}
-	if (latest.size === 0) return initial;
-	const delivered = new Map<number, Message>();
-	const wanted = new Set([...latest.values()].map((record) => record.timestamp));
-	for (const wire of candidate.context.messages) if (wanted.has(wire.timestamp)) delivered.set(wire.timestamp, wire);
-	const result = new Map(initial);
-	for (const [kind, record] of latest) {
-		const wire = delivered.get(record.timestamp);
-		const digest = wire && wasDelivered(record, wire) ? replayableDiscoveredSkill(record) : undefined;
-		if (digest === null) result.delete(kind);
-		else result.set(kind, digest ?? "");
+	const rows = new Map<number, { kind: string; digest: string | null | undefined }>();
+	if (records.size > 0) {
+		for (const [index, wire] of candidate.context.messages.entries()) {
+			const record = records.get(wire.timestamp)?.find((entry) => wasDelivered(entry, wire));
+			if (record) rows.set(index, { kind: record.customType, digest: replayableDiscoveredSkill(record) });
+		}
 	}
-	return result;
+	return rows;
 }
 
-function sameSkillHeaders(current: ReadonlyMap<string, string>, previous: ReadonlyMap<string, string>): boolean {
-	if (current.size !== previous.size) return false;
-	for (const [kind, digest] of current) if (previous.get(kind) !== digest) return false;
+function applySkillHeader(headers: Map<string, string>, kind: string, digest: string | null | undefined): boolean {
+	if (digest === null) return headers.delete(kind);
+	if (digest === undefined) return true;
+	if (headers.get(kind) === digest) return false;
+	headers.set(kind, digest);
 	return true;
 }
 
@@ -205,10 +205,14 @@ function hasImages(messages: readonly Message[]): boolean {
 	);
 }
 
+function emptyFailedTerminal(message: AssistantMessage): boolean {
+	return (message.stopReason === "error" || message.stopReason === "aborted") && message.content.length === 0;
+}
+
 function sameTerminal(provider: AssistantMessage, final: AssistantMessage, model: Model<Api>): boolean {
 	return (
-		provider.stopReason === "stop" &&
-		final.stopReason === "stop" &&
+		provider.stopReason === final.stopReason &&
+		(provider.stopReason === "stop" || emptyFailedTerminal(provider)) &&
 		provider.provider === model.provider &&
 		provider.api === model.api &&
 		provider.model === model.id &&
@@ -415,7 +419,7 @@ export class ContinuousChatProviderHistory {
 					handoffs,
 				);
 				if (selected) {
-					dependencies.add(selected.messages.slice(previous.request.messages.length + 1, selected.frameLength));
+					dependencies.add(selected.messages.slice(previous.request.messages.length, selected.frameLength));
 					if (!dependencies.complete) {
 						selected = undefined;
 						return undefined;
@@ -428,7 +432,7 @@ export class ContinuousChatProviderHistory {
 				dependencies.isCurrent() &&
 				handoffsCurrent(selected?.handoffs ?? handoffEvidence()) &&
 				(selected ? authorized() : offeredAliases === undefined || aliasesCurrent(offeredAliases)),
-			accept: (candidate, messages) => {
+			accept: (candidate, messages, lastSource) => {
 				const retained = selected?.messages === messages ? selected : undefined;
 				this.active = { handle, previous: retained ? previous : undefined };
 				committed = undefined;
@@ -461,6 +465,8 @@ export class ContinuousChatProviderHistory {
 					...candidate,
 					model: { ...candidate.model },
 					transientTail: [],
+					hasRequestOnlySuffix:
+						candidate.hasRequestOnlySuffix || (retained && previous?.request.envelope.hasRequestOnlySuffix),
 					context: { ...candidate.context, messages: frameMessages },
 				};
 				const retainedDependencies = new ContinuousChatMessageDependencies();
@@ -475,6 +481,12 @@ export class ContinuousChatProviderHistory {
 				if (!uniqueHandoffs(handoffs) || !handoffsCurrent(handoffs)) return;
 				const stableMessages = certified ? messages : this.copyMessages(messages);
 				if (!stableMessages) return;
+				const skillHeaders = new Map<string, string>();
+				if (!retained) {
+					for (const { kind, digest } of skillHeaderRows(candidate, frame).values()) {
+						applySkillHeader(skillHeaders, kind, digest);
+					}
+				}
 				committed = {
 					handle,
 					dependencies: retainedDependencies,
@@ -483,7 +495,8 @@ export class ContinuousChatProviderHistory {
 					scope,
 					requestOnly: retained?.requestOnly ?? candidate.requestOnly,
 					fixedHead: fixed.fixedIndices.map((index) => frameMessages[index]!),
-					skillHeaders: acceptedSkillHeaders(candidate, frame, fixed.headers),
+					skillHeaders: retained?.skillHeaders ?? skillHeaders,
+					lastInput: lastSource,
 					aliases: offeredAliases,
 					verifyAliases: frame.verifyAliases,
 					messages: stableMessages,
@@ -524,12 +537,21 @@ export class ContinuousChatProviderHistory {
 			!request ||
 			!terminal ||
 			!first ||
+			(emptyFailedTerminal(terminal.wire) && request.envelope.hasRequestOnlySuffix) ||
 			request.handle.latestCompaction ||
 			request.handle.turnId + 1 !== handle.turnId
 		)
 			return undefined;
 		const terminalRow = messages[start - 1];
-		if (!terminalRow || messageSourceOf(terminalRow) !== messageSourceOf(terminal.durable)) return undefined;
+		if (!terminalRow) return undefined;
+		const terminalSource = messageSourceOf(terminalRow);
+		if (
+			terminalSource !== messageSourceOf(terminal.durable) &&
+			(!emptyFailedTerminal(terminal.wire) ||
+				!request.lastInput ||
+				terminalSource !== messageSourceOf(request.lastInput))
+		)
+			return undefined;
 		const firstSource = messageSourceOf(first);
 		for (let index = start - 1, count = 1; index >= 0 && count <= MAX_RETAINED_MESSAGES; index--, count++) {
 			if (messageSourceOf(messages[index]!) !== firstSource) continue;
@@ -560,7 +582,6 @@ export class ContinuousChatProviderHistory {
 			previous.request.scope !== scope ||
 			start !== frame.headMessages + 2 ||
 			state?.role !== "user" ||
-			!sameSkillHeaders(fixed.headers, previous.request.skillHeaders) ||
 			!equalWireMessages(previous.request.fixedHead, fixed.fixedHead, true) ||
 			!equalWireMessages(
 				old.context.messages.slice(oldStart, oldStart + old.requestOnly.count),
@@ -582,7 +603,9 @@ export class ContinuousChatProviderHistory {
 						],
 					}
 				: state;
-		const tail: Message[] = [previous.terminal.wire, turnState];
+		const tail: Message[] = emptyFailedTerminal(previous.terminal.wire)
+			? [turnState]
+			: [previous.terminal.wire, turnState];
 		if (additions.length > 0) {
 			tail.push({
 				role: "user",
@@ -590,8 +613,23 @@ export class ContinuousChatProviderHistory {
 				timestamp: state.timestamp,
 			});
 		}
+		const headers = new Map(previous.request.skillHeaders);
+		const skillRows = skillHeaderRows(candidate, frame);
+		// Older requests can still carry a skill record in the head. Move only its delta after the accepted bytes.
+		for (const [index, record] of skillRows) {
+			if (index >= frame.headMessages) break;
+			if (applySkillHeader(headers, record.kind, record.digest)) tail.push(fresh.messages[index]!);
+		}
 		const frameLength = previous.request.messages.length + tail.length;
-		for (let index = end; index < fresh.messages.length; index++) tail.push(fresh.messages[index]!);
+		for (let index = end; index < fresh.messages.length; index++) {
+			const record = skillRows.get(index);
+			if (!record || applySkillHeader(headers, record.kind, record.digest)) tail.push(fresh.messages[index]!);
+		}
+		// An active header cannot disappear without a delivered clear (including a source or eligibility change).
+		const current = new Set(
+			[...skillRows.values()].flatMap(({ kind, digest }) => (digest === undefined ? [] : [kind])),
+		);
+		for (const kind of headers.keys()) if (!current.has(kind)) return undefined;
 		const predecessor = candidate.certifiedWire ? previous.request.dispatched : undefined;
 		const stableTail = predecessor ? this.copyMessages(tail) : undefined;
 		const certified = !!predecessor && !!stableTail && !hasImages(stableTail);
@@ -611,6 +649,7 @@ export class ContinuousChatProviderHistory {
 					messages: context.messages,
 					requestOnly: previous.request.requestOnly,
 					frameLength,
+					skillHeaders: headers,
 					handoffs,
 					model: candidate.model,
 					tokens,

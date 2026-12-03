@@ -1507,24 +1507,24 @@ export class ReflectionController {
 				tools: opts.tools ?? [],
 			};
 
-			// Isolate the prompt cache from the main session by DELIBERATELY never sending the real
-			// sessionId. In its place, a deterministic SYNTHETIC affinity key lets providers with
-			// session-affinity headers / prompt_cache_key route repeat calls from the SAME lane (same
-			// laneKind+model+systemPrompt) to the same cache-warm backend, without entangling this call
-			// with — or leaking any identity of — the main session.
-			const affinityKey = computeLaneAffinityKey(
-				opts.laneKind ?? DEFAULT_ISOLATED_LANE_KIND,
-				model,
-				opts.systemPrompt,
-			);
-			// The affinity key is shared by every conversation of the lane: a caller's own conversation is named beside it.
-			const conversation = opts.conversationId !== undefined ? { conversationId: opts.conversationId } : {};
+			// The provider sees only synthetic identities. A shared cache key may span isolated transports.
+			const sessionId =
+				opts.promptCacheKey ??
+				computeLaneAffinityKey(opts.laneKind ?? DEFAULT_ISOLATED_LANE_KIND, model, opts.systemPrompt);
+			const conversation = {
+				conversationId: opts.conversationId,
+				promptCacheKey: opts.promptCacheKey,
+				transportSessionId:
+					opts.promptCacheKey && opts.conversationId
+						? computeLaneAffinityKey("isolated-conversation", model, opts.conversationId)
+						: undefined,
+			};
 			const options: AgentStreamOptions = {
 				maxTokens: opts.maxTokens,
 				signal: opts.signal,
 				interactionMode: "background",
 				cacheRetention: opts.cacheRetention,
-				sessionId: affinityKey,
+				sessionId,
 				...conversation,
 				requestGuard: opts.requestGuard,
 				providerResponseObserver: opts.providerResponseObserver,
@@ -1539,8 +1539,7 @@ export class ReflectionController {
 				interactionMode: "background",
 				maxTokens: opts.maxTokens,
 				cacheRetention: opts.cacheRetention,
-				// Same synthetic per-lane affinity key as the one-shot path above — never the real sessionId.
-				sessionId: affinityKey,
+				sessionId,
 				...conversation,
 				getApiKey: agent.getApiKey,
 				resolveProviderRequestAuth:

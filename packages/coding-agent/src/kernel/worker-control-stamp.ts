@@ -34,6 +34,8 @@ export interface WorkerControlRecord {
 	readonly to?: string;
 	readonly reply?: true;
 	readonly body?: WorkerControlBody;
+	/** The attempt task message carries its admitted context after the task body. */
+	readonly taskContext?: true;
 	/** A host event is operational evidence bound to one exact execution, never a parent instruction. */
 	readonly hostEvent?: WorkerHostEventRecord;
 }
@@ -63,6 +65,7 @@ export function parseWorkerControlRecord(value: unknown): WorkerControlRecord | 
 	if (record.th !== undefined && !boundedField(record.th)) return undefined;
 	if (record.to !== undefined && !boundedField(record.to)) return undefined;
 	if (record.reply !== undefined && record.reply !== true) return undefined;
+	if (record.taskContext !== undefined && (record.k !== "task" || record.taskContext !== true)) return undefined;
 	const hostEvent = record.k === "host_event" ? parseWorkerHostEventRecord(record.hostEvent) : undefined;
 	if (record.k === "host_event" ? !hostEvent || hostEvent.messageId !== record.id : record.hostEvent !== undefined)
 		return undefined;
@@ -90,6 +93,7 @@ export function parseWorkerControlRecord(value: unknown): WorkerControlRecord | 
 		...(record.to !== undefined ? { to: record.to as string } : {}),
 		...(record.reply === true ? { reply: true as const } : {}),
 		...(body ? { body } : {}),
+		...(record.taskContext === true ? { taskContext: true as const } : {}),
 		...(hostEvent ? { hostEvent } : {}),
 	};
 }
@@ -101,6 +105,7 @@ export function stampWorkerControl(message: AgentMessage, record: WorkerControlR
 		if (
 			current.id === record.id &&
 			current.k === record.k &&
+			current.taskContext === record.taskContext &&
 			current.hostEvent?.bindingDigest === record.hostEvent?.bindingDigest
 		)
 			return;

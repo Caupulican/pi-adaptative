@@ -918,7 +918,12 @@ export function applyContextGc(
 					retrievalAvailable: contextOriginalAvailable(storagePath),
 					key,
 				};
-				consider({ index, message, memo, originalText, key, record, makePacked: makePackedTransientRecord });
+				if (
+					index >= options.frozenBelow ||
+					originalText.length - buildSummary(record).length >= Math.max(options.minToolResultChars, 2_000)
+				) {
+					consider({ index, message, memo, originalText, key, record, makePacked: makePackedTransientRecord });
+				}
 				continue;
 			}
 		}

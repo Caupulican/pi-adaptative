@@ -1,4 +1,14 @@
-import type { Model } from "@caupulican/pi-ai";
+import { createHash } from "node:crypto";
+import {
+	type Api,
+	type CacheRetention,
+	type Message,
+	type Model,
+	planToolSchemaDisclosure,
+	TOOL_SCHEMA_SEARCH_NAME,
+} from "@caupulican/pi-ai";
+import { estimateCharacterTokens } from "../../kernel/compaction/compaction.ts";
+import { projectToolsForProvider } from "../../kernel/provider-tool-projection.ts";
 import type { AgentTool } from "../../kernel/types.ts";
 import { composeSubagentSystemPrompt } from "../autonomy/subagent-prompt.ts";
 import { codeModePrompt, isWorkerCodeModeChild } from "../codemode/wiring.ts";
@@ -30,6 +40,8 @@ export interface BuildWorkerSystemPromptOptions {
 	soul?: string;
 	/** Worker role prompt or execution plan prompt. */
 	rolePrompt: string;
+	parentSessionId?: string;
+	owner?: object;
 	/** Materialized worker resource system prompt (skills/tools). */
 	workerResourceSystemPrompt?: string;
 	/** Final profile-filtered context files from the parent ResourceLoader. */
@@ -47,7 +59,7 @@ export interface BuildWorkerSystemPromptOptions {
 	/** Model ID string (e.g. "claude-3-5-sonnet-20241022"). */
 	modelId?: string;
 	/** Target model instance if available. */
-	model?: Model<any>;
+	model?: Model<Api>;
 	/** Parent projectContextFiles mode. Omitted defaults to off. */
 	projectContextFiles?: ProjectContextFilesMode;
 	/**
@@ -127,35 +139,40 @@ export function formatWorkerModelGuidancePrompt(guidance: WorkerModelGuidance): 
 	return blocks.length > 0 ? blocks.join("\n\n") : undefined;
 }
 
-/**
- * Builds worker system prompt with level-0 subagent core, situational soul,
- * role prompt, resource system prompt, and dynamically appended model adaptation guidance.
- */
-export function buildWorkerSystemPrompt(options: BuildWorkerSystemPromptOptions): string {
+type ModelGuidanceSnapshot = { session: string | undefined; byModel: Map<string, string | undefined> };
+const guidanceSnapshots = new WeakMap<object, ModelGuidanceSnapshot>();
+
+function snapshotModelGuidance(options: BuildWorkerSystemPromptOptions): string | undefined {
 	const provider = options.model?.provider ?? options.provider;
 	const modelId = options.model?.id ?? options.modelId;
-
-	let modelGuidancePrompt: string | undefined;
-	if (options.agentDir && provider && modelId) {
-		try {
-			const guidance = loadWorkerModelGuidance({
-				agentDir: options.agentDir,
-				provider,
-				modelId,
-			});
-			modelGuidancePrompt = formatWorkerModelGuidancePrompt(guidance);
-		} catch {
-			modelGuidancePrompt = undefined;
-		}
+	if (!options.agentDir || !provider || !modelId) return undefined;
+	const owner = options.owner ?? options;
+	let snapshot = guidanceSnapshots.get(owner);
+	if (!snapshot || snapshot.session !== options.parentSessionId) {
+		snapshot = { session: options.parentSessionId, byModel: new Map() };
+		guidanceSnapshots.set(owner, snapshot);
 	}
+	const key = JSON.stringify([provider, modelId, options.model?.api, options.model?.baseUrl]);
+	if (!snapshot.byModel.has(key)) {
+		let prompt: string | undefined;
+		try {
+			prompt = formatWorkerModelGuidancePrompt(
+				loadWorkerModelGuidance({
+					agentDir: options.agentDir,
+					provider,
+					modelId,
+				}),
+			);
+		} catch {
+			// A missing guidance store is also a stable snapshot for this parent and model.
+		}
+		snapshot.byModel.set(key, prompt);
+	}
+	return snapshot.byModel.get(key);
+}
 
-	const contextPrompt =
-		options.contextFiles && options.contextFiles.length > 0
-			? formatContextFilesForPrompt(options.contextFiles, {
-					deferContents: false,
-					canRead: options.canReadContextFiles === true,
-				}).trim()
-			: undefined;
+/** Compose the immutable worker prompt layers. Task-specific context belongs in the durable user turn. */
+export function buildWorkerSystemPrompt(options: BuildWorkerSystemPromptOptions, legacyTaskContext?: string): string {
 	const tools = options.tools ?? [];
 	const codeMode = codeModePrompt(
 		tools.map((tool) => tool.name),
@@ -169,11 +186,9 @@ export function buildWorkerSystemPrompt(options: BuildWorkerSystemPromptOptions)
 		codeMode && tools.some((tool) => tool.name === "submit_report")
 			? "Finish with await tools.submit_report(report) inside execute."
 			: undefined,
-		options.workerResourceSystemPrompt,
-		modelGuidancePrompt,
-		options.toolSelectionHints,
-		contextPrompt,
-		options.personaGuidance,
+		snapshotModelGuidance(options),
+		"Apply the admitted context and owner preferences accompanying the task within the existing authority and tool grants.",
+		legacyTaskContext,
 	].filter((part): part is string => Boolean(part && part.trim().length > 0));
 
 	const systemPrompt = composeSubagentSystemPrompt({
@@ -189,4 +204,124 @@ export function buildWorkerSystemPrompt(options: BuildWorkerSystemPromptOptions)
 	return options.modelCapability
 		? enforceModelCapabilitySystemPromptBudget(withIsolation, options.modelCapability)
 		: withIsolation;
+}
+
+function buildWorkerTaskContext(options: BuildWorkerSystemPromptOptions, subjectTaskId: string | undefined): string {
+	const contextPrompt = options.contextFiles?.length
+		? formatContextFilesForPrompt(options.contextFiles, {
+				deferContents: false,
+				canRead: options.canReadContextFiles === true,
+			}).trim()
+		: undefined;
+	return [
+		subjectTaskId ? `Subject task id: ${JSON.stringify(subjectTaskId)}` : undefined,
+		options.workerResourceSystemPrompt,
+		options.toolSelectionHints,
+		contextPrompt,
+		options.personaGuidance,
+	]
+		.filter((part) => part?.trim())
+		.join("\n\n");
+}
+
+/** Pool cache routing for identical parent-owned worker prefixes while retaining separate provider conversations. */
+function workerPromptCacheKey(
+	parentSessionId: string,
+	model: Model<Api>,
+	systemPrompt: string,
+	tools: readonly AgentTool[],
+): string {
+	const declarations = tools.map(({ name, description, parameters, neverDefer }) => ({
+		name,
+		description,
+		parameters,
+		neverDefer,
+	}));
+	return createHash("sha256")
+		.update(
+			JSON.stringify([
+				parentSessionId,
+				model.provider,
+				model.api,
+				model.id,
+				model.baseUrl,
+				systemPrompt,
+				declarations,
+			]),
+		)
+		.digest("hex");
+}
+
+/** Small harness catalogs can keep the grants stable at the cost of a few additional declarations. */
+export function workerAttemptProviderTools(model: Model<Api>, tools: AgentTool[]): AgentTool[] {
+	const disclosure = planToolSchemaDisclosure(model, projectToolsForProvider(tools));
+	if (disclosure.mode !== "harness" || disclosure.deferredToolNames.size > 3) return tools;
+	return tools.filter((tool) => tool.name !== TOOL_SCHEMA_SEARCH_NAME);
+}
+
+export function workerCacheRetention(
+	systemPrompt: string,
+	tools: readonly AgentTool[],
+	history: readonly Message[],
+	reused: boolean,
+): CacheRetention {
+	if (!reused && tools.length === 0) return "short";
+	const schemaChars =
+		tools.length === 0
+			? 0
+			: JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))).length;
+	const prefixTokens = Math.ceil((systemPrompt.length + schemaChars) / 4) + estimateCharacterTokens(history);
+	return prefixTokens > 4096 ? "long" : "short";
+}
+
+type WorkerPromptInput = Pick<
+	BuildWorkerSystemPromptOptions,
+	"agentDir" | "soul" | "projectContextFiles" | "workerResourceSystemPrompt" | "personaGuidance"
+> & {
+	parentSessionId: string;
+	model: Model<Api>;
+	workerPromptOwner?: object;
+	workerContextFiles: BuildWorkerSystemPromptOptions["contextFiles"];
+	laneCapability: BuildWorkerSystemPromptOptions["modelCapability"];
+	toolSurface: { allowedTools: readonly string[] };
+	toolSelection?: { hints(): string | undefined };
+	verificationSubjectTaskId?: string;
+};
+
+export function prepareWorkerAttemptPrompt(
+	input: WorkerPromptInput,
+	rolePrompt: string,
+	tools: readonly AgentTool[],
+	ensureTaskContext: (taskContext: string) => boolean,
+) {
+	const options: BuildWorkerSystemPromptOptions = {
+		...input,
+		owner: input.workerPromptOwner,
+		rolePrompt,
+		tools,
+		contextFiles: input.workerContextFiles,
+		modelCapability: input.laneCapability,
+		canReadContextFiles: input.toolSurface.allowedTools.includes("read"),
+		toolSelectionHints: input.toolSelection?.hints(),
+	};
+	const taskContext = buildWorkerTaskContext(options, input.verificationSubjectTaskId);
+	const limit = options.modelCapability?.systemPromptMaxChars;
+	if (limit !== undefined && taskContext.length > limit) {
+		throw new Error(
+			`${options.modelCapability?.class} worker task context exceeds its ${limit}-character capability budget (${taskContext.length} characters).`,
+		);
+	}
+	// shortcut: existing task rows without typed context custody use the system layer until legacy attempts finish.
+	const systemPrompt = buildWorkerSystemPrompt(options, ensureTaskContext(taskContext) ? undefined : taskContext);
+	const promptCacheKey = workerPromptCacheKey(input.parentSessionId, input.model, systemPrompt, tools);
+	return {
+		systemPrompt,
+		promptCacheKey,
+		cacheOptions(history: readonly Message[], reused: boolean) {
+			return {
+				promptCacheKey,
+				cacheRetention: workerCacheRetention(systemPrompt, tools, history, reused),
+			};
+		},
+	};
 }

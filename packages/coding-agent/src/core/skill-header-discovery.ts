@@ -229,14 +229,14 @@ function skillHeader(skill: Skill): SkillHeader {
 	return Object.freeze({ name: skill.name, description: compactDescription(skill.description) });
 }
 
-function headerSection(skill: Skill, header: SkillHeader, slot: number, order: number): SkillPromptSection {
+function headerSection(skill: Skill, header: SkillHeader, id: string, order: number): SkillPromptSection {
 	const sourceId = createHash("sha256")
 		.update(JSON.stringify([skill.filePath, skill.baseDir, skill.description]))
 		.digest("hex");
-	const section = `DISCOVERED SKILL [${slot}] ${JSON.stringify(header.name)}\n${header.description}\nUse the skill vault if you need its body.`;
+	const section = `DISCOVERED SKILL [${id}] ${JSON.stringify(header.name)}\n${header.description}\nUse the skill vault if you need its body.`;
 	return Object.freeze({
 		name: header.name,
-		recordId: String(slot),
+		recordId: id,
 		section,
 		discovery: Object.freeze({
 			sourceId,
@@ -244,6 +244,12 @@ function headerSection(skill: Skill, header: SkillHeader, slot: number, order: n
 			digest: discoveredSkillDigest(section, sourceId, order),
 		}),
 	});
+}
+
+type SkillHeaderSelection = { skill: Skill; header: SkillHeader; section: SkillPromptSection };
+
+function skillHeaderId(name: string): string {
+	return `skill-${name}`;
 }
 
 interface SkillDiscoveryDeps {
@@ -259,7 +265,7 @@ interface SkillDiscoveryDeps {
 
 /** Selects from the eligible catalog and retains only headers this conversation has discovered. */
 export class SkillDiscovery {
-	private readonly selected = new Map<string, { skill: Skill; header: SkillHeader; section: SkillPromptSection }>();
+	private readonly selected = new Map<string, SkillHeaderSelection>();
 	private generation = 0;
 	private restored = false;
 	private latestOrder = 0;
@@ -292,7 +298,7 @@ export class SkillDiscovery {
 	}
 
 	restoreSkillHeaders(
-		readSlot: (id: string) =>
+		readRecord: (id: string) =>
 			| {
 					readonly content: string | undefined;
 					readonly record: TransientRecordPayload | undefined;
@@ -303,9 +309,12 @@ export class SkillDiscovery {
 		this.restored = true;
 		if (this.selected.size > 0) return;
 		const eligible = this.deps.getEligibleSkills();
-		const restored: { skill: Skill; header: SkillHeader; section: SkillPromptSection; order: number }[] = [];
-		for (let slot = 1; slot <= MAX_DISCOVERED_SKILL_HEADERS; slot++) {
-			const prior = readSlot(String(slot));
+		const restored: (SkillHeaderSelection & { order: number })[] = [];
+		const ids = Array.from({ length: MAX_DISCOVERED_SKILL_HEADERS }, (_, index) => String(index + 1));
+		const eligibleByName = new Map(eligible.map((skill) => [skill.name, skill]));
+		for (const name of eligibleByName.keys()) ids.push(skillHeaderId(name));
+		for (const id of ids) {
+			const prior = readRecord(id);
 			const record = prior?.record as
 				| (TransientRecordPayload & { name?: unknown; sourceId?: unknown; order?: unknown })
 				| undefined;
@@ -318,18 +327,16 @@ export class SkillDiscovery {
 				record.order <= 0
 			)
 				continue;
-			const skill = eligible.find((candidate) => candidate.name === record.name);
-			if (!skill) continue;
+			const skill = eligibleByName.get(record.name);
+			if (!skill || (id.startsWith("skill-") && id !== skillHeaderId(skill.name))) continue;
 			const header = skillHeader(skill);
-			const section = headerSection(skill, header, slot, record.order);
+			const section = headerSection(skill, header, id, record.order);
 			if (section.discovery?.sourceId === record.sourceId && section.section === prior?.content) {
 				restored.push({ skill: { ...skill }, header, section, order: record.order });
 			}
 		}
 		for (const { order, ...entry } of restored.sort((left, right) => left.order - right.order)) {
-			this.selected.delete(entry.header.name);
-			this.selected.set(entry.header.name, entry);
-			this.headerProjection = undefined;
+			this.selectHeader(entry);
 			this.latestOrder = order;
 		}
 	}
@@ -606,18 +613,19 @@ export class SkillDiscovery {
 		if (existing && matchesSkillSource(existing.skill, skill)) {
 			return { candidates: [existing.header], ranking };
 		}
-		this.selected.delete(skill.name);
-		if (this.selected.size === MAX_DISCOVERED_SKILL_HEADERS) {
+		const header = skillHeader(skill);
+		const section = headerSection(skill, header, skillHeaderId(skill.name), ++this.latestOrder);
+		this.selectHeader({ skill: { ...skill }, header, section });
+		return { candidates: [header], ranking };
+	}
+
+	private selectHeader(entry: SkillHeaderSelection): void {
+		this.selected.delete(entry.header.name);
+		this.selected.set(entry.header.name, entry);
+		if (this.selected.size > MAX_DISCOVERED_SKILL_HEADERS) {
 			const oldest = this.selected.keys().next();
 			if (!oldest.done) this.selected.delete(oldest.value);
 		}
-		const occupied = new Set([...this.selected.values()].map((entry) => entry.section.recordId));
-		let slot = 1;
-		while (occupied.has(String(slot))) slot++;
-		const header = skillHeader(skill);
-		const section = headerSection(skill, header, slot, ++this.latestOrder);
-		this.selected.set(skill.name, { skill: { ...skill }, header, section });
 		this.headerProjection = undefined;
-		return { candidates: [header], ranking };
 	}
 }

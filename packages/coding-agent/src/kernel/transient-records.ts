@@ -328,6 +328,7 @@ function durableTransientContent(message: AgentMessage): string | undefined {
 
 /** The last full (non-pointer) record of one kind in a history, as reconciliation compares against it. */
 interface RecordedTransient {
+	readonly message: AgentMessage;
 	/** Its content without the superseding note; undefined for a record without string content. */
 	readonly content: string | undefined;
 	/** `details.digest` when the producer stored one. */
@@ -346,6 +347,7 @@ function storedTransientDigest(details: unknown): string | undefined {
 
 function recordedTransient(message: Extract<AgentMessage, { role: "custom" }>): RecordedTransient {
 	return {
+		message,
 		content: durableTransientContent(message),
 		storedDigest: storedTransientDigest(message.details),
 		record: readTransientRecordPayload(message.details),
@@ -398,7 +400,7 @@ const recordedKindIndexes = new PrefixFoldByFirstItem<AgentMessage, RecordedKind
  */
 export function recordedTransientKinds(
 	messages: readonly AgentMessage[],
-): ReadonlyMap<string, Pick<RecordedTransient, "content" | "record">> {
+): ReadonlyMap<string, Pick<RecordedTransient, "content" | "record" | "message">> {
 	return new Map(recordedKindIndexes.fold(messages));
 }
 

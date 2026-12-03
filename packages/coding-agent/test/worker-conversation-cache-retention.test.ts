@@ -1,10 +1,21 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getModel, Type } from "@caupulican/pi-ai";
 import { expect, it } from "vitest";
 import { WorkerConversationStore } from "../src/core/delegation/worker-conversation-store.ts";
+import {
+	prepareWorkerAttemptPrompt,
+	workerAttemptProviderTools,
+	workerCacheRetention,
+} from "../src/core/delegation/worker-system-prompt.ts";
+import {
+	projectWorkerAttemptTask,
+	reconcileWorkerTaskContext,
+} from "../src/core/delegation/worker-transcript-projection.ts";
 import { ownerOrchestrationHome, ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import type { AgentTool } from "../src/kernel/types.ts";
 
 it("weakly indexes worker cores while active views still share and fence the exact core", () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-worker-core-cache-"));
@@ -42,4 +53,85 @@ it("weakly indexes worker cores while active views still share and fence the exa
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("shares sibling affinity and keeps legacy worker guidance on resume", () => {
+	const model = getModel("openai", "gpt-4o");
+	if (!model) throw new Error("Expected the worker fixture model.");
+	const input = {
+		parentSessionId: "parent",
+		model,
+		toolSurface: { allowedTools: [] },
+		workerContextFiles: [],
+		laneCapability: undefined,
+	};
+	const first = prepareWorkerAttemptPrompt(
+		{ ...input, personaGuidance: "Read the glossary." },
+		"Inspect.",
+		[],
+		(context) => {
+			expect(context).toContain("Read the glossary.");
+			return true;
+		},
+	);
+	const second = prepareWorkerAttemptPrompt(
+		{ ...input, personaGuidance: "Report concisely." },
+		"Inspect.",
+		[],
+		() => true,
+	);
+	expect(first.systemPrompt).toBe(second.systemPrompt);
+	expect(first.promptCacheKey).toBe(second.promptCacheKey);
+	const legacy = { role: "user" as const, content: "Inspect.", timestamp: 1 };
+	const resumed = prepareWorkerAttemptPrompt(
+		{ ...input, personaGuidance: "Read the glossary." },
+		"Inspect.",
+		[],
+		() => reconcileWorkerTaskContext(undefined, legacy, "attempt", legacy.content, () => legacy.content) === true,
+	);
+	expect(resumed.systemPrompt).toContain("Read the glossary.");
+	expect(resumed.promptCacheKey).not.toBe(first.promptCacheKey);
+
+	const task = projectWorkerAttemptTask("attempt", legacy.content, undefined, "Read the glossary.");
+	expect(reconcileWorkerTaskContext(undefined, task, "attempt", legacy.content, () => undefined)).toBe(true);
+	expect(task.content).toContain("Read the glossary.");
+});
+
+it("requests extended retention only for qualifying reusable or tool-enabled openings", () => {
+	const history = [{ role: "user" as const, content: "x".repeat(4 * 4097), timestamp: 1 }];
+	expect(workerCacheRetention("", [], history, true)).toBe("long");
+	expect(workerCacheRetention("", [], history, false)).toBe("short");
+	expect(workerCacheRetention("", [], [], true)).toBe("short");
+	expect(workerCacheRetention("", [], [{ ...history[0]!, content: "x".repeat(4 * 4096) }], true)).toBe("short");
+});
+
+it("keeps a small harness disclosure eager and rejects oversized scoped context before persistence", () => {
+	const model = getModel("openai", "gpt-4o");
+	if (!model) throw new Error("Expected the worker fixture model.");
+	const tool = (name: string): AgentTool => ({
+		name,
+		label: name,
+		description: "Inspect the requested record. ".repeat(50),
+		parameters: Type.Object({}),
+		execute: async () => ({ content: [], details: undefined }),
+	});
+	const tools = [tool("tool_search"), ...Array.from({ length: 12 }, (_, index) => tool(`tool_${index}`))];
+	expect(workerAttemptProviderTools(model, tools)).toEqual(tools.slice(1));
+	expect(() =>
+		prepareWorkerAttemptPrompt(
+			{
+				parentSessionId: "parent",
+				model,
+				toolSurface: { allowedTools: [] },
+				workerContextFiles: [],
+				laneCapability: { class: "lean", systemPromptMaxChars: 500 },
+				personaGuidance: "x".repeat(501),
+			},
+			"Inspect.",
+			[],
+			() => {
+				throw new Error("Context was persisted.");
+			},
+		),
+	).toThrow(/worker task context exceeds/);
 });

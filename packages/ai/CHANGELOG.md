@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Fixed
+
+- Tool search loads deferred tools on demand. Supported Codex models can use native search.
+- Anthropic can cache tool definitions separately when there is room alongside existing conversation cache markers.
+
 ## [0.105.13] - 2026-12-02
 
 ### Fixed

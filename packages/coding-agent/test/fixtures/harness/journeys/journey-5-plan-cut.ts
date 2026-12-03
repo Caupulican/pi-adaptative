@@ -361,7 +361,9 @@ export async function runPlanCutPhase(world: HarnessWorld, scenario: PlanCutScen
 					? undefined
 					: fresh.session.backgroundLanes.getTaskRuntimeSnapshot()?.tasks[checkTaskId]?.task.role,
 			verifierMayChange: stepWriteAuthority(fresh.session, checkTaskId),
-			promptNamesTheStep: verifierPrompt.includes(`Subject task id: '${changeTaskId}'`),
+			promptNamesTheStep:
+				!verifierPrompt.includes("Subject task id:") &&
+				verifierTask.includes(`Subject task id: ${JSON.stringify(changeTaskId)}`),
 			subject: verifierTask.filter((line) => line.startsWith("Independently verify durable task ")),
 			subjectTask: verifierTask.slice(brief + 1).filter((line) => line.startsWith("Task: ")),
 			resumedTask: resumedTask.filter((line) => line.startsWith("Task: ")),

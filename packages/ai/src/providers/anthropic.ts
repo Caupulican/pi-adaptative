@@ -47,6 +47,7 @@ import { createToolNameMap, type IndexedToolNameMap, type ToolNameMap } from "..
 import {
 	type AnthropicCacheBoundary,
 	cacheBoundaryPrefixKey,
+	hasMultipleCacheBoundaries,
 	placeCacheBoundaryMarkers,
 } from "./anthropic-cache-boundary.ts";
 import { type AnthropicWireRow, prepareAnthropicHistory } from "./anthropic-history.ts";
@@ -1086,7 +1087,7 @@ function buildParams(
 			});
 		}
 	} else if (context.systemPrompt) {
-		// System-block marker: tools and system stay cached across per-turn head changes; a system change re-writes the tools too.
+		// Keep the system and its preceding tools warm across changes in the turn history.
 		params.system = [
 			{
 				type: "text",
@@ -1114,7 +1115,9 @@ function buildParams(
 			toolNameMap,
 			toolDisclosure,
 			compat.supportsEagerToolInputStreaming,
-			compat.supportsCacheControlOnTools && !isOAuthToken && !context.systemPrompt ? cacheControl : undefined,
+			compat.supportsCacheControlOnTools && (!context.systemPrompt || !hasMultipleCacheBoundaries(history.rows))
+				? cacheControl
+				: undefined,
 			options?.toolChoice && typeof options.toolChoice !== "string" ? options.toolChoice.name : undefined,
 		);
 	}

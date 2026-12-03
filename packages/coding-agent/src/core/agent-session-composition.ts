@@ -890,8 +890,8 @@ export function createSessionProviderRequestContext(
 		previewContextProjection: (messages) => pipeline.previewContextProjection(messages),
 		commitContextProjection: (projection) => pipeline.commitContextProjection(projection),
 		runMemoryRetrieval: (messages) => memory.runMemoryRetrieval(messages),
-		applyContextGc: (messages, writePayloads, frozenBelow) =>
-			pipeline.applyContextGc(messages, writePayloads, frozenBelow),
+		applyContextGc: (messages, writePayloads, frozenBelow, frame) =>
+			pipeline.applyContextGc(messages, writePayloads, frozenBelow, undefined, frame),
 		correlatePromptPolicyWithContextGc: (report, shadow) =>
 			pipeline.correlatePromptPolicyWithContextGc(report, shadow),
 		runPromptEnforcement: (messages, report, context) =>

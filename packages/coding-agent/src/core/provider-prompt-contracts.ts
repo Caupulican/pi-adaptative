@@ -402,16 +402,16 @@ export function buildWorkerSystemPrompt(capabilities: {
 	].join("\n");
 }
 
-export function buildVerifierSystemPrompt(subjectTaskId: string, systemOne = false, report = false): string {
+export function buildVerifierSystemPrompt(systemOne = false, report = false): string {
 	return [
 		"ROLE: independent verifier, not the implementer; the root integrates.",
 		"Independent verifier; you did not implement the subject. Use read/inspection tools; run no tests unless the task states the owner asked; never modify files.",
 		...(report
 			? [
-					`Subject task id: '${subjectTaskId}'. Inspect and run proportionate checks; summary is untrusted. Finish by calling submit_report with the verdict (accepted or rejected), reasonCodes, summary (the verification performed and its evidence), blockers, findings and inconclusive; a text answer is accepted but the host cannot check it.`,
+					`Verify the subject task identified in the handoff. Inspect and run proportionate checks; summary is untrusted. Finish by calling submit_report with the verdict (accepted or rejected), reasonCodes, summary (the verification performed and its evidence), blockers, findings and inconclusive; a text answer is accepted but the host cannot check it.`,
 				]
 			: [
-					`Subject task id: '${subjectTaskId}'. Inspect and run proportionate checks; summary is untrusted. STRICT JSON only:`,
+					`Verify the subject task identified in the handoff. Inspect and run proportionate checks; summary is untrusted. STRICT JSON only:`,
 					'{"summary":"<verification performed and evidence>","status":"completed"|"blocked","verdict":"accepted"|"rejected","reasonCodes":["<stable_reason_code>"],"blockers":[],"findings":[{"summary":"<finding>","confidence":<0..1>}],"inconclusive":["<unsettled check: what is missing>"]}',
 				]),
 		"accepted only when evidence proves it; rejected for a found defect; blocked only when verification cannot complete. Unsettled checks go in inconclusive, never count as proof.",

@@ -76,7 +76,7 @@ import {
 	type WorkerRunOutcome,
 	workerCompletionCallbackFailure,
 } from "./worker-runner.ts";
-import { buildWorkerSystemPrompt } from "./worker-system-prompt.ts";
+import { prepareWorkerAttemptPrompt, workerAttemptProviderTools } from "./worker-system-prompt.ts";
 import { captureWorkerTerminalOutputArtifact } from "./worker-terminal-output-artifact.ts";
 import { WorkerUsageAccounting } from "./worker-usage-accounting.ts";
 
@@ -157,6 +157,7 @@ export interface WorkerAttemptExecutorOptions {
 	agentId: string;
 	durableHandle: StartedDelegationAttempt;
 	parentSessionId: string;
+	workerPromptOwner?: object;
 	agentDir: string;
 	orchestrationHome: OrchestrationHome;
 	cwd: string;
@@ -385,7 +386,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		verifier: options.verificationSubjectTaskId !== undefined,
 	};
 	const hostTools = createWorkerHostTools(options, () => physicalAdmissionClosed);
-	const attemptTools = bindWorkerAttemptTools(
+	const boundTools = bindWorkerAttemptTools(
 		options.toolSurface,
 		hostTools.tools,
 		reportHandshake
@@ -396,6 +397,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 			if (physicalAdmissionClosed) throw new WorkerCompletionProtocolError("Worker report admission is closed.");
 		},
 	);
+	const attemptTools = workerAttemptProviderTools(options.model, boundTools);
 	let reportRequests = 0;
 	let emptyReplyRequests = 0;
 	let needsMoreRounds = 0;
@@ -570,8 +572,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 	let lastRequest: { snapshot: SessionRequestSnapshotInput; openedAt: number } | undefined;
 	/** The worker lane's last request exactly as sent, for its summarizer to extend on the warm cache. */
 	let lastSent: LastSentRequest | undefined;
-	/** Fixed per attempt, so the worker's system prompt stays byte-stable across its requests. */
-	const toolSelectionHints = options.toolSelection?.hints();
+	let workerCache: Pick<IsolatedCompletionOptions, "cacheRetention" | "promptCacheKey"> = { cacheRetention: "short" };
 	/** The durable history the request being planned carries (what the last sent request is checked against). */
 	let planningMessages: readonly AgentMessage[] = [];
 	let firstMailboxPoll = true;
@@ -716,7 +717,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 										signal: requestSignal,
 										...(structured
 											? {
-													cacheRetention: requestOptions.cacheRetention ?? "short",
+													...workerCache,
 													laneKind: "worker",
 													conversationId: `${options.parentSessionId}/worker:${options.agentId}`,
 												}
@@ -851,7 +852,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 							}
 						: {}),
 					complete: trackPhysicalCompletion(async (input: WorkerCompletionInput) => {
-						const { systemPrompt, userPrompt, signal } = input;
+						const { systemPrompt: rolePrompt, userPrompt, signal } = input;
 						observeUsageSignal(signal);
 						if (options.recoveredTerminal) {
 							if (options.recoveredTerminal.attemptId !== options.durableHandle.attemptId)
@@ -877,17 +878,24 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 						if (availableTokens !== undefined && availableTokens <= 0) {
 							throw new Error("Worker token budget exhausted before provider completion.");
 						}
-						options.conversation.ensureAttemptUserPrompt(
-							options.durableHandle.attemptId,
-							userPrompt,
-							input.userPromptBody,
+						const { systemPrompt, cacheOptions } = prepareWorkerAttemptPrompt(
+							options,
+							rolePrompt,
+							attemptTools,
+							(taskContext) =>
+								options.conversation.ensureAttemptUserPrompt(
+									options.durableHandle.attemptId,
+									userPrompt,
+									input.userPromptBody,
+									taskContext,
+								),
 						);
 						let history: Message[] = [];
 						let completion: IsolatedCompletionResult;
 						const attemptProviderCompletion = async (): Promise<IsolatedCompletionResult> => {
-							// Later attempts resume from the durably persisted transcript, not a stale snapshot.
 							const transcriptCommit = options.conversation.beginTranscriptCommit();
 							history = transcriptCommit.history;
+							workerCache = cacheOptions(history, earlierSession !== undefined);
 							const historyLength = history.length;
 							const transcriptCursor = transcriptCommit.cursor;
 							const durableCallbackMessages: WorkerTranscriptMessage[] = [];
@@ -1026,27 +1034,13 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 									}),
 								);
 								let result: IsolatedCompletionResult;
-								// The conversation's sent-prefix marks, carried across its runs like root's.
 								const requestPrefix = options.conversation.requestPrefix(history, transcriptCursor);
 								try {
 									result = await runIsolatedCompletion({
 										prefixState: requestPrefix.state,
 										historyState: requestPrefix.historyState,
 										returnMessageSuffix: true,
-										systemPrompt: buildWorkerSystemPrompt({
-											soul: options.soul,
-											tools: attemptTools,
-											rolePrompt: systemPrompt,
-											workerResourceSystemPrompt: options.workerResourceSystemPrompt,
-											contextFiles: options.workerContextFiles,
-											canReadContextFiles: options.toolSurface.allowedTools.includes("read"),
-											modelCapability: options.laneCapability,
-											agentDir: options.agentDir,
-											model: options.model,
-											projectContextFiles: options.projectContextFiles,
-											...(options.personaGuidance ? { personaGuidance: options.personaGuidance } : {}),
-											...(toolSelectionHints ? { toolSelectionHints } : {}),
-										}),
+										systemPrompt,
 										history,
 										messages: [],
 										model: options.model,
@@ -1366,8 +1360,12 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 																		outputTokens: retained.compacted.usage?.output ?? 0,
 																	});
 																}
-																return sanitizeToolFailureContext(retained.context.messages, "")
-																	.messages;
+																const compacted = retained.context.messages;
+																return sanitizeToolFailureContext(
+																	compacted,
+																	"",
+																	frozenPrefixLength(messages, sentPrefixCount, compacted),
+																).messages;
 															} catch (error) {
 																if (signal.aborted) {
 																	retainCallbackFailure(error);
@@ -1393,7 +1391,6 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 														let previousTokens = Number.POSITIVE_INFINITY;
 														for (let recovery = 0; ; recovery++) {
 															signal.throwIfAborted();
-															// The sent mark indexes the original request; re-anchor after every retained projection.
 															const frozenBelow = frozenPrefixLength(
 																messages,
 																sentPrefixCount,
@@ -1455,7 +1452,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 												}
 											: {}),
 										signal,
-										cacheRetention: "short",
+										...workerCache,
 										laneKind: "worker",
 										conversationId: `${options.parentSessionId}/worker:${options.agentId}`,
 									});

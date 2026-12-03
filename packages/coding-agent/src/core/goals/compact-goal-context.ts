@@ -172,6 +172,7 @@ export function stripHistoricalGoalContinuationPayloads(
 	messages: AgentMessage[],
 	state: GoalState | undefined,
 	projection: GoalContextProjection = captureGoalContextProjection(messages),
+	sentPrefixCount = 0,
 ): { filtered: AgentMessage[]; active: boolean; routedContext?: RoutedGoalContext; hasMatchingTrigger: boolean } {
 	const active = state !== undefined && isGoalExecutionActive(state.status);
 	const routedContext =
@@ -185,7 +186,8 @@ export function stripHistoricalGoalContinuationPayloads(
 	let filtered = messages;
 	if (first >= 0) {
 		const kept = messages.filter(
-			(message, index) => index === keepTriggerIndex || !isGoalContinuationPayload(message),
+			(message, index) =>
+				index < sentPrefixCount || index === keepTriggerIndex || !isGoalContinuationPayload(message),
 		);
 		if (kept.length !== messages.length) filtered = kept;
 	}
@@ -193,7 +195,7 @@ export function stripHistoricalGoalContinuationPayloads(
 }
 
 /**
- * Strip every historical goal continuation payload and offer one current compact projection as a
+ * Strip unfrozen historical goal continuation payloads and offer one current compact projection as a
  * host transient. The request planner records the projection durably when it changes and leaves
  * earlier records where they were; context GC packs the superseded ones.
  */
@@ -201,11 +203,13 @@ export function injectCompactGoalContext(
 	messages: AgentMessage[],
 	state: GoalState | undefined,
 	projection: GoalContextProjection = captureGoalContextProjection(messages),
+	sentPrefixCount = 0,
 ): AgentMessage[] {
 	const { filtered, active, routedContext, hasMatchingTrigger } = stripHistoricalGoalContinuationPayloads(
 		messages,
 		state,
 		projection,
+		sentPrefixCount,
 	);
 	if (!active || !state) return filtered;
 	return [

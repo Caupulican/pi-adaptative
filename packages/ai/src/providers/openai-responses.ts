@@ -236,7 +236,10 @@ function buildParams(model: Model<"openai-responses">, context: Context, options
 		instructions: useXaiCliFormat ? undefined : buildResponsesInstructions(context),
 		input: messages,
 		stream: true,
-		prompt_cache_key: cacheRetention === "none" ? undefined : clampOpenAIPromptCacheKey(options?.sessionId),
+		prompt_cache_key:
+			cacheRetention === "none"
+				? undefined
+				: clampOpenAIPromptCacheKey(options?.promptCacheKey ?? options?.sessionId),
 		...(isGpt56
 			? {
 					prompt_cache_options:

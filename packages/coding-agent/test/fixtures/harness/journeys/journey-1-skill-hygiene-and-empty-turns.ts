@@ -262,7 +262,10 @@ export async function runJourney1SkillHygieneAndEmptyTurnsPhase(world: HarnessWo
 	const observedDiscoveredTurn2: string[] = [];
 	const extractDiscoveredNames = (request: ScriptedRequest): string[] => {
 		const wire = JSON.stringify(request.context.messages);
-		return Array.from(wire.matchAll(/DISCOVERED SKILL \[\d+\] \\"(j1-alpha-[^"\\]+)\\"/g), (m) => m[1]!);
+		return Array.from(
+			wire.matchAll(/DISCOVERED SKILL \[(?:\d+|skill-[^\]]+)\] \\"(j1-alpha-[^"\\]+)\\"/g),
+			(m) => m[1]!,
+		);
 	};
 	const longDesc = "Deploy pipeline ".repeat(20).trim();
 	const longBody = Array.from({ length: ADVISORY_MAX_SKILL_LINES + 5 }, (_, idx) => `Step ${idx + 1}`).join("\n");

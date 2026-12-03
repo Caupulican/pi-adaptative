@@ -127,7 +127,9 @@ import { WorkerRequestPrefix } from "./worker-request-prefix.ts";
 import { equalWorkerTranscriptValues } from "./worker-transcript-equality.ts";
 import {
 	boundedTranscriptJsonBytes,
+	projectWorkerAttemptTask,
 	projectWorkerTranscriptForInspection,
+	reconcileWorkerTaskContext,
 	workerRecoveryEntryCharge,
 } from "./worker-transcript-projection.ts";
 import { WorkerTranscriptProviderHistory } from "./worker-transcript-provider-history.ts";
@@ -1327,13 +1329,8 @@ export class WorkerConversation {
 		return previous;
 	}
 
-	/**
-	 * Persist the authoritative task prompt once inside its durable attempt boundary. The boundary,
-	 * rather than provider-history length, is the idempotency owner: inherited birth messages and
-	 * queued mailbox controls may already exist, while a crash after append must not duplicate the
-	 * prompt on resume.
-	 */
-	ensureAttemptUserPrompt(attemptId: string, prompt: string, body?: WorkerControlBody): void {
+	/** Reconcile the task inside its durable attempt boundary and report whether its context is on the row. */
+	ensureAttemptUserPrompt(attemptId: string, prompt: string, body?: WorkerControlBody, taskContext?: string): boolean {
 		const normalizedAttemptId = assertAttemptUsageId(attemptId);
 		if (!prompt.trim()) throw new TypeError("Worker attempt prompt is required.");
 		this.beginAttemptUsage(normalizedAttemptId);
@@ -1341,17 +1338,17 @@ export class WorkerConversation {
 		if (boundaryIndex < 0) throw new Error("Worker attempt prompt boundary was not persisted.");
 		const nextBoundaryIndex = attemptUsageBoundaryIndex(this.sessionManager, undefined, boundaryIndex + 1);
 		const endIndex = nextBoundaryIndex < 0 ? this.sessionManager.getEntryCount() : nextBoundaryIndex;
-		let matches = 0;
+		let hasTaskContext: boolean | undefined;
 		visitWorkerSessionEntries(this.sessionManager, boundaryIndex + 1, endIndex, (entry) => {
-			if (entry?.type === "message" && entry.message.role === "user" && exactUserText(entry.message) === prompt) {
-				matches += 1;
-			}
+			if (entry?.type !== "message" || entry.message.role !== "user") return;
+			hasTaskContext = reconcileWorkerTaskContext(hasTaskContext, entry.message, normalizedAttemptId, prompt, () =>
+				exactUserText(entry.message),
+			);
 		});
-		if (matches > 1) throw new Error("Worker attempt prompt appears more than once in its durable boundary.");
-		if (matches === 1) return;
-		const task: Message = { role: "user", content: prompt, timestamp: Date.now() };
-		stampWorkerControl(task, { v: 1, k: "task", id: normalizedAttemptId, ...(body ? { body } : {}) });
+		if (hasTaskContext !== undefined) return hasTaskContext;
+		const task = projectWorkerAttemptTask(normalizedAttemptId, prompt, body, taskContext);
 		this.appendSessionEntry((sessionManager) => sessionManager.appendMessage(task));
+		return true;
 	}
 
 	/**

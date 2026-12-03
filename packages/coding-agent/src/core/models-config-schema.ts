@@ -107,7 +107,11 @@ export const OpenAICompletionsCompatSchema = Type.Object({
 
 export const OpenAIResponsesCompatSchema = Type.Object(SessionAffinityCompatFields);
 
+const nativeToolSearchCompat = { supportsToolSearch: Type.Optional(Type.Boolean()) };
+const OpenAICodexResponsesCompatSchema = Type.Object(nativeToolSearchCompat);
+
 export const AnthropicMessagesCompatSchema = Type.Object({
+	...nativeToolSearchCompat,
 	supportsEagerToolInputStreaming: Type.Optional(Type.Boolean()),
 	supportsLongCacheRetention: Type.Optional(Type.Boolean()),
 	sendSessionAffinityHeaders: Type.Optional(Type.Boolean()),
@@ -119,6 +123,7 @@ export const AnthropicMessagesCompatSchema = Type.Object({
 export const ProviderCompatSchema = Type.Union([
 	OpenAICompletionsCompatSchema,
 	OpenAIResponsesCompatSchema,
+	OpenAICodexResponsesCompatSchema,
 	AnthropicMessagesCompatSchema,
 ]);
 

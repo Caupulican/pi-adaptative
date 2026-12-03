@@ -12,6 +12,7 @@
 		"packages/coding-agent/test/session-shutdown.test.ts",
 		"packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts",
 		"packages/coding-agent/test/skill-header-discovery.test.ts",
-		"packages/coding-agent/test/state-store-retention.test.ts"
+		"packages/coding-agent/test/state-store-retention.test.ts",
+		"packages/coding-agent/test/worker-conversation-cache-retention.test.ts"
 	]
 }

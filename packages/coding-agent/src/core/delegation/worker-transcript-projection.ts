@@ -1,7 +1,12 @@
-import type { Message } from "@caupulican/pi-ai";
+import type { Message, UserMessage } from "@caupulican/pi-ai";
 import { measureJsonStringUtf8Bytes } from "../../kernel/provider-request-estimator.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
-import { parseWorkerControlRecord } from "../../kernel/worker-control-stamp.ts";
+import {
+	parseWorkerControlRecord,
+	stampWorkerControl,
+	type WorkerControlBody,
+	workerControlOf,
+} from "../../kernel/worker-control-stamp.ts";
 import { INLINE_WORKER_MESSAGE_CHARS } from "./worker-agent-message-options.ts";
 
 /** Inspection excludes provider replay signatures, never similarly named user/tool arguments. */
@@ -115,4 +120,32 @@ export function workerRecoveryEntryCharge(
 	// The range excludes both the prompt framing and file grants that follow the request.
 	const encodedBodyBytes = measureJsonStringUtf8Bytes(content.slice(body.from, body.to)) - 2;
 	return { bytes: size - encodedBodyBytes, bodyChars: chars };
+}
+
+/** Recognize an attempt's durable task and whether it already carries its admitted context. */
+export function reconcileWorkerTaskContext(
+	previous: boolean | undefined,
+	message: UserMessage,
+	attemptId: string,
+	prompt: string,
+	legacyText: () => string | undefined,
+): boolean | undefined {
+	const stamp = workerControlOf(message);
+	const match = stamp ? stamp.k === "task" && stamp.id === attemptId : legacyText() === prompt;
+	if (!match) return previous;
+	if (previous !== undefined) throw new Error("Worker attempt prompt appears more than once in its durable boundary.");
+	return stamp?.taskContext === true;
+}
+
+/** Materialize the authoritative worker task message once for its durable attempt boundary. */
+export function projectWorkerAttemptTask(
+	attemptId: string,
+	prompt: string,
+	body: WorkerControlBody | undefined,
+	taskContext: string | undefined,
+): UserMessage {
+	const content = taskContext ? `${prompt}\n\nCONTEXT FOR THIS TASK\n${taskContext}` : prompt;
+	const task: UserMessage = { role: "user", content, timestamp: Date.now() };
+	stampWorkerControl(task, { v: 1, k: "task", id: attemptId, taskContext: true, ...(body ? { body } : {}) });
+	return task;
 }
