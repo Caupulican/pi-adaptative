@@ -96,7 +96,8 @@ deferred tools keep their granted declarations eager and omit the synthetic sear
 A same-lane compaction reads tool activations from the live transcript even when its summarized
 messages are pruned. The checkpoint carries ordered activations from the replaced history across
 resume. Current grants decide which declarations it can send. A summarizer reuses a sent prefix
-only while the live instructions and tool declarations match.
+only while the live instructions and tool declarations match. A Codex Responses model with
+`supportsToolSearch: false` uses harness search when the tool set qualifies for deferred disclosure.
 Enforced by: packages/coding-agent/test/request-snapshot-fingerprints.test.ts; packages/coding-agent/test/worker-conversation-cache-retention.test.ts; packages/coding-agent/test/compaction-sent-context.test.ts
 
 **Worker cache routing is shared independently of transcript ownership.** Sibling workers share

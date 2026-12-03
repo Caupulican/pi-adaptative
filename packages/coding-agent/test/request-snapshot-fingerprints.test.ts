@@ -1,4 +1,4 @@
-import { getModel, Type } from "@caupulican/pi-ai";
+import { getModels, Type } from "@caupulican/pi-ai";
 import { materializeProviderRequest } from "@caupulican/pi-ai/stream";
 import type { Model } from "@caupulican/pi-ai/types";
 import { describe, expect, it } from "vitest";
@@ -307,7 +307,7 @@ describe("request prefix proof for replaceable request-only projections", () => 
 		expect(compareRequestPrefix(previous, mutatedHistory, []).toolSchemaDisclosureExpansion).toBeUndefined();
 	});
 	it("keeps schemas deferred before search and respects the Daybreak capability override", () => {
-		const codexBase = getModel("openai-codex", "gpt-5.3-codex");
+		const codexBase = getModels("openai-codex").find((entry) => entry.api === "openai-codex-responses");
 		if (!codexBase) throw new Error("Expected the Codex fixture model.");
 		const codex: Model<"openai-codex-responses"> = {
 			...codexBase,
