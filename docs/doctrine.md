@@ -66,18 +66,20 @@ estimated from turn messages alone. The re-prefill price includes the frame when
 proof that the same frame is already present on its provider lane.
 Workers price at most 12 remaining requests. A superseded host record below the sent mark must
 save at least 2,000 characters and meet the configured minimum savings before it can move the
-batch's earliest index. Every verdict is recorded as a `gc_pack` cache decision. Without
-established positive re-prefill cost the sent prefix stays as sent. A
-declined batch stays as sent and is offered again, larger, at the next crossing; a message packed once
+batch's earliest index. A grid crossing requires a nonzero recent window and an effective stride
+greater than one. Every verdict is recorded as a `gc_pack` cache decision. Without established
+positive re-prefill cost the sent prefix stays as sent. A declined batch stays as sent and is
+offered again, larger, at the next crossing; a message packed once
 stays packed while frozen. Rewrites therefore happen at most once per stride, never per turn and never
 because a run started; the long-session gate counts them against the number of crossings instead of a
 flat append share. Compaction summarizes the packed projection, and a deterministic checkpoint is
 recorded as `fallback` with its cause, never `success`.
-Enforced by: packages/coding-agent/src/core/context-gc.ts; packages/coding-agent/src/core/memory/continuous-chat-projection.ts; packages/coding-agent/test/continuous-chat-provider-history.test.ts
+Enforced by: packages/coding-agent/src/core/context-gc.ts; packages/coding-agent/src/core/memory/continuous-chat-projection.ts; packages/coding-agent/test/context-gc-policy-snapshot.test.ts; packages/coding-agent/test/continuous-chat-provider-history.test.ts
 
 **Continuous-chat extensions preserve delivered skill records and prior arrivals.** A discovered
 skill has a stable record identity and rides in the turn body. A fresh frame can replay the
-exact unchanged journal record after the turn opens without adding another journal row. An accepted
+exact unchanged journal record after the turn opens without adding another journal row. Replay
+uses an immutable snapshot tied to the original record's revision. An accepted
 extension carries its prior headers forward and appends only changes or clears. An unexplained
 disappearance or authority change requires a fresh frame. A tail-only parent-input wake can
 extend an accepted frame. An empty error or abort can retain it only with the same provider and

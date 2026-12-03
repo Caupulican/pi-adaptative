@@ -416,7 +416,7 @@ export function createContinuousChatPlanWrapper(
 			handle,
 			records,
 			wire: carriedHeadWire(records, legendBlocks),
-			skillReplay: plan.discoveredSkillReplay ?? [],
+			skillReplay: (plan.discoveredSkillReplay ?? []).map((record) => immutableHistoryMessage(record) ?? record),
 			stateText,
 			model: request.model,
 			account: request.providerAccountKey,

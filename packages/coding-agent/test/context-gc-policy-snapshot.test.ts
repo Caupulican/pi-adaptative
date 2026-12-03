@@ -415,21 +415,24 @@ it("omits tiny superseded host records from a frozen rewrite batch", () => {
 		createCustomMessage(kind, content, false, { superseding: true }, new Date(0).toISOString());
 	const tiny = makeRecord("small-context", "t".repeat(880));
 	const large = makeRecord("large-context", "l".repeat(4200));
+	let rewriteOffers = 0;
 	const result = applyContextGc(
 		[tiny, large, makeRecord("small-context", "Current"), makeRecord("large-context", "Current")],
 		{
 			enabled: true,
-			preserveRecentMessages: 0,
+			preserveRecentMessages: 2,
 			packStrideMessages: 2,
 			minToolResultChars: 200,
 			frozenBelow: 2,
 			writePayloads: false,
 			admitSentPrefixRewrite: (batch) => {
+				rewriteOffers++;
 				expect(batch).toMatchObject({ earliestIndex: 1, packCount: 1 });
 				return { admit: true, reason: "fixture" };
 			},
 		},
 	);
+	expect(rewriteOffers).toBe(1);
 	expect(result.messages[0]).toBe(tiny);
 	expect(result.messages[1]).not.toBe(large);
 	expect(result.report.records).toHaveLength(1);
