@@ -43,6 +43,7 @@ import {
 	wrapToolWithCredentialExposureGuard,
 } from "../secrets/credential-exposure-guard.ts";
 import { createCredentialPathPolicy } from "../secrets/native-credential-path-probe.ts";
+import { fenceToolOutput } from "../security/untrusted-boundary.ts";
 import { matchesResourceProfilePattern } from "../settings/settings-rules.ts";
 import type { CodeModeSettings } from "../settings/settings-schema.ts";
 import { wrapToolWithVerification } from "../system-one/session-verification-host.ts";
@@ -67,6 +68,8 @@ import { disposeShellExecutionSessionAndWait } from "../tools/shell-execution-se
 import { createToolSchemaSearchDefinition } from "../tools/tool_search.ts";
 import { wrapToolDefinition } from "../tools/tool-definition-wrapper.ts";
 import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
+import { createWebSearchTool } from "../tools/web-search.ts";
+import { createWebFetchTool } from "../tools/webfetch.ts";
 import { createWriteTool } from "../tools/write.ts";
 import type { CapabilityEnvelope } from "./contracts.ts";
 import { type LaneShellFacts, laneReadOnlyShellScope, laneReadRoots, laneRunsOffline } from "./lane-shell-scope.ts";
@@ -124,6 +127,7 @@ export interface SharedLaneToolOptions {
 	readonly artifactStore?: ArtifactStore;
 }
 
+const WEB_LANE_TOOL_NAMES = ["webfetch", "web_search"] as const;
 const READ_ONLY_LANE_TOOL_NAMES = ["read", "grep", "find", "ls", "repo_read", LOOKUP_TOOL_NAME] as const;
 const WRITE_LANE_TOOL_NAMES = ["write", "edit"] as const;
 const PYTHON_LANE_TOOL_NAME = "python" as const;
@@ -368,6 +372,8 @@ function createLaneTools(
 		["find", () => createFindTool(cwd, { ...shared.find, ...packing })],
 		["ls", () => createLsTool(cwd, shared.ls)],
 		["repo_read", () => createRepoReadTool(cwd, shared.repoRead)],
+		["webfetch", () => createWebFetchTool(cwd, packing)],
+		["web_search", () => createWebSearchTool(packing)],
 		...(nestedHost
 			? [[LOOKUP_TOOL_NAME, () => wrapToolDefinition(createLookupToolDefinition(nestedHost, names))] as const]
 			: []),
@@ -502,7 +508,16 @@ function createLaneTools(
 					nativeTool: factory !== undefined,
 				})
 			: privateGuarded;
-		return [guarded];
+		return [
+			wrapToolExecution(guarded, (executor) => ({
+				...executor,
+				async execute(...args) {
+					const result = await executor.execute(...args);
+					const content = fenceToolOutput(name, result.content);
+					return content === result.content ? result : { ...result, content };
+				},
+			})),
+		];
 	});
 }
 
@@ -529,6 +544,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 		options.toolManifests?.some((manifest) => manifest.toolName === TOOL_SCHEMA_SEARCH_NAME) === true;
 	const builtInCandidateNames = [
 		...READ_ONLY_LANE_TOOL_NAMES,
+		...WEB_LANE_TOOL_NAMES.filter((name) => options.toolManifests?.some((manifest) => manifest.toolName === name)),
 		...(options.sharedToolOptions?.codeMode?.enabled !== false ? CODEMODE_PROMPT_TOOL_NAMES : []),
 		...(schemaSearchCapable ? [TOOL_SCHEMA_SEARCH_NAME] : []),
 		...(options.memoryBroker ? WORKER_MEMORY_BROKER_TOOL_NAMES : []),
@@ -859,7 +875,10 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 				finish: async (result, isError) => {
 					const notes = settle(result);
 					return {
-						content: [...result.content, ...notes.map((text) => ({ type: "text" as const, text }))],
+						content: [
+							...fenceToolOutput(call.toolName, result.content),
+							...notes.map((text) => ({ type: "text" as const, text })),
+						],
 						details: result.details,
 						isError,
 					};

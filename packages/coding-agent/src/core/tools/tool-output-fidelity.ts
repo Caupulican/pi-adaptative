@@ -1,5 +1,5 @@
 /** Normalize producer clipping and reduction metadata before it crosses tool or persistence boundaries. */
-import { getToolResultArtifactId } from "../context/context-tool-result.ts";
+import { getToolResultArtifactIds, MAX_TOOL_RESULT_ARTIFACT_IDS } from "../context/context-tool-result.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import type { OutputReductionDetails } from "./output-reduction-types.ts";
 
@@ -11,6 +11,7 @@ type ReductionReceipt = Pick<
 export interface ToolOutputFidelity {
 	clipped?: true;
 	artifactId?: string;
+	artifactIds?: readonly string[];
 	outputReduction?: ReductionReceipt;
 	stderrReduction?: ReductionReceipt;
 }
@@ -49,14 +50,15 @@ function artifactReference(value: unknown): string | undefined {
 
 function toolOutput(
 	clipped: boolean,
-	artifactId: string | undefined,
+	artifactIds: readonly string[],
 	outputReduction: ReductionReceipt | undefined,
 	stderrReduction: ReductionReceipt | undefined,
 ): ToolOutputFidelity | undefined {
 	if (!clipped && !outputReduction && !stderrReduction) return undefined;
 	return {
 		...(clipped ? { clipped: true } : {}),
-		...(artifactId ? { artifactId } : {}),
+		...(artifactIds[0] ? { artifactId: artifactIds[0] } : {}),
+		...(artifactIds.length > 1 ? { artifactIds } : {}),
 		...(outputReduction ? { outputReduction } : {}),
 		...(stderrReduction ? { stderrReduction } : {}),
 	};
@@ -64,11 +66,17 @@ function toolOutput(
 
 export function parseToolOutputFidelity(value: unknown): ToolOutputFidelity | undefined {
 	if (!isPlainRecord(value) || (value.clipped !== undefined && value.clipped !== true)) return undefined;
-	const artifactId = artifactReference(value.artifactId);
-	if (value.artifactId !== undefined && !artifactId) return undefined;
+	if (value.artifactId !== undefined && !artifactReference(value.artifactId)) return undefined;
+	if (
+		value.artifactIds !== undefined &&
+		(!Array.isArray(value.artifactIds) ||
+			value.artifactIds.length > MAX_TOOL_RESULT_ARTIFACT_IDS ||
+			!value.artifactIds.every(artifactReference))
+	)
+		return undefined;
 	return toolOutput(
 		value.clipped === true,
-		artifactId,
+		getToolResultArtifactIds(value),
 		reductionReceipt(value.outputReduction),
 		reductionReceipt(value.stderrReduction),
 	);
@@ -76,7 +84,7 @@ export function parseToolOutputFidelity(value: unknown): ToolOutputFidelity | un
 
 export function toolOutputFidelityFromResult(tool: string, details: unknown): ToolOutputFidelity | undefined {
 	if (!isPlainRecord(details)) return undefined;
-	const artifactId = artifactReference(getToolResultArtifactId(details));
+	const artifactIds = getToolResultArtifactIds(details).filter((id) => artifactReference(id) !== undefined);
 	const truncated = (value: unknown) => isPlainRecord(value) && value.truncated === true;
 	const directory = tool === "read" && isPlainRecord(details.directory) ? details.directory : undefined;
 	const shell = tool === "bash" || tool === "powershell";
@@ -89,7 +97,7 @@ export function toolOutputFidelityFromResult(tool: string, details: unknown): To
 		(tool === "read" &&
 			isPlainRecord(details.lineWindow) &&
 			isNonNegativeSafeInteger(details.lineWindow.nextColumn)) ||
-		artifactId !== undefined ||
+		artifactIds.length > 0 ||
 		details.truncated === true ||
 		details.linesTruncated === true ||
 		(typeof details.matchLimitReached === "number" && details.matchLimitReached > 0) ||
@@ -121,7 +129,7 @@ export function toolOutputFidelityFromResult(tool: string, details: unknown): To
 			outputReduction = reductionReceipt(details.outputReduction);
 			break;
 	}
-	return toolOutput(clipped, artifactId, outputReduction, stderrReduction);
+	return toolOutput(clipped, artifactIds, outputReduction, stderrReduction);
 }
 
 /** A read can resume at a producer-owned source position, even when its returned text has a footer. */

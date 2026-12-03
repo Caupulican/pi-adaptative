@@ -32,6 +32,7 @@ export function getDefaultActiveToolNames(_platform: NodeJS.Platform = process.p
 		...CODEMODE_PROMPT_TOOL_NAMES,
 		TOOL_SCHEMA_SEARCH_NAME,
 		"webfetch",
+		"web_search",
 		"decision_ledger_read",
 		"image_generate",
 		"skill",

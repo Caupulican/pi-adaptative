@@ -3,6 +3,7 @@
  */
 
 import { type AgentToolFailureReceipt, readAgentToolFailureReceipt } from "../../kernel/tool-failure-receipt.ts";
+import type { ToolOutputFidelity } from "../tools/tool-output-fidelity.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { MAX_CODEMODE_CALLS, type ToolErrorKind } from "./limits.ts";
 
@@ -82,7 +83,6 @@ export const CODEMODE_READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"ls",
 	"repo_read",
 	"webfetch",
-	"websearch",
 	"web_search",
 	"search",
 	"artifact_retrieve",
@@ -145,6 +145,7 @@ export interface CodeModeTraceEntry {
 	readonly outcome: CodeModeOutcome;
 	readonly ms: number;
 	readonly reason?: string;
+	readonly producer?: ToolOutputFidelity;
 }
 
 export interface CodeModeReport {

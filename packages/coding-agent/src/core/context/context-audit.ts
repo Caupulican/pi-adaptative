@@ -37,7 +37,7 @@ import {
 	estimateTokensFromText,
 } from "./context-item.ts";
 import { evaluateRetentionEligibility, type RetentionEligibility } from "./context-retention.ts";
-import { getToolResultArtifactId, getToolResultText, isPromptPolicyEnforced } from "./context-tool-result.ts";
+import { getToolResultArtifactIds, getToolResultText, isPromptPolicyEnforced } from "./context-tool-result.ts";
 import { evaluateHardConstraints } from "./policy-engine.ts";
 import type { HardConstraintFlags, PolicyFeatures, PolicyHardConstraintCode } from "./policy-types.ts";
 import type { SessionToolResultEntrySnapshot } from "./session-tool-result-entries.ts";
@@ -56,6 +56,7 @@ export interface ContextAuditItemReport {
 	/** The source toolResult message's own id and position, always available (unlike refs). */
 	toolCallId: string;
 	messageIndex: number;
+	artifactIds?: readonly string[];
 	/** Coarse, store-free eligibility from context-retention.ts (treats any ref as retrievable). */
 	retention: RetentionEligibility;
 	/** Store-aware hard-constraint codes for keep_raw; always empty (no evaluated action restricts it), included for reportability. */
@@ -89,7 +90,7 @@ interface AuditToolIdentity {
 
 interface ToolRow extends AuditToolIdentity {
 	toolName: string;
-	artifactId: string | undefined;
+	artifactIds: readonly string[];
 	tokenEstimate: number;
 	byteEstimate: number;
 }
@@ -103,7 +104,7 @@ function measureToolResult(message: ToolResultMessage, messageIndex: number): To
 		toolCallId: message.toolCallId,
 		toolName: message.toolName,
 		messageIndex,
-		artifactId: getToolResultArtifactId(message.details),
+		artifactIds: getToolResultArtifactIds(message.details),
 		tokenEstimate: estimateTokensFromText(text),
 		byteEstimate: estimateByteLength(text),
 	};
@@ -112,12 +113,13 @@ function measureToolResult(message: ToolResultMessage, messageIndex: number): To
 function buildToolOutputItem(
 	row: ToolRow,
 	turnIndex: number,
-	artifact: ContextArtifactRef | undefined,
+	artifacts: readonly ContextArtifactRef[],
 	sessionEntryId: string | undefined,
 ): BuiltToolOutputItem {
 	const { messageIndex } = row;
+	const [artifact, ...additionalArtifacts] = artifacts;
 	let primaryRef: ContextEvidenceRef | undefined = artifact && { type: "artifact", ref: { ...artifact } };
-	const evidenceRefs: ContextEvidenceRef[] = [];
+	const evidenceRefs: ContextEvidenceRef[] = additionalArtifacts.map((ref) => ({ type: "artifact", ref: { ...ref } }));
 	if (sessionEntryId) {
 		const transcriptRef: ContextEvidenceRef = {
 			type: "transcript",
@@ -145,7 +147,7 @@ function buildToolOutputItem(
 		byteEstimate: row.byteEstimate,
 	};
 
-	return { item, hasResolvedArtifact: artifact !== undefined };
+	return { item, hasResolvedArtifact: artifacts.length > 0 && artifacts.length === row.artifactIds.length };
 }
 
 /**
@@ -201,6 +203,13 @@ function buildHardConstraintFlags(built: BuiltToolOutputItem, artifactStoreAvail
 	};
 }
 
+function resolvedToolArtifacts(
+	row: ToolRow,
+	refs: ReadonlyMap<string, ContextArtifactRef> | undefined,
+): ContextArtifactRef[] {
+	return refs ? row.artifactIds.flatMap((id) => refs.get(id) ?? []) : [];
+}
+
 /** Build the ContextItem for a single toolResult message, for direct unit testing. */
 export function buildToolResultContextItem(
 	message: ToolResultMessage,
@@ -211,7 +220,10 @@ export function buildToolResultContextItem(
 	return buildToolOutputItem(
 		row,
 		options.turnIndex,
-		row.artifactId ? options.artifactStore?.readRef(row.artifactId) : undefined,
+		resolvedToolArtifacts(
+			row,
+			options.artifactStore ? readArtifactRefs(options.artifactStore, new Set(row.artifactIds)) : undefined,
+		),
 		options.sessionEntryIdForToolCallId?.(row.toolCallId),
 	).item;
 }
@@ -229,6 +241,7 @@ function evaluateRow(
 		item,
 		toolCallId: row.toolCallId,
 		messageIndex: row.messageIndex,
+		...(row.artifactIds.length > 1 ? { artifactIds: row.artifactIds } : {}),
 		retention: evaluateRetentionEligibility(item),
 		keepRawHardConstraints: evaluateHardConstraints("keep_raw", features, flags),
 		packToArtifactHardConstraints: evaluateHardConstraints("pack_to_artifact", features, flags),
@@ -249,9 +262,9 @@ function emptyIndex(): AuditIndex {
 
 function appendRow(index: AuditIndex, row: ToolRow): void {
 	index.rows.push(row);
-	if (row.artifactId) {
+	if (row.artifactIds.length) {
 		index.artifactRows.push(row);
-		index.artifactIds.add(row.artifactId);
+		for (const id of row.artifactIds) index.artifactIds.add(id);
 	}
 }
 
@@ -323,8 +336,12 @@ function captureReport(
 	const artifacts = artifactStore && artifactIds.size ? readArtifactRefs(artifactStore, artifactIds) : undefined;
 	if (artifacts) countHistoryWork(messages, "auditArtifactRefsChecked", artifactIds.size);
 	function evaluate(row: ToolRow): ContextAuditItemReport {
-		const artifact = row.artifactId ? artifacts?.get(row.artifactId) : undefined;
-		const built = buildToolOutputItem(row, turnIndex, artifact, sessionEntryIdForToolCallId?.(row.toolCallId));
+		const built = buildToolOutputItem(
+			row,
+			turnIndex,
+			resolvedToolArtifacts(row, artifacts),
+			sessionEntryIdForToolCallId?.(row.toolCallId),
+		);
 		return evaluateRow(row, built, turnIndex, storeAvailable);
 	}
 	let canonical: ContextAuditItemReport[] | undefined;
@@ -367,7 +384,7 @@ function captureReport(
 				for (const { index, artifactEnd } of segments) {
 					for (let i = 0; i < artifactEnd; i++) {
 						const row = index.artifactRows[i];
-						if (artifacts.has(row.artifactId!)) result.push(evaluate(row));
+						if (row.artifactIds.every((id) => artifacts.has(id))) result.push(evaluate(row));
 					}
 				}
 			}

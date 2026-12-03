@@ -47,7 +47,7 @@ const CORE_TOOL_CATEGORIES: Readonly<Record<string, string>> = {
 	bash: "shell",
 	python: "shell",
 	webfetch: "web",
-	websearch: "web",
+	web_search: "web",
 	skill: "skills",
 	skill_audit: "skills",
 	skillify: "skills",

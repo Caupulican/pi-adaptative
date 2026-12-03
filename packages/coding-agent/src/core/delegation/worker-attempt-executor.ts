@@ -23,6 +23,7 @@ import type { ProviderBudgetReservation } from "../orchestration/capability-gate
 import type { ArtifactContract, AttemptUsageSnapshot, ExecutionGrant } from "../orchestration/contracts.ts";
 import type { StartedDelegationAttempt } from "../orchestration/delegation-ledger.ts";
 import type { TaskWatchPort } from "../routines/task-watch-tool.ts";
+import { fenceToolOutput } from "../security/untrusted-boundary.ts";
 import { assistantOutputTail, ProgressObservationWindow } from "../supervision/progress-observation-window.ts";
 import type { WorkerProgressObservation } from "../supervision/worker-supervision-coordinator.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
@@ -1168,8 +1169,10 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 													reportHandshake && receipt ? workerCommandCheckCitation(receipt) : undefined;
 												const recordedPath =
 													reportHandshake && !isError ? mutation?.recordedPath : undefined;
-												if (!duplicateNote && !citation && !recordedPath) return undefined;
-												const content = result.content.slice();
+												const fenced = fenceToolOutput(toolCall.name, result.content);
+												if (!duplicateNote && !citation && !recordedPath)
+													return fenced === result.content ? undefined : { content: fenced };
+												const content = fenced.slice();
 												if (duplicateNote) content.push({ type: "text", text: duplicateNote });
 												if (citation)
 													content.push({

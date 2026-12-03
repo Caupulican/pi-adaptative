@@ -69,6 +69,7 @@ import {
 	type ContextAuditReport,
 	runContextAudit,
 } from "./context/context-audit.ts";
+import { releaseGcPackedArtifactReferences } from "./context/context-packed-artifact-custody.ts";
 import {
 	buildContextProjection,
 	type ContextProjection,
@@ -95,7 +96,7 @@ import {
 	getContextStoreDir,
 	migrateLegacyContextStores,
 } from "./context/context-store-retention.ts";
-import { getToolResultArtifactId, getToolResultPolicyText } from "./context/context-tool-result.ts";
+import { getToolResultPolicyText } from "./context/context-tool-result.ts";
 import { latestUserPromptText } from "./context/message-text.ts";
 import { PathAliasRuntime, type PathAliasSyncResult } from "./context/path-alias-session.ts";
 import type { PathAliasTable } from "./context/path-alias-table.ts";
@@ -103,7 +104,6 @@ import {
 	SessionToolResultEntries,
 	type SessionToolResultEntrySnapshot,
 } from "./context/session-tool-result-entries.ts";
-import { PACKED_TOOL_OUTPUT_TOOLS } from "./context/tool-output-packer.ts";
 import {
 	applyContextGc,
 	type ContextGcReport,
@@ -432,7 +432,7 @@ export class ContextPipeline {
 	 *
 	 * `packToolOutput()` registers a reference (the packing tool call's id) at pack time
 	 * and fails closed, so packed artifacts are never prematurely collected.
-	 * `_releaseGcPackedArtifactReferences()` (called from `applyContextGc()`) hands that
+	 * `releaseGcPackedArtifactReferences()` (called from `applyContextGc()`) hands that
 	 * reference to the retained context original that still cites the artifact once context-gc
 	 * packs the result out of live context (or releases it when no original is kept), and
 	 * opportunistically reclaims now-unreferenced artifacts via `cleanup()`.
@@ -1148,7 +1148,13 @@ export class ContextPipeline {
 					});
 				}
 				// Only release/reclaim on the real per-turn pass, never on a read-only report path.
-				if (result.report.packedCount > 0) this._releaseGcPackedArtifactReferences(messages, result.report);
+				if (result.report.packedCount > 0)
+					releaseGcPackedArtifactReferences(
+						this._toolArtifactStore,
+						messages,
+						result.report,
+						this._settledGcArtifactHolders,
+					);
 			};
 			if (writePayloads) commit();
 			return { ...result, commit };
@@ -1225,61 +1231,6 @@ export class ContextPipeline {
 			cacheReadUsdPerMillion: pricing?.cacheRead,
 			coldUsdPerMillion: pricing ? (pricing.cacheWrite > 0 ? pricing.cacheWrite : pricing.input) : undefined,
 		});
-	}
-
-	/**
-	 * Reference-release + cleanup lifecycle: once context-gc has packed an artifact-producing
-	 * tool result (grep/find/run_toolkit_script) out of the live prompt (the message is no longer current/active working
-	 * context -- see contracts-and-retention.md's "ephemeral"/"expired" retention
-	 * classes), release the pack-time reference `packToolOutput()` registered for it, and
-	 * opportunistically reclaim now-unreferenced artifacts. This is the other half of the
-	 * D2b-1 gate: artifacts were being registered but never released, so they accumulated
-	 * for the life of the session.
-	 *
-	 * `record.toolCallId` (from context-gc's packed record) is exactly the holder id
-	 * `packToolOutput()` used when it called `addReference()` -- both trace back to the
-	 * same tool call's id -- so no separate bookkeeping is needed to find it.
-	 *
-	 * The packed message leaves live context, but its exact text is retained as the context
-	 * original `context:<key>`, and that text still names the artifact ("Full output: artifact
-	 * tool-output:<id>"). The artifact therefore lives as long as its last citing record: the
-	 * pack-time holder is handed to a `context-gc:<key>` holder (added first, released only once
-	 * the new holder is confirmed) that lives with the original in the same leased session run.
-	 * A planned original that is not stored yet (the write is retried on the next pass) keeps the
-	 * pack-time holder until it is; only a record with no original at all releases outright.
-	 * Each settled transfer or release is remembered for the process so a record that stays packed
-	 * costs nothing on later requests.
-	 */
-	private _releaseGcPackedArtifactReferences(messages: AgentMessage[], report: ContextGcReport): void {
-		const store = this._toolArtifactStore;
-		if (!store) return; // no store was ever constructed, so nothing could have been packed to one
-
-		let releasedAny = false;
-		for (const record of report.records) {
-			if (!PACKED_TOOL_OUTPUT_TOOLS.has(record.toolName)) continue;
-			const message = messages[record.messageIndex];
-			const artifactId = message?.role === "toolResult" ? getToolResultArtifactId(message.details) : undefined;
-			if (!artifactId) continue;
-			const settledKey = `${artifactId}\0${record.toolCallId}`;
-			if (this._settledGcArtifactHolders.has(settledKey)) continue;
-			const citedByOriginal = record.storagePath !== undefined && record.key !== undefined;
-			if (citedByOriginal) {
-				// Not stored yet: the original that will cite the artifact is still coming.
-				if (!record.retrievalAvailable) continue;
-				// An unconfirmed hand-off keeps the pack-time holder: the artifact is never left unheld
-				// while a retained original cites it.
-				if (!store.addReference(artifactId, `context-gc:${record.key}`)) {
-					this._settledGcArtifactHolders.add(settledKey);
-					continue;
-				}
-			}
-			if (store.removeReference(artifactId, record.toolCallId)) releasedAny = true;
-			this._settledGcArtifactHolders.add(settledKey);
-		}
-		// Cleanup only runs immediately after a release actually happened in this pass, so
-		// a long session doesn't re-scan the artifact directory on every turn once nothing
-		// new became eligible for release.
-		if (releasedAny) store.cleanup();
 	}
 
 	getContextGcReport(messages?: AgentMessage[]): ContextGcReport {

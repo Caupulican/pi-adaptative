@@ -106,6 +106,7 @@ export function hasRecalledHistoryMarker(details: unknown): boolean {
  * quiz read them back from the branch. And the stakes the host read from a python script: the proof sheet of its call
  * reads them, and a stub without them would rate the script unread. A Code Mode report also
  * carries settled file-change evidence independent of the parent invocation's outcome.
+ * Packed artifact handles keep the original result's evidence available after the details are stubbed.
  */
 export const RETAINED_RECEIPT_DETAIL_KEYS = [
 	"piVerification",
@@ -121,6 +122,8 @@ export const RETAINED_RECEIPT_DETAIL_KEYS = [
 	"kind",
 	"readOnlyExecute",
 	"settledMutations",
+	"artifactId",
+	"artifactIds",
 ] as const;
 const MAX_RETAINED_RECEIPT_BYTES = 4 * 1024;
 /**

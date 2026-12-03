@@ -17,6 +17,7 @@ import { createRepoReadToolDefinition, type RepoReadToolOptions } from "./repo-r
 import { createSkillAuditToolDefinition, type SkillAuditToolOptions } from "./skill-audit.ts";
 import { createSkillifyToolDefinition, type SkillifyToolOptions } from "./skillify.ts";
 import { createToolSchemaSearchDefinition } from "./tool_search.ts";
+import { createWebSearchToolDefinition, type WebSearchOptions } from "./web-search.ts";
 import { createWebFetchToolDefinition, type WebFetchOptions } from "./webfetch.ts";
 import { createWriteToolDefinition, type WriteToolOptions } from "./write.ts";
 
@@ -41,7 +42,8 @@ export type ToolName =
 	| "artifact_retrieve"
 	| "decision_ledger_read"
 	| "tool_search"
-	| "webfetch";
+	| "webfetch"
+	| "web_search";
 
 export const allToolNames: ReadonlySet<ToolName> = new Set([
 	"search",
@@ -62,6 +64,7 @@ export const allToolNames: ReadonlySet<ToolName> = new Set([
 	"decision_ledger_read",
 	"tool_search",
 	"webfetch",
+	"web_search",
 ]);
 
 export interface ToolDefinitionOptions {
@@ -81,6 +84,7 @@ export interface ToolDefinitionOptions {
 	artifact_retrieve?: ArtifactRetrieveToolOptions;
 	decision_ledger_read?: DecisionLedgerReadToolOptions;
 	webfetch?: WebFetchOptions;
+	web_search?: WebSearchOptions;
 }
 
 export function createToolDefinitionWithRuntime(
@@ -122,6 +126,8 @@ export function createToolDefinitionWithRuntime(
 			return createDecisionLedgerReadToolDefinition(cwd, options.decision_ledger_read);
 		case "tool_search":
 			return createToolSchemaSearchDefinition();
+		case "web_search":
+			return createWebSearchToolDefinition(options.web_search);
 		case "webfetch":
 			return createWebFetchToolDefinition(cwd, options.webfetch);
 	}

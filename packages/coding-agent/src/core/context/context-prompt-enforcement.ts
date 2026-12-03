@@ -33,6 +33,7 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import { immutableHistoryMessage, isImmutableHistoryMessage } from "../../kernel/message-revision.ts";
 import { HOST_REQUEST_ONLY_DETAILS } from "../../kernel/transient-records.ts";
+import { fenceToolOutput } from "../security/untrusted-boundary.ts";
 import { type AcceptedPromptPreviews, acceptedPreview } from "./accepted-prompt-previews.ts";
 import {
 	type ContextRelevanceScope,
@@ -58,10 +59,11 @@ import {
 	selectContextVisibility,
 } from "./context-query-visibility.ts";
 import {
-	getToolResultArtifactId,
+	getToolResultArtifactIds,
 	getToolResultPolicyText,
 	getToolResultText,
 	isPromptPolicyEnforced,
+	uncoveredToolResultBlocks,
 } from "./context-tool-result.ts";
 import { latestUserPromptText } from "./message-text.ts";
 import { quantizeRecentBoundary, resolveRecentBoundaryStride } from "./prefix-stability.ts";
@@ -114,7 +116,9 @@ export interface PromptEnforcementItemReport {
 	enforced: boolean;
 	action?: "artifact_stub" | "artifact_preview" | "artifact_full";
 	artifactId?: string;
+	artifactIds?: readonly string[];
 	retrievalId?: string;
+	retrievalIds?: readonly string[];
 	originalChars?: number;
 	skipReason?: PromptEnforcementSkipReason;
 	selectedVisibility?: ContextVisibility;
@@ -169,23 +173,35 @@ function isContextGcPacked(details: unknown): boolean {
 	return (details as { contextGc?: { packed?: unknown } }).contextGc?.packed === true;
 }
 
-function buildStubText(toolName: string, originalChars: number, artifactId: string): string {
-	return `[content replaced by prompt-policy: originally ${originalChars} chars from a stale ${toolName} tool result. Retrieve the full output with artifact_retrieve using artifactId "${artifactId}".]`;
+function retrievalInstruction(ids: readonly string[]): string {
+	return ids.length === 1
+		? `artifact_retrieve ${ids[0]}`
+		: `artifact_retrieve for each of ${ids.map((id) => JSON.stringify(id)).join(", ")}`;
+}
+
+function buildStubText(toolName: string, originalChars: number, ids: readonly string[], hasInline: boolean): string {
+	if (ids.length > 1 || hasInline) {
+		return `[content replaced by prompt-policy: originally ${originalChars} chars from a stale ${toolName} tool result. Recover archived content with ${retrievalInstruction(ids)}.]`;
+	}
+	return `[content replaced by prompt-policy: originally ${originalChars} chars from a stale ${toolName} tool result. Retrieve the full output with artifact_retrieve using artifactId "${ids[0]}".]`;
 }
 
 function buildPreviewText(
 	visibility: "short" | "long",
 	toolName: string,
 	originalText: string,
-	retrievalId: string,
+	ids: readonly string[],
+	hasInline = false,
 ): string {
 	const maxChars = visibility === "short" ? CONTEXT_VISIBILITY_SHORT_CHARS : CONTEXT_VISIBILITY_LONG_CHARS;
 	const preview = contextVisibilityExcerpt(originalText, maxChars);
-	return `[query-time context visibility ${visibility}: showing ${preview.length} of ${originalText.length} chars from a stale ${toolName} tool result. Full content: artifact_retrieve ${retrievalId}.]\n${preview}`;
+	const [excerpt] = fenceToolOutput(toolName, [{ type: "text", text: preview }]);
+	const label = ids.length > 1 || hasInline ? "Archived content" : "Full content";
+	return `[query-time context visibility ${visibility}: showing ${preview.length} of ${originalText.length} chars from a stale ${toolName} tool result. ${label}: ${retrievalInstruction(ids)}.]\n${excerpt.type === "text" ? excerpt.text : preview}`;
 }
 
-function buildFullProjectionText(toolName: string, originalText: string, retrievalId?: string): string {
-	return `[query-time context visibility full: ${originalText.length} chars from a stale ${toolName} tool result.${retrievalId ? ` Stable retrieval: artifact_retrieve ${retrievalId}.` : ""}]\n${originalText}`;
+function buildFullProjectionText(toolName: string, originalText: string, ids: readonly string[]): string {
+	return `[query-time context visibility full: ${originalText.length} chars from a stale ${toolName} tool result.${ids.length ? ` Stable retrieval: ${retrievalInstruction(ids)}.` : ""}]\n${originalText}`;
 }
 
 function projectionMessage(
@@ -194,6 +210,7 @@ function projectionMessage(
 	details: {
 		selectedVisibility: ContextVisibility;
 		retrievalId?: string;
+		retrievalIds?: readonly string[];
 		relevanceKey?: string;
 		messageIndex: number;
 	},
@@ -212,6 +229,7 @@ function projectionMessage(
 				sourceMessageIndex: details.messageIndex,
 				selectedVisibility: details.selectedVisibility,
 				...(details.retrievalId ? { retrievalId: details.retrievalId } : {}),
+				...(details.retrievalIds ? { retrievalIds: details.retrievalIds } : {}),
 				...(details.relevanceKey ? { relevanceKey: details.relevanceKey } : {}),
 			},
 		},
@@ -363,9 +381,16 @@ export function enforcePromptPolicy(
 			items.push(skip(planItem, "hard_constraint_rejected"));
 			continue;
 		}
-		const artifactId = getToolResultArtifactId(sourceMessage.details);
+		const artifactIds = getToolResultArtifactIds(sourceMessage.details);
+		const [artifactId] = artifactIds;
 		if (!artifactId) {
 			items.push(skip(planItem, "missing_artifact_id"));
+			continue;
+		}
+		const evidence = { artifactId, ...(artifactIds.length > 1 ? { artifactIds } : {}) };
+		const inline = uncoveredToolResultBlocks(sourceMessage, artifactIds);
+		if (inline.length && inline.length === sourceMessage.content.length) {
+			items.push(skip(planItem, "not_artifact_backed", evidence));
 			continue;
 		}
 		// Direct callers may supply mutable rows and a verdict callback. Capture their original text before the callback.
@@ -378,7 +403,7 @@ export function enforcePromptPolicy(
 						excerpt: contextVisibilityExcerpt(mutableText, CURATION_RELEVANCE_CONTENT_MAX_CHARS),
 					};
 		if (originalChars < settings.minChars) {
-			items.push(skip(planItem, "below_min_chars", { artifactId, originalChars }));
+			items.push(skip(planItem, "below_min_chars", { ...evidence, originalChars }));
 			continue;
 		}
 		const relevanceScope = settings.brainRelevance
@@ -400,18 +425,21 @@ export function enforcePromptPolicy(
 		const relevanceKey = relevanceScope ? contextRelevanceKey(relevanceScope) : undefined;
 		const basePacked = isContextGcPacked(projectedMessage.details);
 		if (basePacked || retained) {
-			let retrievalId: string | undefined;
+			let retrievalIds: readonly string[] = [];
 			if (basePacked) {
 				getPackedRecord ??= packedRecordLookup(gcReport?.records ?? []);
 				const record = getPackedRecord(planItem.messageIndex, planItem.toolCallId);
-				if (record?.retrievalAvailable && record.storagePath && record.key) retrievalId = `context:${record.key}`;
+				if (record?.retrievalAvailable && record.storagePath && record.key)
+					retrievalIds = [`context:${record.key}`];
 			} else if (retained) {
 				nextMessages ??= messages.slice();
 				nextMessages[planItem.messageIndex] = retained.row;
 				previews!.keep(planItem.messageIndex, sourceMessage, projectedMessage, retained);
-				requiredArtifacts.add(artifactId);
-				retrievalId = artifactId;
+				for (const id of artifactIds) requiredArtifacts.add(id);
+				retrievalIds = artifactIds;
 			}
+			const [retrievalId] = retrievalIds;
+			const retrieval = { retrievalId, ...(retrievalIds.length > 1 ? { retrievalIds } : {}) };
 			const visible = basePacked ? "hidden" : retained!.visibility;
 			const needsOverlay =
 				decision.selected === "full" ||
@@ -424,8 +452,8 @@ export function enforcePromptPolicy(
 					messageIndex: planItem.messageIndex,
 					enforced: true,
 					action: visible === "hidden" ? "artifact_stub" : "artifact_preview",
-					artifactId,
-					retrievalId,
+					...evidence,
+					...retrieval,
 					originalChars,
 					selectedVisibility: decision.selected,
 					deliveredVisibility: visible,
@@ -442,12 +470,18 @@ export function enforcePromptPolicy(
 			const originalText = mutableText ?? getToolResultText(sourceMessage);
 			const overlayText =
 				deliveredVisibility === "short" || deliveredVisibility === "long"
-					? buildPreviewText(deliveredVisibility, sourceMessage.toolName, originalText, retrievalId as string)
-					: buildFullProjectionText(sourceMessage.toolName, originalText, retrievalId);
+					? buildPreviewText(
+							deliveredVisibility,
+							sourceMessage.toolName,
+							originalText,
+							retrievalIds,
+							inline.length > 0,
+						)
+					: buildFullProjectionText(sourceMessage.toolName, originalText, retrievalIds);
 			transientMessages.push(
 				projectionMessage(sourceMessage, overlayText, {
 					selectedVisibility: deliveredVisibility,
-					retrievalId,
+					...retrieval,
 					relevanceKey,
 					messageIndex: planItem.messageIndex,
 				}),
@@ -463,8 +497,8 @@ export function enforcePromptPolicy(
 						: deliveredVisibility === "hidden"
 							? "artifact_stub"
 							: "artifact_preview",
-				artifactId,
-				retrievalId,
+				...evidence,
+				...retrieval,
 				originalChars,
 				selectedVisibility: decision.selected,
 				deliveredVisibility,
@@ -485,7 +519,7 @@ export function enforcePromptPolicy(
 				toolCallId: planItem.toolCallId,
 				messageIndex: planItem.messageIndex,
 				enforced: false,
-				artifactId,
+				...evidence,
 				originalChars,
 				selectedVisibility: decision.selected,
 				deliveredVisibility: "full",
@@ -504,7 +538,7 @@ export function enforcePromptPolicy(
 				toolCallId: planItem.toolCallId,
 				messageIndex: planItem.messageIndex,
 				enforced: false,
-				artifactId,
+				...evidence,
 				originalChars,
 				skipReason: "frozen_prefix_preserved",
 				selectedVisibility: decision.selected,
@@ -534,21 +568,23 @@ export function enforcePromptPolicy(
 					type: "text",
 					text:
 						decision.selected === "hidden"
-							? buildStubText(sourceMessage.toolName, originalChars, artifactId)
+							? buildStubText(sourceMessage.toolName, originalChars, artifactIds, inline.length > 0)
 							: buildPreviewText(
 									decision.selected,
 									sourceMessage.toolName,
 									mutableText ?? getToolResultText(sourceMessage),
-									artifactId,
+									artifactIds,
+									inline.length > 0,
 								),
 				},
+				...inline,
 			],
 			details: {
 				...existingDetails,
 				promptPolicy: {
 					enforced: true,
 					action,
-					artifactId,
+					...evidence,
 					originalChars,
 					reason: "stale_artifact_backed_tool_output",
 					selectedVisibility: decision.selected,
@@ -565,14 +601,14 @@ export function enforcePromptPolicy(
 		nextMessages ??= messages.slice();
 		nextMessages[planItem.messageIndex] = row;
 		previews?.keep(planItem.messageIndex, sourceMessage, projectedMessage, acceptedPreview(row, decision.selected));
-		requiredArtifacts.add(artifactId);
+		for (const id of artifactIds) requiredArtifacts.add(id);
 		items.push({
 			itemId: planItem.itemId,
 			toolCallId: planItem.toolCallId,
 			messageIndex: planItem.messageIndex,
 			enforced: true,
 			action,
-			artifactId,
+			...evidence,
 			originalChars,
 			selectedVisibility: decision.selected,
 			deliveredVisibility: decision.selected,

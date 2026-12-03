@@ -227,6 +227,7 @@ import { createSkillifyTool, createSkillifyToolDefinition, type SkillifyToolOpti
 import { createToolSchemaSearchDefinition } from "./tool_search.ts";
 import { createToolDefinitionWithRuntime, type ToolDef, type ToolName } from "./tool-definition-factory.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
+import { createWebSearchTool, createWebSearchToolDefinition, type WebSearchOptions } from "./web-search.ts";
 import { createWebFetchTool, createWebFetchToolDefinition, type WebFetchOptions } from "./webfetch.ts";
 import { createWriteTool, createWriteToolDefinition, type WriteToolOptions } from "./write.ts";
 
@@ -234,12 +235,14 @@ export * from "./codemode.ts";
 export { createImageGenerateTool, createImageGenerateToolDefinition } from "./image-generate.ts";
 export { createToolSchemaSearchDefinition, type ToolSchemaSearchInput } from "./tool_search.ts";
 export { allToolNames, type ToolDef, type ToolName } from "./tool-definition-factory.ts";
+export { createWebSearchTool, createWebSearchToolDefinition, type WebSearchOptions } from "./web-search.ts";
 export {
 	createWebFetchTool,
 	createWebFetchToolDefinition,
 	type WebFetchDetails,
 	type WebFetchInput,
 	type WebFetchOptions,
+	type WebFetchToolDetails,
 } from "./webfetch.ts";
 
 export type Tool = AgentTool<any>;
@@ -261,6 +264,7 @@ export interface ToolsOptions {
 	artifact_retrieve?: ArtifactRetrieveToolOptions;
 	decision_ledger_read?: DecisionLedgerReadToolOptions;
 	webfetch?: WebFetchOptions;
+	web_search?: WebSearchOptions;
 }
 
 function withSharedFileMutationIntents(options?: ToolsOptions): ToolsOptions {
@@ -322,6 +326,8 @@ export function createTool(toolName: ToolName, cwd: string, options?: ToolsOptio
 			return createDecisionLedgerReadTool(cwd, options?.decision_ledger_read);
 		case "tool_search":
 			return wrapToolDefinition(createToolSchemaSearchDefinition());
+		case "web_search":
+			return createWebSearchTool(options?.web_search);
 		case "webfetch":
 			return createWebFetchTool(cwd, options?.webfetch);
 		default:
@@ -381,6 +387,7 @@ export function createAllToolDefinitions(
 		decision_ledger_read: createDecisionLedgerReadToolDefinition(cwd, options?.decision_ledger_read),
 		tool_search: createToolSchemaSearchDefinition(),
 		webfetch: createWebFetchToolDefinition(cwd, options?.webfetch),
+		web_search: createWebSearchToolDefinition(options?.web_search),
 	};
 }
 
@@ -436,5 +443,6 @@ export function createAllTools(
 		decision_ledger_read: createDecisionLedgerReadTool(cwd, options?.decision_ledger_read),
 		tool_search: wrapToolDefinition(createToolSchemaSearchDefinition()),
 		webfetch: createWebFetchTool(cwd, options?.webfetch),
+		web_search: createWebSearchTool(options?.web_search),
 	};
 }

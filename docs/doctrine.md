@@ -332,7 +332,7 @@ Enforced by: packages/coding-agent/src/core/tools/text-nul-guard.ts (assertNoNul
 the messages in every prompt, so ordinary turns must not churn disclosed schemas. Explicit reload
 commits a new tool generation, and provider-specific tools follow the active model; those intentional
 transitions can invalidate the prompt cache and do not promise a cache hit. The root default surface
-includes `runtime_update` and `webfetch` within their existing schema-token ceilings. Persistent
+includes `runtime_update` and `webfetch`. Persistent
 multi-project control deliberately adds `task_directory` (132 measured tokens against its separate 350
 ceiling): every status or mutation response pages whole rows within 128 KiB instead of returning the
 reproduced 1,970,171-byte registry, and the byte budget retains a complete maximum-size JSON-escaped
@@ -363,8 +363,16 @@ per-turn schema churn.
 The four `delegate.slices` scope fields
 have a separate 66-estimated-token allowance, up from 48 after nonempty and uniqueness validation
 adds 74 characters to the original 190-character projection. The disclosure estimator rounds up
-at four characters per token. The aggregate ceiling is 7,105. Same-turn `assign`, batch status
-by group ID, and enriched `wait_many` results require no input schema growth.
+at four characters per token. Wave C's aggregate ceiling is 7,105. Same-turn `assign`, batch status
+by group ID, and enriched `wait_many` results require no input schema growth. The public web
+tools add narrowly scoped allowances: `web_search` projects 612 characters (153 tokens), the
+`webfetch` batch and navigation expansion adds 276 characters (69 tokens), and the two names
+in the delegate worker tool enum pattern add 20 characters (5 tokens). The aggregate ceiling
+is 7,332. The unchanged 4,500-token base subtotal retains the original 73-token `webfetch`
+surface and excludes only the measured web additions. Both web tools require HTTP authority
+on worker lanes. Search and fetch use one public-address admission path for DNS, each redirect
+and each retry. Cache reads are bounded and partitioned by representation and search-provider
+configuration. Owner watches continue to sample current HTTP responses.
 Enforced by: packages/coding-agent/test/tool-schema-budget.test.ts (projects the full root tool surface and checks the delegate, base subtotal, and aggregate budgets)
 
 **Deferred tool schemas remain bound to the model and surface that will execute them.** Any

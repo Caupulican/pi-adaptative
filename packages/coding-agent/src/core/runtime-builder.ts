@@ -1603,6 +1603,7 @@ export class RuntimeBuilder {
 				getCwd: () => this.deps.getCwd(),
 			},
 			webfetch: { artifactStore: toolArtifactStore },
+			web_search: { artifactStore: toolArtifactStore },
 			skill_audit: { getSkills: () => resourceLoader.getSkills().skills },
 			skillify: { getSkills: () => resourceLoader.getSkills().skills, agentDir: this.deps.getAgentDir() },
 			extensionify: {

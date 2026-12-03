@@ -72,8 +72,8 @@ const TOOL_CAPABILITY_POLICIES = new Map<string, ToolCapabilityPolicy>([
 	...["bash", "python", "powershell", "shell", "run_toolkit_script", "run_process"].map(
 		(toolName) => [toolName, PROCESS_POLICY] as const,
 	),
-	...["fetch", "web_search"].map((toolName) => [toolName, NETWORK_POLICY] as const),
-	["webfetch", policy([["network.http"]], "service-proxy")],
+	["fetch", NETWORK_POLICY],
+	...["webfetch", "web_search"].map((name) => [name, policy([["network.http"]], "service-proxy")] as const),
 	[SYSTEM_ONE_TOOL_NAME, policy([["semantic.judge"]], "service-proxy")],
 	["peer", policy([["workflow.delegate"]], ["service-proxy", "control-plane"])],
 	["search", TOOL_SCHEMA_SEARCH_POLICY],

@@ -179,7 +179,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 	): string => {
 		if (outcome.status === "ok") {
 			ledger.retainImages(outcome.images);
-			ledger.recordSettlement(n, toolName, "ok", startedCallMs);
+			ledger.recordSettlement(n, toolName, "ok", startedCallMs, undefined, outcome.producer);
 			return boundResultText(outcome.text);
 		}
 		if (runAbort.signal.aborted) {

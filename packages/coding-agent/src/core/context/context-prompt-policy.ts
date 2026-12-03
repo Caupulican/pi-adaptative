@@ -75,7 +75,9 @@ function projectPolicyItem(entry: ContextAuditItemReport): PromptPolicyItemRepor
 		toolCallId: entry.toolCallId,
 		messageIndex: entry.messageIndex,
 		primaryRefType: entry.item.primaryRef?.type,
-		hasAvailableRetrievalPath: entry.item.primaryRef?.type === "artifact",
+		hasAvailableRetrievalPath:
+			entry.item.primaryRef?.type === "artifact" &&
+			!entry.dropFromPromptHardConstraints.includes("missing_retrieval_path"),
 		allowedRetentionActions: entry.retention.allowedActions,
 		hardConstraints: {
 			keepRaw: entry.keepRawHardConstraints,

@@ -3,6 +3,7 @@
  */
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import * as HttpClient from "@effect/platform/HttpClient";
+import * as HttpClientRequest from "@effect/platform/HttpClientRequest";
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeStream from "@effect/platform-node/NodeStream";
 import * as Effect from "effect/Effect";
@@ -11,7 +12,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 /** A scoped Effect HTTP service: one pinned native connection on both Node and Bun. */
-export const requestPublicWeb: PublicWebOperations["request"] = async ({ url, address, headers, signal }) => {
+export const requestPublicWeb: PublicWebOperations["request"] = async ({ url, address, headers, signal, json }) => {
 	signal.throwIfAborted();
 	const scope = Effect.runSync(Scope.make());
 	let body: ReadableStream<Uint8Array> | undefined;
@@ -43,12 +44,15 @@ export const requestPublicWeb: PublicWebOperations["request"] = async ({ url, ad
 			});
 			const client = yield* NodeHttpClient.make.pipe(Effect.provideService(NodeHttpClient.HttpAgent, agent));
 			// No followRedirects combinator: PublicWebClient admits each hop before any I/O.
-			return yield* HttpClient.withScope(client).get(url, {
-				headers: { ...headers, Host: url.host, "Accept-Encoding": "gzip, deflate, br" },
-			});
+			const options = { headers: { ...headers, Host: url.host, "Accept-Encoding": "gzip, deflate, br" } };
+			const req =
+				json === undefined
+					? HttpClientRequest.get(url, options)
+					: yield* HttpClientRequest.bodyJson(HttpClientRequest.post(url, options), json);
+			return yield* HttpClient.withScope(client).execute(req);
 		}).pipe(Effect.provideService(Scope.Scope, scope));
 		const result = await Effect.runPromise(Effect.either(request), { signal });
-		if (result._tag === "Left") throw result.left.cause ?? result.left;
+		if (result._tag === "Left") throw ("cause" in result.left ? result.left.cause : undefined) ?? result.left;
 		signal.throwIfAborted();
 		const response = result.right;
 		let decoded: Stream.Stream<Uint8Array, unknown> = response.stream;
@@ -88,6 +92,8 @@ export interface PublicWebOperations {
 		url: URL;
 		address: { address: string; family: number };
 		headers: Record<string, string>;
+		/** Present only for an admitted POST with a JSON body. */
+		json?: Readonly<Record<string, unknown>>;
 		signal: AbortSignal;
 	}): Promise<{ response: WebResponse; close(): Promise<void> }>;
 }

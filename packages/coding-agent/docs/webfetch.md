@@ -1,33 +1,35 @@
 # WebFetch
 
-`webfetch` is a native tool, enabled by the default tool surface when the model and active profile permit it. It requires `network.http`; local read access or MCP access alone does not authorize it.
+`webfetch` reads public pages and PDFs when the model and active profile allow it. The tool requires `network.http` on both root and worker surfaces.
 
 ```json
 {"url":"https://example.com/docs","format":"markdown","timeout":30}
 ```
 
-`format` is `markdown` (default), `text`, or `html`. The total deadline defaults to 30 seconds and accepts positive values up to 120 seconds. It covers DNS, all redirects, the challenge retry, and response-body consumption. The Effect runtime owns this deadline, parent cancellation, and resource release; completion waits for the HTTP reader and transport to close.
-
-Requests initially send a browser-style User-Agent. A response with both HTTP 403 and `cf-mitigated: challenge` permits exactly one retry using Pi's own User-Agent. Ordinary 403 responses and repeated challenges are returned as errors. The retry revalidates DNS and shares the original deadline, redirect budget, and body limits. This is a compatibility fallback, not a CAPTCHA solver or authenticated browser; it cannot guarantee access through Cloudflare.
+Use `url` for a single page or `urls` for a batch of up to eight pages. A batch runs up to four fetches at once and reports success or failure for each page. The deadline is per URL, defaults to 30 seconds, and accepts positive values up to 120 seconds. It covers DNS, redirects, any retry, and response-body consumption.
 
 ## Network boundary
 
-Only public HTTP(S) destinations are admitted. Every DNS answer must be public, and the connection is pinned to a validated address while retaining the hostname for TLS verification and the Host header. Redirect destinations undergo the same checks; loops, more than five redirects, and HTTPS-to-HTTP downgrades are rejected. Credentials embedded in URLs are rejected. No cookies, authorization headers, browser state, or page subresource requests are carried along.
+Pi identifies itself as `Pi-Adaptative-WebFetch`. Access denials and anti-bot challenges end the request. An HTTP 429 or 503 response without a challenge may be retried once per destination, after its connection closes. The retry accepts `Retry-After` seconds or an HTTP date, with a five-second cap and the original deadline.
 
-WebFetch uses an Effect HTTP service with a scoped native HTTP/HTTPS agent on both Node and Bun. The adapter pins DNS while retaining the original URL for Host and TLS verification. Environment proxies and the provider transport's global dispatcher cannot bypass destination checks. Networks requiring an outbound proxy are not supported by this tool. Local development endpoints, private networks, metadata endpoints, non-global address ranges, and authenticated browsing are intentionally outside its contract. HTTP URLs remain HTTP; the tool does not silently upgrade or downgrade their scheme.
+Public requests use HTTP on port 80 or HTTPS on port 443. Every DNS answer must be a public address. The connection uses a validated address while retaining the hostname for the Host header and TLS verification. Pi rechecks each redirect and retry, rejects loops and HTTPS-to-HTTP downgrades, and follows at most five redirects. The transport bypasses environment proxies.
 
-This follows [OpenCode's HTTP-service boundary](https://github.com/anomalyco/opencode/blob/69c172e8a7c0086887b1f93ed5a162f14b6aa0c5/packages/core/src/effect/app-node-platform.ts), with tool policy and bounded body reading owned separately. Pi uses the stable `@effect/platform-node` transport because Bun 1.4.2's native `fetch` ignores an empty proxy override, including inside a worker with a separate environment. That transport cannot enforce Pi's public-address policy. The native regression exercises a hostile environment proxy alongside a normal-fetch negative control.
+Pi rejects credentials embedded in URLs. Fetching pages uses no cookies, authorization headers, browser state, or subresource requests. Authenticated search-provider requests require HTTPS and stay on the original origin.
 
-## Content and retention
+## Reading pages
 
-The response is bounded to 5 MiB while streaming, including decompressed response bytes. Declared oversized responses fail before reading; absent or misleading Content-Length headers do not disable the streaming limit. Unsupported binary MIME types are rejected. Text decoding honors an HTTP charset declaration, defaulting to UTF-8. HTML conversion does not execute scripts. Markdown resolves links against the final URL; text conversion omits active/hidden-container content and preserves block boundaries. Raw HTML is returned as data.
+`format` accepts `markdown` (the default), `text`, or `html`. Markdown converts headings, links, code, and GitHub-flavored tables. HTML conversion selects the main readable content by default. Set `extractMain` to `false` to keep surrounding page text. When recursive conversion exceeds its complexity budget, Pi returns a linear text extract with a notice. Raw HTML is returned as data. A missing or invalid charset falls back to UTF-8.
 
-HTML preflight rejects more than 50,000 parser nodes/events or 128 nesting levels before recursive conversion. Markdown also has a conservative 20 MiB depth-weighted text/attribute work budget and a 1 MiB budget for added link-expansion characters. These checks prevent a small response with repeated relative links or nested text from causing disproportionate conversion work. They are complexity estimates, not a wall-clock CPU guarantee. Raw HTML remains available without DOM conversion, subject to the response and output bounds.
+The downloaded body is capped at 5 MiB, including expanded HTTP content. For supported unencrypted PDFs, Pi extracts text from plain and Flate-compressed streams within separate decompression and text limits. Scanned pages, custom font mappings, and unsupported PDF filters may yield incomplete or empty text.
 
-Large converted output goes through the existing tool-output packer: a bounded head/tail preview plus a session artifact reference when artifact retrieval is available. Otherwise truncation is explicit. `details` contains bounded metadata, not a duplicate body. There is no independent web-response cache or durable store. Artifact lifetime follows existing session/context retention; this is not a permanent page archive.
+- `outline: true` lists headings and offsets for Markdown or text. The result reports when the outline exceeds its heading or byte limit.
+- `section` matches a heading name and returns that section through its next peer or parent heading.
+- `cursor` resumes at the absolute character offset in the converted output. Use the returned `nextCursor` with the same conversion and section options.
 
-The session's standard untrusted-content fence applies to the result. Artifact retrieval re-applies the original source's trust classification rather than promoting saved web content into trusted instructions. Fencing is a model instruction boundary, not a guarantee against every prompt injection.
+Long results return a bounded page and can link a session artifact. Complete navigation results stay inline. The session frames web text as untrusted on direct calls and through Code Mode. Artifact retrieval applies the same trust classification to saved web content.
 
-## Verification
+## Caching
 
-The webfetch tests were removed on 2026-10-04 with the suite and are rebuilt by area. The native contract also runs as a compiled Bun executable in binary CI. Tests use controlled transports and faux model responses, not paid provider calls.
+The shared web cache keeps up to 64 entries and a 16 MiB payload budget. Responses can be reused for up to five minutes, subject to a shorter cache lifetime or storage restrictions set by the server. Identical in-flight requests can share a download. Conditional revalidation uses an ETag or Last-Modified validator when available, and HTTP 304 reuses the retained body.
+
+Owned-service watches sample fresh responses outside the web cache. Session artifacts follow normal context retention.

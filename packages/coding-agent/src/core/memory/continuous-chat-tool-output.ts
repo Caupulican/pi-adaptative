@@ -1,4 +1,6 @@
 /** Capture tool-output fidelity once, for stable summary leaves and on-demand inspection in zoom. */
+
+import { getToolResultArtifactIds } from "../context/context-tool-result.ts";
 import { LOOKUP_MAX_LABEL_CHARS, LOOKUP_TOOL_NAME, MAX_LOOKUP_REQUESTS } from "../tools/lookup-tool-name.ts";
 import { formatStructuredOutputCounts } from "../tools/output-reduction-types.ts";
 import {
@@ -118,8 +120,8 @@ export function reductionZoomDetails(output: ContinuousChatToolOutput | undefine
 			`${stream} reduced from ${receipt.inputBytes} to ${receipt.outputBytes} bytes, ${receipt.omittedLines} lines omitted. ${structured ? `${structured}. ` : ""}${receipt.rawPath ? `Recorded session file (availability may change): ${JSON.stringify(receipt.rawPath)}` : "No session file recorded."}`,
 		);
 	}
-	if (output.artifactId)
-		lines.push(`Stored output reference: tool-output:${output.artifactId} (availability may change).`);
+	for (const id of getToolResultArtifactIds(output))
+		lines.push(`Stored output reference: tool-output:${id} (availability may change).`);
 	for (const section of output.sections ?? []) {
 		const reasons = [
 			section.truncated && "section cut",

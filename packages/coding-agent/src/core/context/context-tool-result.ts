@@ -2,11 +2,47 @@ import type { ToolResultMessage } from "@caupulican/pi-ai";
 import { isImmutableHistoryMessage } from "../../kernel/message-revision.ts";
 import { CURATION_RELEVANCE_CONTENT_MAX_CHARS } from "./brain-curator.ts";
 import { sliceContextVisibilityExcerpt } from "./context-query-visibility.ts";
+import { formatArtifactNotice } from "./tool-output-packer.ts";
+
+export const MAX_TOOL_RESULT_ARTIFACT_IDS = 8;
 
 export function getToolResultArtifactId(details: unknown): string | undefined {
 	if (typeof details !== "object" || details === null) return undefined;
 	const artifactId = (details as { artifactId?: unknown }).artifactId;
 	return typeof artifactId === "string" ? artifactId : undefined;
+}
+
+/** All packed artifacts cited by one tool result. A singular artifact may also cover the entire result. */
+export function getToolResultArtifactIds(details: unknown): readonly string[] {
+	const primary = getToolResultArtifactId(details);
+	if (typeof details !== "object" || details === null) return [];
+	const others = (details as { artifactIds?: unknown }).artifactIds;
+	if (!Array.isArray(others)) return primary ? [primary] : [];
+	return [
+		...new Set([
+			...(primary ? [primary] : []),
+			...others.slice(0, MAX_TOOL_RESULT_ARTIFACT_IDS).filter((id): id is string => typeof id === "string"),
+		]),
+	].slice(0, MAX_TOOL_RESULT_ARTIFACT_IDS);
+}
+
+/** Keep webfetch batch members whose exact response is only in the original result. */
+export function uncoveredToolResultBlocks(
+	message: ToolResultMessage,
+	artifactIds: readonly string[],
+): ToolResultMessage["content"] {
+	if (message.toolName !== "webfetch") return [];
+	const details = message.details as { items?: unknown; piToolResultDetailsTruncated?: unknown } | undefined;
+	const items = details?.items;
+	// Retention keeps the handles, while the original content is needed if the item mapping was dropped.
+	if (!Array.isArray(items)) return details?.piToolResultDetailsTruncated === true ? message.content : [];
+	if (message.content.length !== items.length) return message.content;
+	return message.content.filter((block, index) => {
+		const id = getToolResultArtifactId(items[index]);
+		return (
+			!id || !artifactIds.includes(id) || block.type !== "text" || !block.text.includes(formatArtifactNotice(id))
+		);
+	});
 }
 
 function toolResultTextParts(message: ToolResultMessage): string[] {

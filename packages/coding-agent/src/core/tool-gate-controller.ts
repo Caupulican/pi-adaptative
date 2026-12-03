@@ -31,7 +31,7 @@ import type {
 } from "./objective-execution/repository-mutation-observer.ts";
 import { ROUTINE_TOOL_NAME, TASK_WATCH_TOOL_NAME, WATCH_TOOL_NAME } from "./routines/routine-tool-names.ts";
 import { detailsWithRuleIds, type RuleHookDelivery } from "./rule-hooks/rule-hook-delivery.ts";
-import { classifyToolTrust, wrapUntrustedText } from "./security/untrusted-boundary.ts";
+import { fenceToolOutput } from "./security/untrusted-boundary.ts";
 import { serialCallHint } from "./serial-call-hint.ts";
 import type { SoulController } from "./soul/soul-controller.ts";
 import type { SystemOneController } from "./system-one/index.ts";
@@ -936,13 +936,7 @@ export class ToolGateController {
 			// Untrusted-content boundary: structurally fence output from attacker-controllable sources
 			// (web/search, subagents, recall, third-party tools) so injection payloads are framed as data.
 			// First-party tools (read/grep/find/ls/edit/write/bash) are trusted and pass through unchanged.
-			if (classifyToolTrust(toolCall.name) === "untrusted") {
-				const source = `tool:${toolCall.name}`;
-				const wrapped = content.map((block) =>
-					block.type === "text" ? { ...block, text: wrapUntrustedText(block.text, source) } : block,
-				);
-				content = wrapped;
-			}
+			content = fenceToolOutput(toolCall.name, content);
 
 			if (invocation) selection?.complete(invocation.id, !resolvedIsError, content);
 

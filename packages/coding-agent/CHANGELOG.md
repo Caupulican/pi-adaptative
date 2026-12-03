@@ -2,11 +2,14 @@
 
 ### Added
 
+- Search public sources with one query or a batch. Filter by domain or date and see which provider returned each result.
+- Fetch several pages in parallel, read supported PDFs as text, and use heading outlines, sections, or cursors to navigate long pages.
 - Dispatch independent worker assigns in one turn or in Code Mode. Fanout slices can declare their own files, model, read-only scope, and dependencies. Worker status shows aggregate results and live queue position.
 - Worktree lanes can opt in to links to ignored dependencies on verified read-only mounts.
 
 ### Fixed
 
+- Web fetch identifies itself consistently, validates every resolved address, and honors bounded retry delays. Repeated reads can reuse a cached response or revalidate it without downloading the body again.
 - Session shutdown stops independent resources together and keeps late cleanup attached to its owner.
 - Code Mode cancellation frees admission waits and protects paths that still have an unfinished write.
 - Session resume skips opening older transcripts once it finds the newest eligible session. Startup cleanup reclaims eligible cache and ledger space.

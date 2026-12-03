@@ -8,7 +8,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { escapeAttribute as escapeAttr } from "@caupulican/pi-ai";
+import { escapeAttribute as escapeAttr, type ImageContent, type TextContent } from "@caupulican/pi-ai";
 import { UNTRUSTED_BOUNDARY_TAG, UNTRUSTED_FENCE_POLICY } from "../provider-prompt-contracts.ts";
 
 export type ToolTrustLevel = "trusted" | "untrusted";
@@ -58,4 +58,24 @@ export function wrapUntrustedText(
 		.replaceAll(nonce, "[NONCE_NEUTRALIZED]");
 	const freshnessAttr = options?.freshness ? ` freshness="${escapeAttr(options.freshness)}"` : "";
 	return `<${UNTRUSTED_BOUNDARY_TAG} id="${nonce}" source="${escapeAttr(source)}" policy="${escapeAttr(UNTRUSTED_FENCE_POLICY)}"${freshnessAttr}>\n${neutralized}\n</${UNTRUSTED_BOUNDARY_TAG}>`;
+}
+
+const fencedText = new WeakMap<TextContent, string>();
+export const UNTRUSTED_WEB_OUTPUT = "UNTRUSTED web output";
+
+/** Render and mark an exact host-owned block. Untrusted markup cannot establish this provenance. */
+export function fencedUntrustedBlock(block: TextContent, source: string): TextContent {
+	const known = fencedText.get(block);
+	if (known !== undefined && known === block.text) return block;
+	const wrapped = { ...block, text: wrapUntrustedText(block.text, source) };
+	fencedText.set(wrapped, wrapped.text);
+	return wrapped;
+}
+
+/** Fence tool-origin text once, preserving images and already-fenced host blocks. */
+export function fenceToolOutput(toolName: string, content: (TextContent | ImageContent)[]): typeof content {
+	if (classifyToolTrust(toolName) !== "untrusted") return content;
+	const source = toolName === "web_search" || toolName === "webfetch" ? UNTRUSTED_WEB_OUTPUT : `tool:${toolName}`;
+	const wrapped = content.map((block) => (block.type === "text" ? fencedUntrustedBlock(block, source) : block));
+	return wrapped.some((block, index) => block !== content[index]) ? wrapped : content;
 }

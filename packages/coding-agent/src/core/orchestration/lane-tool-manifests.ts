@@ -18,6 +18,8 @@ export const CLASSIFIED_LANE_TOOL_NAMES = [
 	"find",
 	"ls",
 	"repo_read",
+	"webfetch",
+	"web_search",
 	LOOKUP_TOOL_NAME,
 	"write",
 	"edit",
@@ -65,7 +67,7 @@ export function buildLaneToolManifests(
 		if (!capabilities || !policy) continue;
 		manifests.push({
 			toolName,
-			moduleSpecifier: `../tools/${toolName}.ts`,
+			moduleSpecifier: `../tools/${toolName === "web_search" ? "web-search" : toolName}.ts`,
 			capabilities,
 			roles: [profile.role],
 			enforcements: policy.enforcements,

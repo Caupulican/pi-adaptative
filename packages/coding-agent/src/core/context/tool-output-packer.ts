@@ -20,6 +20,7 @@ export const PACKED_TOOL_OUTPUT_TOOLS: ReadonlySet<string> = new Set([
 	"find",
 	"run_toolkit_script",
 	"webfetch",
+	"web_search",
 ]);
 
 export interface PackToolOutputRequest {

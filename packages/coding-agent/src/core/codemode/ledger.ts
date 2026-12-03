@@ -3,6 +3,7 @@
  */
 
 import type { ImageContent } from "@caupulican/pi-ai";
+import type { ToolOutputFidelity } from "../tools/tool-output-fidelity.ts";
 import {
 	MAX_CODEMODE_IMAGE_BYTES,
 	MAX_CODEMODE_IMAGES,
@@ -92,6 +93,7 @@ export class CodeModeLedger {
 		outcome: CodeModeOutcome,
 		startedCallMs: number,
 		reason?: string,
+		producer?: ToolOutputFidelity,
 	): void {
 		if (this.reportFrozen) return;
 		this.outcomes[outcome]++;
@@ -102,6 +104,7 @@ export class CodeModeLedger {
 				outcome,
 				ms: Date.now() - startedCallMs,
 				...(reason ? { reason: clipOneLine(reason, MAX_CODEMODE_TRACE_REASON_CHARS) } : {}),
+				...(producer?.artifactId ? { producer } : {}),
 			});
 		}
 		this.onProgress?.(() => this.snapshot());
@@ -131,7 +134,9 @@ export class CodeModeLedger {
 			byTool: { ...this.byTool },
 			outcomes: { ...this.outcomes },
 			ms: Date.now() - this.startedAt,
-			trace: [...this.trace],
+			trace: this.trace.map((entry) =>
+				entry.producer ? { ...entry, producer: structuredClone(entry.producer) } : entry,
+			),
 			readOnly: !this.nonReadOnlyInvoked && this.settledMutations === 0,
 			...(this.settledMutations > 0
 				? { settledMutations: this.settledMutations, changedPaths: [...this.changedPaths] }

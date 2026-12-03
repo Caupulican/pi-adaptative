@@ -17,6 +17,7 @@ const separatelyBudgetedTools = new Map([
 	["repo_read", 143],
 	["self_compact", 140],
 	["peer", 350],
+	["web_search", 153],
 ]);
 
 it("keeps the projected root schema within the delegate, base and aggregate doctrine budgets", async () => {
@@ -77,7 +78,13 @@ it("keeps the projected root schema within the delegate, base and aggregate doct
 				properties: Record<string, Record<string, unknown>>;
 			};
 			const sliceFields = (properties.slices!.items as { properties: Record<string, unknown> }).properties;
-			const delegateCharacters = schemaCharacters([delegate]);
+			const fullDelegateCharacters = schemaCharacters([delegate]);
+			const workerToolPattern = properties.toolNames!.items as { pattern: string };
+			expect(workerToolPattern.pattern).toContain("|webfetch|web_search");
+			workerToolPattern.pattern = workerToolPattern.pattern.replace("|webfetch|web_search", "");
+			const delegateCharacters = schemaCharacters([{ ...delegate }]);
+			const webRosterCharacters = fullDelegateCharacters - delegateCharacters;
+			expect(Math.ceil(webRosterCharacters / 4)).toBeLessThanOrEqual(5);
 			for (const name of ["files", "readOnly", "model", "dependsOn"]) delete sliceFields[name];
 			const originalSliceCharacters = schemaCharacters([{ ...delegate }]);
 			expect(Math.ceil((delegateCharacters - originalSliceCharacters) / 4)).toBeLessThanOrEqual(66);
@@ -86,7 +93,25 @@ it("keeps the projected root schema within the delegate, base and aggregate doct
 			expect(Math.ceil((originalSliceCharacters - legacyDelegateCharacters) / 4)).toBeLessThanOrEqual(75);
 			expect(Math.ceil(legacyDelegateCharacters / 4)).toBeLessThanOrEqual(875);
 
-			let baseCharacters = schemaCharacters(tools) - (delegateCharacters - originalSliceCharacters);
+			const webfetch = structuredClone(byName.get("webfetch")!);
+			const fetchCharacters = schemaCharacters([webfetch]);
+			const fetchParameters = webfetch.parameters as typeof webfetch.parameters & {
+				properties: Record<string, unknown>;
+				required?: string[];
+			};
+			for (const field of ["urls", "extractMain", "outline", "section", "cursor"])
+				delete fetchParameters.properties[field];
+			fetchParameters.required = ["url"];
+			const legacyFetchCharacters = schemaCharacters([{ ...webfetch, description: "Fetch a public web page" }]);
+			const fetchExpansion = fetchCharacters - legacyFetchCharacters;
+			expect(Math.ceil(legacyFetchCharacters / 4)).toBeLessThanOrEqual(73);
+			expect(Math.ceil(fetchExpansion / 4)).toBeLessThanOrEqual(69);
+
+			let baseCharacters =
+				schemaCharacters(tools) -
+				(delegateCharacters - originalSliceCharacters) -
+				webRosterCharacters -
+				fetchExpansion;
 			for (const [name, allowance] of separatelyBudgetedTools) {
 				const tool = byName.get(name);
 				if (!tool) throw new Error(`Missing default tool '${name}' in schema budget fixture`);
@@ -106,7 +131,7 @@ it("keeps the projected root schema within the delegate, base and aggregate doct
 				baseCharacters -= Math.max(0, characters - baseline * 4);
 			}
 			expect(Math.ceil(baseCharacters / 4)).toBeLessThanOrEqual(4500);
-			expect(Math.ceil(schemaCharacters(tools) / 4)).toBeLessThanOrEqual(7105);
+			expect(Math.ceil(schemaCharacters(tools) / 4)).toBeLessThanOrEqual(7332);
 		} finally {
 			await session.disposeAndWait();
 		}
