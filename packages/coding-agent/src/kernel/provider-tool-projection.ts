@@ -1,6 +1,6 @@
-import type { Tool } from "@caupulican/pi-ai";
-import { isRecord } from "@caupulican/pi-ai";
+import { isRecord, type Message, type Tool } from "@caupulican/pi-ai";
 import type { TSchema } from "typebox";
+import type { AgentMessage } from "./types.ts";
 
 /**
  * Provider-only tool projection.
@@ -10,6 +10,13 @@ import type { TSchema } from "typebox";
  * not recursive schema annotations already available through deterministic validation teaching.
  * This is one request-boundary path for native and text tool protocols.
  */
+
+/** Keep activation in transcript order even when the provider history is a pruned projection. */
+export function* toolActivationHistory(messages: readonly AgentMessage[]): Iterable<Message> {
+	for (const message of messages) {
+		if (message.role === "assistant" || message.role === "toolResult") yield message;
+	}
+}
 
 const OMITTED_SCHEMA_ANNOTATIONS = new Set([
 	"$comment",

@@ -3621,11 +3621,9 @@ export class AgentSession {
 			this.agent.backgroundHandoff = undefined;
 			this.agent.subscribeToolCallHandoffRequest = undefined;
 		});
-		safely(() => this._extensionRunner.invalidate());
 		trackRequired(async () => this._toolPerformanceStore.close());
 		trackRequired(async () => this._modelAdaptationStore.close());
 		trackRequired(() => this._semanticPlane.closeSessionStores());
-		track(() => this._resourceLoader.dispose?.() ?? Promise.resolve());
 		track(() => this._toolRecoveryLogger.shutdown());
 		safely(() => cleanupSessionResources(this.sessionId));
 		trackRequired(async () => this._pipeline.cleanupToolArtifactStoreOnDispose());
@@ -3658,6 +3656,8 @@ export class AgentSession {
 
 	private _disposeSettledRuntime(processesEnded: readonly Promise<void>[]): Promise<void> {
 		const { safely, track, trackRequired, finish } = createSessionShutdownTracker();
+		safely(() => this._extensionRunner.invalidate());
+		trackRequired(async () => this._resourceLoader.dispose?.());
 		track(() =>
 			Promise.allSettled(processesEnded).then(() =>
 				this._runtimeBuilder.dispose((message) => this._foregroundLifecycle.hold(message)),

@@ -336,13 +336,17 @@ export async function runJourney5PlanVerifyAcceptedPhase(world: HarnessWorld): P
 		"while the plan's verifier ran, the goal waited on the plan with its requirement still open, and did not ask the root to go on",
 	).toEqual({ action: "waiting", reasonCode: "plan_in_flight", open: [requirementId] });
 	const brief = verifierTask.indexOf("Original task as dispatched:");
+	const artifacts = verifierTask.indexOf("Reported artifacts:");
+	const taskEnd = verifierTask.indexOf("END TASK", artifacts + 1);
+	expect(artifacts, "the verifier's task has an artifact section").toBeGreaterThan(brief);
+	expect(taskEnd, "the artifact section ends at the task boundary").toBeGreaterThan(artifacts);
 	expect(
 		{
 			own: verifierTask.filter((line) => line.startsWith("Task: ")).slice(0, 1),
 			proves: verifierTask.filter((line) => line.startsWith("Requirements this step proves: ")).slice(0, 1),
 			subject: verifierTask.filter((line) => line.startsWith("Independently verify durable task ")),
 			subjectTask: verifierTask.slice(brief + 1).filter((line) => line.startsWith("Task: ")),
-			artifacts: verifierTask.slice(verifierTask.indexOf("Reported artifacts:") + 1, -2),
+			artifacts: verifierTask.slice(artifacts + 1, taskEnd),
 		},
 		"the verifier was given its own task, then the step's task as dispatched, its outcome and the file it changed",
 	).toEqual({

@@ -91,7 +91,9 @@ when tools are activated. Cache custody sanctions a proven append of activated d
 the same granted surface and history. A text tool protocol loads deferred definitions from
 search results without changing its primer. Workers with a harness catalog of at most three
 deferred tools keep their granted declarations eager and omit the synthetic search tool.
-Enforced by: packages/coding-agent/test/request-snapshot-fingerprints.test.ts; packages/coding-agent/test/worker-conversation-cache-retention.test.ts
+A same-lane compaction reads tool activations from the live transcript even when its summarized
+messages are pruned. The current grants still decide which declarations it can send.
+Enforced by: packages/coding-agent/test/request-snapshot-fingerprints.test.ts; packages/coding-agent/test/worker-conversation-cache-retention.test.ts; packages/coding-agent/test/compaction-sent-context.test.ts
 
 **Worker cache routing is shared independently of transcript ownership.** Sibling workers share
 a cache routing key only for the same parent, model, static system prompt and ordered tool surface.
@@ -1313,6 +1315,7 @@ Enforced by: packages/coding-agent/src/core/autonomy/test-execution-guard.ts; pa
 **Interactive disposal is bounded and session writes serialize centrally.** The interrupt deadline
 is 20 seconds. Independent teardown starts immediately, and non-critical session resource stops
 run concurrently within five seconds. The input and mutation wait has its own five-second budget.
+An admitted runtime mutation retains its extension runner and resource loader until it settles.
 Cleanup started after an in-time producer join keeps its own completion barriers. Context storage
 waits for its users independently of runtime teardown. A slow memory close keeps its usage consumer,
 and the session bundle is released after physical settlement

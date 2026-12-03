@@ -1,4 +1,15 @@
-import { type Api, AssistantMessageEventStream, createEmptyUsage, type Model } from "@caupulican/pi-ai";
+import {
+	type Api,
+	type AssistantMessage,
+	AssistantMessageEventStream,
+	createEmptyUsage,
+	DEFAULT_RESIDENT_TOOL_SCHEMA_TOKENS,
+	type Model,
+	TOOL_SCHEMA_SEARCH_NAME,
+	type Tool,
+} from "@caupulican/pi-ai";
+import { materializeProviderRequest } from "@caupulican/pi-ai/stream";
+import { Type } from "typebox";
 import { expect, it } from "vitest";
 import { type LastSentRequest, sessionLaneSummarizerRequest } from "../src/core/compaction-support.ts";
 import { Agent } from "../src/kernel/agent.ts";
@@ -35,6 +46,51 @@ const prepare = (lastSent: LastSentRequest, liveMessages: AgentMessage[]) =>
 		textToolCallProtocol: undefined,
 		sessionId: "foreground",
 	})?.sentContext;
+
+it("preserves activated grants when a same-lane summarizer loses the activating transcript rows", () => {
+	const tool = (name: string): Tool => ({ name, description: name, parameters: Type.Object({}) });
+	const tools = [
+		{
+			...tool("resident"),
+			neverDefer: true,
+			description: "r".repeat(DEFAULT_RESIDENT_TOOL_SCHEMA_TOKENS * 4),
+		},
+		tool(TOOL_SCHEMA_SEARCH_NAME),
+		tool("worktree_sync"),
+		...Array.from({ length: 9 }, (_, index) => tool(`deferred_${index}`)),
+	];
+	const call: AssistantMessage = {
+		role: "assistant",
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		content: [{ type: "toolCall", id: "fixture-status", name: "worktree_sync", arguments: { action: "status" } }],
+		usage: createEmptyUsage(),
+		stopReason: "toolUse",
+		timestamp: 1,
+	};
+	const kept = { role: "user", content: "Keep this evidence.", timestamp: 2 } as const;
+	const liveMessages = [call, kept];
+	const summarize = (grants: Tool[]) =>
+		sessionLaneSummarizerRequest({
+			compactionModel: model,
+			sessionModel: model,
+			systemPrompt: "Summarize.",
+			tools: grants,
+			messagesToSummarize: [kept],
+			liveMessages,
+			lastSent: undefined,
+			textToolCallProtocol: undefined,
+			sessionId: "foreground",
+		})!.context;
+	const foreground = materializeProviderRequest({ messages: liveMessages, tools }, undefined, model).context;
+	expect(foreground.tools?.at(-1)?.name).toBe("worktree_sync");
+	expect(summarize(tools).tools).toEqual(foreground.tools);
+	expect(summarize(tools).messages).toEqual([kept]);
+	expect(summarize(tools.filter(({ name }) => name !== "worktree_sync")).tools?.map(({ name }) => name)).not.toContain(
+		"worktree_sync",
+	);
+});
 
 it("extends the accepted prefix through its immediate immutable source only while the branch and revision match", () => {
 	const raw = { role: "user", content: "Original.", timestamp: 1 } as const;

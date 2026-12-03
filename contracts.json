@@ -4,6 +4,7 @@
 	"contracts": [
 		"packages/coding-agent/test/agents-md-stewardship.test.ts",
 		"packages/coding-agent/test/cache-trace.test.ts",
+		"packages/coding-agent/test/compaction-sent-context.test.ts",
 		"packages/coding-agent/test/context-gc-policy-snapshot.test.ts",
 		"packages/coding-agent/test/continuous-chat-provider-history.test.ts",
 		"packages/coding-agent/test/repo-tier-and-test-guard.test.ts",

@@ -7,7 +7,7 @@
  * established regression seams.
  */
 
-import type { Api, Context, Model, SimpleStreamOptions } from "@caupulican/pi-ai";
+import type { Api, Context, Message, Model, SimpleStreamOptions } from "@caupulican/pi-ai";
 import { materializeProviderRequest } from "@caupulican/pi-ai/stream";
 import {
 	assessCompactionNeed,
@@ -20,6 +20,7 @@ import type { AgentLoopConfig, ResolvedProviderRequestAuth } from "../kernel/ind
 import type { ProviderRequestSnapshotContext, StreamFn } from "../kernel/loop-config.ts";
 import { messageContentRevision, sameMessageContents } from "../kernel/message-revision.ts";
 import { convertToLlm } from "../kernel/messages.ts";
+import { toolActivationHistory } from "../kernel/provider-tool-projection.ts";
 import type { AgentMessage, ThinkingLevel } from "../kernel/types.ts";
 import type {
 	HmoeIndependence,
@@ -134,14 +135,22 @@ export function sessionLaneSummarizerRequest(input: {
 	sessionId: string;
 }): StructuredCompactionRequest | undefined {
 	if (!sameCacheLane(input.compactionModel, input.sessionModel)) return undefined;
-	const materialize = (context: Context) =>
-		materializeProviderRequest(context, { textToolCallProtocol: input.textToolCallProtocol }, input.compactionModel)
-			.context;
-	const context = materialize({
-		systemPrompt: input.systemPrompt,
-		messages: convertToLlm([...input.messagesToSummarize]),
-		tools: input.tools,
-	});
+	const materialize = (context: Context, activationHistory?: Iterable<Message>) =>
+		materializeProviderRequest(
+			context,
+			{ textToolCallProtocol: input.textToolCallProtocol },
+			input.compactionModel,
+			activationHistory,
+		).context;
+	// Retention may prune the call that activated a granted tool. Read it for disclosure only.
+	const context = materialize(
+		{
+			systemPrompt: input.systemPrompt,
+			messages: convertToLlm([...input.messagesToSummarize]),
+			tools: input.tools,
+		},
+		toolActivationHistory(input.liveMessages),
+	);
 	const sentContext = extendSentContext(
 		input.lastSent,
 		input.compactionModel,

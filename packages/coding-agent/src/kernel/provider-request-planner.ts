@@ -54,7 +54,7 @@ import {
 } from "./provider-message-projection.ts";
 import { estimateProviderRequestTokens, markImageFreeProviderMessages } from "./provider-request-estimator.ts";
 import { applyProviderRequestImageBudget, imageFreeProviderPrefix } from "./provider-request-image-budget.ts";
-import { projectToolsForProvider } from "./provider-tool-projection.ts";
+import { projectToolsForProvider, toolActivationHistory } from "./provider-tool-projection.ts";
 import { sealSystemPrompt } from "./sealed-directives.ts";
 import {
 	renderToolFailureLedger,
@@ -494,13 +494,6 @@ function adoptReplannedMessages(
 	countHistoryWork(target.messages, "oldRowsRead", Math.min(shared + 1, limit) - provenPrefix);
 	target.messages.length = shared;
 	for (let index = shared; index < messages.length; index++) target.messages.push(messages[index]!);
-}
-
-/** Eager disclosure never iterates the activation history. Deferred disclosure reads it in transcript order. */
-function* toolActivationHistory(messages: AgentMessage[]): Iterable<Message> {
-	for (const message of messages) {
-		if (message.role === "assistant" || message.role === "toolResult") yield message;
-	}
 }
 
 /** Materialize one candidate without admission, lifecycle callbacks or durable effects. */
