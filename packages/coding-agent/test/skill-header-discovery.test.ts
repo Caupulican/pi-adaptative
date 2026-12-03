@@ -179,6 +179,10 @@ it("reuses the request projection and its records while checking the file at dis
 
 		writeFileSync(skills[0]!.filePath, "---\nname: chart-review\ndescription: updated\n---\nDifferent body.\n");
 		expect(second.isDispatchCurrent?.()).toBe(false);
+		expect(vault.captureRequestContext().sections).toMatchObject([
+			{ name: "chart-review", section: expect.stringContaining("Different body.") },
+		]);
+		rmSync(skills[0]!.filePath, { force: true });
 		expect(vault.captureRequestContext().sections).toEqual([]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });

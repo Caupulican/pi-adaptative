@@ -1330,7 +1330,10 @@ even if late cleanup reported a failure. Concurrent session mutations serialize 
 Enforced by: packages/coding-agent/src/modes/interactive/signal-lifecycle.ts; packages/coding-agent/src/core/session-shutdown.ts; packages/coding-agent/src/core/session-mutation-queue.ts; packages/coding-agent/test/session-shutdown.test.ts; packages/coding-agent/test/session-background-append.test.ts
 
 **Automatic turn-start skill header discovery never mutates mid-turn.** `ProviderRequestContextController` discovers up to `DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS` (3) non-duplicate headers (Jaccard overlap `< 0.7`) once per new user turn within the `MAX_DISCOVERED_SKILL_HEADERS` (8) session LRU capacity and sanctions changed headers on `cache.custody`, skipping mid-turn tool-result loops.
-Enforced by: packages/coding-agent/src/core/skill-header-discovery.ts; packages/coding-agent/src/core/provider-request-context-controller.ts; packages/coding-agent/test/skill-header-discovery.test.ts
+When file validation finds a changed active skill, the vault reloads its body in place if the skill
+is still eligible and readable, and unloads it if the file has been removed. Either change
+invalidates request projections that captured the previous body.
+Enforced by: packages/coding-agent/src/core/skill-header-discovery.ts; packages/coding-agent/src/core/skill-vault.ts; packages/coding-agent/src/core/provider-request-context-controller.ts; packages/coding-agent/test/skill-header-discovery.test.ts
 
 **Durable stores enforce bounded age, count, and byte retention.** `decision-ledger.sqlite` prunes
 expired or excess rows and reclaims free pages outside the write transaction with vacuum and WAL
