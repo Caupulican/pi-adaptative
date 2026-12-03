@@ -16,6 +16,10 @@ const MAX_NOTICE_GENERATIONS = 32;
 const MAX_PENDING_NOTICES = 32;
 /** Failed saves of one notice before it is dropped; the capability's next signal of the state starts a new one. */
 const MAX_NOTICE_SAVE_ATTEMPTS = 3;
+/** Lock-contention retries for one notice before it is abandoned with a diagnostic. */
+const MAX_NOTICE_CONTENTION_RETRIES = 8;
+/** Cap on bounded exponential retry backoff for transient contention or owner-line read failures. */
+const MAX_NOTICE_RETRY_DELAY_MS = 500;
 /** The one-line headline one notice keeps for the owner and the model: wide enough for multi-clause host notices without clipping their remedy. */
 export const MAX_NOTICE_HEADLINE_CHARS = 1_200;
 /** The worker-written detail one notice carries for the model: fenced, and never shown on the owner's surface. */
@@ -54,6 +58,8 @@ export type HarnessNoticeKind =
 	| "session-cleanup-released"
 	| "continuous-chat-accounting";
 
+export type HarnessNoticeAudience = "owner" | "internal";
+
 /**
  * One owner-actionable state: `reason` is its stable identity, `text` its one line in English, which the model reads and
  * the owner too unless `ownerText` words it in the interface language (the same sentence's formatter, given the interface
@@ -65,6 +71,7 @@ export interface HarnessNotice {
 	readonly text: string;
 	readonly ownerText?: string;
 	readonly evidence?: string;
+	readonly audience?: HarnessNoticeAudience;
 }
 
 /** A notice worded in both languages: the model's English line and the owner's line in the interface language. */
@@ -75,12 +82,18 @@ export type WordedNotice = HarnessNotice & { readonly ownerText: string };
  * model (`text`), in the interface language for the owner (`ownerText`). The same formatter, given each catalogue, so the
  * two never drift.
  */
-export function wordedNotice(reason: string, line: (words: InterfaceText) => string, evidence?: string): WordedNotice {
+export function wordedNotice(
+	reason: string,
+	line: (words: InterfaceText) => string,
+	evidence?: string,
+	audience?: HarnessNoticeAudience,
+): WordedNotice {
 	return {
 		reason,
 		text: line(englishText()),
 		ownerText: line(interfaceText()),
 		...(evidence === undefined ? {} : { evidence }),
+		...(audience === undefined ? {} : { audience }),
 	};
 }
 
@@ -102,8 +115,12 @@ export type HarnessNoticeObservation =
 export interface OwnerNoticeLine {
 	/** The delivery ids of the notices on the line, so a reopened session finds an episode it already told. */
 	heldIds(): ReadonlySet<string>;
-	/** Puts one notice's owner line on it; false when it could not be kept (the host reports why). */
-	keep(notice: { readonly deliveryId: string; readonly kind: HarnessNoticeKind; readonly text: string }): boolean;
+	/** Puts one notice's owner line on it; `"retry"` on transient lock contention, false when it could not be kept. */
+	keep(notice: {
+		readonly deliveryId: string;
+		readonly kind: HarnessNoticeKind;
+		readonly text: string;
+	}): boolean | "retry";
 }
 
 /**
@@ -156,6 +173,7 @@ interface PendingNotice {
 	/** The owner's line: what an owner line keeps (the headline in the interface language). */
 	readonly ownerLine: string;
 	failures: number;
+	contentions: number;
 	/** The observers told when this notice is dropped unsaved; emptied once told. */
 	readonly lost: (() => void)[];
 }
@@ -206,6 +224,7 @@ function harnessNoticeMessage(input: {
 	/** The owner's line in the interface language, when it is not the model's headline. */
 	readonly ownerHeadline: string | undefined;
 	readonly evidence: string | undefined;
+	readonly audience?: HarnessNoticeAudience;
 }): ParentInputDelivery["message"] {
 	const fence =
 		input.evidence === undefined
@@ -229,6 +248,7 @@ function harnessNoticeMessage(input: {
 			kind: input.kind,
 			reason: input.reason,
 			generation: input.generation,
+			...(input.audience ? { audience: input.audience } : {}),
 			...(input.ownerHeadline !== undefined
 				? { headline: input.ownerHeadline }
 				: input.evidence === undefined
@@ -236,6 +256,28 @@ function harnessNoticeMessage(input: {
 					: { headline: input.headline }),
 		},
 	};
+}
+
+/** The details record of a harness notice (unwrapping any delivered parent-input wrapper), or undefined. */
+export function harnessNoticeDetails(message: {
+	readonly customType: string;
+	readonly details?: unknown;
+}): Record<string, unknown> | undefined {
+	if (message.customType !== HARNESS_NOTICE_CUSTOM_TYPE) return undefined;
+	const details =
+		isPlainRecord(message.details) && "parentInput" in message.details
+			? message.details.originalDetails
+			: message.details;
+	return isPlainRecord(details) ? details : undefined;
+}
+
+/** The declared audience (`"owner"` or `"internal"`) on a harness notice, if any. */
+export function harnessNoticeAudience(message: {
+	readonly customType: string;
+	readonly details?: unknown;
+}): HarnessNoticeAudience | undefined {
+	const audience = harnessNoticeDetails(message)?.audience;
+	return audience === "owner" || audience === "internal" ? audience : undefined;
 }
 
 /**
@@ -246,12 +288,8 @@ export function harnessNoticeHeadline(message: {
 	readonly customType: string;
 	readonly details?: unknown;
 }): string | undefined {
-	if (message.customType !== HARNESS_NOTICE_CUSTOM_TYPE) return undefined;
-	const details =
-		isPlainRecord(message.details) && "parentInput" in message.details
-			? message.details.originalDetails
-			: message.details;
-	return isPlainRecord(details) && typeof details.headline === "string" ? details.headline : undefined;
+	const details = harnessNoticeDetails(message);
+	return details && typeof details.headline === "string" ? details.headline : undefined;
 }
 
 /**
@@ -288,6 +326,10 @@ export class HarnessNoticeController {
 	/** Unsaved notices per kind, or per kind and scope, oldest first. */
 	private readonly pending = new Map<string, PendingNotice>();
 	private readonly inFlight = new Set<string>();
+	private readonly retryTimers = new Map<
+		string,
+		{ readonly notice: PendingNotice; readonly timer: ReturnType<typeof setTimeout> }
+	>();
 	private readonly offObserverFailures: () => void;
 	private offPersisted: (() => void) | undefined;
 	private retryScheduled = false;
@@ -371,6 +413,8 @@ export class HarnessNoticeController {
 		this.offObserverFailures();
 		this.offPersisted?.();
 		this.offPersisted = undefined;
+		for (const entry of this.retryTimers.values()) clearTimeout(entry.timer);
+		this.retryTimers.clear();
 		// A notice whose save is in flight is decided by that save.
 		for (const notice of this.pending.values()) if (!this.inFlight.has(notice.deliveryId)) this.lose(notice);
 		this.pending.clear();
@@ -464,6 +508,7 @@ export class HarnessNoticeController {
 				ownerHeadline: ownerHeadline === text ? undefined : ownerHeadline,
 				evidence:
 					observation.evidence === undefined ? undefined : boundedRedactedNoticeEvidence(observation.evidence),
+				...(observation.audience ? { audience: observation.audience } : {}),
 			});
 			const payloadDigest = createHash("sha256").update(JSON.stringify(message)).digest("hex");
 			const ownerLine = ownerHeadline ?? text;
@@ -477,6 +522,7 @@ export class HarnessNoticeController {
 				message,
 				ownerLine,
 				failures: 0,
+				contentions: 0,
 				lost: [],
 			};
 			this.keep(notice);
@@ -502,6 +548,7 @@ export class HarnessNoticeController {
 				? [...this.pending.values()].find((waiting) => !this.inFlight.has(waiting.deliveryId))
 				: undefined;
 		if (oldest) {
+			this.clearRetryTimer(oldest);
 			this.pending.delete(oldest.key);
 			this.reopen(oldest);
 			this.lose(oldest);
@@ -517,6 +564,7 @@ export class HarnessNoticeController {
 			queueMicrotask(() => {
 				this.retryScheduled = false;
 				for (const waiting of [...this.pending.values()]) {
+					if (this.retryTimers.get(waiting.key)?.notice === waiting) continue;
 					try {
 						this.save(waiting);
 					} catch (error) {
@@ -527,7 +575,27 @@ export class HarnessNoticeController {
 		});
 	}
 
+	private clearRetryTimer(notice: PendingNotice): void {
+		const existing = this.retryTimers.get(notice.key);
+		if (existing?.notice !== notice) return;
+		clearTimeout(existing.timer);
+		this.retryTimers.delete(notice.key);
+	}
+
+	private scheduleRetryTimer(notice: PendingNotice, delayMs: number): void {
+		this.clearRetryTimer(notice);
+		const timer = setTimeout(() => {
+			if (this.retryTimers.get(notice.key)?.notice === notice) {
+				this.retryTimers.delete(notice.key);
+			}
+			if (!this.closed && this.pending.get(notice.key) === notice) this.save(notice);
+		}, delayMs);
+		timer.unref?.();
+		this.retryTimers.set(notice.key, { notice, timer });
+	}
+
 	private drop(notice: PendingNotice): void {
+		this.clearRetryTimer(notice);
 		if (this.pending.get(notice.key) === notice) this.pending.delete(notice.key);
 		if (this.pending.size === 0) {
 			this.offPersisted?.();
@@ -562,25 +630,63 @@ export class HarnessNoticeController {
 		}
 	}
 
+	private handleSaveFailure(notice: PendingNotice, error: unknown): void {
+		if (this.closed) {
+			this.lose(notice);
+			return;
+		}
+		// The attempt's own foreground release notifies synchronously while the reason is still covered, so that
+		// echo starts nothing; a branch navigation during a busy turn is the usual cause of a failed save.
+		notice.failures++;
+		const current = this.pending.get(notice.key) === notice;
+		const retried = current && notice.failures < MAX_NOTICE_SAVE_ATTEMPTS;
+		const ownerLineRetry = retried && this.deps.destination?.kind === "owner-line";
+		if (!retried) {
+			this.drop(notice);
+			this.reopen(notice);
+			this.lose(notice);
+		} else if (ownerLineRetry) {
+			this.scheduleRetryTimer(notice, Math.min(MAX_NOTICE_RETRY_DELAY_MS, 50 * 2 ** (notice.failures - 1)));
+		}
+		this.report(
+			notice.kind,
+			error,
+			retried
+				? ownerLineRetry
+					? "it is retried after a short backoff"
+					: "it is retried with the session's next saved entry"
+				: current
+					? `it is dropped after ${notice.failures} failed saves`
+					: "a newer state replaced it",
+		);
+	}
+
 	private save(notice: PendingNotice): void {
-		if (this.closed || this.inFlight.has(notice.deliveryId)) return;
+		if (this.closed || this.inFlight.has(notice.deliveryId) || this.retryTimers.get(notice.key)?.notice === notice) {
+			return;
+		}
 		const manager = this.deps.getSessionManager();
 		// Left behind by a session switch.
 		if (manager.getSessionId() !== notice.sessionId) {
 			this.dropUnsaved(notice);
 			return;
 		}
-		// Saved already (a replay, or another runtime of this session).
-		if (this.savedLookup(manager)(notice.deliveryId)) {
-			this.drop(notice);
+		const destination = this.deps.destination;
+		try {
+			// Saved already (a replay, or another runtime of this session).
+			if (this.savedLookup(manager)(notice.deliveryId)) {
+				this.drop(notice);
+				return;
+			}
+			// Until the transcript keeps it, the notice waits; an owner line keeps it whatever the transcript holds.
+			if (destination?.kind === "transcript" && !transcriptKeepsNotices(manager)) return;
+		} catch (error) {
+			this.handleSaveFailure(notice, error);
 			return;
 		}
-		const destination = this.deps.destination;
-		// Until the transcript keeps it, the notice waits; an owner line keeps it whatever the transcript holds.
-		if (destination?.kind === "transcript" && !transcriptKeepsNotices(manager)) return;
 		this.inFlight.add(notice.deliveryId);
 		void Promise.resolve()
-			.then<boolean>(async () => {
+			.then<boolean | "retry">(async () => {
 				// A closed runtime or a switched session has no owner left for this episode.
 				if (this.closed || !destination || this.deps.getSessionManager() !== manager) return false;
 				if (destination.kind === "owner-line") {
@@ -600,38 +706,43 @@ export class HarnessNoticeController {
 				return true;
 			})
 			.then(
-				(kept: boolean) => {
+				(outcome: boolean | "retry") => {
 					this.inFlight.delete(notice.deliveryId);
+					if (outcome === "retry") {
+						if (this.closed || this.deps.getSessionManager() !== manager) {
+							this.drop(notice);
+							this.lose(notice);
+							return;
+						}
+						notice.contentions++;
+						const current = this.pending.get(notice.key) === notice;
+						if (current && notice.contentions < MAX_NOTICE_CONTENTION_RETRIES) {
+							this.scheduleRetryTimer(
+								notice,
+								Math.min(MAX_NOTICE_RETRY_DELAY_MS, 50 * 2 ** (notice.contentions - 1)),
+							);
+							return;
+						}
+						this.drop(notice);
+						this.reopen(notice);
+						this.lose(notice);
+						this.report(
+							notice.kind,
+							"notice store remained contended",
+							current
+								? `it is dropped after ${notice.contentions} contended attempts`
+								: "a newer state replaced it",
+						);
+						return;
+					}
 					this.drop(notice);
-					if (kept) return;
+					if (outcome) return;
 					this.reopen(notice);
 					this.lose(notice);
 				},
 				(error: unknown) => {
 					this.inFlight.delete(notice.deliveryId);
-					if (this.closed) {
-						this.lose(notice);
-						return;
-					}
-					// The attempt's own foreground release notifies synchronously while the reason is still covered, so that
-					// echo starts nothing; a branch navigation during a busy turn is the usual cause of a failed save.
-					notice.failures++;
-					const current = this.pending.get(notice.key) === notice;
-					const retried = current && notice.failures < MAX_NOTICE_SAVE_ATTEMPTS;
-					if (!retried) {
-						this.drop(notice);
-						this.reopen(notice);
-						this.lose(notice);
-					}
-					this.report(
-						notice.kind,
-						error,
-						retried
-							? "it is retried with the session's next saved entry"
-							: current
-								? `it is dropped after ${notice.failures} failed saves`
-								: "a newer state replaced it",
-					);
+					this.handleSaveFailure(notice, error);
 				},
 			);
 	}

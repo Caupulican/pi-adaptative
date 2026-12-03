@@ -1,4 +1,5 @@
 import { ContainerRenderCache } from "../container-cache.ts";
+import { copyTrustedImageRows, isTrustedImageRow, propagateTrustedImageRow } from "../terminal-image.ts";
 import { componentTerminalRows, joinTerminalRows, type TerminalRows } from "../terminal-rows.ts";
 import type { Component } from "../tui.ts";
 import { applyBackgroundToLine, fitToWidth } from "../utils.ts";
@@ -69,7 +70,11 @@ export class Box implements Component {
 			cache.width === width &&
 			cache.bgSample === bgSample &&
 			cache.childLines.length === childLines.length &&
-			cache.childLines.every((line, i) => line === childLines[i])
+			cache.childLines.every(
+				(line, i) =>
+					line === childLines[i] &&
+					isTrustedImageRow(cache.childLines, i, line) === isTrustedImageRow(childLines, i, childLines[i]!),
+			)
 		);
 	}
 
@@ -111,8 +116,10 @@ export class Box implements Component {
 		const childLines: string[] = [];
 		for (const child of this.children) {
 			const lines = child.render(contentWidth);
-			for (const line of lines) {
-				childLines.push(leftPad + line);
+			for (let i = 0; i < lines.length; i++) {
+				const out = leftPad + lines[i]!;
+				propagateTrustedImageRow(lines, i, childLines, childLines.length, out);
+				childLines.push(out);
 			}
 		}
 
@@ -125,7 +132,9 @@ export class Box implements Component {
 
 		// Check cache validity
 		if (this.matchCache(width, childLines, bgSample)) {
-			return this.cache!.lines.slice();
+			const copy = this.cache!.lines.slice();
+			copyTrustedImageRows(this.cache!.lines, copy);
+			return copy;
 		}
 
 		// Apply background and padding
@@ -137,8 +146,12 @@ export class Box implements Component {
 		}
 
 		// Content
-		for (const line of childLines) {
-			result.push(this.applyBg(line, width));
+		for (let i = 0; i < childLines.length; i++) {
+			const line = childLines[i]!;
+			const trusted = isTrustedImageRow(childLines, i, line);
+			const painted = trusted && !this.bgFn ? line : this.applyBg(line, width);
+			if (trusted) propagateTrustedImageRow(childLines, i, result, result.length, painted);
+			result.push(painted);
 		}
 
 		// Bottom padding
@@ -149,7 +162,9 @@ export class Box implements Component {
 		// Update cache
 		this.cache = { childLines, width, bgSample, lines: result };
 
-		return result.slice();
+		const copy = result.slice();
+		copyTrustedImageRows(result, copy);
+		return copy;
 	}
 
 	private applyBg(line: string, width: number): string {

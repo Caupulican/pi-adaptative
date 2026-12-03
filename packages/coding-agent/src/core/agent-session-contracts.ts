@@ -100,7 +100,7 @@ export type AgentSessionEvent =
 	| { type: "model_select" }
 	| { type: "thinking_level_changed"; level: ThinkingLevel }
 	/** `severity: "info"` marks routine work flow that is announced but is not a problem (a request to the root). */
-	| { type: "warning"; message: string; severity?: "info" }
+	| { type: "warning"; message: string; severity?: "info"; scope?: "root" | "all" }
 	| { type: "background_tools"; tasks: readonly BackgroundToolTaskLiveView[] }
 	/** The goal's persisted state was saved (created, updated, paused, resumed, finished); `undefined` once none exists. */
 	| { type: "goal_state_changed"; state: GoalState | undefined }

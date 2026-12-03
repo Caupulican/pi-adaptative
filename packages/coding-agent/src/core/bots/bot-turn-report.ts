@@ -5,6 +5,7 @@
  */
 
 import type { Usage } from "@caupulican/pi-ai";
+import { stampSessionMessageEntryId } from "../../kernel/message-revision.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { createEmptyUsage } from "../../kernel/usage.ts";
@@ -151,8 +152,8 @@ export interface BotTurnAccountingPorts {
 	 * told why, once until a mark is kept again.
 	 */
 	markNotKept(reason: string): void;
-	/** Records a turn's last words as the bot's outcome: its roster summary and unread mark. */
-	outcome(summary: string): void;
+	/** Records a turn's last words as the bot's outcome: its roster summary, reply identity, and unread mark. */
+	outcome(summary: string, replyId?: string): void;
 }
 
 /**
@@ -187,7 +188,7 @@ export interface BotTurnAccountingPorts {
 export class BotTurnAccounting {
 	private readonly agentId: string;
 	private readonly session: Pick<AgentSession, "model" | "getDurableCumulativeUsage" | "sessionId" | "messages">;
-	private readonly transcript: Pick<SessionManager, "getHeader">;
+	private readonly transcript: Pick<SessionManager, "getHeader" | "getEntries">;
 	private readonly mark: BotChargeMark;
 	private readonly ledger: BotSpendLedger;
 	private readonly ports: BotTurnAccountingPorts;
@@ -270,7 +271,20 @@ export class BotTurnAccounting {
 		if (since === undefined) return;
 		const summary = lastAssistantText(this.session.messages, since);
 		// A turn that said nothing (it failed before an answer) records nothing: an earlier turn's answer is not news again.
-		if (summary.length > 0) this.ports.outcome(summary);
+		if (summary.length === 0) return;
+		const entries = this.transcript.getEntries();
+		let replyEntryId: string | undefined;
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i];
+			if (entry?.type !== "message" || entry.message.role !== "assistant") continue;
+			if (entry.message.timestamp < since) break;
+			if (lastAssistantText([entry.message], since).length > 0) {
+				stampSessionMessageEntryId(entry.message, entry.id);
+				replyEntryId = entry.id;
+				break;
+			}
+		}
+		this.ports.outcome(summary, replyEntryId);
 	}
 
 	/**

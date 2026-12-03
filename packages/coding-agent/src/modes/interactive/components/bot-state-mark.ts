@@ -2,9 +2,17 @@
  * A persistent bot's live state as one glyph and the tone it is drawn in, and its live watch count in words; every bot
  * list draws the same ones.
  */
+import { sanitizeTerminalLine } from "@caupulican/pi-tui";
 import type { PersistentBotView } from "../../../core/delegation/persistent-bot-team-store.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { type ThemeColor, theme } from "../../../presentation/theme-model.ts";
+import { stripAnsi } from "../../../utils/ansi.ts";
+
+/** Collapse multi-line or ANSI-bearing bot/team metadata into one safe plain-text line for roster and header rows. */
+export function botDisplayText(value: string | undefined): string {
+	if (!value) return "";
+	return sanitizeTerminalLine(stripAnsi(value)).replace(/\s+/g, " ").trim();
+}
 
 /** The one definition of the remote mark lives in core/remote; the bot views read it from here. */
 export { REMOTE_MARK } from "../../../core/remote/remote-jobs.ts";

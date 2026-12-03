@@ -154,6 +154,7 @@ export {
 export {
 	fitToWidth,
 	getAmbiguousWidthMode,
+	sanitizeTerminalLine,
 	setAmbiguousWidthMode,
 	sliceByColumn,
 	styleColumnRange,

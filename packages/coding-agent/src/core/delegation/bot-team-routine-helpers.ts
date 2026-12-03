@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { VERSION, VERSION_SOURCE_AVAILABLE } from "../../config.ts";
+import { sessionMessageEntryIdOf } from "../../kernel/message-revision.ts";
 import { judgeOwner, type ProcessOwner } from "../../kernel/reliability/owner-identity.ts";
 import { isPositiveSafePid, probeProcessLiveness } from "../../kernel/reliability/process-tree.ts";
+import type { AgentMessage } from "../../kernel/types.ts";
 import { comparePackageVersions } from "../../utils/version-check.ts";
 import { englishText, type InterfaceText } from "../language/interface-text.ts";
 import {
@@ -20,6 +22,7 @@ import {
 	writeFileAtomicSync,
 } from "../util/atomic-file.ts";
 import { isRecordObject } from "../util/value-guards.ts";
+import { MAX_RECENT_OUTCOME_KEYS } from "./persistent-bot-team-codecs.ts";
 import {
 	type PersistentBotRecord,
 	type PersistentTeamMessage,
@@ -29,19 +32,443 @@ import {
 
 /** What the roster and the inbox keep of a bot's latest notice to the owner: when, and its words. */
 export interface BotNoticeMark {
+	readonly id?: string;
 	readonly at: number;
 	readonly text: string;
 }
 
+export interface BotChatAckSnapshot {
+	readonly replyIds: readonly string[];
+	readonly noticeIds: readonly string[];
+}
+
+export interface TeamChatAckSnapshot {
+	readonly messageIds: readonly string[];
+	readonly incarnationId?: string;
+}
+
 /** When the bot last had news for the owner: its last answer or its last notice. */
-export function botLastNewsAt(bot: PersistentBotRecord): number {
+export function botLastNewsAt(bot: Pick<PersistentBotRecord, "lastMessageAt" | "lastNotice">): number {
 	return Math.max(bot.lastMessageAt ?? 0, bot.lastNotice?.at ?? 0);
+}
+
+/** Whether the bot's latest reply has not been seen by the owner. */
+export function botReplyUnread(bot: PersistentBotRecord): boolean {
+	if (!bot.lastSummary) return false;
+	if (bot.lastReplyId !== undefined) return bot.lastReadReplyId !== bot.lastReplyId;
+	return (bot.lastMessageAt ?? 0) > (bot.lastReadAt ?? 0);
+}
+
+/** Whether the bot's latest notice has not been seen by the owner. */
+export function botNoticeUnread(bot: PersistentBotRecord): boolean {
+	if (!bot.lastNotice) return false;
+	if (bot.lastNotice.id !== undefined) return bot.lastReadNoticeId !== bot.lastNotice.id;
+	return bot.lastNotice.at > (bot.lastReadAt ?? 0);
 }
 
 /** Whether the owner has not read the bot's last answer or its last notice. */
 export function botUnread(bot: PersistentBotRecord): boolean {
-	const readAt = bot.lastReadAt ?? 0;
-	return ((bot.lastMessageAt ?? 0) > readAt && Boolean(bot.lastSummary)) || (bot.lastNotice?.at ?? 0) > readAt;
+	return botReplyUnread(bot) || botNoticeUnread(bot);
+}
+
+/** Highest inbox sequence observed across the team record and retained team messages. */
+export function maxTeamInboxSeq(
+	team: Pick<PersistentTeamRecord, "inboxSeq">,
+	messages: readonly Pick<PersistentTeamMessage, "inboxSeq">[],
+): number {
+	let maxSeq = team.inboxSeq ?? 0;
+	for (const msg of messages) {
+		if (typeof msg.inboxSeq === "number" && Number.isInteger(msg.inboxSeq) && msg.inboxSeq > maxSeq) {
+			maxSeq = msg.inboxSeq;
+		}
+	}
+	return maxSeq;
+}
+
+/** Whether a team message is unread in the team's active incarnation. */
+export function isTeamMessageUnread(
+	team: PersistentTeamRecord,
+	msg: PersistentTeamMessage,
+	ackedIds: ReadonlySet<string> = new Set(team.acknowledgedMessageIds),
+): boolean {
+	if (msg.teamIncarnationId && msg.teamIncarnationId !== teamIncarnation(team)) return false;
+	if (msg.sender.kind === "operator" || ackedIds.has(msg.messageId)) return false;
+	return msg.inboxSeq !== undefined ? msg.inboxSeq > (team.lastReadSeq ?? 0) : msg.timestamp > (team.lastReadAt ?? 0);
+}
+
+/** Extracts authoritative reply and notice identities from a rendered bot chat snapshot (no text guessing). */
+export function extractBotChatAckSnapshot(messages: readonly AgentMessage[]): BotChatAckSnapshot {
+	const replyIds: string[] = [];
+	const noticeIds: string[] = [];
+	for (const message of messages) {
+		if (message.role === "assistant") {
+			const entryId = sessionMessageEntryIdOf(message);
+			if (entryId) replyIds.push(entryId);
+			continue;
+		}
+		if (message.role === "custom") {
+			const details = isRecordObject(message.details) ? message.details : undefined;
+			if (message.customType === "bot-inbox" && typeof details?.botNoticeId === "string") {
+				noticeIds.push(details.botNoticeId);
+			} else if (typeof details?.botReplyId === "string") {
+				replyIds.push(details.botReplyId);
+			}
+		}
+	}
+	return { replyIds, noticeIds };
+}
+
+/** Extracts exact rendered message identities and incarnation from a team chat snapshot. */
+export function extractTeamChatAckSnapshot(
+	messages: readonly AgentMessage[],
+	fallbackIncarnationId?: string,
+): TeamChatAckSnapshot {
+	const messageIds: string[] = [];
+	let incarnationId = fallbackIncarnationId;
+	for (const message of messages) {
+		if (message.role !== "custom" || message.customType !== "team-message") continue;
+		const details = isRecordObject(message.details) ? message.details : undefined;
+		if (typeof details?.messageId === "string") messageIds.push(details.messageId);
+		if (typeof details?.teamIncarnationId === "string") incarnationId = details.teamIncarnationId;
+	}
+	return { messageIds, ...(incarnationId === undefined ? {} : { incarnationId }) };
+}
+
+/**
+ * Applies a bot chat snapshot acknowledgement strictly by authoritative reply and notice IDs. Records lacking explicit
+ * IDs remain unread until explicit mark-all-read so older same-text rows never clear a newer reply or notice.
+ */
+export function applyBotInboxSnapshotAck(
+	bot: PersistentBotRecord,
+	snapshot: BotChatAckSnapshot,
+): PersistentBotRecord | undefined {
+	let nextLastReadReplyId = bot.lastReadReplyId;
+	let nextLastReadNoticeId = bot.lastReadNoticeId;
+	let changed = false;
+
+	if (botReplyUnread(bot) && bot.lastReplyId !== undefined && snapshot.replyIds.includes(bot.lastReplyId)) {
+		nextLastReadReplyId = bot.lastReplyId;
+		changed = true;
+	}
+	const notice = bot.lastNotice;
+	if (botNoticeUnread(bot) && notice?.id !== undefined && snapshot.noticeIds.includes(notice.id)) {
+		nextLastReadNoticeId = notice.id;
+		changed = true;
+	}
+	if (!changed) return undefined;
+	return {
+		...bot,
+		...(nextLastReadReplyId === undefined ? {} : { lastReadReplyId: nextLastReadReplyId }),
+		...(nextLastReadNoticeId === undefined ? {} : { lastReadNoticeId: nextLastReadNoticeId }),
+	};
+}
+
+/** Records individually acknowledged team message IDs for the active incarnation without moving `lastReadSeq`. */
+export function applyTeamInboxSnapshotAck(
+	team: PersistentTeamRecord,
+	messages: readonly PersistentTeamMessage[],
+	snapshot: TeamChatAckSnapshot,
+): PersistentTeamRecord | undefined {
+	if (snapshot.messageIds.length === 0) return undefined;
+	const currentIncarnation = teamIncarnation(team);
+	if (snapshot.incarnationId && snapshot.incarnationId !== currentIncarnation) return undefined;
+	const retainedValidIds = new Set(
+		messages
+			.filter(
+				(msg) =>
+					(!msg.teamIncarnationId || msg.teamIncarnationId === currentIncarnation) &&
+					msg.sender.kind !== "operator",
+			)
+			.map((msg) => msg.messageId),
+	);
+	const prior = new Set((team.acknowledgedMessageIds ?? []).filter((id) => retainedValidIds.has(id)));
+	const next = new Set(prior);
+	for (const id of snapshot.messageIds) {
+		if (retainedValidIds.has(id)) next.add(id);
+	}
+	if (next.size === prior.size && next.size === (team.acknowledgedMessageIds?.length ?? 0)) return undefined;
+	return {
+		...team,
+		acknowledgedMessageIds: next.size > 0 ? [...next] : undefined,
+	};
+}
+
+/** Explicit mark-all-read transition for a bot record. */
+export function markBotInboxRead(bot: PersistentBotRecord, readAt = Date.now()): PersistentBotRecord {
+	return {
+		...bot,
+		lastReadAt: Math.max(readAt, botLastNewsAt(bot)),
+		...(bot.lastReplyId === undefined ? {} : { lastReadReplyId: bot.lastReplyId }),
+		...(bot.lastNotice?.id === undefined ? {} : { lastReadNoticeId: bot.lastNotice.id }),
+	};
+}
+
+export const SYNTHETIC_BOT_REPLY_ID_PREFIX = "summary:";
+
+/** Builds a stable synthetic reply identity for terminal or daemon summaries that may lack a chat entry. */
+export function syntheticBotReplyId(kind: "terminal" | "routine", key: string): string {
+	return `${SYNTHETIC_BOT_REPLY_ID_PREFIX}${kind}:${key}`;
+}
+
+/** Whether `replyId` names a synthetic summary row that `BotChatTranscript` may materialize alongside history. */
+export function isSyntheticBotReplyId(replyId: string | undefined): boolean {
+	return typeof replyId === "string" && replyId.startsWith(SYNTHETIC_BOT_REPLY_ID_PREFIX);
+}
+
+/** Computes preserved and updated inbox watermarks for `PersistentBotTeamStore.writeBot`. */
+export function buildWrittenBotInboxState(
+	existing: PersistentBotRecord | undefined,
+	input: {
+		lastSummary?: string;
+		lastReplyId?: string;
+		lastReadReplyId?: string;
+		lastMessageAt?: number;
+		lastReadAt?: number;
+	},
+	generateId: () => string,
+): Pick<
+	PersistentBotRecord,
+	| "lastSummary"
+	| "lastReplyId"
+	| "lastMessageAt"
+	| "lastOutcomeAt"
+	| "recentOutcomeKeys"
+	| "lastReadAt"
+	| "lastReadReplyId"
+	| "lastReadNoticeId"
+	| "lastNotice"
+> {
+	const lastSummary =
+		input.lastSummary !== undefined ? input.lastSummary.trim().slice(0, 500) || undefined : existing?.lastSummary;
+	const explicitReplyId = input.lastReplyId?.trim() || undefined;
+	const summaryChanged = input.lastSummary !== undefined && lastSummary !== existing?.lastSummary;
+	const lastReplyId = explicitReplyId
+		? explicitReplyId
+		: summaryChanged
+			? lastSummary
+				? generateId()
+				: undefined
+			: existing?.lastReplyId;
+	const replyIdChanged = explicitReplyId !== undefined && explicitReplyId !== existing?.lastReplyId;
+	const hasOutcomeUpdate = input.lastSummary !== undefined || explicitReplyId !== undefined;
+	const lastOutcomeAt =
+		lastSummary === undefined && lastReplyId === undefined
+			? undefined
+			: hasOutcomeUpdate && input.lastMessageAt !== undefined && Number.isFinite(input.lastMessageAt)
+				? input.lastMessageAt
+				: summaryChanged || replyIdChanged
+					? Date.now()
+					: existing?.lastOutcomeAt;
+	return {
+		lastSummary,
+		lastReplyId,
+		lastMessageAt:
+			input.lastMessageAt !== undefined && Number.isFinite(input.lastMessageAt)
+				? input.lastMessageAt
+				: existing?.lastMessageAt,
+		lastOutcomeAt,
+		recentOutcomeKeys: existing?.recentOutcomeKeys,
+		lastReadAt:
+			input.lastReadAt !== undefined && Number.isFinite(input.lastReadAt) ? input.lastReadAt : existing?.lastReadAt,
+		lastReadReplyId: input.lastReadReplyId?.trim() || existing?.lastReadReplyId,
+		lastReadNoticeId: existing?.lastReadNoticeId,
+		lastNotice: existing?.lastNotice,
+	};
+}
+
+export function applyBotTurnOutcome(
+	bot: PersistentBotRecord,
+	input: {
+		summary: string;
+		replyId?: string;
+		fallbackReplyId?: string;
+		outcomeKey?: string;
+		existingReportTimestamp?: number;
+		transcriptRef?: string;
+	},
+	timestamp: number,
+	iso: string,
+	generateId: () => string,
+): PersistentBotRecord | undefined {
+	const outcomeKey = input.outcomeKey?.trim() || undefined;
+	const replyId = input.replyId?.trim() || undefined;
+	const fallbackReplyId = input.fallbackReplyId?.trim() || undefined;
+	const normalizedSummary = input.summary.trim().slice(0, 400);
+	const sameOutcome = Boolean(outcomeKey && bot.recentOutcomeKeys?.includes(outcomeKey));
+	const sameReply = Boolean(
+		(replyId && (bot.lastReplyId === replyId || bot.lastReadReplyId === replyId)) ||
+			(fallbackReplyId && (bot.lastReplyId === fallbackReplyId || bot.lastReadReplyId === fallbackReplyId)),
+	);
+	// shortcut: pre-key records omit per-attempt receipts and separate outcome timestamps; when a root report
+	// already exists and the roster holds a summary at/after that timestamp, preserve the roster rather than
+	// risking overwriting a newer unread outcome (upgrade once pre-key store records are retired).
+	const alreadyPublishedBeforeKey =
+		input.existingReportTimestamp !== undefined &&
+		bot.recentOutcomeKeys === undefined &&
+		((bot.lastReplyId === undefined &&
+			bot.lastOutcomeAt === undefined &&
+			bot.lastSummary !== undefined &&
+			(bot.lastMessageAt ?? 0) >= input.existingReportTimestamp) ||
+			(bot.lastSummary === normalizedSummary && bot.lastOutcomeAt === timestamp));
+	if (
+		sameOutcome ||
+		sameReply ||
+		alreadyPublishedBeforeKey ||
+		(bot.lastOutcomeAt !== undefined && timestamp < bot.lastOutcomeAt)
+	) {
+		return undefined;
+	}
+	const recentOutcomeKeys = outcomeKey
+		? [...(bot.recentOutcomeKeys ?? []), outcomeKey].slice(-MAX_RECENT_OUTCOME_KEYS)
+		: bot.recentOutcomeKeys;
+	return {
+		...bot,
+		lastSummary: normalizedSummary,
+		lastReplyId: replyId ?? generateId(),
+		lastTranscriptRef: input.transcriptRef ?? bot.lastTranscriptRef,
+		lastMessageAt: Math.max(timestamp, bot.lastMessageAt ?? 0),
+		lastOutcomeAt: timestamp,
+		...(recentOutcomeKeys && recentOutcomeKeys.length > 0 ? { recentOutcomeKeys } : {}),
+		updatedAt: iso,
+	};
+}
+
+/**
+ * Whether a team turn outcome is already present in the team log:
+ * matches exact current-format `teamMessageId`, retained pre-key `team-msg-*` rows from the same bot/incarnation,
+ * or an existing root report strictly older than a full retained window.
+ */
+export function hasRecordedTeamOutcome(
+	team: PersistentTeamRecord,
+	messages: readonly PersistentTeamMessage[],
+	input: {
+		agentId: string;
+		summary: string;
+		teamMessageId?: string;
+		existingReportTimestamp?: number;
+		maxRetainedMessages: number;
+	},
+): boolean {
+	if (input.teamMessageId && messages.some((m) => m.messageId === input.teamMessageId)) {
+		return true;
+	}
+	if (input.existingReportTimestamp === undefined) return false;
+	const incarnation = teamIncarnation(team);
+	const expectedText = input.summary.slice(0, 600);
+	const matchedPreKeyRow = messages.some(
+		(m) =>
+			m.messageId.startsWith("team-msg-") &&
+			m.inboxSeq === undefined &&
+			m.sender.kind === "bot" &&
+			m.sender.agentId === input.agentId &&
+			(m.teamIncarnationId === undefined || m.teamIncarnationId === incarnation) &&
+			m.timestamp === input.existingReportTimestamp &&
+			m.text === expectedText,
+	);
+	if (matchedPreKeyRow) return true;
+	// shortcut: once a full retention window has moved strictly past a pre-key root report timestamp,
+	// skip re-appending rather than duplicating an evicted pre-key row (upgrade if team message receipts are added).
+	return (
+		messages.length >= input.maxRetainedMessages &&
+		messages.every((m) => m.timestamp > input.existingReportTimestamp!)
+	);
+}
+
+/** Updates team timestamps monotonically when recording a message so late recoveries never move watermarks backward. */
+export function applyTeamMessageMetadata(
+	team: PersistentTeamRecord,
+	timestamp: number,
+	nextSeq: number | undefined,
+): PersistentTeamRecord {
+	const lastMessageAt = Math.max(timestamp, team.lastMessageAt ?? 0);
+	const existingUpdatedMs = Date.parse(team.updatedAt);
+	const updatedAt =
+		Number.isFinite(existingUpdatedMs) && existingUpdatedMs > timestamp
+			? team.updatedAt
+			: new Date(timestamp).toISOString();
+	return {
+		...team,
+		lastMessageAt,
+		...(nextSeq === undefined ? {} : { inboxSeq: nextSeq }),
+		updatedAt,
+	};
+}
+
+/**
+ * Resolves the store update for a remote reply preview, migrating pre-ID read acknowledgements
+ * when an already-read summary gains a deterministic hash ID on startup.
+ */
+export function resolveRemotePreviewWriteInput(
+	bot: PersistentBotRecord,
+	message: { at: number; text: string; replyId?: string },
+):
+	| {
+			agentId: string;
+			lastMessageAt: number;
+			lastSummary: string;
+			lastReplyId?: string;
+			lastReadReplyId?: string;
+	  }
+	| undefined {
+	const summary = message.text.trim().slice(0, 500) || undefined;
+	const unchanged =
+		bot.lastMessageAt === message.at &&
+		bot.lastSummary === summary &&
+		(!message.replyId || bot.lastReplyId === message.replyId);
+	if (unchanged) return undefined;
+	const transferReadAck = Boolean(
+		message.replyId &&
+			!bot.lastReplyId &&
+			bot.lastMessageAt === message.at &&
+			bot.lastSummary === summary &&
+			(bot.lastReadAt ?? 0) >= message.at,
+	);
+	return {
+		agentId: bot.agentId,
+		lastMessageAt: message.at,
+		lastSummary: message.text,
+		...(message.replyId ? { lastReplyId: message.replyId } : {}),
+		...(transferReadAck ? { lastReadReplyId: message.replyId } : {}),
+	};
+}
+
+/** Explicit mark-all-read transition for a team record, synchronizing monotonic sequence watermarks. */
+export function markTeamInboxRead(
+	team: PersistentTeamRecord,
+	readAt = Date.now(),
+	messages: readonly PersistentTeamMessage[] = [],
+): PersistentTeamRecord {
+	const maxSeq = maxTeamInboxSeq(team, messages);
+	return {
+		...team,
+		lastReadAt: Math.max(readAt, team.lastMessageAt ?? 0),
+		...(maxSeq > 0 ? { inboxSeq: maxSeq, lastReadSeq: maxSeq } : {}),
+		acknowledgedMessageIds: undefined,
+	};
+}
+
+/** Resolves a snapshot-bounded or mark-all-read inbox update for a bot record. */
+export function resolveBotInboxAck(
+	bot: PersistentBotRecord,
+	snapshot?: BotChatAckSnapshot,
+	readAt = Date.now(),
+): PersistentBotRecord | undefined {
+	if (snapshot) return applyBotInboxSnapshotAck(bot, snapshot);
+	return botUnread(bot) ? markBotInboxRead(bot, readAt) : undefined;
+}
+
+/** Resolves a snapshot-bounded or mark-all-read inbox update for a team record. */
+export function resolveTeamInboxAck(
+	team: PersistentTeamRecord,
+	messages: readonly PersistentTeamMessage[],
+	snapshot?: TeamChatAckSnapshot,
+	readAt = Date.now(),
+): PersistentTeamRecord | undefined {
+	if (snapshot) return applyTeamInboxSnapshotAck(team, messages, snapshot);
+	const acked = new Set(team.acknowledgedMessageIds);
+	return messages.some((m) => isTeamMessageUnread(team, m, acked))
+		? markTeamInboxRead(team, readAt, messages)
+		: undefined;
 }
 
 export interface PersistentBotInboxEntry {
@@ -172,9 +599,9 @@ export function formatDurationIntervalMs(intervalMs: number): string {
 export function collectTeamInboxEntries(
 	team: PersistentTeamRecord,
 	messages: readonly PersistentTeamMessage[],
-	readAt: number,
 ): PersistentBotInboxEntry[] {
 	const currentIncarnation = teamIncarnation(team);
+	const ackedIds = new Set(team.acknowledgedMessageIds);
 	const entries: PersistentBotInboxEntry[] = [];
 	for (const msg of messages) {
 		if (msg.teamIncarnationId && msg.teamIncarnationId !== currentIncarnation) continue;
@@ -186,7 +613,7 @@ export function collectTeamInboxEntries(
 			sender,
 			text: msg.text,
 			timestamp: msg.timestamp,
-			unread: msg.sender.kind !== "operator" && msg.timestamp > readAt,
+			unread: isTeamMessageUnread(team, msg, ackedIds),
 		});
 	}
 	return entries;
@@ -200,16 +627,16 @@ export function collectBotInboxEntries(
 	limit = 20,
 ): PersistentBotInboxEntry[] {
 	const entries: PersistentBotInboxEntry[] = [];
-	const readAt = bot?.lastReadAt ?? 0;
-	if (bot?.lastSummary && bot.lastMessageAt) {
+	const replyAt = bot?.lastOutcomeAt ?? bot?.lastMessageAt;
+	if (bot?.lastSummary && replyAt) {
 		entries.push({
-			id: `bot:${normId}:${bot.lastMessageAt}`,
+			id: `bot:${normId}:${replyAt}`,
 			kind: "bot",
 			targetId: normId,
 			sender: normId,
 			text: bot.lastSummary,
-			timestamp: bot.lastMessageAt,
-			unread: bot.lastMessageAt > readAt,
+			timestamp: replyAt,
+			unread: botReplyUnread(bot),
 		});
 	}
 	if (bot?.lastNotice)
@@ -220,13 +647,11 @@ export function collectBotInboxEntries(
 			sender: normId,
 			text: bot.lastNotice.text,
 			timestamp: bot.lastNotice.at,
-			unread: bot.lastNotice.at > readAt,
+			unread: botNoticeUnread(bot),
 		});
 	for (const team of teams) {
 		if (!team.memberAgentIds.includes(normId)) continue;
-		entries.push(
-			...collectTeamInboxEntries(team, teamMessages.get(team.teamId) ?? [], Math.max(readAt, team.lastReadAt ?? 0)),
-		);
+		entries.push(...collectTeamInboxEntries(team, teamMessages.get(team.teamId) ?? []));
 	}
 	entries.sort((a, b) => b.timestamp - a.timestamp);
 	return entries.slice(0, Math.max(1, limit));

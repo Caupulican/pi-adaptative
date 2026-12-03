@@ -276,9 +276,9 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 
 	/** Emit a warning without ever throwing — used from disposal-adjacent persistence where a
 	 * listener failure (or a bare test double missing `emit`) must never block or crash cleanup. */
-	private _safeWarn(message: string): void {
+	private _safeWarn(message: string, scope?: "root" | "all"): void {
 		try {
-			this.deps.emit({ type: "warning", message });
+			this.deps.emit({ type: "warning", message, ...(scope ? { scope } : {}) });
 		} catch {
 			// Dispose must never throw.
 		}
@@ -289,7 +289,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		this.channels = createLaneSessionChannels(deps, (message) => this._safeWarn(message), this);
 		this._botHost = attachBotSessions(deps, {
 			store: () => this.getBotTeamStore(),
-			warn: (message) => this._safeWarn(message),
+			warn: (message) => this._safeWarn(message, "all"),
 			workerController: () => this._getWorkerController(),
 			allowance: () => deps.subscriptionAllowance,
 			botsLetGo: (detaching) => this._daemonKeeper.botsLetGo(detaching),
@@ -404,10 +404,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			store: () => this.getBotTeamStore(),
 			assemble: (store, scope) => this._routineAssembly.assemble(store, scope),
 		});
-		this._terminalReports = new WorkerTerminalReport(deps, this.botBindings, {
-			getBotTeamStore: () => this.getBotTeamStore(),
-			workerTranscriptReference: (record) => this.workerTranscriptReference(record),
-		});
+		this._terminalReports = new WorkerTerminalReport(deps, this.botBindings, this);
 		this._laneModels = new LaneModelResolver(deps);
 		this._research = new ResearchLaneController(
 			{ ...deps, onContinuationActivity: () => this._notifyContinuationActivity() },

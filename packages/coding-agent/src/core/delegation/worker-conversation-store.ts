@@ -137,7 +137,7 @@ import {
 	reconcileWorkerTaskContext,
 	workerRecoveryEntryCharge,
 } from "./worker-transcript-projection.ts";
-import { WorkerTranscriptProviderHistory } from "./worker-transcript-provider-history.ts";
+import { type BoundedProviderContext, WorkerTranscriptProviderHistory } from "./worker-transcript-provider-history.ts";
 import { encodeWorkerTranscriptReference, parseWorkerTranscriptReference } from "./worker-transcript-reference.ts";
 
 export const WORKER_CHANGED_FILE_CUSTOM_TYPE = "worker-changed-file";
@@ -940,14 +940,14 @@ export class WorkerConversation {
 	readBirthView() {
 		return readWorkerBirthView(this.roots?.orchestrationHome, this.core.metadataState);
 	}
-
 	private get providerHistory(): WorkerTranscriptProviderHistory {
-		this.core.providerHistory ??= new WorkerTranscriptProviderHistory();
+		if (!this.core.providerHistory) this.core.providerHistory = new WorkerTranscriptProviderHistory();
 		return this.core.providerHistory;
 	}
-
-	getProviderContext(): SessionContext {
-		return this.providerHistory.inspect(this, this.sessionManager, !!this.core.head);
+	getProviderContext(): SessionContext;
+	getProviderContext(options: { readonly maxMessages: number }): BoundedProviderContext;
+	getProviderContext(options?: { readonly maxMessages: number }) {
+		return this.providerHistory.inspectWithOptional(this, this.sessionManager, !!this.core.head, options);
 	}
 
 	getProviderMessages(): Message[] {

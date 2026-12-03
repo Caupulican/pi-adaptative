@@ -32,7 +32,7 @@ import {
 	joinPaneRows,
 	labelRow,
 	paneHeaderRow,
-	surfaceGutteredRow,
+	renderDockSurfaceRows,
 	surfaceRow,
 	titleChip,
 	type WorkbenchDividerJunction,
@@ -1235,8 +1235,8 @@ export class WorkbenchComponent extends Container {
 						...this.options.dock.flatMap((component) => component.render(columns)),
 					].slice(-remaining)
 				: [];
-			return [...Array.from({ length: remaining - dock.length }, () => ""), ...dock, ...nativeEditor].map((line) =>
-				fitRow(line, columns),
+			return [...Array.from({ length: remaining - dock.length }, () => ""), ...dock, ...nativeEditor].map(
+				(line, i) => fitRow(line, columns, i >= remaining),
 			);
 		}
 		const dockBudget = Math.max(0, total - editor.length - 8);
@@ -1250,7 +1250,7 @@ export class WorkbenchComponent extends Container {
 		// own two rules (they carry its scroll indicators and mode colour).
 		const povRows = this.operatorStatus?.render(inner) ?? [];
 		const dockRows = [
-			...[...povRows, ...above, ...editor, ...below].map((line) => surfaceGutteredRow(line, inner, columns)),
+			...renderDockSurfaceRows([...povRows, ...above], editor, below, inner, columns),
 			surfaceRow(this.statusLine(columns), columns),
 		];
 		const head = [this.headline(columns)];

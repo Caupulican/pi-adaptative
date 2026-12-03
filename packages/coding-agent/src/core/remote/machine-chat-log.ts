@@ -4,6 +4,7 @@
  * answer is the placer lane's business (`job-client.ts`), not the log's.
  */
 
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { readFileTailSync } from "../../kernel/storage/bounded-file.ts";
@@ -17,6 +18,15 @@ export interface LoggedMachineMessage {
 	readonly from: "hub" | "machine";
 	readonly text: string;
 	readonly id?: string;
+	readonly recordId?: string;
+}
+
+/** Stable reply identity for a logged remote chat entry so previews and rendered rows match by record ID. */
+export function machineMessageReplyId(entry: LoggedMachineMessage): string {
+	if (entry.recordId) return `remote:${entry.recordId}`;
+	return `remote:hash:${createHash("sha256")
+		.update(JSON.stringify([entry.at, entry.id ?? "", entry.text]))
+		.digest("hex")}`;
 }
 
 function parseMessage(line: string): LoggedMachineMessage | undefined {
@@ -34,6 +44,7 @@ function parseMessage(line: string): LoggedMachineMessage | undefined {
 			from: value.from,
 			text: value.text,
 			...(typeof value.id === "string" ? { id: value.id } : {}),
+			...(typeof value.recordId === "string" ? { recordId: value.recordId } : {}),
 		};
 	} catch {
 		return undefined;
@@ -49,7 +60,8 @@ export class MachineChatLog {
 
 	append(machine: string, entry: LoggedMachineMessage): void {
 		mkdirSync(this.dir, { recursive: true });
-		appendFileSync(this.path(machine), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+		const stored = entry.recordId ? entry : { ...entry, recordId: randomUUID() };
+		appendFileSync(this.path(machine), `${JSON.stringify(stored)}\n`, { mode: 0o600 });
 	}
 
 	read(machine: string): LoggedMachineMessage[] {

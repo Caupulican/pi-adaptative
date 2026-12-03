@@ -1,4 +1,13 @@
 import { eastAsianWidth } from "get-east-asian-width";
+import {
+	CURSOR_MARKER_SEQUENCE,
+	extractAnsiCode,
+	findTextRunEnd,
+	normalizeTerminalOutput,
+	sanitizeTerminalLine,
+} from "./terminal-line-sanitize.ts";
+
+export { extractAnsiCode, normalizeTerminalOutput, sanitizeTerminalLine };
 
 // segmenters (shared instance)
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
@@ -72,12 +81,6 @@ function isPrintableAscii(str: string): boolean {
 		}
 	}
 	return true;
-}
-
-function findTextRunEnd(text: string, start: number): number {
-	let end = start;
-	while (end < text.length && !extractAnsiCode(text, end)) end++;
-	return end;
 }
 
 function movePendingParts(target: string[], pending: string[]): void {
@@ -316,78 +319,6 @@ export function visibleWidth(str: string): number {
 	widthCache.set(str, width);
 
 	return width;
-}
-
-/**
- * Normalize text for terminal output without changing logical editor content.
- * Some terminals render precomposed Thai/Lao AM vowels inconsistently during
- * differential repaint. Their compatibility decompositions have the same cell
- * width but avoid stale-cell artifacts in terminal renderers. Visible tabs are
- * expanded to the fixed width used by layout while control sequences remain exact.
- */
-const THAI_LAO_AM_REGEX = /[\u0e33\u0eb3]/;
-const THAI_LAO_AM_GLOBAL_REGEX = /[\u0e33\u0eb3]/g;
-
-export function normalizeTerminalOutput(str: string): string {
-	let normalized = str;
-	if (THAI_LAO_AM_REGEX.test(normalized)) {
-		normalized = normalized.replace(THAI_LAO_AM_GLOBAL_REGEX, (char) =>
-			char === "\u0e33" ? "\u0e4d\u0e32" : "\u0ecd\u0eb2",
-		);
-	}
-	if (!normalized.includes("\t")) return normalized;
-
-	const parts: string[] = [];
-	let index = 0;
-	while (index < normalized.length) {
-		const ansi = extractAnsiCode(normalized, index);
-		if (ansi) {
-			parts.push(ansi.code);
-			index += ansi.length;
-			continue;
-		}
-		const end = findTextRunEnd(normalized, index);
-		parts.push(normalized.slice(index, end).replace(/\t/g, "   "));
-		index = end;
-	}
-	return parts.join("");
-}
-
-/**
- * Extract ANSI escape sequences from a string at the given position.
- */
-export function extractAnsiCode(str: string, pos: number): { code: string; length: number } | null {
-	if (pos >= str.length || str[pos] !== "\x1b") return null;
-
-	const next = str[pos + 1];
-
-	// CSI sequence: ESC [ ... final-byte (0x40-0x7E). Non-SGR CSI sequences are zero-width too.
-	if (next === "[") {
-		let j = pos + 2;
-		while (j < str.length) {
-			const code = str.charCodeAt(j);
-			if (code >= 0x40 && code <= 0x7e) return { code: str.substring(pos, j + 1), length: j + 1 - pos };
-			j++;
-		}
-		return null;
-	}
-
-	// OSC and APC strings both terminate with BEL or ST (ESC \).
-	if (next === "]" || next === "_") return extractTerminatedAnsiString(str, pos);
-
-	return null;
-}
-
-function extractTerminatedAnsiString(str: string, pos: number): { code: string; length: number } | null {
-	let end = pos + 2;
-	while (end < str.length) {
-		if (str[end] === "\x07") return { code: str.substring(pos, end + 1), length: end + 1 - pos };
-		if (str[end] === "\x1b" && str[end + 1] === "\\") {
-			return { code: str.substring(pos, end + 2), length: end + 2 - pos };
-		}
-		end++;
-	}
-	return null;
 }
 
 type Osc8Terminator = "\x07" | "\x1b\\";
@@ -975,6 +906,7 @@ export function truncateToWidth(
 	maxWidth: number,
 	ellipsis: string = "...",
 	pad: boolean = false,
+	preserveCursorMarker: boolean = false,
 ): string {
 	if (maxWidth <= 0) {
 		return "";
@@ -983,6 +915,10 @@ export function truncateToWidth(
 	if (text.length === 0) {
 		return pad ? " ".repeat(maxWidth) : "";
 	}
+
+	text = preserveCursorMarker
+		? sanitizeTerminalLine(text, { preserveCursorMarker: true })
+		: sanitizeTerminalLine(text);
 
 	const ellipsisWidth = visibleWidth(ellipsis);
 	if (ellipsisWidth >= maxWidth) {
@@ -1016,12 +952,20 @@ export function truncateToWidth(
 }
 
 /** Clip or pad one terminal row to `width` cells, closing clipped styles without an ellipsis. */
-export function fitToWidth(text: string, width: number, pad: boolean = false): string {
+export function fitToWidth(
+	text: string,
+	width: number,
+	pad: boolean = false,
+	preserveCursorMarker: boolean = false,
+): string {
 	if (width <= 0) return "";
-	const visible = visibleWidth(text);
-	if (visible === width) return text;
-	if (visible < width) return pad ? text + " ".repeat(width - visible) : text;
-	let clipped = sliceByColumn(text, 0, width, true);
+	const safe = preserveCursorMarker
+		? sanitizeTerminalLine(text, { preserveCursorMarker: true })
+		: sanitizeTerminalLine(text);
+	const visible = visibleWidth(safe);
+	if (visible === width) return safe;
+	if (visible < width) return pad ? safe + " ".repeat(width - visible) : safe;
+	let clipped = sliceByColumn(safe, 0, width, true);
 	// The slice may omit closing SGR codes; contain styles before padding or the next pane.
 	if (clipped.includes("\x1b")) clipped += "\x1b[0m";
 	if (!pad) return clipped;
@@ -1182,6 +1126,12 @@ export function extractSegments(
 		(code) => {
 			// Track all SGR codes to know styling state at afterStart
 			pooledStyleTracker.process(code);
+			// Preserve an in-bounds cursor marker directly in the retained before/after text even at boundaries.
+			if (code === CURSOR_MARKER_SEQUENCE) {
+				if (currentCol < beforeEnd) beforeParts.push(code);
+				else if (currentCol >= afterStart && currentCol < afterEnd) afterParts.push(code);
+				return;
+			}
 			// Include ANSI codes in their respective segments
 			if (currentCol < beforeEnd) {
 				pendingAnsiBefore.push(code);

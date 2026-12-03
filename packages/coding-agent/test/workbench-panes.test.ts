@@ -1,10 +1,10 @@
 import { stripVTControlCharacters } from "node:util";
-import { Container, Text, type TUI, visibleWidth } from "@caupulican/pi-tui";
+import { Container, CURSOR_MARKER, Text, type TUI, visibleWidth } from "@caupulican/pi-tui";
 import { Type } from "typebox";
 import { beforeAll, expect, it, type MockInstance, vi } from "vitest";
 import { createBackgroundToolTerminalMessage } from "../src/core/background-tool-task-controller.ts";
 import { readCodeModeChangedPaths } from "../src/core/codemode/receipt.ts";
-import type { PersistentTeamRecord } from "../src/core/delegation/persistent-bot-team-store.ts";
+import type { PersistentBotView, PersistentTeamRecord } from "../src/core/delegation/persistent-bot-team-store.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import { createCodeModeExecuteTool } from "../src/core/tools/codemode.ts";
@@ -20,6 +20,7 @@ import {
 } from "../src/kernel/index.ts";
 import { readPreservedExecuteOutcomeDetails } from "../src/kernel/tool-result-events.ts";
 import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.ts";
+import { drawChatRosterPane } from "../src/modes/interactive/components/chat-roster-pane.ts";
 import type { DecisionGraphModel } from "../src/modes/interactive/components/decision-graph-model.ts";
 import { DecisionGraphPane } from "../src/modes/interactive/components/decision-graph-pane.ts";
 import { ViewportSelection } from "../src/modes/interactive/components/viewport-selection.ts";
@@ -28,6 +29,7 @@ import {
 	fitRow,
 	gutter,
 	gutterFitRow,
+	joinPaneRows,
 	paneHeaderRow,
 	surfaceGutteredRow,
 	surfaceRow,
@@ -1980,4 +1982,102 @@ it("calls workspace.begin(cwd) for secondary worktrees even after primary observ
 
 	expect(beginSpy).toHaveBeenCalledWith("/tmp/repo");
 	expect(beginSpy).toHaveBeenCalledWith("/tmp/secondary-worktree");
+});
+
+it("keeps chat roster rows single-line and aligned when bot summaries or team fields contain newlines or ANSI", () => {
+	const leftWidth = 44;
+	const rightWidth = 44;
+	const bots: PersistentBotView[] = [
+		{
+			agentId: "bot-manager",
+			displayName: "Bot\nManager",
+			provider: "openai",
+			modelId: "gpt-5",
+			modelRef: "openai/gpt-5",
+			state: "idle",
+			currentSummary: "D: Declined dispatch this hop.\n\x1b[31mF: Relay notice requires owner confirmation.\x1b[0m",
+			teamIds: ["ops"],
+			persistent: true,
+			controllable: true,
+			updatedAt: "2026-12-03T10:00:00.000Z",
+		},
+	];
+	const teams: PersistentTeamRecord[] = [
+		{
+			teamId: "ops",
+			name: "Ops\nTeam",
+			description: "Line one\r\nLine two",
+			memberAgentIds: ["bot-manager"],
+			createdAt: "2026-12-03T09:00:00.000Z",
+			updatedAt: "2026-12-03T10:00:00.000Z",
+		},
+	];
+	const drawn = drawChatRosterPane({
+		pane: new WorkbenchPane(),
+		roster: {
+			activeTarget: { kind: "root" },
+			rootModelLabel: "openai/gpt-5",
+			rootRunning: false,
+			bots,
+			lanes: [],
+			teams,
+		},
+		originX: 0,
+		top: 0,
+		width: leftWidth,
+		height: 12,
+		graphReachable: false,
+		graphView: "list",
+		mouseMode: true,
+	});
+	const rightRows = drawn.lines.map((_, index) => surfaceRow(`right ${index}`, rightWidth));
+	const joined = joinPaneRows(drawn.lines, rightRows, true);
+
+	expect(drawn.lines).toHaveLength(12);
+	const plainJoined = joined.map((row) => stripVTControlCharacters(row));
+	for (const row of drawn.lines) {
+		expect(row).not.toMatch(/[\r\n\v\f\u0085\u2028\u2029]/);
+		expect(visibleWidth(row)).toBe(leftWidth);
+	}
+	for (const plain of plainJoined) {
+		expect(plain).not.toMatch(/[\r\n\v\f\u0085\u2028\u2029]/);
+		expect(plain[leftWidth]).toBe("│");
+	}
+	const plainLeft = drawn.lines.map((row) => stripVTControlCharacters(row)).join("\n");
+	expect(plainLeft).toContain("Bot Manager");
+	expect(plainLeft).toContain("Ops Team");
+	expect(plainLeft).toContain("Line one Line two");
+	expect(plainLeft).toContain("D: Declined dispatch this");
+});
+
+it("preserves focused editor CURSOR_MARKER across normal and compact workbench docks while stripping non-editor markers", () => {
+	let height = 24;
+	const makeWorkbench = () => {
+		const editor = new Container();
+		editor.addChild({ invalidate() {}, render: () => [`> hello${CURSOR_MARKER}`] });
+		return new WorkbenchComponent({
+			conversation: new Container(),
+			editor,
+			dock: [{ invalidate() {}, render: () => [`dock\nrow${CURSOR_MARKER}`] }],
+			brand: "Pi",
+			viewportRows: () => height,
+		});
+	};
+
+	const normalRows = makeWorkbench().render(80);
+	const normalEditorRow = normalRows.find((row) => stripVTControlCharacters(row).includes("> hello"));
+	const normalDockRow = normalRows.find((row) => stripVTControlCharacters(row).includes("dock row"));
+	expect(normalEditorRow).toContain(CURSOR_MARKER);
+	expect(normalDockRow).toBeDefined();
+	expect(normalDockRow).not.toContain(CURSOR_MARKER);
+	for (const row of normalRows) expect(visibleWidth(row)).toBe(80);
+
+	height = 6;
+	const compactRows = makeWorkbench().render(80);
+	const compactEditorRow = compactRows.find((row) => stripVTControlCharacters(row).includes("> hello"));
+	const compactDockRow = compactRows.find((row) => stripVTControlCharacters(row).includes("dock row"));
+	expect(compactEditorRow).toContain(CURSOR_MARKER);
+	expect(compactDockRow).toBeDefined();
+	expect(compactDockRow).not.toContain(CURSOR_MARKER);
+	for (const row of compactRows) expect(visibleWidth(row)).toBe(80);
 });

@@ -406,9 +406,16 @@ export class InteractiveEventController {
 				break;
 
 			case "warning":
-				// AgentSession warnings are operational diagnostics. Keep them in the transient status lane;
-				// direct local UI validation still uses InteractiveMode.showWarning() and remains chat-local.
-				this.port.activityLane?.announce(event.message, event.severity === "info" ? "neutral" : "warning");
+				if (event.scope === "all") {
+					this.port.showError(event.message);
+					this.port.activityLane?.announce(event.message, event.severity === "info" ? "neutral" : "warning", {
+						chatScope: "global",
+					});
+				} else {
+					this.port.activityLane?.announce(event.message, event.severity === "info" ? "neutral" : "warning", {
+						chatScope: "root",
+					});
+				}
 				break;
 
 			case "delegate_workers":

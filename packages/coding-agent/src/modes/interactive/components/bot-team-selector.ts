@@ -7,7 +7,7 @@ import type {
 import { goalProgressMark } from "../../../core/goals/goal-progress.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { getSelectListTheme, theme } from "../../../presentation/theme-model.ts";
-import { botStateMark, botWatchCount } from "./bot-state-mark.ts";
+import { botDisplayText, botStateMark, botWatchCount } from "./bot-state-mark.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 
 const BOT_TEAM_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
@@ -96,14 +96,12 @@ export class BotTeamSelectorComponent extends Container {
 				const isCurrent = options.activeTarget.kind === "team" && options.activeTarget.teamId === team.teamId;
 				const unread = (team.unreadCount ?? 0) > 0 ? text.unread(team.unreadCount ?? 0) : "";
 				const members = team.memberAgentIds.length > 0 ? text.memberList(team.memberAgentIds) : text.noMembers;
+				const teamName = botDisplayText(team.name) || team.teamId;
+				const teamDesc = botDisplayText(team.description);
 				return {
 					value: `team:${team.teamId}`,
-					label: text.teamItem(isCurrent ? "✓ " : "◆ ", team.name || team.teamId),
-					description: text.teamDescription(
-						members,
-						unread,
-						team.description ? text.descriptionSuffix(team.description) : "",
-					),
+					label: text.teamItem(isCurrent ? "✓ " : "◆ ", teamName),
+					description: text.teamDescription(members, unread, teamDesc ? text.descriptionSuffix(teamDesc) : ""),
 				};
 			}),
 			...options.bots.map((bot): SelectItem => {
@@ -114,11 +112,8 @@ export class BotTeamSelectorComponent extends Container {
 				const schedules = (bot.routineCount ?? 0) > 0 ? ` · ⏱${bot.routineCount}` : "";
 				const watches = (bot.watchCount ?? 0) > 0 ? ` · ${botWatchCount(bot.watchCount ?? 0)}` : "";
 				const goal = bot.goal ? ` · ${goalProgressMark(bot.goal)}` : "";
-				const summaryOrDesc = bot.currentSummary
-					? text.descriptionSuffix(bot.currentSummary)
-					: bot.description
-						? text.descriptionSuffix(bot.description)
-						: "";
+				const summaryOrDescText = botDisplayText(bot.currentSummary) || botDisplayText(bot.description);
+				const summaryOrDesc = summaryOrDescText ? text.descriptionSuffix(summaryOrDescText) : "";
 				return {
 					value: `bot:${bot.agentId}`,
 					label: text.botItem(isCurrent ? "✓ " : `${glyph} `, bot.agentId),

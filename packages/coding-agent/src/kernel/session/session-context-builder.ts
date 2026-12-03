@@ -1,6 +1,7 @@
 /** Model-facing session context: compaction-aware selection of retained entries, the context messages and their delivered metadata, and the branch views built from them. */
 import { ACTIVE_TASK_SOURCE_MAX_CHARS, clampText } from "../compaction/extraction.ts";
 import { projectCurrentActiveTask } from "../compaction/verification.ts";
+import { stampSessionMessageEntryId } from "../message-revision.ts";
 import { createBranchSummaryMessage, createCompactionSummaryMessage, createCustomMessage } from "../messages.ts";
 import { type OwnerInputId, ownerInputIdOf, stampOwnerInput } from "../owner-input-stamp.ts";
 import { classifyTransientRecord } from "../transient-records.ts";
@@ -491,6 +492,7 @@ export interface SessionContextItem {
 
 function sessionContextMessage(entry: SessionEntry): AgentMessage | undefined {
 	if (entry.type === "message") {
+		stampSessionMessageEntryId(entry.message, entry.id);
 		// A context rebuilt from persisted entries carries the identity the entry names, as a live message does.
 		if (
 			entry.workerControl !== undefined &&

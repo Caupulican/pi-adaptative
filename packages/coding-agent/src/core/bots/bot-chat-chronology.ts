@@ -57,9 +57,35 @@ interface MergedChat {
 	result: AgentMessage[];
 }
 
+function sameInbox(left: readonly AgentMessage[], right: readonly AgentMessage[]): boolean {
+	if (left.length !== right.length) return false;
+	return left.every((row, i) => {
+		const next = right[i];
+		const leftId =
+			row.role === "custom" && row.details && typeof row.details === "object"
+				? (row.details as { botNoticeId?: unknown }).botNoticeId
+				: undefined;
+		const rightId =
+			next?.role === "custom" && next.details && typeof next.details === "object"
+				? (next.details as { botNoticeId?: unknown }).botNoticeId
+				: undefined;
+		return (
+			row.role === "custom" &&
+			next?.role === "custom" &&
+			row.timestamp === next.timestamp &&
+			row.content === next.content &&
+			leftId === rightId
+		);
+	});
+}
+
 /** A continuing disk conversation pays for new messages and the bounded inbox overlay on refresh. */
 export class BotChatChronology {
 	private readonly merged = new WeakMap<readonly AgentMessage[], MergedChat>();
+	private readonly earlierOnly = new WeakMap<
+		readonly AgentMessage[],
+		{ readonly inbox: readonly AgentMessage[]; readonly result: AgentMessage[] }
+	>();
 
 	view(
 		earlier: readonly AgentMessage[],
@@ -67,21 +93,16 @@ export class BotChatChronology {
 		inbox: readonly AgentMessage[],
 	): readonly AgentMessage[] {
 		if (!earlier.length && !inbox.length) return current;
+		if (!current.length && earlier.length) {
+			const cachedEarlier = this.earlierOnly.get(earlier);
+			if (cachedEarlier && sameInbox(cachedEarlier.inbox, inbox)) return cachedEarlier.result;
+			const result = inbox.length ? mergeByTime(earlier, inbox) : earlier.slice();
+			followedBotTranscript(result);
+			this.earlierOnly.set(earlier, { inbox, result });
+			return result;
+		}
 		const cached = this.merged.get(current);
-		if (
-			cached &&
-			cached.earlier === earlier &&
-			cached.inbox.length === inbox.length &&
-			cached.inbox.every((row, i) => {
-				const next = inbox[i];
-				return (
-					row.role === "custom" &&
-					next?.role === "custom" &&
-					row.timestamp === next.timestamp &&
-					row.content === next.content
-				);
-			})
-		) {
+		if (cached && cached.earlier === earlier && sameInbox(cached.inbox, inbox)) {
 			let time = cached.time;
 			let afterOverlay = true;
 			for (let i = cached.count; i < current.length; i++) {

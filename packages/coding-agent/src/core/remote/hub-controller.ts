@@ -11,6 +11,7 @@ import type { AssistantMessage, UserMessage } from "@caupulican/pi-ai";
 import { createEmptyUsage } from "@caupulican/pi-ai/usage";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
+import { stampSessionMessageEntryId } from "../../kernel/message-revision.ts";
 import { warmHostIdentity } from "../../kernel/reliability/host-identity.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
 import { withHostFileWrite } from "../../utils/host-write-transition.ts";
@@ -26,7 +27,7 @@ import { type HostLock, type LinkHostOwner, linkHostOwner, takeHostLock, watchHo
 import { RemoteHub } from "./hub.ts";
 import { JobTransport } from "./job-transport.ts";
 import { type HubMachineLinkState, hubMachinesFor, provideLinkContext } from "./link-context.ts";
-import { MachineChatLog } from "./machine-chat-log.ts";
+import { MachineChatLog, machineMessageReplyId } from "./machine-chat-log.ts";
 import {
 	type HubConfig,
 	type HubMachineRecord,
@@ -512,6 +513,7 @@ export class RemoteHubController {
 				stopReason: "stop",
 				timestamp: entry.at,
 			};
+			stampSessionMessageEntryId(message, machineMessageReplyId(entry));
 			return message;
 		});
 	}
@@ -564,7 +566,8 @@ export class RemoteHubController {
 				this.deps.getStore().projectRemotePreview(machine, () => {
 					if (!listHubMachines(this.deps.agentDir).some((entry) => entry.name === machine && !entry.revoked))
 						return undefined;
-					return this.chats.latestMachineReply(machine);
+					const reply = this.chats.latestMachineReply(machine);
+					return reply ? { at: reply.at, text: reply.text, replyId: machineMessageReplyId(reply) } : undefined;
 				});
 				this.pendingPreviews.delete(machine);
 				this.previewFailures.delete(machine);

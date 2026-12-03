@@ -79,7 +79,8 @@ import { stopOperation } from "./bot-link-notices.ts";
 import { BotLoadedStops } from "./bot-loaded-stops.ts";
 import { BotMail, type BotMailSent, type ReturnedMail } from "./bot-mail.ts";
 import { BotMailAnswering, returnedMailSender } from "./bot-mail-replies.ts";
-import { type BotNotice, keepBotNotice, readBotNotices } from "./bot-notices.ts";
+import { routeBotNoticeForOwnerLine } from "./bot-notice-routing.ts";
+import { type BotNotice, readBotNotices } from "./bot-notices.ts";
 import { botOpenFailure } from "./bot-open-retry.ts";
 import { submitBotPrompt } from "./bot-origin-submission.ts";
 import { BotOwnerError } from "./bot-owner-error.ts";
@@ -323,7 +324,7 @@ export class BotSessionHost {
 				stopPorts: () => this.stops.stopPorts(),
 				toldNotMoved: keeps.notMoved,
 				notify: (agentId, text, mark, deliveryId) => this.notify(agentId, text, mark, deliveryId),
-				recordOutcome: (agentId, summary) => this.recordOutcome(agentId, summary),
+				recordOutcome: (agentId, summary, replyId) => this.recordOutcome(agentId, summary, replyId),
 				mailTool: (agentId) => createBotMailToolDefinition(this.mail.port(agentId)),
 				// A host stopped first sends nothing: the next host answers the mail its transcript took (`giveRecord`).
 				turnEnded: (entry, since) => {
@@ -385,14 +386,20 @@ export class BotSessionHost {
 		return readBotNotices(this.ports.agentDir(), agentId, unreadable).map(({ message }) => message);
 	}
 
-	/** Tells the owner what the bot's own session raised for them, in the bot's chat (see `keepBotNotice`); true when kept. */
-	private notify(agentId: string, text: string, mark = true, deliveryId?: string): boolean {
-		const notice = { agentId, text, at: Date.now(), deliveryId };
-		const kept = keepBotNotice(this.ports.agentDir(), this.ports.store(), notice, mark, (line) =>
-			this.ports.warn(line),
+	/** Tells the owner what the bot's own session raised, routing to its supervising lead when one exists. */
+	private notify(agentId: string, text: string, mark = true, deliveryId?: string): boolean | "retry" {
+		return routeBotNoticeForOwnerLine(
+			{
+				agentDir: () => this.ports.agentDir(),
+				store: () => this.ports.store(),
+				warn: (line) => this.ports.warn(line),
+				changed: (id) => this.changed(id),
+			},
+			agentId,
+			text,
+			mark,
+			deliveryId,
 		);
-		if (kept) this.changed(agentId);
-		return kept;
 	}
 
 	/** The bot's earlier worker conversations, whichever session ran them (see `BotHistory`). */
@@ -972,10 +979,10 @@ export class BotSessionHost {
 	}
 
 	/** A turn ended with words: they are the bot's summary in the roster, and its time marks the chat as unread. */
-	private recordOutcome(agentId: string, summary: string): void {
+	private recordOutcome(agentId: string, summary: string, replyId?: string): void {
 		if (this.stopped) return;
 		try {
-			this.ports.store().recordBotTurnOutcome({ agentId, summary });
+			this.ports.store().recordBotTurnOutcome({ agentId, summary, ...(replyId ? { replyId } : {}) });
 		} catch (error) {
 			this.ports.warn(interfaceText().botTeam.botTurnOutcomeNotRecorded(agentId, errorText(error)));
 		}

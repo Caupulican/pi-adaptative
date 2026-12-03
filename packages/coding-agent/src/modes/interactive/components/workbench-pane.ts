@@ -1,4 +1,4 @@
-import { fitToWidth, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
+import { fitToWidth, sanitizeTerminalLine, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 
@@ -20,8 +20,13 @@ export type WorkbenchHit =
 	| "other";
 
 /** One-cell left gutter; rows that already fit skip the grapheme scan (the width lookup is cached per string). */
-export function gutter(line: string, inner: number): string {
-	return line ? ` ${visibleWidth(line) <= inner ? line : truncateToWidth(line, inner, "")}` : "";
+export function gutter(line: string, inner: number, preserveCursorMarker = false): string {
+	const safe = line
+		? sanitizeTerminalLine(line, preserveCursorMarker ? { preserveCursorMarker: true } : undefined)
+		: "";
+	return safe
+		? ` ${visibleWidth(safe) <= inner ? safe : truncateToWidth(safe, inner, "", false, preserveCursorMarker)}`
+		: "";
 }
 
 /** Where a vertical rule meets the divider: the glyph is composed into the rule run, never typed. */
@@ -46,8 +51,8 @@ const BG_RESET = "\x1b[49m";
  * Pad or clip one row to exactly `width` cells. Rows that already fit skip the grapheme scan, which
  * is the per-frame hot path: the width lookup is cached per string, the scan is not.
  */
-export function fitRow(content: string, width: number): string {
-	return fitToWidth(content, width, true);
+export function fitRow(content: string, width: number, preserveCursorMarker = false): string {
+	return fitToWidth(content, width, true, preserveCursorMarker);
 }
 
 function toneFittedRow(background: Parameters<typeof theme.getBgAnsi>[0], fitted: string, width: number): string {
@@ -66,22 +71,41 @@ export function toneRow(background: Parameters<typeof theme.getBgAnsi>[0], conte
 }
 
 /** One-cell left gutter fitted to `width` cells in a single width lookup. */
-export function gutterFitRow(line: string, inner: number, width: number): string {
+export function gutterFitRow(line: string, inner: number, width: number, preserveCursorMarker = false): string {
 	if (!line) return width > 0 ? " ".repeat(width) : "";
-	if (width <= 1 || inner < 1) return fitRow(gutter(line, inner), width);
-	const lineWidth = visibleWidth(line);
+	const safe = sanitizeTerminalLine(line, preserveCursorMarker ? { preserveCursorMarker: true } : undefined);
+	if (!safe) return width > 0 ? " ".repeat(width) : "";
+	if (width <= 1 || inner < 1) return fitRow(gutter(safe, inner, preserveCursorMarker), width, preserveCursorMarker);
+	const lineWidth = visibleWidth(safe);
 	if (lineWidth <= inner) {
-		const row = ` ${line}`;
-		return 1 + lineWidth > width ? fitRow(row, width) : `${row}${" ".repeat(width - 1 - lineWidth)}`;
+		const row = ` ${safe}`;
+		return 1 + lineWidth > width
+			? fitRow(row, width, preserveCursorMarker)
+			: `${row}${" ".repeat(width - 1 - lineWidth)}`;
 	}
-	if (1 + inner > width) return fitRow(gutter(line, inner), width);
-	const clipped = truncateToWidth(line, inner, "", true);
+	if (1 + inner > width) return fitRow(gutter(safe, inner, preserveCursorMarker), width, preserveCursorMarker);
+	const clipped = truncateToWidth(safe, inner, "", true, preserveCursorMarker);
 	return ` ${clipped}${" ".repeat(width - 1 - inner)}`;
 }
 
 /** Paint the pane surface under a gutter-fitted row. */
-export function surfaceGutteredRow(line: string, inner: number, width: number): string {
-	return toneFittedRow("workbenchSurface", gutterFitRow(line, inner, width), width);
+export function surfaceGutteredRow(line: string, inner: number, width: number, preserveCursorMarker = false): string {
+	return toneFittedRow("workbenchSurface", gutterFitRow(line, inner, width, preserveCursorMarker), width);
+}
+
+/** Render the dock bands with trusted cursor-marker preservation reserved strictly for the focused editor rows. */
+export function renderDockSurfaceRows(
+	before: readonly string[],
+	editor: readonly string[],
+	after: readonly string[],
+	inner: number,
+	width: number,
+): string[] {
+	return [
+		...before.map((line) => surfaceGutteredRow(line, inner, width)),
+		...editor.map((line) => surfaceGutteredRow(line, inner, width, true)),
+		...after.map((line) => surfaceGutteredRow(line, inner, width)),
+	];
 }
 
 /** Paint the pane surface under one row. */
@@ -98,13 +122,16 @@ export function paneHeaderRow(content: string, width: number): string {
  * Pre-toned left content, pre-toned right content, exactly `width` cells; the right yields first.
  * `leftWidth` may be supplied by callers that already know it, since measuring is the per-frame cost.
  */
-export function metaRow(left: string, right: string, width: number, leftWidth = visibleWidth(left)): string {
+export function metaRow(left: string, right: string, width: number, leftWidth?: number): string {
 	if (width <= 0) return "";
-	const rightWidth = visibleWidth(right);
-	if (right && leftWidth + 2 + rightWidth <= width) {
-		return `${left}${" ".repeat(width - leftWidth - rightWidth)}${right}`;
+	const safeLeft = sanitizeTerminalLine(left);
+	const safeRight = right ? sanitizeTerminalLine(right) : "";
+	const measuredLeftWidth = safeLeft === left && leftWidth !== undefined ? leftWidth : visibleWidth(safeLeft);
+	const rightWidth = visibleWidth(safeRight);
+	if (safeRight && measuredLeftWidth + 2 + rightWidth <= width) {
+		return `${safeLeft}${" ".repeat(width - measuredLeftWidth - rightWidth)}${safeRight}`;
 	}
-	return truncateToWidth(left, width, "…", true);
+	return truncateToWidth(safeLeft, width, "…", true);
 }
 
 /** Bold title on the left, muted meta right-aligned, exactly `width` cells. Meta yields before the title. */

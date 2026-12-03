@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Sanitized rendered terminal rows so embedded line breaks, control characters, and stray cursor markers cannot corrupt multi-pane layouts or row diffs.
+
 ## [0.105.15] - 2026-12-03
 
 ## [0.105.14] - 2026-12-03

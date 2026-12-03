@@ -25,3 +25,10 @@ export function appendBoundedFile(filePath: string, line: string, maxLines = 80)
 		{ retries: 0 },
 	);
 }
+
+export function oneLineBotMemoryText(text: string): string {
+	return text
+		.trim()
+		.replace(/\r?\n+/g, " ")
+		.slice(0, 300);
+}

@@ -150,6 +150,7 @@ export class RoutineStateNotices {
 					`${routine.routineId}:${snag.signature}:${snag.firstSeenAt}:${held === undefined ? "active" : "held"}`,
 					(words) => words.notices.routineStates.snag(routine.routineId, snag.seenCount, held),
 					evidence,
+					"owner",
 				),
 			);
 		}

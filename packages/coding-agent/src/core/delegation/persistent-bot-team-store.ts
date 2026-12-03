@@ -57,14 +57,17 @@ import { isRecordObject } from "../util/value-guards.ts";
 import { BOT_MEMORY_BLOCK_HEADER } from "./bot-chat-text.ts";
 import { groupRoomSections, readGroupRoom } from "./bot-group-room.ts";
 import { type BotMemoryRuntime, botMemoryClosingWords } from "./bot-memory-closing.ts";
-import { appendBoundedFile, createMemoryHeader } from "./bot-memory-files.ts";
+import { appendBoundedFile, createMemoryHeader, oneLineBotMemoryText } from "./bot-memory-files.ts";
 import { assertBotId, isBotId } from "./bot-runtime-bindings.ts";
 import {
+	applyBotTurnOutcome,
+	applyTeamMessageMetadata,
+	type BotChatAckSnapshot,
 	type BotDaemonEnd,
 	type BotDaemonReport,
 	type BotNoticeMark,
-	botLastNewsAt,
 	botUnread,
+	buildWrittenBotInboxState,
 	claimDaemonLeaseFile,
 	collectBotInboxEntries,
 	collectTeamInboxEntries,
@@ -72,6 +75,11 @@ import {
 	type DaemonLeaseRelease,
 	daemonLeaseBelongsTo,
 	formatDurationIntervalMs,
+	hasRecordedTeamOutcome,
+	isTeamMessageUnread,
+	markBotInboxRead,
+	markTeamInboxRead,
+	maxTeamInboxSeq,
 	type PersistentBotDaemonStatus,
 	type PersistentBotInboxEntry,
 	parseDurationIntervalMs,
@@ -82,6 +90,11 @@ import {
 	releaseDaemonLeaseFile,
 	releaseLegacyTokenDaemonLeaseFile,
 	renewDaemonLeaseFile,
+	resolveBotInboxAck,
+	resolveRemotePreviewWriteInput,
+	resolveTeamInboxAck,
+	syntheticBotReplyId,
+	type TeamChatAckSnapshot,
 } from "./bot-team-routine-helpers.ts";
 import { type BotStoreRead, readBotTeamStore } from "./bot-team-store-file.ts";
 import { assertBotReachable } from "./bot-unreachable.ts";
@@ -191,8 +204,13 @@ export interface PersistentBotRecord {
 	readonly retired?: boolean;
 	readonly lastTranscriptRef?: string;
 	readonly lastSummary?: string;
+	readonly lastReplyId?: string;
 	readonly lastMessageAt?: number;
+	readonly lastOutcomeAt?: number;
+	readonly recentOutcomeKeys?: readonly string[];
 	readonly lastReadAt?: number;
+	readonly lastReadReplyId?: string;
+	readonly lastReadNoticeId?: string;
 	/** The latest notice the bot's own session raised for the owner (`bots/bot-notices.ts`); never in a prompt. */
 	readonly lastNotice?: BotNoticeMark;
 }
@@ -207,6 +225,9 @@ export interface PersistentTeamRecord {
 	readonly updatedAt: string;
 	readonly lastMessageAt?: number;
 	readonly lastReadAt?: number;
+	readonly inboxSeq?: number;
+	readonly lastReadSeq?: number;
+	readonly acknowledgedMessageIds?: readonly string[];
 	readonly unreadCount?: number;
 	readonly memoryFilePath?: string;
 }
@@ -222,6 +243,7 @@ export interface PersistentTeamMessage {
 	readonly messageId: string;
 	readonly teamId: string;
 	readonly teamIncarnationId?: string;
+	readonly inboxSeq?: number;
 	readonly sender:
 		| { readonly kind: "operator" }
 		| { readonly kind: "brain" }
@@ -250,6 +272,8 @@ export interface UpsertPersistentBotInput {
 	readonly retired?: boolean;
 	readonly lastTranscriptRef?: string;
 	readonly lastSummary?: string;
+	readonly lastReplyId?: string;
+	readonly lastReadReplyId?: string;
 	readonly lastMessageAt?: number;
 	readonly lastReadAt?: number;
 }
@@ -933,15 +957,17 @@ export class PersistentBotTeamStore {
 	}
 
 	/** Publish only the latest durable remote chat on an existing, active remote bot. */
-	projectRemotePreview(agentId: string, latest: () => { at: number; text: string } | undefined): void {
+	projectRemotePreview(
+		agentId: string,
+		latest: () => { at: number; text: string; replyId?: string } | undefined,
+	): void {
 		this.mutate(() => {
 			const bot = this.bots.get(agentId);
 			if (bot?.remote !== true || bot.retired) return;
 			const message = latest();
 			if (!message || !Number.isFinite(message.at)) return;
-			const summary = message.text.trim().slice(0, 500) || undefined;
-			if (bot.lastMessageAt === message.at && bot.lastSummary === summary) return;
-			this.writeBot({ agentId, lastMessageAt: message.at, lastSummary: message.text });
+			const update = resolveRemotePreviewWriteInput(bot, message);
+			if (update) this.writeBot(update);
 		});
 	}
 
@@ -1022,19 +1048,7 @@ export class PersistentBotTeamStore {
 				input.lastTranscriptRef !== undefined
 					? input.lastTranscriptRef.trim() || undefined
 					: existing?.lastTranscriptRef,
-			lastSummary:
-				input.lastSummary !== undefined
-					? input.lastSummary.trim().slice(0, 500) || undefined
-					: existing?.lastSummary,
-			lastMessageAt:
-				input.lastMessageAt !== undefined && Number.isFinite(input.lastMessageAt)
-					? input.lastMessageAt
-					: existing?.lastMessageAt,
-			lastReadAt:
-				input.lastReadAt !== undefined && Number.isFinite(input.lastReadAt)
-					? input.lastReadAt
-					: existing?.lastReadAt,
-			lastNotice: existing?.lastNotice,
+			...buildWrittenBotInboxState(existing, input, randomUUID),
 		};
 
 		this.bots.set(agentId, record);
@@ -1063,35 +1077,11 @@ export class PersistentBotTeamStore {
 	}
 
 	private computeTeamUnreadCount(team: PersistentTeamRecord): number {
-		const readAt = team.lastReadAt ?? 0;
-		const msgs = this.teamMessages.get(team.teamId) ?? [];
-		const currentIncarnation = teamIncarnation(team);
-		return msgs.filter(
-			(m) =>
-				(!m.teamIncarnationId || m.teamIncarnationId === currentIncarnation) &&
-				m.timestamp > readAt &&
-				m.sender.kind !== "operator",
-		).length;
+		const acked = new Set(team.acknowledgedMessageIds);
+		return (this.teamMessages.get(team.teamId) ?? []).filter((m) => isTeamMessageUnread(team, m, acked)).length;
 	}
 
-	listTeams(): PersistentTeamRecord[] {
-		if (this._cachedTeamList === undefined) {
-			this._cachedTeamList = Array.from(this.teams.values()).map((team) => ({
-				...team,
-				memberAgentIds: [...team.memberAgentIds],
-				unreadCount: this.computeTeamUnreadCount(team),
-				memoryFilePath: this.getTeamMemoryFilePath(team.teamId),
-			}));
-		}
-		return this._cachedTeamList.map((team) => ({
-			...team,
-			memberAgentIds: [...team.memberAgentIds],
-		}));
-	}
-
-	getTeam(teamId: string): PersistentTeamRecord | undefined {
-		const team = this.teams.get(teamId.trim());
-		if (!team) return undefined;
+	private teamView(team: PersistentTeamRecord): PersistentTeamRecord {
 		return {
 			...team,
 			memberAgentIds: [...team.memberAgentIds],
@@ -1100,24 +1090,34 @@ export class PersistentBotTeamStore {
 		};
 	}
 
+	listTeams(): PersistentTeamRecord[] {
+		if (this._cachedTeamList === undefined) {
+			this._cachedTeamList = Array.from(this.teams.values()).map((team) => this.teamView(team));
+		}
+		return this._cachedTeamList.map((team) => ({ ...team, memberAgentIds: [...team.memberAgentIds] }));
+	}
+
+	getTeam(teamId: string): PersistentTeamRecord | undefined {
+		const team = this.teams.get(teamId.trim());
+		return team ? this.teamView(team) : undefined;
+	}
+
 	upsertTeam(input: UpsertPersistentTeamInput, nowIso?: string): PersistentTeamRecord {
 		return this.mutate(() => {
 			const teamId = normalizeBotOrTeamId(input.teamId, "teamId");
 			const now = nowIso ?? new Date().toISOString();
 			const existing = this.teams.get(teamId);
 
-			const memberAgentIds = normalizedMemberIds(input.memberAgentIds);
-
 			const record: PersistentTeamRecord = {
+				...existing,
 				teamId,
 				incarnationId: existing ? teamIncarnation(existing) : randomUUID(),
 				name: input.name?.trim() || existing?.name || teamId,
 				description:
 					input.description !== undefined ? input.description.trim() || undefined : existing?.description,
-				memberAgentIds,
+				memberAgentIds: normalizedMemberIds(input.memberAgentIds),
 				createdAt: existing?.createdAt ?? now,
 				updatedAt: now,
-				lastMessageAt: existing?.lastMessageAt,
 				lastReadAt:
 					input.lastReadAt !== undefined && Number.isFinite(input.lastReadAt)
 						? input.lastReadAt
@@ -1127,11 +1127,7 @@ export class PersistentBotTeamStore {
 			this.teams.set(teamId, record);
 			this.ensureTeamMemoryFile(teamId);
 			this.save();
-			return {
-				...record,
-				unreadCount: this.computeTeamUnreadCount(record),
-				memoryFilePath: this.getTeamMemoryFilePath(teamId),
-			};
+			return this.teamView(record);
 		});
 	}
 
@@ -1154,7 +1150,7 @@ export class PersistentBotTeamStore {
 			this.teams.set(normalizedId, updated);
 			this.ensureTeamMemoryFile(normalizedId);
 			this.save();
-			return updated;
+			return this.teamView(updated);
 		});
 	}
 
@@ -1688,48 +1684,33 @@ export class PersistentBotTeamStore {
 		});
 	}
 
-	acknowledgeBotInbox(agentId: string, readAt = Date.now()): PersistentBotRecord | undefined {
+	acknowledgeBotInbox(agentId: string, snapshot?: BotChatAckSnapshot): PersistentBotRecord | undefined {
 		const normId = normalizeBotOrTeamId(agentId, "agentId");
 		const current = this.bots.get(normId);
-		if (!current) return undefined;
-		if ((current.lastReadAt ?? 0) >= botLastNewsAt(current)) return { ...current };
+		if (!current || !resolveBotInboxAck(current, snapshot)) return current ? { ...current } : undefined;
 		return this.mutate(() => {
 			const bot = this.bots.get(normId);
-			if (!bot) return undefined;
-			const updated: PersistentBotRecord = { ...bot, lastReadAt: Math.max(readAt, botLastNewsAt(bot)) };
+			const updated = bot ? resolveBotInboxAck(bot, snapshot) : undefined;
+			if (!updated) return bot ? { ...bot } : undefined;
 			this.bots.set(normId, updated);
 			this.save();
 			return { ...updated };
 		});
 	}
 
-	acknowledgeTeamInbox(teamId: string, readAt = Date.now()): PersistentTeamRecord | undefined {
+	acknowledgeTeamInbox(teamId: string, snapshot?: TeamChatAckSnapshot): PersistentTeamRecord | undefined {
 		const normId = normalizeBotOrTeamId(teamId, "teamId");
 		const current = this.teams.get(normId);
 		if (!current) return undefined;
-		if (this.computeTeamUnreadCount(current) === 0) {
-			return {
-				...current,
-				memberAgentIds: [...current.memberAgentIds],
-				unreadCount: 0,
-				memoryFilePath: this.getTeamMemoryFilePath(normId),
-			};
-		}
+		const msgs = () => this.teamMessages.get(normId) ?? [];
+		if (!resolveTeamInboxAck(current, msgs(), snapshot)) return this.teamView(current);
 		return this.mutate(() => {
 			const team = this.teams.get(normId);
-			if (!team) return undefined;
-			const updated: PersistentTeamRecord = {
-				...team,
-				lastReadAt: Math.max(readAt, team.lastMessageAt ?? 0),
-			};
+			const updated = team ? resolveTeamInboxAck(team, msgs(), snapshot) : undefined;
+			if (!updated) return team ? this.teamView(team) : undefined;
 			this.teams.set(normId, updated);
 			this.save();
-			return {
-				...updated,
-				memberAgentIds: [...updated.memberAgentIds],
-				unreadCount: 0,
-				memoryFilePath: this.getTeamMemoryFilePath(normId),
-			};
+			return this.teamView(updated);
 		});
 	}
 
@@ -1737,14 +1718,14 @@ export class PersistentBotTeamStore {
 		return this.mutate(() => {
 			let cleared = 0;
 			for (const [id, bot] of this.bots.entries()) {
-				if (botLastNewsAt(bot) > (bot.lastReadAt ?? 0)) {
-					this.bots.set(id, { ...bot, lastReadAt: Math.max(readAt, botLastNewsAt(bot)) });
+				if (botUnread(bot)) {
+					this.bots.set(id, markBotInboxRead(bot, readAt));
 					cleared++;
 				}
 			}
 			for (const [id, team] of this.teams.entries()) {
 				if (this.computeTeamUnreadCount(team) > 0) {
-					this.teams.set(id, { ...team, lastReadAt: Math.max(readAt, team.lastMessageAt ?? 0) });
+					this.teams.set(id, markTeamInboxRead(team, readAt, this.teamMessages.get(id) ?? []));
 					cleared++;
 				}
 			}
@@ -1762,7 +1743,7 @@ export class PersistentBotTeamStore {
 		const normId = normalizeBotOrTeamId(teamId, "teamId");
 		const team = this.teams.get(normId);
 		if (!team) return [];
-		const entries = collectTeamInboxEntries(team, this.teamMessages.get(normId) ?? [], team.lastReadAt ?? 0);
+		const entries = collectTeamInboxEntries(team, this.teamMessages.get(normId) ?? []);
 		entries.sort((a, b) => b.timestamp - a.timestamp);
 		return entries.slice(0, Math.max(1, limit));
 	}
@@ -1870,7 +1851,14 @@ export class PersistentBotTeamStore {
 				if (routine.target.kind === "bot") {
 					const bot = this.bots.get(routine.target.agentId);
 					if (bot)
-						this.bots.set(bot.agentId, { ...bot, lastMessageAt: nowMs, lastSummary: summary, updatedAt: nowIso });
+						this.bots.set(bot.agentId, {
+							...bot,
+							lastMessageAt: nowMs,
+							lastOutcomeAt: nowMs,
+							lastReplyId: syntheticBotReplyId("routine", `${routine.routineId}:${nowMs}:${randomUUID()}`),
+							lastSummary: summary,
+							updatedAt: nowIso,
+						});
 				} else if (routine.target.kind === "team") {
 					this.recordTeamMessage({
 						messageId: `daemon-${routine.routineId}-${nowMs}`,
@@ -1927,18 +1915,16 @@ export class PersistentBotTeamStore {
 			return;
 		}
 		const team = this.teams.get(teamId);
-		messages.push(structuredClone({ ...message, ...(team ? { teamIncarnationId: teamIncarnation(team) } : {}) }));
-		if (messages.length > MAX_TEAM_MESSAGES_PER_TEAM) {
-			this.teamMessages.set(teamId, messages.slice(-MAX_TEAM_MESSAGES_PER_TEAM));
-		} else {
-			this.teamMessages.set(teamId, messages);
-		}
+		const nextSeq = team ? maxTeamInboxSeq(team, messages) + 1 : undefined;
+		messages.push(
+			structuredClone({
+				...message,
+				...(team ? { teamIncarnationId: teamIncarnation(team), inboxSeq: nextSeq } : {}),
+			}),
+		);
+		this.teamMessages.set(teamId, messages.slice(-MAX_TEAM_MESSAGES_PER_TEAM));
 		if (team) {
-			this.teams.set(teamId, {
-				...team,
-				lastMessageAt: message.timestamp,
-				updatedAt: new Date(message.timestamp).toISOString(),
-			});
+			this.teams.set(teamId, applyTeamMessageMetadata(team, message.timestamp, nextSeq));
 		}
 		this.save();
 	}
@@ -1989,7 +1975,10 @@ export class PersistentBotTeamStore {
 		this.mutate(() => {
 			const bot = this.bots.get(normalizeBotOrTeamId(agentId, "agentId"));
 			if (!bot) return;
-			this.bots.set(bot.agentId, { ...bot, lastNotice: { at: notice.at, text: notice.text } });
+			this.bots.set(bot.agentId, {
+				...bot,
+				lastNotice: { id: notice.id ?? randomUUID(), at: notice.at, text: notice.text },
+			});
 			this.save();
 		});
 	}
@@ -1997,60 +1986,68 @@ export class PersistentBotTeamStore {
 	recordBotTurnOutcome(input: {
 		agentId: string;
 		summary: string;
+		replyId?: string;
+		fallbackReplyId?: string;
+		outcomeKey?: string;
+		existingReportTimestamp?: number;
 		transcriptRef?: string;
 		timestamp?: number;
 		teamId?: string;
 		teamIncarnationId?: string;
+		teamMessageId?: string;
 	}): void {
 		this.mutate(() => {
 			const normId = normalizeBotOrTeamId(input.agentId, "agentId");
 			const bot = this.bots.get(normId);
 			const team = input.teamId ? this.teams.get(input.teamId) : undefined;
 			if (input.teamId && (!team || teamIncarnation(team) !== input.teamIncarnationId)) return;
-			if (!bot && !team) {
-				return;
-			}
+			if (!bot && !team) return;
 
 			const timestamp = input.timestamp ?? Date.now();
 			const iso = new Date(timestamp).toISOString();
-			const oneLineSummary = input.summary
-				.trim()
-				.replace(/\r?\n+/g, " ")
-				.slice(0, 300);
-
-			if (bot && !input.teamId) {
-				const updatedBot: PersistentBotRecord = {
-					...bot,
-					lastSummary: input.summary.trim().slice(0, 400),
-					lastTranscriptRef: input.transcriptRef ?? bot.lastTranscriptRef,
-					lastMessageAt: timestamp,
-					updatedAt: iso,
-				};
-				this.bots.set(normId, updatedBot);
-				this.save();
-			}
+			const oneLineSummary = oneLineBotMemoryText(input.summary);
 
 			if (!input.teamId) {
+				const memPath = this.getBotMemoryFilePath(normId);
+				if (bot) {
+					const updated = applyBotTurnOutcome(bot, input, timestamp, iso, randomUUID);
+					if (!updated) return;
+					this.bots.set(normId, updated);
+					this.save();
+				}
 				this.ensureBotMemoryFile(normId);
-				const botFile = this.getBotMemoryFilePath(normId);
 				const refSuffix = input.transcriptRef ? ` (${input.transcriptRef})` : "";
-				appendBoundedFile(botFile, `- [${iso}] ${oneLineSummary}${refSuffix}`, 80);
+				appendBoundedFile(memPath, `- [${iso}] ${oneLineSummary}${refSuffix}`, 80);
 			}
 
 			if (team) {
-				const teamMsg: PersistentTeamMessage = {
-					messageId: `team-msg-${timestamp}-${Math.random().toString(36).slice(2, 8)}`,
+				const teamMsgs = this.teamMessages.get(team.teamId) ?? [];
+				if (
+					hasRecordedTeamOutcome(team, teamMsgs, {
+						agentId: normId,
+						summary: input.summary,
+						teamMessageId: input.teamMessageId,
+						existingReportTimestamp: input.existingReportTimestamp,
+						maxRetainedMessages: MAX_TEAM_MESSAGES_PER_TEAM,
+					})
+				) {
+					return;
+				}
+				this.recordTeamMessage({
+					messageId: input.teamMessageId ?? `team-msg-${timestamp}-${Math.random().toString(36).slice(2, 8)}`,
 					teamId: team.teamId,
 					sender: { kind: "bot", agentId: normId },
 					text: input.summary.slice(0, 600),
 					timestamp,
 					targetAgentIds: [],
 					deliveries: [],
-				};
-				this.recordTeamMessage(teamMsg);
+				});
 				this.ensureTeamMemoryFile(team.teamId);
-				const teamFile = this.getTeamMemoryFilePath(team.teamId);
-				appendBoundedFile(teamFile, `- [${iso}] **${normId}**: ${oneLineSummary}`, 80);
+				appendBoundedFile(
+					this.getTeamMemoryFilePath(team.teamId),
+					`- [${iso}] **${normId}**: ${oneLineSummary}`,
+					80,
+				);
 			}
 		});
 	}
@@ -2228,6 +2225,7 @@ export class PersistentBotTeamStore {
 				updatedAt,
 				lastTranscriptRef: botRecord?.lastTranscriptRef,
 				lastSummary: botRecord?.lastSummary,
+				lastReplyId: botRecord?.lastReplyId,
 				lastMessageAt: botRecord?.lastMessageAt,
 				lastReadAt: botRecord?.lastReadAt,
 				unreadCount,

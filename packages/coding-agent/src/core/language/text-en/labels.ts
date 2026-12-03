@@ -13,6 +13,7 @@ export const LABELS = {
 		"background-worker-completion": "Agent finished",
 		"leader-outcome": "Leader finished",
 		"leader-question": "Leader question",
+		"bot-inbox": "Bot notice",
 		"bot-lane-status": "Bot status",
 		"team-message": "Group message",
 		"routine-intake": "Routine",

@@ -1,5 +1,6 @@
 /** Reuses child output only while its width and render revision still match. */
 
+import { copyTrustedImageRows, propagateTrustedImageRow } from "./terminal-image.ts";
 import type { Component } from "./tui.ts";
 
 export class RenderRevision {
@@ -49,7 +50,9 @@ export class ContainerRenderCache {
 	render(children: readonly Component[], width: number): string[] {
 		const revision = this.readRevision(children);
 		if (revision !== undefined && this.joined?.width === width && this.joined.revision === revision) {
-			return this.joined.lines.slice();
+			const copy = this.joined.lines.slice();
+			copyTrustedImageRows(this.joined.lines, copy);
+			return copy;
 		}
 		const lines: string[] = [];
 		let stable = revision !== undefined;
@@ -57,21 +60,34 @@ export class ContainerRenderCache {
 			const before = child.renderRevision;
 			const previous = this.outputs.get(child);
 			if (before !== undefined && previous?.width === width && previous.revision === before) {
-				for (const line of previous.lines) lines.push(line);
+				for (let i = 0; i < previous.lines.length; i++) {
+					const line = previous.lines[i]!;
+					propagateTrustedImageRow(previous.lines, i, lines, lines.length, line);
+					lines.push(line);
+				}
 				continue;
 			}
 			const rendered = child.render(width);
 			const after = child.renderRevision;
 			// An adapter can discover state during paint. Only a revision stable throughout paint is cacheable.
-			if (before !== undefined && before === after)
-				this.outputs.set(child, { width, revision: before, lines: rendered.slice() });
-			else {
+			if (before !== undefined && before === after) {
+				const copy = rendered.slice();
+				copyTrustedImageRows(rendered, copy);
+				this.outputs.set(child, { width, revision: before, lines: copy });
+			} else {
 				this.outputs.delete(child);
 				stable = false;
 			}
-			for (const line of rendered) lines.push(line);
+			for (let i = 0; i < rendered.length; i++) {
+				const line = rendered[i]!;
+				propagateTrustedImageRow(rendered, i, lines, lines.length, line);
+				lines.push(line);
+			}
 		}
 		this.joined = stable && revision !== undefined ? { width, revision, lines } : undefined;
-		return this.joined ? lines.slice() : lines;
+		if (!this.joined) return lines;
+		const copy = lines.slice();
+		copyTrustedImageRows(lines, copy);
+		return copy;
 	}
 }

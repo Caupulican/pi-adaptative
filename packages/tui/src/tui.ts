@@ -7,7 +7,17 @@ import { ContainerRenderCache } from "./container-cache.ts";
 import { createFrameCapture, createRedrawCapture, frameRowSample } from "./debug-capture.ts";
 import { isKeyRelease, matchesKey } from "./keys.ts";
 import type { Terminal } from "./terminal.ts";
-import { deleteKittyImage, getCapabilities, isImageLine, setCellDimensions } from "./terminal-image.ts";
+import {
+	compositeOverlayLayers,
+	copyTrustedImageRows,
+	deleteKittyImage,
+	getCapabilities,
+	isTrustedImageRow,
+	markTrustedImageRow,
+	normalizeRenderedRows,
+	setCellDimensions,
+	sliceOverlayRowsPreservingImageMeta,
+} from "./terminal-image.ts";
 import { changedTerminalRows, paintChangedTerminalRows } from "./terminal-render-diff.ts";
 import {
 	extractSegments,
@@ -1023,7 +1033,7 @@ export class TUI extends Container {
 		overlayHeight: number,
 		termWidth: number,
 		termHeight: number,
-	): { width: number; row: number; col: number; maxHeight: number | undefined } {
+	): { width: number; row: number; col: number; maxHeight: number | undefined; marginBottom: number } {
 		const opt = options ?? {};
 
 		// Parse margin (clamp to non-negative)
@@ -1115,7 +1125,7 @@ export class TUI extends Container {
 		row = Math.max(marginTop, Math.min(row, termHeight - marginBottom - effectiveHeight));
 		col = Math.max(marginLeft, Math.min(col, termWidth - marginRight - width));
 
-		return { width, row, col, maxHeight };
+		return { width, row, col, maxHeight, marginBottom };
 	}
 
 	private resolveAnchorRow(anchor: OverlayAnchor, height: number, availHeight: number, marginTop: number): number {
@@ -1156,6 +1166,7 @@ export class TUI extends Container {
 	private compositeOverlays(lines: string[], termWidth: number, termHeight: number): string[] {
 		if (this.overlayStack.length === 0) return lines;
 		const result = [...lines];
+		copyTrustedImageRows(lines, result);
 
 		// Pre-render all visible overlays and calculate positions
 		const rendered: { overlayLines: string[]; row: number; col: number; w: number }[] = [];
@@ -1166,50 +1177,35 @@ export class TUI extends Container {
 		for (const entry of visibleEntries) {
 			const { component, options } = entry;
 
-			// Get layout with height=0 first to determine width and maxHeight
-			// (width and maxHeight don't depend on overlay height)
 			const { width, maxHeight } = this.resolveOverlayLayout(options, 0, termWidth, termHeight);
-
-			// Render component at calculated width
-			let overlayLines = component.render(width);
-
-			// Apply maxHeight if specified
-			if (maxHeight !== undefined && overlayLines.length > maxHeight) {
-				overlayLines = overlayLines.slice(0, maxHeight);
-			}
-
-			// Get final row/col with actual overlay height
-			const { row, col } = this.resolveOverlayLayout(options, overlayLines.length, termWidth, termHeight);
-
+			let overlayLines = sliceOverlayRowsPreservingImageMeta(component.render(width), maxHeight);
+			let { row, col, marginBottom } = this.resolveOverlayLayout(
+				options,
+				overlayLines.length,
+				termWidth,
+				termHeight,
+			);
+			const topCrop = Math.max(0, -row);
+			row = Math.max(0, row);
+			overlayLines = sliceOverlayRowsPreservingImageMeta(
+				overlayLines,
+				Math.max(0, termHeight - marginBottom - row),
+				topCrop,
+			);
 			rendered.push({ overlayLines, row, col, w: width });
 			minLinesNeeded = Math.max(minLinesNeeded, row + overlayLines.length);
 		}
 
 		// Pad to at least terminal height so overlays have screen-relative positions.
-		// Excludes maxLinesRendered: the historical high-water mark caused self-reinforcing
-		// inflation that pushed content into scrollback on terminal widen.
 		const workingHeight = Math.max(result.length, termHeight, minLinesNeeded);
-
-		// Extend result with empty lines if content is too short for overlay placement or working area
-		while (result.length < workingHeight) {
-			result.push("");
-		}
+		while (result.length < workingHeight) result.push("");
 
 		const viewportStart = Math.max(0, workingHeight - termHeight);
-
-		// Composite each overlay
-		for (const { overlayLines, row, col, w } of rendered) {
-			for (let i = 0; i < overlayLines.length; i++) {
-				const idx = viewportStart + row + i;
-				if (idx >= 0 && idx < result.length) {
-					// Defensive: truncate overlay line to declared width before compositing
-					// (components should already respect width, but this ensures it)
-					const truncatedOverlayLine =
-						visibleWidth(overlayLines[i]) > w ? sliceByColumn(overlayLines[i], 0, w, true) : overlayLines[i];
-					result[idx] = this.compositeLineAt(result[idx], truncatedOverlayLine, col, w, termWidth);
-				}
-			}
-		}
+		compositeOverlayLayers(result, rendered, viewportStart, termWidth, (base, rowText, col, w) => {
+			const sanitized = normalizeTerminalOutput(rowText, { preserveCursorMarker: true });
+			const truncated = visibleWidth(sanitized) > w ? sliceByColumn(sanitized, 0, w, true) : sanitized;
+			return this.compositeLineAt(base, truncated, col, w, termWidth);
+		});
 
 		return result;
 	}
@@ -1231,9 +1227,12 @@ export class TUI extends Container {
 				i === cursorMarker?.row
 					? line.slice(0, cursorMarker.markerIndex) + line.slice(cursorMarker.markerIndex + CURSOR_MARKER.length)
 					: line;
-			result[i] = isImageLine(stripped)
-				? stripped
-				: (/[\t\u0e33\u0eb3]/u.test(stripped) ? normalizeTerminalOutput(stripped) : stripped) + reset;
+			if (isTrustedImageRow(lines, i, stripped)) {
+				result[i] = stripped;
+				markTrustedImageRow(result, i, stripped);
+			} else {
+				result[i] = stripped + reset;
+			}
 		}
 		return result;
 	}
@@ -1288,8 +1287,6 @@ export class TUI extends Container {
 		overlayWidth: number,
 		totalWidth: number,
 	): string {
-		if (isImageLine(baseLine)) return baseLine;
-
 		// Single pass through baseLine extracts both before and after segments
 		const afterStart = startCol + overlayWidth;
 		const base = extractSegments(baseLine, startCol, afterStart, totalWidth - afterStart, true);
@@ -1331,15 +1328,7 @@ export class TUI extends Container {
 		return sliceByColumn(result, 0, totalWidth, true);
 	}
 
-	/**
-	 * Find the cursor marker in rendered lines and calculate its position.
-	 * Only scans the bottom terminal height lines (visible viewport). Does not mutate `lines` -
-	 * the marker is stripped later by applyLineResets, since `lines` may be a Container render
-	 * cache reused across ticks (see Container.render).
-	 * @param lines - Rendered lines to search
-	 * @param height - Terminal height (visible viewport size)
-	 * @returns Cursor position { row, col, markerIndex } or null if no marker found
-	 */
+	/** Find the cursor marker in rendered lines and calculate its position. */
 	private findCursorMarker(lines: string[], height: number): CursorMarkerPosition | null {
 		// Only scan the bottom `height` lines (visible viewport)
 		const viewportTop = Math.max(0, lines.length - height);
@@ -1353,17 +1342,6 @@ export class TUI extends Container {
 			}
 		}
 		return null;
-	}
-
-	/**
-	 * Truncate a line that exceeds the terminal width to prevent crashes or
-	 * rendering artifacts, especially during extreme terminal resizes.
-	 * Applied only to lines being physically written: measuring every buffered
-	 * line each frame costs O(total scrollback) and makes rendering sluggish.
-	 */
-	private fitLineToWidth(line: string, width: number): string {
-		if (isImageLine(line)) return line;
-		return fitToWidth(line, width);
 	}
 
 	private doRender(): void {
@@ -1385,8 +1363,9 @@ export class TUI extends Container {
 			return targetScreenRow - currentScreenRow;
 		};
 
-		// Render all components to get new lines
-		let newLines = this.render(width);
+		let newLines = normalizeRenderedRows(this.render(width), (l) =>
+			normalizeTerminalOutput(l, { preserveCursorMarker: true }),
+		);
 
 		// Composite overlays into the rendered lines (before differential compare)
 		if (this.overlayStack.length > 0) {
@@ -1411,7 +1390,7 @@ export class TUI extends Container {
 			}
 			for (let i = 0; i < newLines.length; i++) {
 				if (i > 0) buffer += "\r\n";
-				buffer += this.fitLineToWidth(newLines[i], width);
+				buffer += isTrustedImageRow(newLines, i, newLines[i]) ? newLines[i] : fitToWidth(newLines[i], width);
 			}
 			buffer += "\x1b[?2026l"; // End synchronized output
 			this.terminal.write(buffer);

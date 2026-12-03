@@ -41,6 +41,7 @@ export interface PersistentBotView {
 	readonly updatedAt: string;
 	readonly lastTranscriptRef?: string;
 	readonly lastSummary?: string;
+	readonly lastReplyId?: string;
 	readonly lastMessageAt?: number;
 	readonly lastReadAt?: number;
 	readonly unreadCount?: number;

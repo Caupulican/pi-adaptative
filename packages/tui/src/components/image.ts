@@ -1,10 +1,12 @@
 import {
 	allocateImageId,
+	copyTrustedImageRows,
 	getCapabilities,
 	getCellDimensions,
 	getImageDimensions,
 	type ImageDimensions,
 	imageFallback,
+	markTrustedImageRow,
 	renderImage,
 } from "../terminal-image.ts";
 import type { Component } from "../tui.ts";
@@ -26,7 +28,9 @@ function reserveImageRows(sequence: string, rows: number, restoreCursor: boolean
 	const lines = new Array<string>(rowOffset).fill("");
 	const moveUp = rowOffset > 0 ? `\x1b[${rowOffset}A` : "";
 	const moveDown = restoreCursor && rowOffset > 0 ? `\x1b[${rowOffset}B` : "";
-	lines.push(moveUp + sequence + moveDown);
+	const placement = moveUp + sequence + moveDown;
+	lines.push(placement);
+	markTrustedImageRow(lines, lines.length - 1, placement);
 	return lines;
 }
 
@@ -73,7 +77,9 @@ export class Image implements Component {
 
 	render(width: number): string[] {
 		if (this.cachedLines && this.cachedWidth === width) {
-			return this.cachedLines.slice();
+			const copy = this.cachedLines.slice();
+			copyTrustedImageRows(this.cachedLines, copy);
+			return copy;
 		}
 		this._renderRevision++;
 
@@ -117,6 +123,8 @@ export class Image implements Component {
 		this.cachedLines = lines;
 		this.cachedWidth = width;
 
-		return lines.slice();
+		const copy = lines.slice();
+		copyTrustedImageRows(lines, copy);
+		return copy;
 	}
 }

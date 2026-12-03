@@ -2,11 +2,13 @@
  * Per-target isolated chat view containers and caching for bot and team chats.
  */
 
+import { createHash } from "node:crypto";
 import { Container, Spacer, Text } from "@caupulican/pi-tui";
 import { isFollowedBotTranscript } from "../../core/bots/bot-chat-chronology.ts";
 import type { ActiveChatTarget } from "../../core/delegation/persistent-bot-team-store.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
+import { messageContentEpoch } from "../../kernel/message-revision.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { ActionTranscriptComponent } from "./components/action-transcript.ts";
 import { AssistantMessageComponent } from "./components/assistant-message.ts";
@@ -47,29 +49,51 @@ export interface TargetChatView {
 	lastFooterSignature?: string;
 	/** One key per rendered message, so an append is recognised without re-walking the transcript. */
 	renderedMessageKeys: string[];
+	renderedContentEpoch?: number;
 	followedTranscript?: WeakRef<readonly AgentMessage[]>;
 	headerTextComponent?: Text;
 	emptyHintComponent?: Text;
 	footerComponents: Text[];
 }
 
-/** A rendered message's identity: role, time, stop reason and the shape of its last block. */
+function safeDigest(value: unknown): string {
+	try {
+		return createHash("sha1")
+			.update(JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? v.toString() : v)) ?? "undefined")
+			.digest("hex")
+			.slice(0, 16);
+	} catch {
+		return String(value);
+	}
+}
+
+/** A rendered message's identity and content digest covering all renderer-consumed fields. */
 function messageKey(message: AgentMessage): string {
-	const rawContent = "content" in message ? message.content : undefined;
-	const isString = typeof rawContent === "string";
-	const content = Array.isArray(rawContent) ? rawContent : [];
-	const contentLen = isString ? rawContent.length : content.length;
-	const last = isString ? undefined : (content.at(-1) as { text?: unknown; id?: unknown } | undefined);
-	const lastSize = isString
-		? rawContent.length
-		: typeof last?.text === "string"
-			? last.text.length
-			: typeof last?.id === "string"
-				? last.id.length
-				: 0;
-	const stopReason = "stopReason" in message ? String(message.stopReason ?? "") : "";
-	const isError = "isError" in message ? Number(Boolean(message.isError)) : 0;
-	return `${message.role}:${message.timestamp ?? 0}:${stopReason}:${contentLen}:${lastSize}:${isError}`;
+	const m = message as unknown as Record<string, unknown>;
+	const digest = safeDigest({
+		content: m.content,
+		customType: m.customType,
+		display: m.display,
+		details: m.details,
+		errorMessage: m.errorMessage,
+		provider: m.provider,
+		model: m.model,
+		toolName: m.toolName,
+		toolCallId: m.toolCallId,
+		command: m.command,
+		output: m.output,
+		exitCode: m.exitCode,
+		cancelled: m.cancelled,
+		truncated: m.truncated,
+		summary: m.summary,
+		tokensBefore: m.tokensBefore,
+		excludeFromContext: m.excludeFromContext,
+		fullOutputPath: m.fullOutputPath,
+		fromId: m.fromId,
+	});
+	const stopReason = typeof m.stopReason === "string" ? m.stopReason : "";
+	const isError = Number(Boolean(m.isError));
+	return `${message.role}:${message.timestamp ?? 0}:${stopReason}:${isError}:${digest}`;
 }
 
 export type TargetMessageRenderer = (
@@ -184,7 +208,15 @@ export class TargetChatViewRegistry {
 		const footerSignature = JSON.stringify(footer);
 		const rendered = view.renderedMessageKeys;
 		const renderedCount = rendered.length;
-		const stablePrefix = view.followedTranscript?.deref() === messages && messages.length >= renderedCount;
+		const contentEpoch = messageContentEpoch();
+		const tailUnchanged =
+			renderedCount === 0 ||
+			(messages.length >= renderedCount && messageKey(messages[renderedCount - 1]!) === rendered[renderedCount - 1]);
+		const stablePrefix =
+			view.followedTranscript?.deref() === messages &&
+			view.renderedContentEpoch === contentEpoch &&
+			messages.length >= renderedCount &&
+			tailUnchanged;
 		// A failing key or renderer leaves the next refresh to rebuild the partially updated container.
 		if (stablePrefix && messages.length > renderedCount) view.renderedMessageKeys = [];
 		const keys = stablePrefix ? rendered : [];
@@ -198,8 +230,11 @@ export class TargetChatViewRegistry {
 			view.lastFooterSignature === footerSignature &&
 			count === renderedCount &&
 			canAppend
-		)
+		) {
+			view.renderedMessageKeys = keys;
+			view.renderedContentEpoch = contentEpoch;
 			return;
+		}
 
 		if (canAppend && renderedCount > 0) {
 			if (view.lastHeaderSignature !== headerSignature && view.headerTextComponent) {
@@ -220,6 +255,7 @@ export class TargetChatViewRegistry {
 			applyTargetFooter(view, footer);
 
 			view.renderedMessageKeys = keys;
+			view.renderedContentEpoch = contentEpoch;
 			view.lastFooterSignature = footerSignature;
 			return;
 		}
@@ -251,6 +287,7 @@ export class TargetChatViewRegistry {
 		applyTargetFooter(view, footer);
 
 		view.renderedMessageKeys = keys;
+		view.renderedContentEpoch = contentEpoch;
 		view.lastHeaderSignature = headerSignature;
 		view.lastFooterSignature = footerSignature;
 	}

@@ -49,6 +49,27 @@ export function advanceMessageContentRevision(message: object): void {
 }
 
 const messageSources = new WeakMap<AgentMessage, AgentMessage>();
+const sessionMessageEntryIds = new WeakMap<object, string>();
+
+/** Records the durable session-entry identity behind an in-memory or loaded message object. */
+export function stampSessionMessageEntryId(message: object, entryId: string): void {
+	if (entryId) sessionMessageEntryIds.set(message, entryId);
+}
+
+/** Resolves the authoritative session-entry identity stamped on `message` or its underlying source row. */
+export function sessionMessageEntryIdOf(message: object): string | undefined {
+	let current: object | undefined = message;
+	const seen = new Set<object>();
+	while (current && !seen.has(current)) {
+		const id = sessionMessageEntryIds.get(current);
+		if (id !== undefined) return id;
+		seen.add(current);
+		const next = messageSources.get(current as AgentMessage);
+		if (!next || next === current) break;
+		current = next;
+	}
+	return undefined;
+}
 
 /** Preserve provenance when a projection rewrites a message without modifying the original. */
 export function withMessageSource<T extends AgentMessage>(source: AgentMessage, projection: T): T {

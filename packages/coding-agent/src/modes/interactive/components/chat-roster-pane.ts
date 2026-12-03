@@ -15,7 +15,7 @@ import { goalProgressMark } from "../../../core/goals/goal-progress.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { WorkbenchGraphView } from "../../../core/settings/settings-schema.ts";
 import { theme } from "../../../presentation/theme-model.ts";
-import { botStateGlyph, botWatchCount, REMOTE_MARK } from "./bot-state-mark.ts";
+import { botDisplayText, botStateGlyph, botWatchCount, REMOTE_MARK } from "./bot-state-mark.ts";
 import type { WorkbenchPane, WorkbenchPaneTitleButton } from "./workbench-pane.ts";
 
 /** The live facts behind the Chats & Teams roster: the active target, the Brain's state, every bot and team. */
@@ -94,13 +94,13 @@ export function drawChatRosterPane(input: ChatRosterPaneInput): ChatRosterPaneDr
 	for (const team of roster.teams) {
 		const isSelected = active.kind === "team" && active.teamId === team.teamId;
 		const target: ActiveChatTarget = { kind: "team", teamId: team.teamId };
-		const name = team.name || team.teamId;
+		const name = botDisplayText(team.name) || team.teamId;
 		const unreadBadge = (team.unreadCount ?? 0) > 0 ? ` ${theme.fg("warning", `●${team.unreadCount}`)}` : "";
 		add(
 			`${isSelected ? theme.fg("accent", "▸ ") : "  "}${theme.fg("accent", "◆")} ${isSelected ? theme.bold(theme.fg("accent", name)) : theme.fg("text", name)} ${theme.fg("muted", `[${team.memberAgentIds.length}]`)}${unreadBadge}`,
 			target,
 		);
-		const detail = team.description || team.memberAgentIds.join(", ") || text.common.noMembers;
+		const detail = botDisplayText(team.description) || team.memberAgentIds.join(", ") || text.common.noMembers;
 		add(`    ${theme.fg("muted", detail)}`, target);
 	}
 	add(sectionHeading(text.panes.roster.bots(roster.bots.length)));
@@ -110,7 +110,7 @@ export function drawChatRosterPane(input: ChatRosterPaneInput): ChatRosterPaneDr
 		const pad = owned ? `  ${theme.fg("dim", "└")} ` : "";
 		const detailPad = owned ? "      " : "    ";
 		const target: ActiveChatTarget = { kind: "bot", agentId: bot.agentId };
-		const name = bot.displayName || bot.agentId;
+		const name = botDisplayText(bot.displayName) || bot.agentId;
 		const glyph = botStateGlyph(bot.state);
 		const unreadBadge = (bot.unreadCount ?? 0) > 0 ? ` ${theme.fg("warning", `●${bot.unreadCount}`)}` : "";
 		const scheduleBadge = (bot.routineCount ?? 0) > 0 ? ` ${theme.fg("accent", `⏱${bot.routineCount}`)}` : "";
@@ -135,7 +135,7 @@ export function drawChatRosterPane(input: ChatRosterPaneInput): ChatRosterPaneDr
 			isSelected && !bot.remote ? bot.modelId || bot.modelRef : undefined,
 			bot.state === "idle" ? undefined : text.common.botState(bot.state),
 			bot.teamIds.length > 0 ? `[${bot.teamIds.join(",")}]` : undefined,
-			bot.currentSummary,
+			botDisplayText(bot.currentSummary) || undefined,
 		]
 			.filter(Boolean)
 			.join(" · ");
@@ -146,8 +146,10 @@ export function drawChatRosterPane(input: ChatRosterPaneInput): ChatRosterPaneDr
 		const waiting = roster.lanes.filter((lane) => lane.state === "queued").length;
 		add(sectionHeading(text.panes.roster.workers(running, waiting, roster.lanes.length)));
 		for (const lane of roster.lanes) {
+			const laneLabel = botDisplayText(lane.label);
+			const laneModel = botDisplayText(lane.modelRef);
 			add(
-				`  ${botStateGlyph(lane.state)} ${theme.fg("text", lane.label)}${lane.modelRef ? ` ${theme.fg("muted", lane.modelRef)}` : ""}`,
+				`  ${botStateGlyph(lane.state)} ${theme.fg("text", laneLabel)}${laneModel ? ` ${theme.fg("muted", laneModel)}` : ""}`,
 			);
 		}
 	}

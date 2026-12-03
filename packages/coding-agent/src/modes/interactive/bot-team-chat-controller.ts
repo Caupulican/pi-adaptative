@@ -5,6 +5,10 @@ import { type BotDaemonStopResult, describeBotDaemonStop } from "../../core/dele
 import { displayNameFor } from "../../core/delegation/bot-naming.ts";
 import type { BotOperatorMessageDispatchResult } from "../../core/delegation/bot-operator-message-options.ts";
 import {
+	extractBotChatAckSnapshot,
+	extractTeamChatAckSnapshot,
+} from "../../core/delegation/bot-team-routine-helpers.ts";
+import {
 	type ActiveChatTarget,
 	type BotTeamChange,
 	normalizeBotOrTeamId,
@@ -16,6 +20,7 @@ import {
 	parseDirectChatAddress,
 	parseDurationIntervalMs,
 	type TeamOperatorMessageDispatchResult,
+	teamIncarnation,
 	type UpsertPersistentBotInput,
 	type UpsertPersistentTeamInput,
 } from "../../core/delegation/persistent-bot-team-store.ts";
@@ -30,11 +35,11 @@ import type { RoutineDefinitionView } from "../../core/routines/routine-contract
 import type { AgentMessage } from "../../kernel/types.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { describeBotDaemonStatusLines } from "./bot-daemon-status.ts";
-import { currentActivity, TargetChatViewRegistry } from "./bot-team-chat-target-view.ts";
+import { currentActivity, TargetChatViewRegistry, targetKey } from "./bot-team-chat-target-view.ts";
 import { formatBotList, formatBotSend, formatRoutineList, formatTeamList, formatTeamSend } from "./bot-team-lines.ts";
 import { chatRoutine, routineScheduleLabel } from "./chat-routines.ts";
 import { formatActiveChatTargetBadge } from "./chat-target-badge.ts";
-import { botStateGlyph, REMOTE_MARK } from "./components/bot-state-mark.ts";
+import { botDisplayText, botStateGlyph, REMOTE_MARK } from "./components/bot-state-mark.ts";
 import { teamSpeakerTone } from "./components/custom-message.ts";
 import type { ReplyBylineTracker } from "./components/reply-byline.ts";
 import type { ToolExecutionComponent } from "./components/tool-execution.ts";
@@ -125,7 +130,9 @@ function errorMessage(error: unknown): string {
 }
 
 export class BotTeamChatController {
-	private activeTarget: ActiveChatTarget = { kind: "root" };
+	private activeTarget: ActiveChatTarget = ROOT_TARGET;
+	private committedTarget: ActiveChatTarget = ROOT_TARGET;
+	private switchGeneration = 0;
 	private unsubscribeUpdates?: () => void;
 	private refreshQueued = false;
 	private readonly host: BotTeamChatHost;
@@ -169,9 +176,11 @@ export class BotTeamChatController {
 
 	/** A replaced session must not keep painting into the previous one's chat, so the view returns to Root. */
 	private resetTargetToRoot(): void {
-		if (this.activeTarget.kind === "root") return;
-		this.activeTarget = { kind: "root" };
-		this.host.onActiveTargetChanged?.(this.activeTarget);
+		const needsNotify = targetKey(this.committedTarget) !== undefined;
+		this.switchGeneration++;
+		this.activeTarget = ROOT_TARGET;
+		this.committedTarget = ROOT_TARGET;
+		if (needsNotify) this.host.onActiveTargetChanged?.(this.activeTarget);
 	}
 
 	/** Subscribe to bot and team updates. Re-binding replaces the previous subscription. */
@@ -214,6 +223,13 @@ export class BotTeamChatController {
 		return this.activeTarget.kind === "root";
 	}
 
+	/** Routes interactive target picks from pane/selector UI through the surfaced error boundary. */
+	selectTargetFromUi(target: ActiveChatTarget): void {
+		void this.switchTarget(target).catch((error: unknown) => {
+			this.host.showError(errorMessage(error));
+		});
+	}
+
 	getActiveTargetBadge(): string {
 		const port = this.host.getSessionPort();
 		return formatActiveChatTargetBadge(this.activeTarget, port.listPersistentBots(), port.listPersistentTeams());
@@ -253,17 +269,18 @@ export class BotTeamChatController {
 	}
 
 	async switchTarget(target: ActiveChatTarget): Promise<void> {
-		if (
-			this.activeTarget.kind === target.kind &&
-			(target.kind === "root" ||
-				(target.kind === "bot" && (this.activeTarget as { agentId: string }).agentId === target.agentId) ||
-				(target.kind === "team" && (this.activeTarget as { teamId: string }).teamId === target.teamId))
-		) {
-			return;
-		}
+		if (targetKey(this.activeTarget) === targetKey(target)) return;
+		const generation = ++this.switchGeneration;
 		this.activeTarget = target;
+		try {
+			await this.refreshActiveChatView();
+		} catch (error) {
+			if (this.switchGeneration === generation) this.activeTarget = this.committedTarget;
+			throw error;
+		}
+		if (this.switchGeneration !== generation) return;
+		this.committedTarget = target;
 		this.host.onActiveTargetChanged?.(target);
-		await this.refreshActiveChatView();
 	}
 
 	async refreshActiveChatView(): Promise<void> {
@@ -551,22 +568,17 @@ export class BotTeamChatController {
 	}
 
 	private scheduleRefresh(): void {
-		if (this.refreshQueued) {
-			return;
-		}
+		if (this.refreshQueued) return;
 		this.refreshQueued = true;
 		queueMicrotask(() => {
 			this.refreshQueued = false;
-			this.refreshActiveChatView().catch((error: unknown) => {
-				this.host.showError(errorMessage(error));
-			});
+			this.refreshActiveChatView().catch((error: unknown) => this.host.showError(errorMessage(error)));
 		});
 	}
 
 	private renderBotChat(agentId: string): void {
 		const text = interfaceText();
 		const port = this.host.getSessionPort();
-		port.getBotTeamStore?.().acknowledgeBotInbox(agentId);
 		const bot = port.listPersistentBots().find((b) => b.agentId === agentId);
 		const messages = port.backgroundLanes?.botChat?.viewBotChatMessages(agentId) ?? port.readBotChatMessages(agentId);
 		const routines = (port.getBotTeamStore?.().listRoutines() ?? []).filter(
@@ -581,7 +593,10 @@ export class BotTeamChatController {
 			routines.length > 0
 				? text.chat.routines(routines.map((r) => `${r.routineId} (${routineScheduleLabel(r)})`).join(", "))
 				: undefined;
-		const detail = [bot?.description, bot?.currentSummary].filter((part): part is string => !!part).join(" · ");
+		const detail = [bot?.description, bot?.currentSummary]
+			.map((part) => botDisplayText(part))
+			.filter(Boolean)
+			.join(" · ");
 
 		const remote = bot?.remote ? ` ${REMOTE_MARK} ${text.chat.remote}` : "";
 		const lines = [
@@ -609,12 +624,12 @@ export class BotTeamChatController {
 			(container, pending, msg, bylines) =>
 				this.host.appendRenderedMessageToTarget(container, pending, msg, bylines),
 		);
+		port.getBotTeamStore?.().acknowledgeBotInbox(agentId, extractBotChatAckSnapshot(messages));
 		this.host.ui.requestRender();
 	}
 
 	private renderTeamChat(teamId: string): void {
 		const port = this.host.getSessionPort();
-		port.getBotTeamStore?.().acknowledgeTeamInbox(teamId);
 		const team = port.getPersistentTeam(teamId);
 		const members = team?.memberAgentIds ?? [];
 		const liveBots = port.listPersistentBots(undefined, teamId);
@@ -644,8 +659,9 @@ export class BotTeamChatController {
 				? `  ⏱ ${routines.map((r) => `${r.routineId} ${routineScheduleLabel(r)}`).join(", ")}`
 				: "";
 		// The members' own glyphs say who is working; the hint is the one thing a newcomer to the group needs.
+		const teamName = botDisplayText(team?.name) || teamId;
 		const lines = [
-			theme.fg("accent", theme.bold(`◆ ${team?.name ?? teamId}`)) +
+			theme.fg("accent", theme.bold(`◆ ${teamName}`)) +
 				`  ${memberStatus.length > 0 ? memberStatus : theme.fg("muted", interfaceText().chat.noMembers)}${theme.fg("muted", routineLine)}`,
 			theme.fg("dim", interfaceText().chat.teamHint),
 		];
@@ -670,6 +686,8 @@ export class BotTeamChatController {
 					`${theme.fg(teamSpeakerTone(memberId), `◐ ${memberId}`)} ${theme.fg("muted", activity)}`,
 			),
 		);
+		const incarnation = team ? teamIncarnation(team) : undefined;
+		port.getBotTeamStore?.().acknowledgeTeamInbox(teamId, extractTeamChatAckSnapshot(messages, incarnation));
 		this.host.ui.requestRender();
 	}
 

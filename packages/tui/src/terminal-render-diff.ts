@@ -1,6 +1,6 @@
 /** Computes and paints differential terminal rows. */
 
-import { isImageLine } from "./terminal-image.ts";
+import { isTrustedImageRow } from "./terminal-image.ts";
 import { fitToWidth, visibleWidth } from "./utils.ts";
 
 /** Finds the logical row range a terminal repaint needs to consider. */
@@ -47,12 +47,13 @@ export function paintChangedTerminalRows(
 	width: number,
 	insidePreviousViewport: boolean,
 ): string {
+	const hasAnyImage = (rows: readonly string[]) => rows.some((line, index) => isTrustedImageRow(rows, index, line));
 	const canSkip =
 		end - start > 1 &&
 		insidePreviousViewport &&
 		previous.length === next.length &&
-		!previous.some(isImageLine) &&
-		!next.some(isImageLine);
+		!hasAnyImage(previous) &&
+		!hasAnyImage(next);
 	let buffer = "";
 	for (let row = start; row <= end; row++) {
 		if (row > start) {
@@ -66,7 +67,7 @@ export function paintChangedTerminalRows(
 		}
 
 		const line = next[row]!;
-		if (isImageLine(line)) {
+		if (isTrustedImageRow(next, row, line)) {
 			buffer += `\x1b[2K${line}`;
 			continue;
 		}

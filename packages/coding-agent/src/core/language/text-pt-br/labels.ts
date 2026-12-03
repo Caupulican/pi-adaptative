@@ -14,6 +14,7 @@ export const LABELS = {
 		"background-worker-completion": "Agente terminou",
 		"leader-outcome": "Líder terminou",
 		"leader-question": "Pergunta do líder",
+		"bot-inbox": "Aviso do bot",
 		"bot-lane-status": "Estado do bot",
 		"team-message": "Mensagem do grupo",
 		"routine-intake": "Rotina",

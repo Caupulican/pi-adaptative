@@ -33,6 +33,8 @@ export interface ActivityLaneItem {
 	toolCallId?: string;
 	phase?: "input" | "worker-wait";
 	scope?: "foreground" | "background" | "worker";
+	/** Target view visibility for notices (`"root"` hides Root session warnings while viewing a bot/team chat). */
+	chatScope?: "root" | "global";
 	/** Epoch ms when the work began; the live row shows the elapsed time next to its subject. */
 	startedAt?: number;
 	/**
@@ -726,6 +728,7 @@ export class ActivityLaneComponent {
 	private foregroundEpoch?: number;
 	private foregroundOutcome?: { status: "success" | "failure" | "neutral"; label: string };
 	private parentVisible = true;
+	private rootChatActive = true;
 	/** Runs only while timed work is live, so the elapsed figure advances; never keeps the process alive. */
 	private ticker?: ReturnType<typeof setInterval>;
 	private tickerIntervalMs = ELAPSED_TICK_MS;
@@ -976,8 +979,18 @@ export class ActivityLaneComponent {
 		this.requestRender();
 	}
 
-	announce(label: string, status: "success" | "warning" | "failure" | "neutral" = "success"): void {
-		this.addTransient({ id: "notice", kind: "notice", label: boundedLabel(label), status });
+	announce(
+		label: string,
+		status: "success" | "warning" | "failure" | "neutral" = "success",
+		options?: { chatScope?: "root" | "global" },
+	): void {
+		this.addTransient({
+			id: "notice",
+			kind: "notice",
+			label: boundedLabel(label),
+			status,
+			...(options?.chatScope ? { chatScope: options.chatScope } : {}),
+		});
 		this.requestRender();
 	}
 
@@ -1052,10 +1065,20 @@ export class ActivityLaneComponent {
 		this.requestRender();
 	}
 
+	setRootChatActive(active: boolean): void {
+		if (this.rootChatActive === active) return;
+		this.rootChatActive = active;
+		this.syncTicker();
+		this.requestRender();
+	}
+
 	readStatusRow(indicator?: ActivityIndicator): ActivityStatusRow | undefined {
 		return activityStatusRow(
 			this.theme,
-			this.getItems().filter((item) => this.parentVisible || !isParentRuntimeItem(item)),
+			this.getItems().filter(
+				(item) =>
+					(this.parentVisible || !isParentRuntimeItem(item)) && (this.rootChatActive || item.chatScope !== "root"),
+			),
 			this.now(),
 			!reducedMotionFromEnv(),
 			indicator,

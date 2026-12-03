@@ -111,10 +111,10 @@ export interface BotSessionLoadPorts {
 	 * its agent directory across its hosts (`BotHostProcessKeeps.notMoved`): each bot's reason is told once per process.
 	 */
 	readonly toldNotMoved: Set<string>;
-	/** Tells the owner what the bot's own session raised, in its chat (marked unread unless `mark` is false); true if kept. */
-	notify(agentId: string, text: string, mark?: boolean, deliveryId?: string): boolean;
-	/** A turn ended with words: the bot's summary in the roster. */
-	recordOutcome(agentId: string, summary: string): void;
+	/** Tells the owner what the bot's own session raised, in its chat (marked unread unless `mark` is false); `"retry"` on contention. */
+	notify(agentId: string, text: string, mark?: boolean, deliveryId?: string): boolean | "retry";
+	/** A turn ended with words: the bot's summary and reply identity in the roster. */
+	recordOutcome(agentId: string, summary: string, replyId?: string): void;
 	/** The `bot_mail` tool of the bot's session: its mail goes through the host, which names it the sender. */
 	mailTool(agentId: string): ToolDefinition;
 	/** The session's turn that began at `since` ended: its answers to the mail it took go back (`bot-mail-replies.ts`). */
@@ -285,7 +285,7 @@ export class BotSessionLoader {
 						entry.sender.warn(interfaceText().botTeam.botChargeFilesUnread(agentId, named, more)),
 					markNotKept: (reason) =>
 						entry.sender.warn(interfaceText().botTeam.botChargeMarkNotKept(agentId, reason)),
-					outcome: (summary) => this.ports.recordOutcome(agentId, summary),
+					outcome: (summary, replyId) => this.ports.recordOutcome(agentId, summary, replyId),
 				}),
 				idleTimer: undefined,
 			};

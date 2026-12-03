@@ -61,8 +61,11 @@ export function continuousChatAccountingNotice(
 ): HarnessNoticeObservation {
 	if (diagnostic === undefined) return "clear";
 	const detail = formatContinuousChatAccountingDetail(diagnostic);
-	return wordedNotice(`unresolved:${diagnostic.reasonKey}`, (words) =>
-		words.notices.continuousChatAccountingHeld(diagnostic.count, detail),
+	return wordedNotice(
+		`unresolved:${diagnostic.reasonKey}`,
+		(words) => words.notices.continuousChatAccountingHeld(diagnostic.count, detail),
+		undefined,
+		"owner",
 	);
 }
 

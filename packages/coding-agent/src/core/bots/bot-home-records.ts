@@ -200,8 +200,21 @@ export function tellUnreadableHomeRecord(
 	};
 }
 
-/** Deletes all but the newest `keep` of the records `pattern` names in `dir`. */
-export function keepNewestHomeRecords(dir: string, pattern: RegExp, keep: number): void {
+/** Deletes all but the newest `keep` of the records `pattern` names in `dir`, skipping any `preserve` matches. */
+export function keepNewestHomeRecords(
+	dir: string,
+	pattern: RegExp,
+	keep: number,
+	preserve?: (name: string) => boolean,
+): void {
 	const names = homeRecordNames(dir, pattern);
-	for (const name of names.slice(0, Math.max(0, names.length - keep))) rmSync(join(dir, name), { force: true });
+	const excess = names.length - keep;
+	if (excess <= 0) return;
+	let removed = 0;
+	for (const name of names) {
+		if (removed >= excess) break;
+		if (preserve?.(name)) continue;
+		rmSync(join(dir, name), { force: true });
+		removed++;
+	}
 }

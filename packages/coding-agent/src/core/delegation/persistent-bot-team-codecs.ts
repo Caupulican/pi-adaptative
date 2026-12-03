@@ -15,6 +15,9 @@ import type {
 /** The identifier domain bots, teams and their stored records share. */
 export const BOT_OR_TEAM_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
+/** Maximum per-bot outcome keys retained on disk to deduplicate replays across restarts. */
+export const MAX_RECENT_OUTCOME_KEYS = 32;
+
 /** What a member's delivery did: started a runtime, steered it, ran a follow-up turn, waited for room, or failed. */
 const DELIVERY_OUTCOMES: ReadonlySet<string> = new Set(["started", "steering", "followed_up", "queued", "failed"]);
 
@@ -46,7 +49,12 @@ export function parseBotRecord(value: unknown): PersistentBotRecord | undefined 
 		lastTranscriptRef,
 		lastSummary,
 		lastMessageAt,
+		lastOutcomeAt,
+		recentOutcomeKeys,
+		lastReplyId,
 		lastReadAt,
+		lastReadReplyId,
+		lastReadNoticeId,
 		lastNotice,
 	} = value;
 	// Records written before the soul concept stored the same text under `instructions`; the next save writes `soul`.
@@ -63,6 +71,16 @@ export function parseBotRecord(value: unknown): PersistentBotRecord | undefined 
 	) {
 		return undefined;
 	}
+
+	const parsedRecentOutcomeKeys = Array.isArray(recentOutcomeKeys)
+		? Array.from(
+				new Set(
+					recentOutcomeKeys
+						.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+						.map((item) => item.trim()),
+				),
+			).slice(-MAX_RECENT_OUTCOME_KEYS)
+		: [];
 
 	return {
 		agentId,
@@ -83,13 +101,23 @@ export function parseBotRecord(value: unknown): PersistentBotRecord | undefined 
 		lastTranscriptRef: typeof lastTranscriptRef === "string" ? lastTranscriptRef : undefined,
 		lastSummary: typeof lastSummary === "string" ? lastSummary : undefined,
 		lastMessageAt: typeof lastMessageAt === "number" && Number.isFinite(lastMessageAt) ? lastMessageAt : undefined,
+		lastOutcomeAt: typeof lastOutcomeAt === "number" && Number.isFinite(lastOutcomeAt) ? lastOutcomeAt : undefined,
+		recentOutcomeKeys: parsedRecentOutcomeKeys.length > 0 ? parsedRecentOutcomeKeys : undefined,
+		lastReplyId: typeof lastReplyId === "string" && lastReplyId.length > 0 ? lastReplyId : undefined,
 		lastReadAt: typeof lastReadAt === "number" && Number.isFinite(lastReadAt) ? lastReadAt : undefined,
+		lastReadReplyId: typeof lastReadReplyId === "string" && lastReadReplyId.length > 0 ? lastReadReplyId : undefined,
+		lastReadNoticeId:
+			typeof lastReadNoticeId === "string" && lastReadNoticeId.length > 0 ? lastReadNoticeId : undefined,
 		lastNotice:
 			isRecordObject(lastNotice) &&
 			typeof lastNotice.at === "number" &&
 			Number.isFinite(lastNotice.at) &&
 			typeof lastNotice.text === "string"
-				? { at: lastNotice.at, text: lastNotice.text }
+				? {
+						...(typeof lastNotice.id === "string" && lastNotice.id.length > 0 ? { id: lastNotice.id } : {}),
+						at: lastNotice.at,
+						text: lastNotice.text,
+					}
 				: undefined,
 	};
 }
@@ -108,6 +136,9 @@ export function parseTeamRecord(value: unknown): PersistentTeamRecord | undefine
 		updatedAt,
 		lastMessageAt,
 		lastReadAt,
+		inboxSeq,
+		lastReadSeq,
+		acknowledgedMessageIds,
 		memoryFilePath,
 	} = value;
 
@@ -140,6 +171,12 @@ export function parseTeamRecord(value: unknown): PersistentTeamRecord | undefine
 		updatedAt,
 		lastMessageAt: typeof lastMessageAt === "number" && Number.isFinite(lastMessageAt) ? lastMessageAt : undefined,
 		lastReadAt: typeof lastReadAt === "number" && Number.isFinite(lastReadAt) ? lastReadAt : undefined,
+		inboxSeq: typeof inboxSeq === "number" && Number.isInteger(inboxSeq) && inboxSeq >= 0 ? inboxSeq : undefined,
+		lastReadSeq:
+			typeof lastReadSeq === "number" && Number.isInteger(lastReadSeq) && lastReadSeq >= 0 ? lastReadSeq : undefined,
+		acknowledgedMessageIds: Array.isArray(acknowledgedMessageIds)
+			? acknowledgedMessageIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+			: undefined,
 		memoryFilePath: typeof memoryFilePath === "string" ? memoryFilePath : undefined,
 	};
 }
@@ -148,7 +185,8 @@ export function parseTeamMessage(value: unknown): PersistentTeamMessage | undefi
 	if (!isRecordObject(value)) {
 		return undefined;
 	}
-	const { messageId, teamId, teamIncarnationId, sender, text, timestamp, targetAgentIds, deliveries } = value;
+	const { messageId, teamId, teamIncarnationId, sender, text, timestamp, inboxSeq, targetAgentIds, deliveries } =
+		value;
 
 	if (
 		typeof messageId !== "string" ||
@@ -199,6 +237,7 @@ export function parseTeamMessage(value: unknown): PersistentTeamMessage | undefi
 		messageId,
 		teamId,
 		...(typeof teamIncarnationId === "string" ? { teamIncarnationId } : {}),
+		...(typeof inboxSeq === "number" && Number.isInteger(inboxSeq) && inboxSeq >= 0 ? { inboxSeq } : {}),
 		sender: parsedSender,
 		text,
 		timestamp,

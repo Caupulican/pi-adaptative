@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### Fixed
+
+- Stabilized interactive bot and team workbench rendering against multi-line or ANSI-formatted summaries, keeping pane borders and focused editor cursor placement aligned.
+- Restored full message visibility when switching between root, bot, and team chats, with exact reply/notice acknowledgement and durable restart replay protection.
+- Routed subordinate bot notices to their supervising lead with crash-safe delivery tracking and suppressed internal notices from active user chats.
+
 ## [0.105.15] - 2026-12-03
 
 ### Improved

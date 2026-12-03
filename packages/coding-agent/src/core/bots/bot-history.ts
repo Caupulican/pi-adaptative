@@ -79,7 +79,12 @@ interface BotHistoryFile {
  * comes back while nothing it was read from changed, so a reader may keep what it derives from it.
  */
 export interface BotHistoryRead {
-	readonly runs: readonly { readonly runtime: string; readonly messages: readonly AgentMessage[] }[];
+	readonly runs: readonly {
+		readonly reference?: string;
+		readonly sessionFile?: string;
+		readonly runtime: string;
+		readonly messages: readonly AgentMessage[];
+	}[];
 	readonly pending: boolean;
 }
 
@@ -460,7 +465,7 @@ export class BotHistory {
 		}
 		const visited: { file: string; state: FileState }[] = [];
 		const messages = new Map<string, { state: FileState; messages: AgentMessage[] }>();
-		const runs: { runtime: string; messages: AgentMessage[] }[] = [];
+		const runs: { reference?: string; sessionFile?: string; runtime: string; messages: AgentMessage[] }[] = [];
 		let remaining = MAX_HISTORY_MESSAGES;
 		for (const run of [...indexed].reverse()) {
 			if (remaining <= 0) break;
@@ -476,7 +481,7 @@ export class BotHistory {
 			messages.set(sessionFile, { state, messages: all });
 			const shown = all.length > remaining ? all.slice(all.length - remaining) : all;
 			remaining -= shown.length;
-			runs.unshift({ runtime: run.runtime, messages: shown });
+			runs.unshift({ reference: run.reference, sessionFile, runtime: run.runtime, messages: shown });
 		}
 		const read: BotHistoryRead = { runs, pending };
 		this.cache.delete(agentId);

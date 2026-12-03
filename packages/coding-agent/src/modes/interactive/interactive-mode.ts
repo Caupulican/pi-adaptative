@@ -23,6 +23,7 @@ import {
 import { APP_NAME, APP_TITLE, VERSION } from "../../config.ts";
 import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
+import { shouldDisplayCustomMessageInChat } from "../../core/bots/bot-notice-routing.ts";
 import {
 	type CacheMissObservation,
 	detectCacheMissNotice,
@@ -581,6 +582,7 @@ export class InteractiveMode {
 				this.extensionUiHost.showExtensionEditor(title, prefill, { exactText: true }),
 			openSelectorModal: () => this.showBotTeamSelector(),
 			onActiveTargetChanged: () => {
+				this.activityLane?.setRootChatActive(this.botTeamChat.isRootChatActive());
 				this.historyPager?.cancel();
 				this.defaultEditor.setPlaceholder(this.editorPlaceholder());
 				this.updateEditorBorderColor();
@@ -702,7 +704,7 @@ export class InteractiveMode {
 				};
 			},
 			getPersistentBots: () => this.chatBots(),
-			onSelectChatTarget: (target) => void this.botTeamChat.switchTarget(target),
+			onSelectChatTarget: (target) => this.botTeamChat.selectTargetFromUi(target),
 			onSwitchChat: () => this.showBotTeamSelector(),
 		});
 		// The edge asks here, once, with one key: an ungranted operation waits for the answer in the
@@ -1949,7 +1951,7 @@ export class InteractiveMode {
 
 	private addMessageToChat(
 		rawMessage: AgentMessage,
-		options?: { withdrawableEcho?: boolean },
+		options?: { withdrawableEcho?: boolean; isRoot?: boolean },
 		container = this.chatContainer,
 		bylines: ReplyBylineTracker = this.replyBylines,
 	): void {
@@ -1972,15 +1974,13 @@ export class InteractiveMode {
 				break;
 			}
 			case "custom": {
-				if (message.display) {
-					const renderer = this.extensionRunner.getMessageRenderer(message.customType);
-					// 1 matches the paddingX every other top-level transcript component uses (assistant
-					// text, bash output, ...), so a custom renderer that honors MessageRenderOptions.outputPad
-					// aligns with its neighbors instead of silently seeing the unplumbed default of 0.
-					const component = new CustomMessageComponent(message, renderer, this.getMarkdownThemeWithSettings(), 1);
-					component.setExpanded(this.toolOutputExpanded);
-					container.addChild(component);
-				}
+				const isRoot = options?.isRoot ?? container === this.chatContainer;
+				if (!message.display || !shouldDisplayCustomMessageInChat(message, isRoot)) break;
+				const renderer = this.extensionRunner.getMessageRenderer(message.customType);
+				// Match outputPad=1 across top-level transcript components so custom renderers align with neighbors.
+				const component = new CustomMessageComponent(message, renderer, this.getMarkdownThemeWithSettings(), 1);
+				component.setExpanded(this.toolOutputExpanded);
+				container.addChild(component);
 				break;
 			}
 			case "compactionSummary": {
@@ -2196,9 +2196,9 @@ export class InteractiveMode {
 		bylines: ReplyBylineTracker = this.replyBylines,
 		entryId?: string,
 	): void {
+		const isRoot = entryId !== undefined || container === this.chatContainer;
 		if (message.role === "assistant") {
-			this.addMessageToChat(message, undefined, container, bylines);
-			const isRoot = entryId !== undefined || container === this.chatContainer;
+			this.addMessageToChat(message, { isRoot }, container, bylines);
 			for (const content of message.content) {
 				if (content.type !== "toolCall") continue;
 				const component = this.attachToolExecutionComponent(
@@ -2231,7 +2231,7 @@ export class InteractiveMode {
 				pendingTools.delete(message.toolCallId);
 			}
 		} else {
-			this.addMessageToChat(message, undefined, container, bylines);
+			this.addMessageToChat(message, { isRoot }, container, bylines);
 		}
 	}
 
@@ -2536,7 +2536,7 @@ export class InteractiveMode {
 				teams: this.session.listPersistentTeams(),
 				onSelectTarget: (target) => {
 					done();
-					void this.botTeamChat.switchTarget(target);
+					this.botTeamChat.selectTargetFromUi(target);
 				},
 				onCancel: () => {
 					done();
