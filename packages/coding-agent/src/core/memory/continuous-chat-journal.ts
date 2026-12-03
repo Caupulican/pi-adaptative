@@ -1,9 +1,20 @@
 import type { Stats } from "node:fs";
-import { type FileHandle, lstat, open } from "node:fs/promises";
+import { type FileHandle, lstat, open, readdir } from "node:fs/promises";
 import { sameFileVersion } from "../../kernel/storage/bounded-file.ts";
 import { readFileRangeInto } from "../../kernel/storage/positioned-file.ts";
 import { isMissingFileError } from "../util/atomic-file.ts";
 import { checkpointContinuousChatRecovery } from "./continuous-chat-recovery.ts";
+
+export const CONTINUOUS_CHAT_SEGMENT_PATTERN = /^\d{4}-\d{2}-\d{2}\.jsonl$/u;
+
+export async function listContinuousChatSegments(dir: string): Promise<string[]> {
+	try {
+		return (await readdir(dir)).filter((file) => CONTINUOUS_CHAT_SEGMENT_PATTERN.test(file)).sort();
+	} catch (error) {
+		if (isMissingFileError(error)) return [];
+		throw error;
+	}
+}
 
 const READ_BYTES = 64 * 1024;
 const LINE_FEED = 0x0a;
@@ -34,6 +45,7 @@ export async function recoverContinuousChatJournal(
 	fromBytes: number,
 	visit: (line: ContinuousChatJournalLine) => void | Promise<void>,
 	signal?: AbortSignal,
+	options?: { readOnly?: true },
 ): Promise<{ bytes: number; records: number }> {
 	signal?.throwIfAborted();
 	if (!Number.isSafeInteger(fromBytes) || fromBytes < 0) {
@@ -107,6 +119,7 @@ export async function recoverContinuousChatJournal(
 		}
 		await assertUnchanged(path, handle, revision, signal);
 		if (complete < revision.size) {
+			if (options?.readOnly) throw new Error("Incomplete continuous-chat journal tail");
 			// Healthy journals need only read access. A separate, revalidated descriptor owns tail repair.
 			const writer = await open(path, "r+");
 			try {

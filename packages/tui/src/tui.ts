@@ -3,6 +3,7 @@
  */
 
 import { performance } from "node:perf_hooks";
+import { ContainerRenderCache } from "./container-cache.ts";
 import { createFrameCapture, createRedrawCapture, frameRowSample } from "./debug-capture.ts";
 import { isKeyRelease, matchesKey } from "./keys.ts";
 import type { Terminal } from "./terminal.ts";
@@ -274,88 +275,47 @@ type ActiveOverlayFocusRestoreState = EligibleOverlayFocusRestoreState | Blocked
 type OverlayFocusRestoreState = { status: "inactive" } | ActiveOverlayFocusRestoreState;
 type OverlayFocusRestorePolicy = "clear" | "preserve";
 
-type ContainerRenderCache = {
-	width: number;
-	children: Component[];
-	childRevisions: number[];
-	lines: string[];
-};
-
-/**
- * Container - a component that contains other components
- */
+/** A component containing other components, with revision-aware render caching. */
 export class Container implements Component {
 	children: Component[] = [];
-	private _renderRevision = 0;
+	private topology = 0;
+	private readonly renderCache = new ContainerRenderCache();
 
 	get renderRevision(): number | undefined {
-		return this._renderRevision;
+		return this.render === Container.prototype.render ? this.renderCache.readRevision(this.children) : undefined;
 	}
 
-	// Cache only the explicit revision contract. Arbitrary public Components are still rendered on
-	// every call; array identity is deliberately never treated as an immutability signal.
-	private renderCache: ContainerRenderCache | undefined;
+	get childrenRevision(): number {
+		return this.topology;
+	}
 
 	addChild(component: Component): void {
 		this.children.push(component);
-		this._renderRevision++;
+		this.topology++;
 	}
 
 	removeChild(component: Component): void {
 		const index = this.children.indexOf(component);
 		if (index !== -1) {
 			this.children.splice(index, 1);
-			this._renderRevision++;
+			this.topology++;
 		}
 	}
 
 	clear(): void {
 		this.children = [];
-		this._renderRevision++;
+		this.topology++;
+		this.renderCache.invalidate();
 	}
 
 	invalidate(): void {
-		this.renderCache = undefined;
-		this._renderRevision++;
-		for (const child of this.children) {
-			child.invalidate?.();
-		}
+		this.topology++;
+		this.renderCache.invalidate();
+		for (const child of this.children) child.invalidate?.();
 	}
 
 	render(width: number): string[] {
-		const cache = this.renderCache;
-		const childOutputs: string[][] = [];
-		const childRevisions: number[] = [];
-		let reusable =
-			cache !== undefined &&
-			cache.width === width &&
-			cache.children.length === this.children.length &&
-			cache.children.every((child, index) => child === this.children[index]);
-		for (let i = 0; i < this.children.length; i++) {
-			const child = this.children[i];
-			const output = child.render(width);
-			childOutputs.push(output);
-			const revision = child.renderRevision;
-			if (revision === undefined) {
-				reusable = false;
-				continue;
-			}
-			childRevisions.push(revision);
-			if (reusable && cache && cache.childRevisions[i] !== revision) reusable = false;
-		}
-		if (reusable && cache) return cache.lines.slice();
-
-		const lines: string[] = [];
-		for (const output of childOutputs) {
-			for (const line of output) lines.push(line);
-		}
-		this._renderRevision++;
-		this.renderCache =
-			childRevisions.length === this.children.length
-				? { width, children: this.children.slice(), childRevisions, lines }
-				: undefined;
-		// Never expose the cache-owned array: callers are allowed to mutate the public string[] result.
-		return lines.slice();
+		return this.renderCache.render(this.children, width);
 	}
 }
 
@@ -1271,7 +1231,9 @@ export class TUI extends Container {
 				i === cursorMarker?.row
 					? line.slice(0, cursorMarker.markerIndex) + line.slice(cursorMarker.markerIndex + CURSOR_MARKER.length)
 					: line;
-			result[i] = isImageLine(stripped) ? stripped : normalizeTerminalOutput(stripped) + reset;
+			result[i] = isImageLine(stripped)
+				? stripped
+				: (/[\t\u0e33\u0eb3]/u.test(stripped) ? normalizeTerminalOutput(stripped) : stripped) + reset;
 		}
 		return result;
 	}

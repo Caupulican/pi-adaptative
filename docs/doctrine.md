@@ -422,9 +422,10 @@ idle extras retired after a minute; the pool owns the working directory so a `cd
 moves the next command wherever it runs, exported variables reach every lane through the export ledger), and the
 mutation barrier is a group lock: announced command runs hold it together, file mutations hold it
 together, the two groups never overlap, admission is in emission order, and an unannounced run stays
-exclusive. Orderly shutdown starts every independent lane/resource close, waits for all of them to settle,
-then reports one failure or their aggregate; a fast failed close cannot let session disposal finish
-while a slower sibling still owns a process. Repeated terminal hangups join that same cleanup.
+exclusive. Orderly shutdown starts independent resource closes together and aggregates failures. A late
+producer retains custody of its bundle and the dependencies it still owns. Independent shutdown
+can finish once that work has an explicit late-settlement owner. Repeated terminal hangups join
+that same cleanup.
 Explicit force signals and the total process-cleanup deadline may end the process with work pending,
 but retain a forced or failed outcome and never claim completed cleanup. Why: one persistent shell
 plus a FIFO writer lock turned
@@ -1295,14 +1296,27 @@ Enforced by: packages/coding-agent/src/core/autonomy/repo-tier-policy.ts; packag
 **Local test execution is gated on explicit current-turn owner demand.** Root sessions and workers block local test-runner invocations (`vitest`, `jest`, `pytest`, `cargo test`, `npm test`, harness journey/regression runners, `node --test`) in `ToolGateController` unless the current owner prompt explicitly requests test execution, while build and static checks remain unrestricted.
 Enforced by: packages/coding-agent/src/core/autonomy/test-execution-guard.ts; packages/coding-agent/src/core/tool-gate-controller.ts; packages/coding-agent/test/repo-tier-and-test-guard.test.ts
 
-**Interactive disposal is bounded and session writes serialize centrally.** Non-critical shutdown hooks bound within `NON_CRITICAL_SHUTDOWN_STEP_MS` under `SIGNAL_SHUTDOWN_DEADLINE_MS` so ICM drains cleanly without `exit 1`, while concurrent `core/` session mutations serialize through `runOrQueue` / `awaitSessionMutation` rather than colliding on `PI_SESSION_WRITE_BUSY`.
+**Interactive disposal is bounded and session writes serialize centrally.** The interrupt deadline
+is 20 seconds. Independent teardown starts immediately, and non-critical session resource stops
+run concurrently within five seconds. The input and mutation wait has its own five-second budget.
+Cleanup started after an in-time producer join keeps its own completion barriers. Context storage
+waits for its users independently of runtime teardown. A slow memory close keeps its usage consumer,
+and the session bundle is released after physical settlement
+even if late cleanup reported a failure. Concurrent session mutations serialize through
+`runOrQueue` and `awaitSessionMutation`.
 Enforced by: packages/coding-agent/src/modes/interactive/signal-lifecycle.ts; packages/coding-agent/src/core/session-shutdown.ts; packages/coding-agent/src/core/session-mutation-queue.ts; packages/coding-agent/test/session-shutdown.test.ts; packages/coding-agent/test/session-background-append.test.ts
 
 **Automatic turn-start skill header discovery never mutates mid-turn.** `ProviderRequestContextController` discovers up to `DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS` (3) non-duplicate headers (Jaccard overlap `< 0.7`) once per new user turn within the `MAX_DISCOVERED_SKILL_HEADERS` (8) session LRU capacity and sanctions changed headers on `cache.custody`, skipping mid-turn tool-result loops.
 Enforced by: packages/coding-agent/src/core/skill-header-discovery.ts; packages/coding-agent/src/core/provider-request-context-controller.ts; packages/coding-agent/test/skill-header-discovery.test.ts
 
-**Durable stores enforce bounded age, count, and byte retention.** `decision-ledger.sqlite` prunes expired/over-cap rows with PASSIVE WAL checkpointing (`decision-ledger-retention.ts`), and `tool-performance.json` bounds per-host and cross-host growth via `HostStateStore.pruneHosts`.
-Enforced by: packages/coding-agent/src/core/operator-projection/decision-ledger-retention.ts; packages/coding-agent/src/core/tool-selection/tool-performance-store.ts; packages/coding-agent/test/state-store-retention.test.ts
+**Durable stores enforce bounded age, count, and byte retention.** `decision-ledger.sqlite` prunes
+expired or excess rows and reclaims free pages outside the write transaction with vacuum and WAL
+truncation. `tool-performance.json` bounds host state via `HostStateStore.pruneHosts`. Startup
+may remove up to 24 eligible session bundles, with a 45-day floor for a bundle and its remaining
+transcript. Work-run retention preserves active leases and caps inactive runtime generations.
+Continuous-chat image deletion requires a complete reference scan under the reconciled project writer
+lease. A missing transform cache leaves the next retention sweep eligible.
+Enforced by: packages/coding-agent/src/core/operator-projection/decision-ledger-retention.ts; packages/coding-agent/src/core/tool-selection/tool-performance-store.ts; packages/coding-agent/src/core/session-bundle-retention.ts; packages/coding-agent/src/core/memory/continuous-chat-image-retention.ts; packages/coding-agent/test/state-store-retention.test.ts
 
 **ICM self-compaction records outcomes and plan nodes declare valid transitions.** Turn-end ICM release records `compaction_outcomes` alongside custody sanctioning, and `PLAN_NODE_MACHINE` explicitly declares `admitted -> ready`.
 Enforced by: packages/coding-agent/src/core/compaction/self-compaction-controller.ts; packages/coding-agent/src/core/plan/plan-node-machine.ts; packages/coding-agent/test/harness-long-run-stalls.test.ts
@@ -1323,6 +1337,8 @@ Enforced by: packages/coding-agent/src/kernel/reliability/infra-degradation.ts; 
 
 | Date | Change |
 |---|---|
+| 2026-12-03 | Scoped the five-second shutdown wait to producers, tracked context teardown separately, and added transform-cache retention coverage for directories created after startup. |
+| 2026-12-03 | Separated independent shutdown from input-dependent release, set a 20-second signal deadline, and added retention fixtures for on-disk SQLite reclamation, continuous-chat image references, and work-run lease protection. |
 | 2026-11-29 | Added near-duplicate (`>= 0.7`) skill header suppression and top-3 default turn discovery (`DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS = 3` within `8` LRU slots), skill repair hygiene auditing, consecutive empty-turn runaway stop guard (`consecutive_empty_replies`), `infra_degraded` retry/stall timeout attribution, and read continuation `nextOffset` hints. |
 | 2026-11-29 | Added proposal-only, user-agnostic `AGENTS.md` stewardship (`agents-md-stewardship.test.ts` registered in `contracts.json`), sanitized repo-tier test fixtures, and documented the 4-way stewardship layer contract. |
 | 2026-11-29 | Rebuilt `contracts.json` (9 contract test suites), lowered `proseOnly` baseline from 58 to 53, and codified contracts for host-owned two-tier repo policy, local-test-on-demand gating, bounded session shutdown & centralized write serialization, turn-start skill discovery, state-store retention, ICM `self_compact` outcomes, and `PLAN_NODE_MACHINE` `admitted -> ready`. |

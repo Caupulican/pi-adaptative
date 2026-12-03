@@ -14,12 +14,12 @@ export interface SessionShutdownTracker {
 /** Join every initiated shutdown before running the final lifecycle close, preserving failures from both boundaries. */
 export async function joinShutdownOperations(
 	shutdowns: readonly Promise<unknown>[],
-	finalize: () => void,
+	finalize: () => void | Promise<void>,
 ): Promise<void> {
 	const settled = await Promise.allSettled(shutdowns);
 	const failures = settled.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
 	try {
-		finalize();
+		await finalize();
 	} catch (error) {
 		failures.push(error);
 	}
@@ -111,6 +111,7 @@ export async function settleClosingSessionMemory(ports: ClosingSessionMemoryPort
 		ports.holdLateWork(run.then(noop, noop));
 		ports.holdWarning(warning);
 	};
+	let lateMemory = false;
 	try {
 		// The aborted run's partial message and agent_end reach persistence before its consumer goes.
 		try {
@@ -141,10 +142,18 @@ export async function settleClosingSessionMemory(ports: ClosingSessionMemoryPort
 			ports.settleRoutineIntake(),
 			interfaceText().sessions.closing.routineIntakeUnsettled(CLOSING_RUN_SETTLE_MS / 1000),
 		);
-		await ports.shutdownMemory();
+		await settleWithinShutdownBudget("memory shutdown", ports.shutdownMemory(), CLOSING_RUN_SETTLE_MS, (pending) => {
+			lateMemory = true;
+			const released = pending
+				.finally(() => ports.disposeSemanticUsage())
+				.catch((error: unknown) => {
+					process.emitWarning(error instanceof Error ? error : "Memory cleanup failed after session shutdown");
+				});
+			ports.holdLateWork(released.then(noop, noop));
+			ports.holdWarning("Memory shutdown exceeded its closing budget. Its session bundle remains protected.");
+		});
 	} finally {
-		// A history summary can record spend until memory finishes; later disclosure is held at close.
-		ports.disposeSemanticUsage();
+		if (!lateMemory) ports.disposeSemanticUsage();
 	}
 }
 
@@ -172,7 +181,19 @@ export async function runSettlesWithin(run: Promise<void>, ms: number): Promise<
 	}
 }
 
-export const NON_CRITICAL_SHUTDOWN_STEP_MS = 5_000;
+/** Wait for physical completion up to the bound, preserving early failures and handing late work to its owner. */
+export async function settleWithinShutdownBudget(
+	label: string,
+	pending: Promise<void>,
+	ms = CLOSING_RUN_SETTLE_MS,
+	onTimeout?: (work: Promise<void>) => void,
+): Promise<void> {
+	if (await runSettlesWithin(pending, ms)) return pending;
+	if (onTimeout) onTimeout(pending);
+	else process.emitWarning(`${label} exceeded ${ms}ms during session shutdown`);
+}
+
+export const NON_CRITICAL_SHUTDOWN_STEP_MS = CLOSING_RUN_SETTLE_MS;
 
 /** Bound non-critical teardown steps (extension shutdown hooks, auxiliary resources) so they cannot exhaust the process deadline before session disposal runs. */
 export async function runBoundedShutdownStep(

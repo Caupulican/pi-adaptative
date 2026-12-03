@@ -76,7 +76,7 @@ export function estimateJsonLikeBytes(
  * bash tool's 50KB/2000-line output window) keep their designed expanded view, while
  * pathological multi-megabyte payloads still get stubbed.
  */
-export const MAX_TUI_RETAINED_DETAILS_BYTES = 512 * 1024;
+export const MAX_TUI_RETAINED_DETAILS_BYTES = 128 * 1024;
 
 /** Tool-result `details` key marking a history read result: recalled evidence, never captured again as history. */
 export const RECALLED_HISTORY_DETAIL_KEY = "transcriptRecall";

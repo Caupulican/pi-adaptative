@@ -34,6 +34,7 @@ import {
 	parseContinuousChatRecord,
 	parseContinuousChatRoot,
 } from "./continuous-chat-contracts.ts";
+import { pruneOrphanedChatImagesLocked } from "./continuous-chat-image-retention.ts";
 import {
 	appendDurably,
 	CONTINUOUS_CHAT_MAX_MESSAGES,
@@ -64,7 +65,12 @@ import {
 	writeNodeIndexAtomic,
 	writeRecordAt,
 } from "./continuous-chat-index.ts";
-import { type ContinuousChatJournalLine, recoverContinuousChatJournal } from "./continuous-chat-journal.ts";
+import {
+	CONTINUOUS_CHAT_SEGMENT_PATTERN,
+	type ContinuousChatJournalLine,
+	listContinuousChatSegments,
+	recoverContinuousChatJournal,
+} from "./continuous-chat-journal.ts";
 import {
 	ContinuousChatLeaseHeldError,
 	ContinuousChatLeaseLostError,
@@ -124,7 +130,6 @@ import {
 import { assertMemoryReadActive, type MemoryReadContext } from "./memory-read-context.ts";
 
 const PROJECT_KEY_PATTERN = /^[a-f0-9]{16}$/i;
-const SEGMENT_PATTERN = /^\d{4}-\d{2}-\d{2}\.jsonl$/;
 const SEGMENT_SUFFIX = ".jsonl";
 const ROOT_FILE = "root.json";
 const QUEUE_FILE = "queue.json";
@@ -257,16 +262,6 @@ function decodeLine<T>(
 		throw new ContinuousChatCorruptError(filePath, `Invalid ${label} record at byte ${line.offset}`);
 	}
 	return item;
-}
-
-/** Day segments of a directory in date order. A missing directory holds none. */
-async function listSegments(dir: string): Promise<string[]> {
-	try {
-		return (await readdir(dir)).filter((file) => SEGMENT_PATTERN.test(file)).sort();
-	} catch (error) {
-		if (isMissingFileError(error)) return [];
-		throw error;
-	}
 }
 
 function dayOfSegment(file: string): string {
@@ -526,12 +521,11 @@ export class ContinuousChatStore {
 		this.nodeCache.clear();
 	}
 
-	/** Startup recovery under the writer lock: reconciles everything, then requeues work claimed by a dead process. */
 	async recover(signal?: AbortSignal): Promise<void> {
 		signal?.throwIfAborted();
 		await this.withWriterLock(async () => {
-			await this.reconcileLocked(signal);
-			signal?.throwIfAborted();
+			const { root } = await this.reconcileLocked(signal);
+			await pruneOrphanedChatImagesLocked(this.imagesDir, this.mainDir, root.nextId, signal);
 			this.requireScheduler().recover();
 		});
 	}
@@ -978,7 +972,7 @@ export class ContinuousChatStore {
 	}
 
 	async readDate(date: string): Promise<ContinuousChatRecord[]> {
-		if (!SEGMENT_PATTERN.test(`${date}${SEGMENT_SUFFIX}`)) {
+		if (!CONTINUOUS_CHAT_SEGMENT_PATTERN.test(`${date}${SEGMENT_SUFFIX}`)) {
 			throw new TypeError(`Invalid continuous-chat date: ${date}`);
 		}
 		const count = await this.totalMessages();
@@ -992,7 +986,7 @@ export class ContinuousChatStore {
 
 	/** One message of the given day, by its positioned read. Undefined when the message is not on that day. */
 	async readMessage(date: string, id: number): Promise<ContinuousChatRecord | undefined> {
-		if (!SEGMENT_PATTERN.test(`${date}${SEGMENT_SUFFIX}`)) {
+		if (!CONTINUOUS_CHAT_SEGMENT_PATTERN.test(`${date}${SEGMENT_SUFFIX}`)) {
 			throw new TypeError(`Invalid continuous-chat date: ${date}`);
 		}
 		const record = await this.readMessageById(id);
@@ -1209,7 +1203,7 @@ export class ContinuousChatStore {
 		const locations: ContinuousChatMessageLocation[] = [];
 		let nextId = indexed;
 		let newest: SegmentEnd | undefined;
-		for (const file of await listSegments(this.mainDir)) {
+		for (const file of await listContinuousChatSegments(this.mainDir)) {
 			await checkpointContinuousChatRecovery(signal);
 			const day = dayOfSegment(file);
 			if (lastDay !== undefined && day < lastDay) continue;
@@ -1260,7 +1254,7 @@ export class ContinuousChatStore {
 		>();
 		let visited = 0;
 		const seenRevisions = new Map<string, string>();
-		for (const file of await listSegments(this.treeDir)) {
+		for (const file of await listContinuousChatSegments(this.treeDir)) {
 			await checkpointContinuousChatRecovery(signal);
 			const day = dayOfSegment(file);
 			const filePath = join(this.treeDir, file);

@@ -3,10 +3,10 @@
  * Implements S1A-002..S1A-007, S1A-170, PH-020..PH-028.
  */
 
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { isWorkerSession } from "../session-role.ts";
-import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { isMissingFileError, withFileLock, writeFileAtomic } from "../util/atomic-file.ts";
 import { canonicalJson } from "./canonical.ts";
 import type { CertificateLookupQuery, SteeringCertificate } from "./types.ts";
 
@@ -39,103 +39,129 @@ export function isValidCertificateRecord(item: unknown): item is SteeringCertifi
 	);
 }
 
-/**
- * Certificates retained per store. The file lives per agent directory across sessions and is
- * rewritten whole on every persist, so an unbounded map grows every session for the life of the
- * install and each persist costs the whole history. A certificate is a cache of a judgment: an
- * evicted one is re-evaluated, never assumed, so eviction is fail-closed.
- */
+/** Bound the persisted judgment cache. An evicted judgment is evaluated again. */
 export const MAX_RETAINED_CERTIFICATES = 512;
+const CERTIFICATE_WRITE_DELAY_MS = 20;
+
+function certificateMap(text: string): Map<string, SteeringCertificate> {
+	const parsed: unknown = JSON.parse(text);
+	return new Map(
+		Array.isArray(parsed) ? parsed.filter(isValidCertificateRecord).map((cert) => [cert.certificate_id, cert]) : [],
+	);
+}
+
+function evictBeyondBound(certificates: Map<string, SteeringCertificate>): void {
+	while (certificates.size > MAX_RETAINED_CERTIFICATES) {
+		certificates.delete(certificates.keys().next().value!);
+	}
+}
+
+interface CertificateBatch {
+	certificates: Map<string, SteeringCertificate>;
+	completion: ReturnType<typeof Promise.withResolvers<void>>;
+}
 
 export class SteeringCertificateStore {
-	private readonly certificatesById = new Map<string, SteeringCertificate>();
+	private certificatesById = new Map<string, SteeringCertificate>();
 	readonly persistentPath?: string;
-	/** Zero-footprint: a worker session reads the shared store but never rewrites it. */
 	private readonly readOnly: boolean;
+	private loaded = false;
+	private closed = false;
+	private pending?: CertificateBatch;
+	private timer?: ReturnType<typeof setTimeout>;
+	private writing = Promise.resolve();
 
 	constructor(persistentPath?: string, options?: { readOnly?: boolean }) {
 		this.persistentPath = persistentPath;
 		this.readOnly = options?.readOnly ?? isWorkerSession();
-		if (this.persistentPath && existsSync(this.persistentPath)) {
-			this.loadFromDisk();
-		}
 	}
 
 	hasDurableBackend(): boolean {
 		return Boolean(this.persistentPath);
 	}
 
-	private loadFromDisk(): void {
-		if (!this.persistentPath) return;
+	private ensureLoaded(): void {
+		if (this.loaded || !this.persistentPath) return;
 		try {
-			for (const item of this.readDisk(this.persistentPath)) this.certificatesById.set(item.certificate_id, item);
-			this.evictBeyondBound();
-		} catch (err) {
-			throw new SteeringCertificateStoreError(`Failed to load certificates from ${this.persistentPath}`, err);
+			this.certificatesById = certificateMap(readFileSync(this.persistentPath, "utf8"));
+			evictBeyondBound(this.certificatesById);
+		} catch (error) {
+			if (!isMissingFileError(error))
+				throw new SteeringCertificateStoreError("Failed to read steering certificates", error);
 		}
+		this.loaded = true;
 	}
 
-	private readDisk(path: string): SteeringCertificate[] {
-		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-		return Array.isArray(parsed) ? parsed.filter(isValidCertificateRecord) : [];
-	}
-
-	/**
-	 * Rewrites the file under its lock from what it holds now plus this store's certificates: every session (a root, a
-	 * bot's session, another process) keeps its own store on the one file, so a rewrite from this store alone would drop
-	 * what the others persisted since it loaded. A file that does not parse is replaced (a certificate is a cache: a lost
-	 * one is evaluated again).
-	 */
-	private saveToDisk(): void {
-		const path = this.persistentPath;
-		if (!path || this.readOnly) return;
-		const dir = dirname(path);
-		if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+	private async saveBatch(path: string, certificates: ReadonlyMap<string, SteeringCertificate>): Promise<void> {
 		try {
-			withFileLockSync(path, () => {
-				let onDisk: SteeringCertificate[] = [];
+			await withFileLock(path, async () => {
+				let merged: Map<string, SteeringCertificate>;
 				try {
-					if (existsSync(path)) onDisk = this.readDisk(path);
-				} catch {
-					onDisk = [];
+					merged = certificateMap(await readFile(path, "utf8"));
+				} catch (error) {
+					if (!isMissingFileError(error) && !(error instanceof SyntaxError)) throw error;
+					merged = new Map();
 				}
-				const merged = new Map(onDisk.map((cert) => [cert.certificate_id, cert] as const));
-				for (const [id, cert] of this.certificatesById) merged.set(id, cert);
-				this.certificatesById.clear();
-				for (const [id, cert] of merged) this.certificatesById.set(id, cert);
-				this.evictBeyondBound();
-				writeFileAtomicSync(path, canonicalJson(Array.from(this.certificatesById.values())));
+				for (const [id, cert] of certificates) merged.set(id, cert);
+				evictBeyondBound(merged);
+				await writeFileAtomic(path, canonicalJson([...merged.values()]));
+				this.certificatesById = merged;
+				this.loaded = true;
 			});
-		} catch (err) {
-			throw new SteeringCertificateStoreError(`Failed atomic persistence of steering certificates to ${path}`, err);
+		} catch (error) {
+			throw new SteeringCertificateStoreError("Failed atomic persistence of steering certificates", error);
 		}
+	}
+
+	/** Flush queued certificates. Awaiters observe the durable write of their own batch. */
+	flush(): Promise<void> {
+		clearTimeout(this.timer);
+		this.timer = undefined;
+		const batch = this.pending;
+		if (!batch || !this.persistentPath) return this.writing.catch(() => undefined);
+		this.pending = undefined;
+		const path = this.persistentPath;
+		this.writing = this.writing.catch(() => undefined).then(() => this.saveBatch(path, batch.certificates));
+		void this.writing.then(batch.completion.resolve, batch.completion.reject);
+		return this.writing;
+	}
+
+	dispose(): Promise<void> {
+		this.closed = true;
+		return this.flush();
 	}
 
 	async persist(cert: SteeringCertificate): Promise<SteeringCertificate> {
+		if (this.closed) throw new SteeringCertificateStoreError("Steering certificate store is closed");
 		if (!isValidCertificateRecord(cert)) {
 			const certId = (cert as unknown as Record<string, unknown>)?.certificate_id ?? "unknown";
 			throw new SteeringCertificateStoreError(`Cannot persist invalid certificate: ${certId}`);
 		}
-		this.certificatesById.set(cert.certificate_id, cert);
-		this.evictBeyondBound();
-		this.saveToDisk();
+		if (!this.persistentPath || this.readOnly) {
+			this.ensureLoaded();
+			this.certificatesById.set(cert.certificate_id, cert);
+			evictBeyondBound(this.certificatesById);
+		} else {
+			this.pending ??= { certificates: new Map(), completion: Promise.withResolvers<void>() };
+			const batch = this.pending;
+			batch.certificates.set(cert.certificate_id, cert);
+			const flush = () => {
+				void this.flush().catch(() => undefined);
+			};
+			if (batch.certificates.size >= MAX_RETAINED_CERTIFICATES) flush();
+			else this.timer ??= setTimeout(flush, CERTIFICATE_WRITE_DELAY_MS);
+			await batch.completion.promise;
+		}
 		return cert;
 	}
 
-	/** Oldest first (Map insertion order); a re-persisted id keeps its original position. */
-	private evictBeyondBound(): void {
-		while (this.certificatesById.size > MAX_RETAINED_CERTIFICATES) {
-			const oldest = this.certificatesById.keys().next().value;
-			if (oldest === undefined) return;
-			this.certificatesById.delete(oldest);
-		}
-	}
-
 	get(certificateId: string): SteeringCertificate | undefined {
+		this.ensureLoaded();
 		return this.certificatesById.get(certificateId);
 	}
 
 	listForObjective(objectiveId: string): readonly SteeringCertificate[] {
+		this.ensureLoaded();
 		const results: SteeringCertificate[] = [];
 		for (const cert of this.certificatesById.values()) {
 			if (cert.objective_id === objectiveId) {
@@ -161,6 +187,7 @@ export class SteeringCertificateStore {
 			model?: string;
 		},
 	): SteeringCertificate | undefined {
+		this.ensureLoaded();
 		let query: CertificateLookupQuery;
 		if (typeof queryOrObjectiveId === "object") {
 			query = queryOrObjectiveId;
@@ -216,6 +243,7 @@ export class SteeringCertificateStore {
 	}
 
 	clear(): void {
+		this.loaded = true;
 		this.certificatesById.clear();
 	}
 }

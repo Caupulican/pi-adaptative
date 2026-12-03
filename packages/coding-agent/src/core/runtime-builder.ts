@@ -1146,7 +1146,7 @@ export class RuntimeBuilder {
 				mode: "exempt",
 				reason: "physical runtime mutation must settle before its dependencies are destroyed",
 			},
-			bound: { kind: "watchdog", overdueMs: 60_000, holder: () => "accepted runtime mutation cleanup" },
+			bound: { kind: "watchdog", overdueMs: 5_000, holder: () => "accepted runtime mutation cleanup" },
 			report,
 			clock,
 		});

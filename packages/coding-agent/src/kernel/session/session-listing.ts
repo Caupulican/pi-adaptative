@@ -16,12 +16,7 @@ import {
 	QUEUED_INPUT_CUSTOM_TYPE,
 	type SessionMessageEntry,
 } from "./session-entries.ts";
-import {
-	getSessionHeaderCwd,
-	parseSessionEntryLine,
-	readSessionHeader,
-	sessionCwdMatches,
-} from "./session-file-reading.ts";
+import { getSessionHeaderCwd, parseSessionEntryLine, sessionCwdMatches } from "./session-file-reading.ts";
 import { readSessionHeaderResult, type SessionHeader } from "./session-header.ts";
 import { isAutoLearnSessionId } from "./session-id-generation.ts";
 import type { FileEntry, SessionInfo } from "./session-manager-types.ts";
@@ -35,27 +30,7 @@ export function findMostRecentSession(
 	const resolvedSessionDir = normalizePath(sessionDir);
 	const resolvedCwd = cwd ? resolvePath(cwd) : undefined;
 	try {
-		const files = readdirSync(resolvedSessionDir)
-			.filter((f) => f.endsWith(".jsonl"))
-			.map((f) => join(resolvedSessionDir, f))
-			.map((path) => ({ path, header: readSessionHeader(path) }))
-			.filter(
-				(file): file is { path: string; header: SessionHeader } =>
-					file.header !== null &&
-					!isAutoLearnSessionId(file.header.id) &&
-					(!resolvedCwd || sessionCwdMatches(getSessionHeaderCwd(file.header), resolvedCwd)) &&
-					!skip?.(file.header.id),
-			)
-			.flatMap(({ path }) => {
-				try {
-					return [{ path, mtime: statSync(path).mtime }];
-				} catch {
-					return [];
-				}
-			})
-			.sort((a, b) => b.mtime.getTime() - a.mtime.getTime());
-
-		return files[0]?.path || null;
+		return findNewestSessionHeader(resolvedSessionDir, skip, "ignore", { cwd: resolvedCwd })?.path ?? null;
 	} catch {
 		return null;
 	}
@@ -71,7 +46,7 @@ export function findMostRecentSessionInDirs(
 		const sessionPath = findMostRecentSession(dir, cwd, skip);
 		if (!sessionPath) continue;
 		try {
-			const mtime = statSync(sessionPath).mtime.getTime();
+			const mtime = statSync(sessionPath).mtimeMs;
 			if (!mostRecent || mtime > mostRecent.mtime) {
 				mostRecent = { path: sessionPath, mtime };
 			}
@@ -101,12 +76,21 @@ export class SessionFileLinkError extends Error {
  * holds none, and a file removed while it is read, one that is not a regular file and one whose first line is not a
  * session header are passed over. A symbolic link among them is thrown ({@link SessionFileLinkError}) for a caller that
  * writes its session (`links` "refuse"), and read at the path it names for one that only reads (`links` "follow"). Any
- * other failure to read the directory, a header or a file's time is thrown.
+ * other failure to read the directory, a candidate header or a file's time is thrown.
  */
 export function newestSessionFileIn(
 	dir: string,
 	skip: ((sessionId: string) => boolean) | undefined,
 	links: "refuse" | "follow",
+): { path: string; header: SessionHeader } | undefined {
+	return findNewestSessionHeader(dir, skip, links);
+}
+
+function findNewestSessionHeader(
+	dir: string,
+	skip: ((sessionId: string) => boolean) | undefined,
+	links: "refuse" | "follow" | "ignore",
+	bestEffort?: { cwd?: string },
 ): { path: string; header: SessionHeader } | undefined {
 	let names: string[];
 	try {
@@ -115,23 +99,45 @@ export function newestSessionFileIn(
 		if (isMissingFileError(error)) return undefined;
 		throw error;
 	}
-	let newest: { path: string; header: SessionHeader; mtimeMs: number } | undefined;
-	for (const name of names.filter((entry) => entry.endsWith(".jsonl"))) {
+	const files = names.flatMap((name) => {
+		if (!name.endsWith(".jsonl")) return [];
 		const path = join(dir, name);
-		const linked = lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true;
-		if (linked && links === "refuse") throw new SessionFileLinkError(path);
-		const read = readSessionHeaderResult(linked ? resolve(dir, readlinkSync(path)) : path);
+		try {
+			const entry = lstatSync(path, { throwIfNoEntry: false });
+			const linked = entry?.isSymbolicLink() === true;
+			if (linked && links === "refuse") throw new SessionFileLinkError(path);
+			if (linked && links === "ignore") return [];
+			const time = linked ? statSync(path, { throwIfNoEntry: false }) : entry;
+			return time?.isFile() ? [{ path, mtimeMs: time.mtimeMs, linked }] : [];
+		} catch (error) {
+			if (!bestEffort) throw error;
+			return [];
+		}
+	});
+	files.sort((left, right) => right.mtimeMs - left.mtimeMs);
+	for (const { path, linked } of files) {
+		let readPath = path;
+		if (linked) {
+			try {
+				readPath = resolve(dir, readlinkSync(path));
+			} catch (error) {
+				if (bestEffort || isMissingFileError(error)) continue;
+				throw error;
+			}
+		}
+		const read = readSessionHeaderResult(readPath);
 		if (!read.ok) {
 			const passed = read.reason !== "unreadable" || isMissingFileError(read.cause);
-			if (passed || (read.cause instanceof BoundedReadError && read.cause.reason === "not_regular")) continue;
+			if (bestEffort || passed || (read.cause instanceof BoundedReadError && read.cause.reason === "not_regular"))
+				continue;
 			throw read.cause;
 		}
-		if (isAutoLearnSessionId(read.header.id) || skip?.(read.header.id)) continue;
-		const stat = statSync(path, { throwIfNoEntry: false });
-		if (stat && (!newest || stat.mtimeMs > newest.mtimeMs))
-			newest = { path, header: read.header, mtimeMs: stat.mtimeMs };
+		if (isAutoLearnSessionId(read.header.id)) continue;
+		if (bestEffort?.cwd && !sessionCwdMatches(getSessionHeaderCwd(read.header), bestEffort.cwd)) continue;
+		if (skip?.(read.header.id)) continue;
+		return { path, header: read.header };
 	}
-	return newest && { path: newest.path, header: newest.header };
+	return undefined;
 }
 
 function isMessageWithContent(message: AgentMessage): message is Message {

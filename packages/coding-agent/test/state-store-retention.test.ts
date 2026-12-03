@@ -1,8 +1,25 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import {
+	pruneExpiredAgentWork,
+	pruneInactiveRuntimeGenerations,
+	scheduleTransformCacheRetention,
+} from "../src/core/agent-disk-retention.ts";
 import { constructSqliteDatabase } from "../src/core/context/sqlite-database.ts";
+import { CONTINUOUS_CHAT_SCHEMA_VERSION } from "../src/core/memory/continuous-chat-contracts.ts";
+import { pruneOrphanedChatImagesLocked } from "../src/core/memory/continuous-chat-image-retention.ts";
 import {
 	maybePruneDecisionLedger,
 	pruneDecisionLedger,
@@ -10,11 +27,16 @@ import {
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
 import { initializeVerificationCalibrationSchema } from "../src/core/operator-projection/verification-calibration-store.ts";
 import {
+	SESSION_BUNDLE_MAX_REMOVALS_PER_RUN,
+	SESSION_BUNDLE_RESUMABLE_MAX_AGE_MS,
+} from "../src/core/session-bundle-retention.ts";
+import {
 	MAX_TOOL_PERFORMANCE_HOSTS,
 	pruneToolPerformanceHosts,
 	TOOL_PERFORMANCE_TOTAL_BYTES_BUDGET,
 	ToolPerformanceStore,
 } from "../src/core/tool-selection/tool-performance-store.ts";
+import { acquireWorkRun } from "../src/utils/work-directory.ts";
 
 it("bounds verification probability observations and calibration history by age and capacity", () => {
 	using database = constructSqliteDatabase({ databasePath: ":memory:" }, (db) => {
@@ -193,5 +215,143 @@ it("caps stale hosts and total bytes in ToolPerformanceStore", () => {
 		expect(statSync(storePath).size).toBeLessThanOrEqual(TOOL_PERFORMANCE_TOTAL_BYTES_BUDGET);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("shrinks the on-disk decision ledger and truncates its WAL after pruning", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-ledger-vacuum-"));
+	const databasePath = join(dir, "decision-ledger.sqlite");
+	const walPath = `${databasePath}-wal`;
+	try {
+		using database = constructSqliteDatabase({ databasePath }, (db) => {
+			db.exec(`
+				PRAGMA journal_mode=WAL;
+				PRAGMA wal_autocheckpoint=0;
+				CREATE TABLE audit_fixture (observed_at INTEGER, evidence BLOB);
+				WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 256)
+				INSERT INTO audit_fixture SELECT 1, zeroblob(8192) FROM seq;
+				PRAGMA wal_checkpoint(TRUNCATE);
+				INSERT INTO audit_fixture VALUES (9000, zeroblob(8192));
+			`);
+			return db;
+		});
+		const bytesBefore = statSync(databasePath).size;
+		expect(statSync(walPath).size).toBeGreaterThan(0);
+		expect(
+			pruneDecisionLedger(database, 9000, {
+				defaultMaxAgeMs: 5000,
+				pruneIntervalMs: 1,
+				tables: [{ table: "audit_fixture", timestampColumn: "observed_at", maxAgeMs: 5000, maxRows: 400 }],
+			}).deletedRows,
+		).toBe(256);
+		expect(statSync(databasePath).size).toBeLessThan(bytesBefore);
+		expect(statSync(walPath).size).toBe(0);
+		expect(Number(database.prepare("PRAGMA freelist_count").get()?.freelist_count)).toBe(0);
+		expect(database.prepare("SELECT observed_at FROM audit_fixture").all()).toEqual([{ observed_at: 9000 }]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("removes an old continuous-chat image only after a complete journal proves it is unreferenced", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-chat-image-retention-"));
+	try {
+		const images = join(dir, "images");
+		const main = join(dir, "main");
+		mkdirSync(images);
+		mkdirSync(main);
+		const referenced = "a".repeat(64);
+		const orphan = "b".repeat(64);
+		const recent = "c".repeat(64);
+		for (const digest of [referenced, orphan, recent]) writeFileSync(join(images, digest), "x");
+		const old = new Date(Date.now() - 31 * 86_400_000);
+		for (const digest of [referenced, orphan]) utimesSync(join(images, digest), old, old);
+		const segment = join(main, "2000-01-01.jsonl");
+		const record = {
+			schemaVersion: CONTINUOUS_CHAT_SCHEMA_VERSION,
+			id: 0,
+			kind: "user",
+			date: "2000-01-01T00:00:00.000Z",
+			text: "fixture",
+			textBytes: 7,
+			sourceKey: "fixture",
+			images: [{ digest: referenced, mimeType: "image/png", bytes: 1 }],
+		};
+		const line = `${JSON.stringify(record)}\n`;
+		writeFileSync(segment, line);
+		// The durable journal is one record short of the reconciled frontier.
+		await pruneOrphanedChatImagesLocked(images, main, 2);
+		expect(existsSync(join(images, orphan))).toBe(true);
+		writeFileSync(segment, `${line}${JSON.stringify({ ...record, id: 1, sourceKey: "second" })}\n`);
+		await pruneOrphanedChatImagesLocked(images, main, 2);
+		expect(existsSync(join(images, orphan))).toBe(false);
+		expect(existsSync(join(images, referenced))).toBe(true);
+		expect(existsSync(join(images, recent))).toBe(true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("preserves live work leases while expiring builds and bounding runtime generations", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-work-retention-"));
+	const day = 86_400_000;
+	const now = Date.now();
+	const builds = { agentDir: dir, category: "builds", tenant: "fixture", retention: false as const, now };
+	const generations = { ...builds, category: "runtime", tenant: "generations" };
+	const build = acquireWorkRun({ ...builds, runId: "live" });
+	const runtime = acquireWorkRun({ ...generations, runId: "live" });
+	try {
+		const expired = acquireWorkRun({ ...builds, runId: "expired" });
+		const idle = acquireWorkRun({ ...generations, runId: "young-idle" });
+		expired.release();
+		idle.release();
+		const old = new Date(now - 15 * day);
+		for (const run of [build, runtime, expired]) utimesSync(run.path, old, old);
+		await pruneExpiredAgentWork(dir, now);
+		expect(existsSync(expired.path)).toBe(false);
+		expect(existsSync(idle.path)).toBe(false);
+		expect(existsSync(build.path)).toBe(true);
+		expect(existsSync(runtime.path)).toBe(true);
+
+		const next = acquireWorkRun({ ...generations, runId: "next" });
+		next.release();
+		pruneInactiveRuntimeGenerations(dir, { maxRuns: 0, now });
+		expect(existsSync(next.path)).toBe(false);
+		expect(existsSync(runtime.path)).toBe(true);
+	} finally {
+		build.release();
+		runtime.release();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("uses the shorter resumable bundle age and keeps a per-start removal cap", () => {
+	expect(SESSION_BUNDLE_RESUMABLE_MAX_AGE_MS).toBe(45 * 24 * 60 * 60 * 1000);
+	expect(SESSION_BUNDLE_MAX_REMOVALS_PER_RUN).toBe(24);
+});
+
+it("sweeps a newly created transform cache after an earlier missing-directory check", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-transform-retention-"));
+	const cache = join(root, "jiti-transforms");
+	const now = Date.now();
+	try {
+		await scheduleTransformCacheRetention(cache, now);
+		mkdirSync(cache);
+		const fixture = (name: string, ageMs: number) => {
+			const path = join(cache, name);
+			writeFileSync(path, "fixture");
+			const modified = new Date(now - ageMs);
+			utimesSync(path, modified, modified);
+		};
+		fixture("expired", 15 * 86_400_000);
+		for (let index = 0; index < 513; index++) fixture(`transform-${index}`, (513 - index) * 1_000);
+		await scheduleTransformCacheRetention(cache, now);
+
+		expect(readdirSync(cache)).toHaveLength(512);
+		expect(existsSync(join(cache, "expired"))).toBe(false);
+		expect(existsSync(join(cache, "transform-0"))).toBe(false);
+		expect(existsSync(join(cache, "transform-512"))).toBe(true);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
 	}
 });

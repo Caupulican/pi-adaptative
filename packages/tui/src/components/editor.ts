@@ -1,5 +1,6 @@
 import type { AutocompleteProvider, AutocompleteSuggestions } from "../autocomplete.ts";
 import { BracketedPasteBuffer } from "../bracketed-paste.ts";
+import { RenderRevision } from "../container-cache.ts";
 import {
 	DELETE_CHARACTER_BACKWARD,
 	DELETE_CHARACTER_FORWARD,
@@ -403,32 +404,44 @@ function fitPlaceholder(text: string, width: number): string {
 }
 
 export class Editor implements Component, Focusable {
+	private readonly revision = new RenderRevision();
+	get renderRevision(): number | undefined {
+		if (this.autocompleteState || this.render !== Editor.prototype.render) return undefined;
+		const { cursorLine, cursorCol } = this.state;
+		return this.revision.read([
+			cursorLine,
+			cursorCol,
+			this.focused,
+			this.paddingX,
+			this.placeholder,
+			this.tui.terminal.rows,
+			this.lastWidth,
+			this.scrollOffset,
+			this.borderColor("─"),
+			this.theme.code,
+			this.theme.placeholderColor?.("x"),
+		]);
+	}
 	private state: EditorState = {
 		lines: [""],
 		cursorLine: 0,
 		cursorCol: 0,
 	};
 
-	/** Focusable interface - set by TUI when focus changes */
 	focused: boolean = false;
-
 	protected tui: TUI;
 	private theme: EditorTheme;
 	private paddingX: number = 0;
 
-	// Store last render width for cursor navigation
 	private lastWidth: number = 80;
 	private editorLayout?: EditorLayout;
 	private layoutDirty = true;
 	private layoutDirtyLine?: number;
 
-	// Vertical scrolling support
 	private scrollOffset: number = 0;
 
-	// Border color (can be changed dynamically)
 	public borderColor: (str: string) => string;
 
-	/** If it returns true, the default text insertion is skipped. */
 	public onPaste?: (pastedText: string) => boolean | undefined;
 
 	// Autocomplete support
@@ -490,7 +503,6 @@ export class Editor implements Component, Focusable {
 	// to.
 	private snappedFromCursorCol: number | null = null;
 
-	// Undo support
 	private undoStack = new UndoStack<EditorSnapshot>();
 	private readonly privateContent: boolean;
 	private readonly exactText: boolean;
@@ -519,6 +531,7 @@ export class Editor implements Component, Focusable {
 	}
 
 	private invalidateLayout(line?: number): void {
+		this.revision.invalidate();
 		if (!this.layoutDirty) this.layoutDirtyLine = line;
 		else if (line !== this.layoutDirtyLine) this.layoutDirtyLine = undefined;
 		this.layoutDirty = true;
@@ -728,6 +741,7 @@ export class Editor implements Component, Focusable {
 	}
 
 	invalidate(): void {
+		this.revision.invalidate();
 		this.editorLayout = undefined;
 		// Highlighted spans carry the previous theme's colors.
 		this.codeCache.clear();

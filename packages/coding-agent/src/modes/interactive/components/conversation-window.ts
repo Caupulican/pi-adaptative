@@ -79,7 +79,7 @@ export class ConversationSnapshotBuilder {
 		const active = this.options.getActive();
 		const header = active === root ? this.options.getHeader?.() : undefined;
 		const segments = active === root ? this.options.getRootSegments?.() : undefined;
-		const containerRevision = active.renderRevision;
+		const containerRevision = active.childrenRevision;
 		const headerRevision = header?.renderRevision ?? -1;
 		const epoch = getActionTranscriptEpoch();
 

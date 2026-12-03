@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Unchanged transcript rows and editor frames reuse rendered output, and frequently used text widths remain in the width cache.
+
 ## [0.105.13] - 2026-12-02
 
 ## [0.105.12] - 2026-12-02

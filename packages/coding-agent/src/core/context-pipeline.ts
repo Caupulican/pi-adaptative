@@ -331,6 +331,7 @@ export class ContextPipeline {
 	private readonly _latestCompactionScan = new LatestCompactionEntryScan();
 
 	private _ephemeralContextRoot: string | undefined;
+	private _contextStorageReleased = false;
 	private readonly deps: ContextPipelineDeps;
 
 	constructor(deps: ContextPipelineDeps) {
@@ -346,6 +347,7 @@ export class ContextPipeline {
 	 * this session's own root.
 	 */
 	private _contextStoreRoot(): string {
+		if (this._contextStorageReleased) throw new Error("Session context storage has been released");
 		if (!isWorkerSession()) return this.deps.getAgentDir();
 		this._ephemeralContextRoot ??= createProcessScratchDirectory("pi-worker-context-");
 		return this._ephemeralContextRoot;
@@ -468,17 +470,21 @@ export class ContextPipeline {
 		return this._toolArtifactStore;
 	}
 
-	/**
-	 * Final sweep of already-released (zero-reference) tool-output artifacts and independent
-	 * context resources. All releases are attempted, and failures are retained. Reads the field
-	 * rather than the getter so an unused artifact store is not created merely for disposal.
-	 */
+	/** Sweep zero-reference tool output without creating a store or releasing context leases. */
 	cleanupToolArtifactStoreOnDispose(): void {
+		try {
+			this._toolArtifactStore?.cleanup();
+		} catch (error) {
+			throw new AggregateError([error], "Context storage cleanup failed");
+		}
+	}
+	/** Release context leases and caches after their consumers settle. */
+	releaseContextStorageOnDispose(): void {
+		this._contextStorageReleased = true;
 		const failures: unknown[] = [];
 		const inheritedLeases = this._inheritedContextStoreLeases ?? [];
 		this._inheritedContextStoreLeases = undefined;
 		for (const release of [
-			() => this._toolArtifactStore?.cleanup(),
 			() => {
 				this._pathAliasRuntime?.close();
 				this._pathAliasRuntime = undefined;
@@ -499,8 +505,6 @@ export class ContextPipeline {
 				failures.push(error);
 			}
 		}
-		// Release memoized message references promptly so a disposed session's messages are
-		// GC-eligible even if this ContextPipeline instance itself briefly lingers.
 		this._auditHistory.clear();
 		this._acceptedPromptPreviews = new AcceptedPromptPreviews();
 		this._coveredChars.fold([]);
@@ -509,7 +513,6 @@ export class ContextPipeline {
 		this._sessionToolResultEntries.reset();
 		if (failures.length) throw new AggregateError(failures, "Context storage cleanup failed");
 	}
-
 	private _getLatestCompactionEntry(): CompactionEntry | null {
 		const sessionManager = this.deps.getSessionManager();
 		const index = resolveSessionEntryIndex(sessionManager);
@@ -567,7 +570,7 @@ export class ContextPipeline {
 				auditHistory: new ContextAuditHistory(),
 				previews: new AcceptedPromptPreviews(),
 			};
-			this._workerContextPolicyLanes.set(agentId, policyLane);
+			if (!this.deps.isDisposed()) this._workerContextPolicyLanes.set(agentId, policyLane);
 		}
 		const contextPolicy = policyLane;
 		const canRetrieve = toolNames.includes("artifact_retrieve");

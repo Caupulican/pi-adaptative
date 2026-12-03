@@ -270,12 +270,12 @@ export function visibleWidth(str: string): number {
 		return str.length;
 	}
 
-	// Check cache
 	const cached = widthCache.get(str);
 	if (cached !== undefined) {
+		widthCache.delete(str);
+		widthCache.set(str, cached);
 		return cached;
 	}
-
 	// Normalize: tabs to 3 spaces, strip ANSI escape codes
 	let clean = str;
 	if (str.includes("\t")) {

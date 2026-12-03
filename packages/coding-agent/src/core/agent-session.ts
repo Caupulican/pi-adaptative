@@ -3541,8 +3541,8 @@ export class AgentSession {
 	 */
 	dispose(): void {
 		if (this._disposed) return;
-		const { completion, safely, trackRequired, finish } = createSessionShutdownTracker();
-		this._disposeCompletion = completion.then(() => this._runtimeAdmission.releaseBundle());
+		const { completion, safely, track, trackRequired, finish } = createSessionShutdownTracker();
+		this._disposeCompletion = completion.finally(() => this._runtimeAdmission.releaseBundle());
 		void this._disposeCompletion.catch(() => undefined);
 		safely(() => this.ordinaryWork.dispose());
 		this._disposed = true;
@@ -3552,12 +3552,8 @@ export class AgentSession {
 		const humanInputPreparation = this._humanInput.invalidate("session dispose");
 		this._runtimeBuilder.closeMutationAdmission();
 		this._runtimeAdmission.close();
-		// The first releases are required ones: a failure in any of them is kept for `disposeAndWait()` and never skips the releases below.
 		trackRequired(async () => this._compaction.cancelIdlePreparation());
-		// Queued input not yet handed to the agent belongs to this session and is never handed on after it.
 		trackRequired(async () => this._pendingQueue.close());
-		// Every in-flight admission entry this session still owns is released; a sibling process
-		// would otherwise count it until the heartbeat went stale.
 		trackRequired(async () => this._providerAdmissionLedger.releaseAll());
 
 		safely(() => this._backgroundLanes.clearGoalAutoContinueTimer());
@@ -3574,8 +3570,6 @@ export class AgentSession {
 		try {
 			this._compaction.close();
 		} catch (error: unknown) {
-			// Closing the compaction owner failed (typically its durable end record could not be written to a fenced or closed session
-			// file): disclosed at close, never dropped.
 			this._foregroundLifecycle.hold(
 				`Closing the running compaction failed at quit: ${error instanceof Error ? error.message : String(error)}`,
 			);
@@ -3583,7 +3577,6 @@ export class AgentSession {
 		safely(() => this.abortBranchSummary());
 		safely(() => this.abortBash());
 		safely(() => this.agent.abort("session dispose"));
-		// Preparing/postflight submissions and reflection preflight have no agent run to abort.
 		safely(() => this._promptSubmission.abortSubmission("session dispose"));
 		safely(() => this._promptSubmission.ownerGoalIntent.abort());
 		safely(() => this._reflectionTurnLifecycle.abort());
@@ -3591,38 +3584,18 @@ export class AgentSession {
 		safely(() => this._unsubscribeSettingsChanges?.());
 		this._unsubscribeSettingsChanges = undefined;
 		safely(() => this._localPrefixWarm.cancel());
-		// Existing close-time user events end here; only the physical mutation join remains visible.
 		this._closingRuntimeWaitOnly = true;
-		// Enroll this phase before finish captures the tracker's work.
-		trackRequired(async () => {
-			await humanInputPreparation;
-			await this.sessionManager.settleBackgroundAppends();
-			if (this._runtimeBuilder.hasPendingMutation)
-				await this._runtimeBuilder.settleMutations((event) => this._emit(event), this._runtimeMutationWaitClock);
-			await this._durableCustomMessageTurns.closeParentInputsBefore(() => this._disposeRuntimeDependencies());
-		});
-		void finish();
-	}
-
-	private _disposeRuntimeDependencies(): Promise<void> {
-		const { safely, track, trackRequired, finish } = createSessionShutdownTracker();
 		safely(() => this._skillVault.unload());
-		// The runtime ends after the shell and the background tasks: what the session's commands still run then is what they
-		// left behind, ended and told to the owner (`session-command-environment.ts`).
 		const processesEnded = [
-			disposeShellExecutionSessionAndWait(this._shellSessionKey),
+			Promise.resolve().then(() => disposeShellExecutionSessionAndWait(this._shellSessionKey)),
 			this._backgroundToolTasks.shutdown(),
 		];
 		for (const ended of processesEnded) trackRequired(() => ended);
 		track(() => this._backgroundLanes.channels.stop());
-		track(() =>
-			Promise.allSettled(processesEnded).then(() =>
-				this._runtimeBuilder.dispose((message) => this._foregroundLifecycle.hold(message)),
-			),
-		);
 		safely(() => this._localRuntimeController.dispose());
 		safely(() => this._reflection.dispose());
-		trackRequired(() => this._backgroundLanes.abortInFlightLanes());
+		const lanesEnded = Promise.resolve().then(() => this._backgroundLanes.abortInFlightLanes());
+		trackRequired(() => this._runtimeAdmission.settleForClose("background lane release", lanesEnded));
 		safely(() => this._providerRequestRuntime.dispose());
 		safely(() => {
 			this.agent.afterToolCall = undefined;
@@ -3630,13 +3603,47 @@ export class AgentSession {
 			this.agent.subscribeToolCallHandoffRequest = undefined;
 		});
 		safely(() => this._extensionRunner.invalidate());
-		safely(() => this._toolPerformanceStore.close());
-		safely(() => this._modelAdaptationStore.close());
-		// The decision ledger holds an open SQLite handle under the agent directory; Windows refuses to
-		// remove that directory while it is open, and the rows are already durable. A close failure is a
-		// required release failure: it rejects `disposeAndWait()` instead of being discarded.
-		trackRequired(async () => this._semanticPlane.closeDecisionLedger());
+		trackRequired(async () => this._toolPerformanceStore.close());
+		trackRequired(async () => this._modelAdaptationStore.close());
+		trackRequired(() => this._semanticPlane.closeSessionStores());
 		track(() => this._resourceLoader.dispose?.() ?? Promise.resolve());
+		track(() => this._toolRecoveryLogger.shutdown());
+		safely(() => cleanupSessionResources(this.sessionId));
+		trackRequired(async () => this._pipeline.cleanupToolArtifactStoreOnDispose());
+		trackRequired(async () => this._pipeline.clearWorkerContextPolicyLanes());
+		trackRequired(() =>
+			this._runtimeAdmission.finishClose(
+				[
+					this.agent.waitForIdle(),
+					this._compaction.settled(),
+					this._backgroundToolTasks.settleExecutions(),
+					lanesEnded.catch(() => undefined),
+				],
+				() => this._pipeline.releaseContextStorageOnDispose(),
+				"context storage consumers",
+			),
+		);
+		trackRequired(() => {
+			const inputs = humanInputPreparation.finally(() => this.sessionManager.settleBackgroundAppends());
+			const mutations = this._runtimeBuilder.settleMutations(
+				(event) => this._emit(event),
+				this._runtimeMutationWaitClock,
+			);
+			const release = () => this._disposeSettledRuntime(processesEnded);
+			return this._runtimeAdmission.finishClose([inputs, mutations], () =>
+				this._durableCustomMessageTurns.closeParentInputsBefore(release),
+			);
+		});
+		void finish();
+	}
+
+	private _disposeSettledRuntime(processesEnded: readonly Promise<void>[]): Promise<void> {
+		const { safely, track, trackRequired, finish } = createSessionShutdownTracker();
+		track(() =>
+			Promise.allSettled(processesEnded).then(() =>
+				this._runtimeBuilder.dispose((message) => this._foregroundLifecycle.hold(message)),
+			),
+		);
 		this._eventListeners = [];
 		trackRequired(() =>
 			settleClosingSessionMemory({
@@ -3655,13 +3662,6 @@ export class AgentSession {
 				holdLateWork: (work) => this._runtimeAdmission.holdBundleUntil(work),
 			}),
 		);
-		track(() => this._toolRecoveryLogger.shutdown());
-		safely(() => cleanupSessionResources(this.sessionId));
-		// Final sweep of grep/find artifacts already released (reference count zero) but not yet reclaimed, e.g. after a
-		// transient cleanup() failure. It never releases a still-referenced artifact (a short session leaves its artifact
-		// resolvable on resume) and never touches OTHER sessions' directories. Failures reject `disposeAndWait()`.
-		trackRequired(async () => this._pipeline.cleanupToolArtifactStoreOnDispose());
-		trackRequired(async () => this._pipeline.clearWorkerContextPolicyLanes());
 		return finish();
 	}
 

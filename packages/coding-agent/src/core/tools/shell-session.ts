@@ -517,7 +517,7 @@ export class PersistentShellSession {
 	private appliedExportVersion = 0;
 	private activeExec: ActiveExec | null = null;
 	private rejectStartup: ((error: Error) => void) | null = null;
-	private readonly bashInfrastructurePids = new Set<number>();
+	private bashInfrastructurePids = new Set<number>();
 	private disposed = false;
 
 	constructor(key: string, kind: PlatformShellToolName, options: PersistentShellSessionOptions = {}) {
@@ -649,7 +649,7 @@ export class PersistentShellSession {
 				const trackAbort = new AbortController();
 
 				const silenceWatchdog =
-					timeoutSeconds === undefined && silenceMs !== undefined && silenceMs > 0
+					silenceMs !== undefined && silenceMs > 0
 						? createSilenceWatchdog({
 								silenceMs,
 								onSilence: () => {
@@ -819,6 +819,7 @@ export class PersistentShellSession {
 						this.killChild();
 						settle(() => reject(new Error(`timeout:${timeoutSeconds}`)));
 					}, timeoutSeconds * 1000);
+					timeoutTimer.unref();
 				}
 
 				child.stdin?.write(wire, (error) => {
@@ -924,6 +925,7 @@ export class PersistentShellSession {
 					new Error(`Bash output relay startup timed out after ${this.startupTimeoutMs}ms${diagnostic()}`),
 				);
 			}, this.startupTimeoutMs);
+			timeoutTimer.unref();
 			child.stdin.write(BASH_SESSION_OUTPUT_RELAY_BOOTSTRAP, (error) => {
 				if (error) rejectStartup(new Error(`Bash output relay startup write failed: ${error.message}`));
 			});
@@ -1039,6 +1041,7 @@ export class PersistentShellSession {
 				this.resetChildState();
 				rejectStartup(new Error(`startup timed out after ${this.startupTimeoutMs}ms${startupDiagnostic()}`));
 			}, this.startupTimeoutMs);
+			timeoutTimer.unref();
 		});
 	}
 
@@ -1076,7 +1079,7 @@ export class PersistentShellSession {
 		this.lastReportedCwd = undefined;
 		this.lastReportedExports = undefined;
 		this.appliedExportVersion = 0;
-		this.bashInfrastructurePids.clear();
+		this.bashInfrastructurePids = new Set();
 	}
 
 	private killChild(): void {

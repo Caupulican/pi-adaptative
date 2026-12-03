@@ -10,7 +10,7 @@ const cache = new WeakMap<Container, { revision: number; shell?: BashExecutionCo
 
 /** The last user shell in `conversation`, re-resolved only after the container's revision moves. */
 export function lastUserShell(conversation: Container): BashExecutionComponent | undefined {
-	const revision = conversation.renderRevision ?? -1;
+	const revision = conversation.childrenRevision;
 	const known = cache.get(conversation);
 	if (known && known.revision === revision) return known.shell;
 	const shell = conversation.children.findLast(

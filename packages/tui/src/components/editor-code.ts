@@ -275,12 +275,17 @@ export function chooseHighlightSpan(
 /** Per-span cache of highlighted lines, keyed by language and exact text, evicted least-recently-used. */
 export class CodeHighlightCache {
 	private readonly entries = new Map<string, Array<StyleRun[] | undefined>>();
+	private theme?: EditorCodeTheme;
 
 	highlight(
 		lines: readonly string[],
 		lang: string | undefined,
 		theme: EditorCodeTheme,
 	): Array<StyleRun[] | undefined> {
+		if (this.theme !== theme) {
+			this.entries.clear();
+			this.theme = theme;
+		}
 		const clipped = lines.map((line) => (line.length > MAX_LINE_CHARS ? line.slice(0, MAX_LINE_CHARS) : line));
 		const code = clipped.join("\n");
 		const key = `${lang ?? ""}\u0000${code}`;

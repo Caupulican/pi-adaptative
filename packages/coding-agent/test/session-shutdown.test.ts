@@ -1,4 +1,6 @@
 import { expect, it, vi } from "vitest";
+import { RuntimeGenerationAdmission } from "../src/core/runtime-generation-admission.ts";
+import { SessionRuntimeAdmissionController } from "../src/core/session-runtime-admission-controller.ts";
 import {
 	CLOSING_RUN_SETTLE_MS,
 	NON_CRITICAL_SHUTDOWN_STEP_MS,
@@ -39,8 +41,8 @@ it("shares the quit grace across stalled producers and still closes the consumer
 	}
 });
 
-it("gives session shutdown cleanup a 30s deadline and bounds stalling non-critical teardown steps", async () => {
-	expect(SIGNAL_SHUTDOWN_DEADLINE_MS).toBeGreaterThanOrEqual(30_000);
+it("gives session shutdown cleanup a 20s deadline and bounds stalling non-critical teardown steps", async () => {
+	expect(SIGNAL_SHUTDOWN_DEADLINE_MS).toBe(20_000);
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 	try {
 		const stalled = new Promise<void>(() => {});
@@ -49,6 +51,114 @@ it("gives session shutdown cleanup a 30s deadline and bounds stalling non-critic
 		await vi.advanceTimersByTimeAsync(NON_CRITICAL_SHUTDOWN_STEP_MS + 5);
 		await expectation;
 	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it("defers an overdue memory writer and releases its consumer after the physical settlement", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	try {
+		const memory = Promise.withResolvers<void>();
+		const late: Promise<void>[] = [];
+		const disposeSemanticUsage = vi.fn();
+		const settle = async () => {};
+		const closing = settleClosingSessionMemory({
+			waitForAgentIdle: settle,
+			settleReflectionTurn: settle,
+			settleCompaction: settle,
+			settleOwnerGoalIntent: settle,
+			settleRoutineIntake: settle,
+			releaseAgentConsumer() {},
+			shutdownMemory: () => memory.promise,
+			disposeSemanticUsage,
+			holdWarning() {},
+			holdLateWork: (work) => late.push(work),
+		});
+		await vi.advanceTimersByTimeAsync(CLOSING_RUN_SETTLE_MS + 1);
+		await closing;
+		expect(late).toHaveLength(1);
+		expect(disposeSemanticUsage).not.toHaveBeenCalled();
+		memory.resolve();
+		await Promise.all(late);
+		expect(disposeSemanticUsage).toHaveBeenCalledOnce();
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it("awaits required cleanup past the producer deadline when inputs settle in time", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+	try {
+		const controller = new SessionRuntimeAdmissionController(new RuntimeGenerationAdmission(), () => {});
+		const input = Promise.withResolvers<void>();
+		const cleanup = Promise.withResolvers<void>();
+		const finish = vi.fn(() => cleanup.promise);
+		const closing = controller.finishClose([input.promise], finish);
+		const failure = new Error("required cleanup failed");
+		const expected = expect(closing).rejects.toMatchObject({ errors: [failure] });
+		await vi.advanceTimersByTimeAsync(CLOSING_RUN_SETTLE_MS - 1);
+		input.resolve();
+		await vi.advanceTimersByTimeAsync(CLOSING_RUN_SETTLE_MS);
+		expect(finish).toHaveBeenCalledOnce();
+		expect(warning).not.toHaveBeenCalled();
+		cleanup.reject(failure);
+		await expected;
+	} finally {
+		warning.mockRestore();
+		vi.useRealTimers();
+	}
+});
+
+it("keeps the bundle until deferred input, mutation and any newly enrolled cleanup settle", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+	try {
+		const release = vi.fn();
+		const controller = new SessionRuntimeAdmissionController(new RuntimeGenerationAdmission(), () => {}, { release });
+		const input = Promise.withResolvers<void>();
+		const mutation = Promise.withResolvers<void>();
+		const cleanup = Promise.withResolvers<void>();
+		const finish = vi.fn(async () => controller.holdBundleUntil(cleanup.promise));
+		const closing = controller.finishClose([input.promise, mutation.promise], finish);
+		await vi.advanceTimersByTimeAsync(CLOSING_RUN_SETTLE_MS);
+		await closing;
+		controller.releaseBundle();
+		input.resolve();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(finish).not.toHaveBeenCalled();
+		mutation.resolve();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(finish).toHaveBeenCalledOnce();
+		expect(release).not.toHaveBeenCalled();
+		cleanup.resolve();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(release).toHaveBeenCalledOnce();
+	} finally {
+		warning.mockRestore();
+		vi.useRealTimers();
+	}
+});
+
+it("reports a late cleanup failure and still releases the bundle after physical settlement", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+	try {
+		const release = vi.fn();
+		const controller = new SessionRuntimeAdmissionController(new RuntimeGenerationAdmission(), () => {}, { release });
+		const work = Promise.withResolvers<void>();
+		const closing = controller.settleForClose("fixture", work.promise);
+		await vi.advanceTimersByTimeAsync(CLOSING_RUN_SETTLE_MS);
+		await closing;
+		controller.releaseBundle();
+		expect(release).not.toHaveBeenCalled();
+		const failure = new Error("late cleanup failed");
+		work.reject(failure);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(warning).toHaveBeenCalledWith(failure);
+		expect(release).toHaveBeenCalledOnce();
+	} finally {
+		warning.mockRestore();
 		vi.useRealTimers();
 	}
 });

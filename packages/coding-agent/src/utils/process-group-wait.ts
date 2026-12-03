@@ -8,7 +8,11 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { parseLinuxProcessStat } from "../kernel/reliability/process-termination-protection.ts";
-import { isInvalidTerminationPid, isPositiveSafePid } from "../kernel/reliability/process-tree.ts";
+import {
+	isInvalidTerminationPid,
+	isPositiveSafePid,
+	registerOwnedProcessGroupReaper,
+} from "../kernel/reliability/process-tree.ts";
 import {
 	type ChildProcessTerminationOptions,
 	type ChildProcessTerminationResult,
@@ -153,7 +157,13 @@ export function claimOwnedProcessGroup(child: ChildProcess): void {
 	if (process.platform === "win32" || ownedProcessGroups.has(child)) return;
 	const pid = child.pid;
 	if (pid === undefined) return;
-	ownedProcessGroups.set(child, observeLeader(child, pid));
+	const group = observeLeader(child, pid);
+	ownedProcessGroups.set(child, group);
+	registerOwnedProcessGroupReaper(child, (signal) => {
+		const result = signalOwnedGroup(group, signal);
+		if (result.outcome === "failed") return { success: false, error: result.detail };
+		return { success: result.outcome === "delivered", gone: result.outcome === "gone" };
+	});
 }
 
 /** The one identity rule every signal and probe of `-groupId` passes. Throws when it cannot tell. */
@@ -189,8 +199,8 @@ function groupGone(group: OwnedProcessGroup): boolean {
 	}
 }
 
-/** The single destructive group signal. Never throws: abort listeners call it synchronously. */
-function killOwnedGroup(group: OwnedProcessGroup): OwnedGroupKill {
+/** Signals or probes the owned group without throwing into a caller's event handler. */
+function signalOwnedGroup(group: OwnedProcessGroup, signal: "SIGTERM" | "SIGKILL" | 0): OwnedGroupKill {
 	if (group.unproven !== undefined) {
 		return { outcome: "failed", detail: `process group ${group.groupId} is not provably owned: ${group.unproven}` };
 	}
@@ -208,7 +218,7 @@ function killOwnedGroup(group: OwnedProcessGroup): OwnedGroupKill {
 		return { outcome: "failed", detail: error instanceof Error ? error.message : String(error) };
 	}
 	try {
-		process.kill(-group.groupId, "SIGKILL");
+		process.kill(-group.groupId, signal);
 		return { outcome: "delivered" };
 	} catch (error) {
 		if (errorCode(error) !== "ESRCH") {
@@ -326,7 +336,7 @@ async function waitForObservableProcessGroupExit(
 async function waitForProcessGroupExit(group: OwnedProcessGroup, signal?: AbortSignal): Promise<void> {
 	let abortKill: OwnedGroupKill | undefined;
 	const killGroup = (): void => {
-		abortKill = killOwnedGroup(group);
+		abortKill = signalOwnedGroup(group, "SIGKILL");
 	};
 	if (signal?.aborted) killGroup();
 	else signal?.addEventListener("abort", killGroup, { once: true });
@@ -443,7 +453,7 @@ export async function reapOwnedProcessGroup(child: ChildProcess, cwd: string): P
 	try {
 		const group = ownedProcessGroups.get(child);
 		if (!group) throw new ProcessTreeUntrackedError(`process group ${child.pid} was never claimed by its creator`);
-		const kill = killOwnedGroup(group);
+		const kill = signalOwnedGroup(group, "SIGKILL");
 		if (kill.outcome === "gone") return;
 		if (kill.outcome === "failed") throw new ProcessTreeUntrackedError(kill.detail);
 		await waitForProcessGroupExit(group);

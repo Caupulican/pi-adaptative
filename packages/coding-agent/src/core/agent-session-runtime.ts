@@ -874,14 +874,11 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 			}
 		}
 		if (options.stopResources) {
-			for (const resource of this.sessionResources) {
-				if (progress.stoppedResources.has(resource)) continue;
-				try {
-					await stopSessionResourceBounded(resource);
-					progress.stoppedResources.add(resource);
-				} catch (error: unknown) {
-					errors.push(error);
-				}
+			const resources = this.sessionResources.filter((resource) => !progress.stoppedResources.has(resource));
+			const stopped = await Promise.allSettled(resources.map(stopSessionResourceBounded));
+			for (const [index, result] of stopped.entries()) {
+				if (result.status === "fulfilled") progress.stoppedResources.add(resources[index]!);
+				else errors.push(result.reason);
 			}
 		}
 		if (options.invalidateHost && !progress.hostInvalidated) {

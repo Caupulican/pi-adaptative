@@ -67,41 +67,70 @@ export function classifyCallPolicy(
 	return { kind: "serial_read", admission: "fifo", pool, locksPath: false };
 }
 
-function createKeyedConcurrencyLimiter<K extends string>(
-	limitPerKey = 1,
-): <T>(key: K, task: () => Promise<T>, signal?: AbortSignal) => Promise<T> {
-	const buckets = new Map<K, ConcurrencyPoolBucket>();
-	return (key, task, signal) => {
-		if (signal?.aborted) return Promise.reject(poolAbortError(signal));
-		let bucket = buckets.get(key);
-		if (!bucket) {
-			bucket = { active: 0, waiters: new Set() };
-			buckets.set(key, bucket);
-		}
-		return acquireConcurrencyPoolSlot(bucket, limitPerKey, task, signal, () => {
-			if (buckets.get(key) === bucket) buckets.delete(key);
-		});
-	};
+// Cancellation ends callers' waits. An executor that still owns a path quarantines it until it exits.
+const mutationPaths = new Map<CanonicalMutationKey, ConcurrencyPoolBucket & { quarantine: AbortController }>();
+
+function sharedMutationByPath<T>(key: CanonicalMutationKey, task: () => Promise<T>, signal: AbortSignal): Promise<T> {
+	signal.throwIfAborted();
+	let entry = mutationPaths.get(key);
+	if (!entry) {
+		entry = { active: 0, waiters: new Set(), quarantine: new AbortController() };
+		mutationPaths.set(key, entry);
+	}
+	const bucket = entry;
+	const waitSignal = AbortSignal.any([signal, bucket.quarantine.signal]);
+	const physical = acquireConcurrencyPoolSlot(
+		bucket,
+		1,
+		async () => {
+			const quarantine = () =>
+				bucket.quarantine.abort(new Error("A cancelled Code Mode mutation is still settling at this path."));
+			if (signal.aborted) quarantine();
+			else signal.addEventListener("abort", quarantine, { once: true });
+			try {
+				return await task();
+			} finally {
+				signal.removeEventListener("abort", quarantine);
+			}
+		},
+		waitSignal,
+		() => {
+			if (mutationPaths.get(key) === bucket) mutationPaths.delete(key);
+		},
+	);
+	return waitForSignalOrPromise(physical, waitSignal);
 }
 
-const sharedMutationByPath = createKeyedConcurrencyLimiter<CanonicalMutationKey>(1);
-
-function waitForSignalOrPromise(promise: Promise<unknown>, signal: AbortSignal): Promise<void> {
-	if (signal.aborted) return Promise.reject(poolAbortError(signal));
-	return new Promise<void>((resolve, reject) => {
-		const onAbort = () => reject(poolAbortError(signal));
-		signal.addEventListener("abort", onAbort, { once: true });
-		promise.then(
-			() => {
-				signal.removeEventListener("abort", onAbort);
-				resolve();
-			},
-			() => {
-				signal.removeEventListener("abort", onAbort);
-				resolve();
-			},
-		);
+function waitForSignalOrPromise<T>(promise: Promise<T>, signal: AbortSignal, onLate?: (value: T) => void): Promise<T> {
+	return new Promise<T>((resolve, reject) => {
+		let cancelled = false;
+		const onAbort = () => {
+			cancelled = true;
+			signal.removeEventListener("abort", onAbort);
+			reject(poolAbortError(signal));
+		};
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+		void promise
+			.then(
+				(value) => {
+					signal.removeEventListener("abort", onAbort);
+					if (!cancelled) resolve(value);
+					else onLate?.(value);
+				},
+				(error) => {
+					signal.removeEventListener("abort", onAbort);
+					reject(error);
+				},
+			)
+			.catch((error) => {
+				process.emitWarning(error instanceof Error ? error : "Late Code Mode admission could not be released.");
+			});
 	});
+}
+
+function abandonLateAdmission(started: StartedNestedCall | undefined): void {
+	if (started && "run" in started) started.abandon();
 }
 
 /**
@@ -165,73 +194,42 @@ export class CodeModeScheduler {
 			return sharedMutationByPath(key, () => runBody(started), signal);
 		};
 
-		// Reserve this call's FIFO slot synchronously at dispatch so a parallel_read call
-		// that reroutes to FIFO admission keeps its original order ahead of later calls.
-		const prevAdmission = this.admissionTail;
-		const step = Promise.withResolvers<void>();
-		this.admissionTail = Promise.allSettled([prevAdmission, step.promise]).then(() => undefined);
-		let stepResolved = false;
-		const finishStep = (): void => {
-			if (!stepResolved) {
-				stepResolved = true;
-				step.resolve();
-			}
-		};
-
 		const runAtReservedPosition = async (): Promise<T> => {
+			const prevAdmission = this.admissionTail;
+			const step = Promise.withResolvers<void>();
+			this.admissionTail = Promise.allSettled([prevAdmission, step.promise]).then(() => undefined);
 			let bodyPromise: Promise<T>;
 			try {
 				await waitForSignalOrPromise(prevAdmission, signal);
-				const started = await admitCall();
-				if (!("run" in started)) {
-					return onImmediateSettled(started.settled);
-				}
-				// Synchronously initiate sharedMutationByPath before finishStep() wakes the next waiter
-				// so per-path lock acquisition/queueing stays in strict FIFO admission order.
+				signal.throwIfAborted();
+				const started = await waitForSignalOrPromise(admitCall(), signal, abandonLateAdmission);
+				if (!("run" in started)) return onImmediateSettled(started.settled);
+				// Queue the path lock before opening the next FIFO admission.
 				bodyPromise = startLockedBody(started);
 			} finally {
-				finishStep();
+				step.resolve();
 			}
 			return await bodyPromise;
 		};
 
 		try {
-			switch (policy.admission) {
-				case "parallel": {
-					let rerouting = false;
-					try {
-						const started = await this.admitParallel(async () => {
-							if (!isParallelReadStillValid()) {
-								onNonReadOnly();
-								return undefined;
-							}
-							return await admitCall();
-						}, signal);
-						if (started === undefined) {
-							rerouting = true;
-							return await runAtReservedPosition();
-						}
-						if (!("run" in started)) {
-							finishStep();
-							return onImmediateSettled(started.settled);
-						}
-						if (started.isMutation || !started.isReadOnly) {
-							onNonReadOnly();
-							started.abandon();
-							rerouting = true;
-							return await runAtReservedPosition();
-						}
-						finishStep();
-						return await startLockedBody(started);
-					} finally {
-						if (!rerouting) finishStep();
-					}
-				}
-				case "fifo":
-					return await runAtReservedPosition();
-				default:
-					return assertNever(policy);
+			if (policy.admission === "fifo") return await runAtReservedPosition();
+			const pending = this.admitParallel(async () => {
+				if (!isParallelReadStillValid()) return undefined;
+				return await waitForSignalOrPromise(admitCall(), signal, abandonLateAdmission);
+			}, signal);
+			const started = await waitForSignalOrPromise(pending, signal, abandonLateAdmission);
+			if (started === undefined) {
+				onNonReadOnly();
+				return await runAtReservedPosition();
 			}
+			if (!("run" in started)) return onImmediateSettled(started.settled);
+			if (started.isMutation || !started.isReadOnly) {
+				onNonReadOnly();
+				started.abandon();
+				return await runAtReservedPosition();
+			}
+			return await startLockedBody(started);
 		} catch (error) {
 			try {
 				abandonStarted?.();

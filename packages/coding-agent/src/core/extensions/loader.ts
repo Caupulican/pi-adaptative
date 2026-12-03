@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti/static";
 import { CONFIG_DIR_NAME, getAgentDir, isBunBinary } from "../../config.ts";
 import { resolvePath } from "../../utils/paths.ts";
+import { scheduleTransformCacheRetention } from "../agent-disk-retention.ts";
 import { cacheFile } from "../agent-paths.ts";
 import { createEventBus, type EventBus } from "../event-bus.ts";
 import { extensionToolNameError } from "../turn-origin.ts";
@@ -184,6 +185,8 @@ async function loadExtensionModule(
 	transformCacheAgentDir: string | undefined,
 	opts?: { fresh?: boolean; moduleTimeoutMs?: number },
 ) {
+	const transformCache = transformCacheAgentDir ? cacheFile(transformCacheAgentDir, "jiti-transforms") : false;
+	if (transformCache) void scheduleTransformCacheRetention(transformCache);
 	const jiti = createJiti(import.meta.url, {
 		// A fresh jiti instance is created on every call and moduleCache is disabled so each load
 		// evaluates the module from scratch, producing a genuinely new instance with reset top-level
@@ -200,7 +203,7 @@ async function loadExtensionModule(
 		// would duplicate jiti's own content-hash-validated cache for no benefit. Production loaders
 		// pass an explicit agent dir; low-level callers that omit it remain zero-write and skip fsCache.
 		moduleCache: false,
-		fsCache: transformCacheAgentDir ? cacheFile(transformCacheAgentDir, "jiti-transforms") : false,
+		fsCache: transformCache,
 		// Host packages resolve to the running program's own modules, never to a second copy of their
 		// source: the extension shares the host's singletons and loading it evaluates only its own files.
 		...hostModuleOptions(),

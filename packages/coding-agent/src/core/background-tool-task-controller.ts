@@ -1108,6 +1108,11 @@ export class BackgroundToolTaskController {
 		}
 	}
 
+	/** Join registered executions, including their terminal artifact writes. */
+	async settleExecutions(): Promise<void> {
+		await Promise.allSettled(this.executions.values());
+	}
+
 	async shutdown(): Promise<void> {
 		if (!this.disposed) {
 			this.disposed = true;
@@ -1147,7 +1152,7 @@ export class BackgroundToolTaskController {
 			// Preserve bounded cancellation while refusing to report successful release for an
 			// executor that is still running after its terminal record was fenced.
 			await Promise.race([
-				Promise.allSettled([...this.executions.values()]),
+				this.settleExecutions(),
 				new Promise<never>((_resolve, reject) => {
 					watchdog = this.deps.timers.setTimeout(
 						() =>

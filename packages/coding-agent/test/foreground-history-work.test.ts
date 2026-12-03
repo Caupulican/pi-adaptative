@@ -155,6 +155,7 @@ it("keeps overlapping worker plans scoped and publishes a preview only after a s
 		expect((await plan(messages, messages.length, tools, other)).messages[2]).toBe(messages[2]);
 	} finally {
 		pipeline.cleanupToolArtifactStoreOnDispose();
+		pipeline.releaseContextStorageOnDispose();
 		rmSync(directory, { recursive: true, force: true });
 	}
 });
@@ -315,6 +316,7 @@ it.each([100, 1_000, 10_000])(
 		} finally {
 			try {
 				pipeline?.cleanupToolArtifactStoreOnDispose();
+				pipeline?.releaseContextStorageOnDispose();
 			} finally {
 				rmSync(directory, { force: true, recursive: true });
 			}

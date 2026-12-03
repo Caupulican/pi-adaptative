@@ -4,6 +4,7 @@ import { basename, dirname, join, posix, relative, resolve, sep } from "node:pat
 import { harnessLog } from "../kernel/harness-log.ts";
 import { isValidSessionId } from "../kernel/session/session-identity.ts";
 import { sweepSessionLeaseRegistries } from "../kernel/session/session-lease-sweep.ts";
+import { pruneExpiredAgentWork } from "./agent-disk-retention.ts";
 import {
 	BOTS_DIR_NAME,
 	botHomeHostLockFile,
@@ -138,13 +139,13 @@ export const SESSION_BUNDLE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
  * still be resumed, and its persistent workers' context must survive a long pause. A bundle whose transcript
  * is gone is not held by it (only {@link SESSION_BUNDLE_QUIET_FLOOR_MS} and the other gates apply).
  */
-export const SESSION_BUNDLE_RESUMABLE_MAX_AGE_MS = 180 * 24 * 60 * 60 * 1000;
+export const SESSION_BUNDLE_RESUMABLE_MAX_AGE_MS = 45 * 24 * 60 * 60 * 1000;
 /** No bundle with a file newer than this is ever touched, whatever its session's state. */
 export const SESSION_BUNDLE_QUIET_FLOOR_MS = 24 * 60 * 60 * 1000;
 /** The failure reason an expired obligation is settled with. */
 export const SESSION_BUNDLE_OBLIGATION_EXPIRED_REASON = "obligation_expired";
 /** Bundles removed per startup, across every home. */
-export const SESSION_BUNDLE_MAX_REMOVALS_PER_RUN = 8;
+export const SESSION_BUNDLE_MAX_REMOVALS_PER_RUN = 24;
 /** No further bundle is started once this many bytes were removed in one run (the last one may overshoot). */
 export const SESSION_BUNDLE_MAX_BYTES_PER_RUN = 256 * 1024 * 1024;
 
@@ -1047,6 +1048,9 @@ export async function sweepSessionBundles(
 		}
 	};
 	try {
+		await pruneExpiredAgentWork(agentDir, now).catch(() =>
+			report("Some expired work directories could not be inspected."),
+		);
 		// The bot homes are read once per run: their sessions, which homes exist and which session files they hold.
 		const bots = readBotSessionHolds(agentDir);
 		// Every home's holds of processes proven gone here first, whatever its bundles: lease holders, and a bot's host lock.

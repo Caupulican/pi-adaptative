@@ -125,6 +125,17 @@ function classifySignalError(error: unknown): "gone" | "failed" {
  */
 export type OwnedProcessHandle = Pick<ChildProcess, "pid" | "exitCode" | "signalCode">;
 
+type OwnedGroupSignal = "SIGTERM" | "SIGKILL" | 0;
+type OwnedGroupReaper = (signal: OwnedGroupSignal) => KillTreeNowResult;
+const exitedGroupReapers = new WeakMap<OwnedProcessHandle, OwnedGroupReaper>();
+
+/** Use the creator's group proof after the live process handle has stopped authorizing PID signals. */
+export function registerOwnedProcessGroupReaper(child: ChildProcess, reap: OwnedGroupReaper): void {
+	exitedGroupReapers.set(child, reap);
+	// Stdio may close before a detached descendant exits. Only observed absence retires the proof.
+	child.once("close", () => reap(0));
+}
+
 /** Never turn a malformed PID into POSIX group/broadcast semantics or kill our own host. */
 export function isInvalidTerminationPid(pid: number, onDiagnostic?: (message: string) => void): boolean {
 	if (!isPositiveSafePid(pid) || pid > 2_147_483_647) {
@@ -216,7 +227,7 @@ function settleFromEvidence(child: ChildProcess, pid: number, escalated: boolean
 }
 
 export interface KillTreeOptions {
-	/** How long to wait for the child's exit event after SIGTERM before SIGKILL. Default 5000ms. */
+	/** How long to allow the child and owned group to exit after SIGTERM before SIGKILL. Default 5000ms. */
 	graceMs?: number;
 	/** Optional callback for diagnostic warnings during process termination. */
 	onDiagnostic?: (diagnostic: string) => void;
@@ -231,10 +242,16 @@ export interface KillTreeNowResult {
 	gone?: boolean;
 }
 
+function signalExitedGroup(reap: OwnedGroupReaper | undefined, signal: "SIGTERM" | "SIGKILL"): SignalDelivery {
+	const result = reap?.(signal);
+	return !result || result.gone ? "gone" : result.success ? "delivered" : "failed";
+}
+
 /** Graceful tree kill: SIGTERM → child exit event or one-shot deadline → SIGKILL. */
 export function killTree(child: ChildProcess, opts?: KillTreeOptions): Promise<KillTreeOutcome> {
-	if (child.pid === undefined || isChildTerminal(child)) return Promise.resolve("already_dead");
-	const pid = authorizeOwnedTermination(child, opts?.onDiagnostic);
+	if (child.pid === undefined) return Promise.resolve("already_dead");
+	const reap = exitedGroupReapers.get(child);
+	const pid = isChildTerminal(child) ? child.pid : authorizeOwnedTermination(child, opts?.onDiagnostic);
 	if (pid === undefined) {
 		opts?.onDiagnostic?.(`Refusing to terminate invalid process target ${child.pid}`);
 		return Promise.resolve("failed");
@@ -258,22 +275,29 @@ export function killTree(child: ChildProcess, opts?: KillTreeOptions): Promise<K
 			cleanup();
 			resolve(outcome);
 		};
-		const onExit = () => settle(escalated ? "killed" : "terminated");
+		const onExit = () => {
+			if (!reap || reap(0).gone) {
+				settle(escalated ? "killed" : "terminated");
+			}
+		};
 		// A child "error" event is a failure to spawn/signal/communicate, never an exit: exitCode and
 		// signalCode both stay null. Settle from evidence instead of reading it as a death.
 		const onError = (err: Error) => {
 			opts?.onDiagnostic?.(`Process tree ${pid} reported an error while terminating: ${err.message}`);
+			if (reap) {
+				if (isChildTerminal(child)) onExit();
+				return;
+			}
 			settle(settleFromEvidence(child, pid, escalated));
 		};
 
 		child.once("exit", onExit);
 		child.once("error", onError);
-		if (isChildTerminal(child)) {
-			settle("already_dead");
-			return;
-		}
-
 		if (process.platform === "win32") {
+			if (isChildTerminal(child)) {
+				settle("already_dead");
+				return;
+			}
 			escalated = true;
 			const outcome = taskkillTree(pid);
 			// It exited between the terminal check above and taskkill: the POSIX path's "gone".
@@ -296,7 +320,9 @@ export function killTree(child: ChildProcess, opts?: KillTreeOptions): Promise<K
 			return;
 		}
 
-		const termDelivery = signalAuthorizedTree(pid, "SIGTERM");
+		const termDelivery = isChildTerminal(child)
+			? signalExitedGroup(reap, "SIGTERM")
+			: signalAuthorizedTree(pid, "SIGTERM");
 		if (termDelivery === "gone") {
 			settle("already_dead");
 			return;
@@ -311,12 +337,8 @@ export function killTree(child: ChildProcess, opts?: KillTreeOptions): Promise<K
 		const graceMs = Math.max(0, opts?.graceMs ?? 5000);
 		escalationTimer = setTimeout(() => {
 			escalationTimer = undefined;
-			if (isChildTerminal(child)) {
-				settle("terminated");
-				return;
-			}
-			escalated = true;
-			const killDelivery = signalAuthorizedTree(pid, "SIGKILL");
+			const leaderExited = isChildTerminal(child);
+			const killDelivery = leaderExited ? signalExitedGroup(reap, "SIGKILL") : signalAuthorizedTree(pid, "SIGKILL");
 			if (killDelivery === "failed") {
 				// The signal never reached the GROUP, so the descendants it targets were never observed.
 				// The root pid's own liveness has a narrower scope and cannot stand in for them: a group
@@ -327,18 +349,23 @@ export function killTree(child: ChildProcess, opts?: KillTreeOptions): Promise<K
 			}
 			if (killDelivery === "gone") {
 				// Every attempt answered ESRCH: that is positive absence for the group and the pid alike.
-				settle(settleFromEvidence(child, pid, escalated));
+				settle(leaderExited ? "terminated" : settleFromEvidence(child, pid, true));
 				return;
 			}
+			escalated = true;
 			acknowledgementTimer = setTimeout(() => {
 				child.unref();
-				// A delivered SIGKILL is not an exit. The win32 branch already re-checks liveness here;
-				// this is the same rule, not a second implementation of it.
+				if (reap && !reap(0).gone) {
+					opts?.onDiagnostic?.(`Process group ${pid} is still present or unverified after SIGKILL`);
+					settle("failed");
+					return;
+				}
 				settle(settleFromEvidence(child, pid, escalated));
 			}, KILL_ACKNOWLEDGEMENT_MS);
-			acknowledgementTimer.unref();
+			if (!reap) acknowledgementTimer.unref();
 		}, graceMs);
-		escalationTimer.unref();
+		// An owned group may outlive all of its leader's event-loop handles.
+		if (!reap) escalationTimer.unref();
 	});
 }
 
@@ -388,7 +415,12 @@ export function killTreeNow(target: number | OwnedProcessHandle): KillTreeNowRes
 		}
 	} else {
 		if (target.pid !== undefined && isChildTerminal(target)) {
-			return { success: false, error: `Owned process ${target.pid} already exited; nothing was signalled` };
+			return (
+				exitedGroupReapers.get(target)?.("SIGKILL") ?? {
+					success: false,
+					error: `Owned process ${target.pid} already exited; nothing was signalled`,
+				}
+			);
 		}
 		pid = authorizeOwnedTermination(target, onDiagnostic);
 		if (pid === undefined) {

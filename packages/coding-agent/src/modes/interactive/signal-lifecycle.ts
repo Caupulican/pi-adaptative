@@ -114,7 +114,7 @@ const PROCESS_IO: SignalLifecycleIo = {
 
 /** Longest rejection detail rendered into the transcript; enough for a stack, short of flooding it. */
 const MAX_REJECTION_DETAIL = 2_000;
-export const SIGNAL_SHUTDOWN_DEADLINE_MS = 30_000;
+export const SIGNAL_SHUTDOWN_DEADLINE_MS = 20_000;
 
 /**
  * Owns the process-level lifecycle state of an interactive session: whether shutdown has begun and the

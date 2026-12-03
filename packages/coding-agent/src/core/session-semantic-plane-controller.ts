@@ -307,6 +307,15 @@ export class SessionSemanticPlaneController {
 		return this.health;
 	}
 
+	/** Certificate stores may be shared by sessions. Flush this plane without retiring the shared store. */
+	async closeSessionStores(): Promise<void> {
+		try {
+			await this.steeringPlane?.certificates.flush();
+		} finally {
+			this.closeDecisionLedger();
+		}
+	}
+
 	/** Closes the decision ledger and releases its SQLite handle. */
 	closeDecisionLedger(): void {
 		this.decisionLedger?.close();

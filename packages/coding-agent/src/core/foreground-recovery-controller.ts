@@ -12,6 +12,7 @@ import { RunToolManifests } from "./autonomy-status/tool-manifest.ts";
 import type { BillingFailoverControllerDeps } from "./billing-failover-controller.ts";
 import { BillingFailoverController, ExhaustedProviderRegistry } from "./billing-failover-controller.ts";
 import type { FailureCorpusRecorder } from "./failure-corpus.ts";
+import { FOREGROUND_WAIT_OVERDUE_MS, watchForegroundWait } from "./foreground-wait.ts";
 import type { IcmTurnCoordinator, IcmTurnHandle } from "./memory/continuous-chat-turn-coordinator.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import type { ModelRouterFailoverStatus } from "./model-router/status.ts";
@@ -26,14 +27,9 @@ import type { AutonomySettings, FailoverSettings } from "./settings/settings-sch
 import { RunTurnOrigin } from "./turn-origin.ts";
 import { runAsyncReleaseSteps, runReleaseSteps } from "./util/resource-release.ts";
 import { SYSTEM_TIMER_SOURCE, type TimerSource } from "./util/timer-port.ts";
-import { createWaitStatus, type WaitEndReason, type WaitStatusEvent, waitFor } from "./util/wait.ts";
+import { type WaitEndReason, type WaitStatusEvent, waitFor } from "./util/wait.ts";
 
-/**
- * How long a wait for the foreground (submission, live-run join, history claim, idle) runs before its status reports it
- * overdue, naming what holds the foreground, and again each time this elapses. It never ends such a wait: giving up
- * would let two owners run the foreground at once or strand the waiter's work.
- */
-export const FOREGROUND_WAIT_OVERDUE_MS = 60_000;
+export { FOREGROUND_WAIT_OVERDUE_MS } from "./foreground-wait.ts";
 
 /**
  * Why the owner steer never ends a retry backoff: the retry continuation is the live consumer that delivers input queued
@@ -389,49 +385,6 @@ export class ForegroundRecoveryController {
 		return holders.length > 0 ? holders.join(", ") : "nothing (the waiter is waking)";
 	}
 
-	/**
-	 * The status stream of one wait for the foreground: `start` when the wait first blocks, `overdue` naming the
-	 * holder every `FOREGROUND_WAIT_OVERDUE_MS` while it stays blocked, and one `end`. A wait that never blocks
-	 * reports nothing. The owner steer never ends these waits (`steerExemption` says why); nor does time.
-	 */
-	private watchForegroundWait(
-		id: string,
-		wake: readonly string[],
-		steerExemption: string,
-	): { blocked(): void; end(end: WaitEndReason): void } {
-		const clock = (this.deps.timers ?? SYSTEM_TIMER_SOURCE).port("foreground");
-		const holder = (): string => this.foregroundHolder();
-		const status = createWaitStatus({
-			id,
-			wake,
-			steer: { mode: "exempt", reason: steerExemption },
-			bound: { kind: "watchdog", overdueMs: FOREGROUND_WAIT_OVERDUE_MS, holder },
-			report: (event) => this.deps.emit(event),
-			now: () => clock.now(),
-		});
-		let started = false;
-		let timer: unknown;
-		const arm = (): void => {
-			timer = clock.setTimeout(() => {
-				status.overdue(holder());
-				arm();
-			}, FOREGROUND_WAIT_OVERDUE_MS);
-		};
-		return {
-			blocked: () => {
-				if (started) return;
-				started = true;
-				status.start();
-				arm();
-			},
-			end: (end) => {
-				if (timer !== undefined) clock.clearTimeout(timer);
-				timer = undefined;
-				status.end(end);
-			},
-		};
-	}
-
 	/** How a foreground wait that threw ended: the session shut down, or what it waited on failed. */
 	private foregroundWaitFailure(error: unknown): WaitEndReason {
 		if (this.shutdownReason !== undefined) return { kind: "disposed" };
@@ -487,7 +440,10 @@ export class ForegroundRecoveryController {
 		signal?: AbortSignal,
 		admission: ForegroundSubmissionAdmission = {},
 	): Promise<ForegroundSubmissionLease> {
-		const watch = this.watchForegroundWait(
+		const watch = watchForegroundWait(
+			this.deps.timers,
+			(event) => this.deps.emit(event),
+			() => this.foregroundHolder(),
 			"foreground.acquire",
 			["agent.idle", "foreground.activity"],
 			"the waiter is itself a submission: owner input queues to the run holding the foreground, which reads it",
@@ -614,7 +570,10 @@ export class ForegroundRecoveryController {
 		signal: AbortSignal,
 		runtimeLease?: RuntimeWorkLease,
 	): Promise<ForegroundSubmissionLease | "live_consumer" | undefined> {
-		const watch = this.watchForegroundWait(
+		const watch = watchForegroundWait(
+			this.deps.timers,
+			(event) => this.deps.emit(event),
+			() => this.foregroundHolder(),
 			"foreground.acquire_or_join",
 			["foreground.activity"],
 			"the waiter is itself a submission: owner input queues to the run holding the foreground, which reads it",
@@ -679,13 +638,14 @@ export class ForegroundRecoveryController {
 			if (this.submissionWaiters > 0) return;
 			const lease = this.tryAcquireSubmission();
 			if (lease === undefined) return;
-			input.handOff();
-			// Every handed input was held for its changed context: there is nothing to deliver.
-			if (!this.deps.agent.hasQueuedMessages()) {
-				this.releaseSubmission(lease);
-				return;
+			let handedOff = false;
+			try {
+				input.handOff();
+				handedOff = this.deps.agent.hasQueuedMessages();
+				if (handedOff) void this.deliverWaitingInput(lease);
+			} finally {
+				if (!handedOff) this.releaseSubmission(lease);
 			}
-			void this.deliverWaitingInput(lease);
 		} finally {
 			this.servicingInput = false;
 		}
@@ -723,7 +683,7 @@ export class ForegroundRecoveryController {
 	 * begins (`claimRunHistory`) and no submission is admitted. Several navigations may hold it at once: the newest
 	 * supersedes the older ones itself.
 	 */
-	beginHistoryRewrite(): () => void {
+	beginHistoryRewrite(): (() => void) & Disposable & { release(): void } {
 		if (this.deps.isCompacting?.() === true) {
 			throw new Error(
 				"Cannot rewrite session history while compaction is running. Wait for compaction to finish first.",
@@ -738,12 +698,15 @@ export class ForegroundRecoveryController {
 		if (!reader) throw new AgentBusyError("Cannot navigate during runtime generation replacement.");
 		const rewrite = Symbol("historyRewrite");
 		this.historyRewrites.add(rewrite);
-		return () => {
+		const release = () => {
 			if (!this.historyRewrites.delete(rewrite)) return;
-			reader.release();
-			// The rewrite occupied the foreground: a submission, run or idle waiter parked behind it resumes now.
-			this.wakeIdleWaiters();
+			try {
+				reader.release();
+			} finally {
+				this.wakeIdleWaiters();
+			}
 		};
+		return Object.assign(release, { release, [Symbol.dispose]: release });
 	}
 
 	/** A manual compaction may abort a run, but cannot replace history another operation is already rewriting. */
@@ -761,7 +724,10 @@ export class ForegroundRecoveryController {
 	 * False when the submission closes while it waits.
 	 */
 	private async claimRunHistory(signal?: AbortSignal): Promise<boolean> {
-		const watch = this.watchForegroundWait(
+		const watch = watchForegroundWait(
+			this.deps.timers,
+			(event) => this.deps.emit(event),
+			() => this.foregroundHolder(),
 			"foreground.history_claim",
 			["history.release"],
 			"the waiting run reads owner input once it owns the history; ending this wait would end the run instead",
@@ -969,7 +935,10 @@ export class ForegroundRecoveryController {
 			});
 		} finally {
 			active = false;
-			for (const handoff of handoffs) handoff.release();
+			runReleaseSteps(
+				handoffs.map((handoff) => () => handoff.release()),
+				"Foreground mutation handoff release failed",
+			);
 		}
 	}
 
@@ -1237,7 +1206,10 @@ export class ForegroundRecoveryController {
 	}
 
 	async waitForIdle(): Promise<void> {
-		const watch = this.watchForegroundWait(
+		const watch = watchForegroundWait(
+			this.deps.timers,
+			(event) => this.deps.emit(event),
+			() => this.foregroundHolder(),
 			"foreground.idle",
 			["agent.idle", "foreground.activity"],
 			"an idle wait reads no input: the run holding the foreground delivers owner input itself",

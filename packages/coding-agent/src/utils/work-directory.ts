@@ -648,8 +648,9 @@ export function pruneWorkTenant(
 
 	const now = options.now ?? Date.now();
 	const maxAgeMs = nonNegativeLimit(options.maxAgeMs, DEFAULT_MAX_AGE_MS);
-	const maxRuns = nonNegativeLimit(options.maxRuns, DEFAULT_MAX_RUNS);
-	const maxTotalBytes = nonNegativeLimit(options.maxTotalBytes, DEFAULT_MAX_TOTAL_BYTES);
+	const maxRuns = options.maxRuns === Infinity ? Infinity : nonNegativeLimit(options.maxRuns, DEFAULT_MAX_RUNS);
+	const maxTotalBytes =
+		options.maxTotalBytes === Infinity ? Infinity : nonNegativeLimit(options.maxTotalBytes, DEFAULT_MAX_TOTAL_BYTES);
 	const maxScannedRuns = nonNegativeLimit(options.maxScannedRuns, DEFAULT_MAX_SCANNED_RUNS);
 	const budget: ScanBudget = {
 		remaining: nonNegativeLimit(options.maxScannedEntries, DEFAULT_MAX_SCANNED_ENTRIES),

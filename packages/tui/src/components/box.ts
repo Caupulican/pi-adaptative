@@ -1,3 +1,4 @@
+import { ContainerRenderCache } from "../container-cache.ts";
 import { componentTerminalRows, joinTerminalRows, type TerminalRows } from "../terminal-rows.ts";
 import type { Component } from "../tui.ts";
 import { applyBackgroundToLine, fitToWidth } from "../utils.ts";
@@ -14,9 +15,11 @@ type RenderCache = {
  */
 export class Box implements Component {
 	children: Component[] = [];
-	private _renderRevision = 0;
-	get renderRevision(): number {
-		return this._renderRevision;
+	private readonly revisionCache = new ContainerRenderCache();
+	get renderRevision(): number | undefined {
+		return this.render === Box.prototype.render
+			? this.revisionCache.readRevision(this.children, this.bgFn?.("test"))
+			: undefined;
 	}
 	private paddingX: number;
 	private paddingY: number;
@@ -56,7 +59,7 @@ export class Box implements Component {
 
 	private invalidateCache(): void {
 		this.cache = undefined;
-		this._renderRevision++;
+		this.revisionCache.invalidate();
 	}
 
 	private matchCache(width: number, childLines: string[], bgSample: string | undefined): boolean {
@@ -124,7 +127,6 @@ export class Box implements Component {
 		if (this.matchCache(width, childLines, bgSample)) {
 			return this.cache!.lines.slice();
 		}
-		this._renderRevision++;
 
 		// Apply background and padding
 		const result: string[] = [];

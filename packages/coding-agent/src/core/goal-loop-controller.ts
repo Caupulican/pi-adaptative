@@ -14,7 +14,11 @@
  */
 
 import type { AgentRunawayStopInfo } from "../kernel/loop-config.ts";
-import { createEmptyPassRunawayTracker } from "../kernel/reliability/index.ts";
+import {
+	consecutiveEmptyRepliesStopInfo,
+	createEmptyPassRunawayTracker,
+	MAX_CONSECUTIVE_EMPTY_TURNS,
+} from "../kernel/reliability/empty-turn-guard.ts";
 import type {
 	GoalContinuationLoopOptions,
 	GoalContinuationLoopResult,
@@ -132,7 +136,7 @@ export class GoalLoopController {
 			throw new Error("Goal continuation maxTurns must be a non-negative safe integer; 0 means unbounded.");
 		}
 		let turnsSubmitted = 0;
-		const emptyPasses = createEmptyPassRunawayTracker(this.deps.onEmptyContinuationRunaway);
+		const emptyPasses = createEmptyPassRunawayTracker();
 		const hasExplicitTurnLimit = options.maxTurns > 0;
 		const now = options.now ?? Date.now;
 		const maxWallClockMs =
@@ -187,17 +191,25 @@ export class GoalLoopController {
 					return { turnsSubmitted, stopReason: "goal_budget_exhausted", finalSnapshot: snapshot() };
 				}
 				turnsSubmitted++;
-				this.deps.recordGoalContinuationPass({ ...passAccounting, wallClockMs: now() - passStartedAt });
-				this.deps.recordGoalContinuationFailure(error, passAccounting.goalId);
+				try {
+					this.deps.recordGoalContinuationPass({ ...passAccounting, wallClockMs: now() - passStartedAt });
+				} finally {
+					this.deps.recordGoalContinuationFailure(error, passAccounting.goalId);
+				}
 				throw error;
 			}
 			if (result.submitted) {
 				turnsSubmitted++;
-				this.deps.recordGoalContinuationPass({
-					...passAccounting,
-					wallClockMs: now() - passStartedAt,
-					outcome: result.turnOutcome,
-				});
+				try {
+					this.deps.recordGoalContinuationPass({
+						...passAccounting,
+						wallClockMs: now() - passStartedAt,
+						outcome: result.turnOutcome,
+					});
+				} catch (error) {
+					this.deps.recordGoalContinuationFailure(error, passAccounting.goalId);
+					throw error;
+				}
 			}
 
 			let afterSnapshot = snapshot();
@@ -231,7 +243,18 @@ export class GoalLoopController {
 			if (result.submitted) {
 				const endedEmpty = this.deps.endedOnEmptyReply ? this.deps.endedOnEmptyReply() : result.endedEmpty === true;
 				if (emptyPasses.record(endedEmpty)) {
-					afterSnapshot = snapshot();
+					try {
+						this.deps.onEmptyContinuationRunaway?.(consecutiveEmptyRepliesStopInfo(MAX_CONSECUTIVE_EMPTY_TURNS));
+					} finally {
+						afterSnapshot = snapshot();
+						if (afterSnapshot.continuation.action === "continue") {
+							this.deps.recordGoalContinuationFailure(
+								new Error("consecutive empty continuation replies"),
+								passAccounting.goalId,
+							);
+							afterSnapshot = snapshot();
+						}
+					}
 					if (afterSnapshot.continuation.action !== "continue") {
 						return {
 							turnsSubmitted,
@@ -239,6 +262,7 @@ export class GoalLoopController {
 							finalSnapshot: afterSnapshot,
 						};
 					}
+					return { turnsSubmitted, stopReason: "turn_errored", finalSnapshot: afterSnapshot };
 				}
 			}
 			if (hasReachedWallClockBudget()) {

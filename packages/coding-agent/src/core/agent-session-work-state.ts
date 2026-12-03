@@ -155,10 +155,14 @@ export class AgentSessionWorkState {
 	}
 }
 
+function hasStartedWorkerLane(lane: LaneRecord): boolean {
+	return lane.status === "running" || lane.attemptId !== undefined;
+}
+
 /**
  * The facts of the lanes in flight (`SessionWorkerFacts`), each worker lane read by its attempt in `snapshot`: leased or
  * running is running; suspended until a retry waits for it; queued, suspended for another reason or awaiting its result's
- * verification is other work. A lane with no attempt, or whose attempt the projection does not hold, counts as running.
+ * verification is other work. An unstarted queued lane is other work even when it has no attempt.
  * The projection is read only when a lane in flight names an attempt.
  */
 function workerFacts(
@@ -174,7 +178,8 @@ function workerFacts(
 		const attempt = lane.attemptId === undefined ? undefined : snapshot?.attempts[lane.attemptId];
 		const retryAt =
 			attempt?.status === "suspended" && attempt.retry ? Date.parse(attempt.retry.notBefore) : Number.NaN;
-		if (!attempt || attempt.status === "leased" || attempt.status === "running") running = true;
+		if (!hasStartedWorkerLane(lane)) other = true;
+		else if (!attempt || attempt.status === "leased" || attempt.status === "running") running = true;
 		else if (Number.isFinite(retryAt)) until = Math.min(until ?? retryAt, retryAt);
 		else other = true;
 	}

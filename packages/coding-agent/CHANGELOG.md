@@ -2,6 +2,10 @@
 
 ### Fixed
 
+- Session shutdown stops independent resources together and keeps late cleanup attached to its owner.
+- Code Mode cancellation frees admission waits and protects paths that still have an unfinished write.
+- Session resume skips opening older transcripts once it finds the newest eligible session. Startup cleanup reclaims eligible cache and ledger space.
+
 - Continuous chat preserves its cached history when skill guidance changes, when a parent wake appends to the turn, and after recoverable empty replies.
 - Sibling workers with matching prompts and tools can share cache routing while keeping separate conversations.
 - Context packing preserves more of the cached prefix when a rewrite would save too little.

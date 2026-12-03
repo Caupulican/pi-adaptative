@@ -129,11 +129,16 @@ export function pruneDecisionLedger(
 		if (ownTransaction && database.isTransaction) database.exec("ROLLBACK");
 		throw error;
 	}
-	if (deletedRows > 0 && !database.isTransaction) {
+	if (!database.isTransaction) {
 		try {
-			database.exec("PRAGMA wal_checkpoint(PASSIVE);");
+			const free = database.prepare("PRAGMA freelist_count").get()?.freelist_count;
+			const pages = database.prepare("PRAGMA page_count").get()?.page_count;
+			if (deletedRows > 0 || Number(free) > Number(pages) * 0.25) {
+				database.exec("VACUUM");
+				database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+			}
 		} catch {
-			// Best-effort WAL checkpoint; ledger queries already see committed deletes.
+			// Busy readers may delay disk reclamation. The committed deletes still stand.
 		}
 	}
 	return { deletedRows, perTable };

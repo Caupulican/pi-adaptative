@@ -306,7 +306,7 @@ export function waitFor<T>(spec: WaitSpec<T>): Promise<WaitOutcome<T>> {
 					timer = undefined;
 					if (settled) return;
 					status.overdue(holder());
-					overdue();
+					if (!settled) overdue();
 				}, overdueMs);
 			};
 			overdue();

@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { getAgentDir, getPackageDir, isBunBinary } from "../config.ts";
+import { pruneInactiveRuntimeGenerations } from "../core/agent-disk-retention.ts";
 import { RUNTIME_SUPERVISOR_ENV } from "../core/harness-environment.ts";
 import {
 	getSelfLaunchTarget,
@@ -10,7 +11,7 @@ import {
 } from "../core/process-matrix/self-launch-target.ts";
 import { type RuntimeChild, RuntimeSupervisor } from "../core/runtime-supervisor.ts";
 import { writeFileAtomicSync } from "../core/util/atomic-file.ts";
-import { acquireWorkRun, getWorkTenantDir, pruneWorkTenant } from "../utils/work-directory.ts";
+import { acquireWorkRun, getWorkTenantDir } from "../utils/work-directory.ts";
 import { RuntimeArtifactStore, type RuntimeOrigin } from "./runtime-artifact-store.ts";
 import { getRuntimeChildChannel } from "./runtime-channel.ts";
 import { launchRuntimeChild } from "./runtime-child-process.ts";
@@ -62,11 +63,8 @@ export async function superviseInteractiveRuntime(args: readonly string[]): Prom
 			}
 		: null;
 	const agentDir = getAgentDir();
-	// A generation belongs to the supervisor that captured it; one whose supervisor is gone (crashed or
-	// killed) is garbage. Its pooled content stays in the pool for the next capture to link.
-	// Every inactive run goes, so their sizes are never measured (a live generation holds ~40k entries).
-	pruneWorkTenant(agentDir, "runtime", "generations", { maxRuns: 0, maxScannedEntries: 0 });
-	const lease = acquireWorkRun({ agentDir, category: "runtime", tenant: "generations" });
+	pruneInactiveRuntimeGenerations(agentDir, { maxRuns: 0 });
+	const lease = acquireWorkRun({ agentDir, category: "runtime", tenant: "generations", retention: false });
 	const store = new RuntimeArtifactStore(
 		installed?.capture ?? origin,
 		lease.path,
@@ -115,7 +113,10 @@ export async function superviseInteractiveRuntime(args: readonly string[]): Prom
 		return true;
 	} finally {
 		process.off("SIGTERM", stopping);
-		lease.release();
-		await store.settle();
+		try {
+			await store.settle();
+		} finally {
+			lease.release();
+		}
 	}
 }

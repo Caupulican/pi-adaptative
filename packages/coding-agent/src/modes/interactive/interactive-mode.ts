@@ -2103,7 +2103,7 @@ export class InteractiveMode {
 		const revision = () =>
 			this.events.getStreamingComponent() || this.session.isStreaming
 				? undefined
-				: this.chatContainer.renderRevision;
+				: this.chatContainer.childrenRevision;
 		let page: SessionHistoryPage | undefined;
 		try {
 			if (conversation) {

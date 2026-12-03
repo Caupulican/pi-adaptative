@@ -1,3 +1,4 @@
+export { RenderRevision } from "./container-cache.ts";
 // Core TUI interfaces and classes
 
 // Autocomplete support

@@ -115,26 +115,14 @@ export class PersistentProcessCoordinator {
 				if (this.clear(child)) this.terminateChild(child);
 			}
 		});
-		let exitCode: number | null = null;
-		let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
-
-		child.on("exit", (code) => {
-			if (this.currentChild !== child) return;
-			exitCode = code;
-			fallbackTimer = setTimeout(() => {
-				if (!this.clear(child)) return;
-				handlers.onClose(exitCode);
-			}, 2_000);
-			if (typeof fallbackTimer === "object" && fallbackTimer && "unref" in fallbackTimer) {
-				fallbackTimer.unref();
-			}
-		});
-
 		child.on("close", (code) => {
-			if (fallbackTimer) clearTimeout(fallbackTimer);
-			if (!this.clear(child)) return;
-			handlers.onClose(code ?? exitCode);
+			if (this.clear(child)) handlers.onClose(code);
 		});
+		void this.currentTerminal
+			.then(() => {
+				if (this.clear(child)) handlers.onClose(child.exitCode);
+			})
+			.catch(() => undefined);
 	}
 
 	kill(): void {
@@ -152,7 +140,7 @@ export class PersistentProcessCoordinator {
 			setChildProcessLoopRef(child, true);
 			killProcessTree(child);
 			try {
-				child.kill();
+				if (child.exitCode === null && child.signalCode === null) child.kill();
 			} catch {
 				// Process already dead
 			}
@@ -207,6 +195,7 @@ export class PersistentProcessCoordinator {
 
 	private trackTerminal(child: ChildProcess): Promise<void> {
 		let settled = false;
+		let exitGrace: NodeJS.Timeout | undefined;
 		let resolveTerminal: () => void;
 		const terminalPromise = new Promise<void>((resolve) => {
 			resolveTerminal = resolve;
@@ -214,6 +203,8 @@ export class PersistentProcessCoordinator {
 		const settleTerminal = () => {
 			if (settled) return;
 			settled = true;
+			clearTimeout(exitGrace);
+			child.off("exit", onExit);
 			child.off("error", handleTerminalError);
 			child.off("close", settleTerminal);
 			this.pendingChildTerminals.delete(terminalPromise);
@@ -223,7 +214,20 @@ export class PersistentProcessCoordinator {
 			if (!child.pid) settleTerminal();
 		};
 
+		const onExit = () => {
+			killProcessTree(child);
+			exitGrace = setTimeout(() => {
+				child.stdin?.destroy();
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+				child.unref();
+				settleTerminal();
+			}, 2_000);
+			exitGrace.unref();
+		};
+
 		this.pendingChildTerminals.add(terminalPromise);
+		child.once("exit", onExit);
 		child.on("error", handleTerminalError);
 		child.once("close", settleTerminal);
 		return terminalPromise;

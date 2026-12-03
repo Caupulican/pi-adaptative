@@ -190,10 +190,6 @@ export function workAreaRows(available: number, geometry: WorkbenchGeometry): nu
  * and spacing, never by frames. Only the operator changes the work area's size or visibility.
  */
 export class WorkbenchComponent extends Container {
-	private frameRevision = 0;
-	override get renderRevision(): number {
-		return this.frameRevision;
-	}
 	readonly conversation: ConversationWindow;
 	readonly viewportSelection = new ViewportSelection();
 	private lastFrameLines: string[] = [];
@@ -323,7 +319,6 @@ export class WorkbenchComponent extends Container {
 		const childIndex = this.children.indexOf(current);
 		if (childIndex !== -1) this.children[childIndex] = next;
 		else this.addChild(next);
-		this.frameRevision++;
 	}
 	setInspector(sections: WorkbenchSection[]): void {
 		// Work starting opens the plan even for an operator who hid it during earlier work; hiding holds until the next start.
@@ -341,7 +336,6 @@ export class WorkbenchComponent extends Container {
 		if (this.operatorStatus) this.removeChild(this.operatorStatus);
 		this.operatorStatus = component;
 		if (component) this.addChild(component);
-		this.frameRevision++;
 	}
 	getOperatorStatus(): Component | undefined {
 		return this.operatorStatus;
@@ -1205,7 +1199,6 @@ export class WorkbenchComponent extends Container {
 
 	private renderFrame(columns: number): string[] {
 		// Publish composition changes; mounted children retain their focus/lifecycle owners.
-		this.frameRevision++;
 		this.inspectorPane.hide();
 		this.executionPane.hide();
 		this.graphPane.hide();

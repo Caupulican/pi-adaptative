@@ -131,7 +131,7 @@ export class ShellLanePool<TLane> {
 		const entry = this.lanes.find((candidate) => candidate.lane === lane);
 		// A lane retired or disposed while its command was running is no longer the pool's: the
 		// command owned it to the end, and there is nothing to hand on.
-		if (!entry) return;
+		if (!entry?.busy) return;
 		entry.busy = false;
 		const waiter = this.waiters.shift();
 		if (waiter) {

@@ -1,5 +1,5 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { type Component, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
+import { type Component, RenderRevision, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../../core/agent-session.ts";
 import { formatFooterCostParts } from "../../../core/cost/cost-summary.ts";
 import { getFastModeStatus } from "../../../core/fast-mode.ts";
@@ -93,6 +93,38 @@ type FooterCacheHitCache = {
 };
 
 export class FooterComponent implements Component {
+	private readonly revision = new RenderRevision();
+
+	get renderRevision(): number {
+		if (this.operatorFooter && !this.diagnosticsMode) return this.revision.read([false]);
+		const state = this.session.state;
+		const manager = this.services.sessionManager;
+		const usingSubscription = state.model ? this.services.modelRegistry.isUsingSubscription(state.model) : false;
+		const guard = this.session.getLastCostGuardDecision?.();
+		return this.revision.read([
+			state.model,
+			state.thinkingLevel,
+			this.compact,
+			this.autoCompactEnabled,
+			this.getUsageSnapshot(state.messages?.length ?? 0),
+			this.cacheHitPercent(true),
+			...formatFooterCostParts(this.session.getCostSummary(), 3, { subscription: usingSubscription }),
+			this.services.settingsManager.getCostGuardSettings().enabled,
+			guard?.over,
+			guard?.estUsd,
+			interfaceText().frame.footer,
+			theme.fg("dim", "x"),
+			this.fastModeEnabled(),
+			this.footerData.getAvailableProviderCount(),
+			manager.getCwd(),
+			manager.getSessionName(),
+			process.env.HOME || process.env.USERPROFILE,
+			this.footerData.getGitBranch(),
+			this.footerData.getAutonomyStatus(),
+			...Array.from(this.footerData.getExtensionStatuses()).flat(),
+		]);
+	}
+
 	private autoCompactEnabled = true;
 	/** One status row when the width allows (Workbench); otherwise the classic stacked rows. */
 	private compact = false;
@@ -118,6 +150,7 @@ export class FooterComponent implements Component {
 	}
 
 	setSession(session: AgentSession, services: FooterServices): void {
+		this.revision.invalidate();
 		this.session = session;
 		this.services = services;
 		this.usageSnapshot = undefined;
@@ -150,6 +183,7 @@ export class FooterComponent implements Component {
 	 * Invalidate cached footer stats when session state changes.
 	 */
 	invalidate(): void {
+		this.revision.invalidate();
 		this.usageSnapshot = undefined;
 		this.cacheHitCache = undefined;
 		this.persistedCacheUsage = undefined;

@@ -9,6 +9,7 @@ import {
 	RuntimeGenerationAdmissionError,
 	type RuntimeWorkLease,
 } from "./runtime-generation-admission.ts";
+import { joinShutdownOperations, settleWithinShutdownBudget } from "./session-shutdown.ts";
 import type { WaitStatusEvent } from "./util/wait.ts";
 
 export class SessionRuntimeAdmissionController {
@@ -16,7 +17,7 @@ export class SessionRuntimeAdmissionController {
 	private readonly report: (event: WaitStatusEvent) => void;
 	private readonly closed = new AbortController();
 	private readonly bundleLease: SessionBundleLease | undefined;
-	private readonly lateWork: Promise<void>[] = [];
+	private readonly lateWork = new Set<Promise<void>>();
 
 	constructor(
 		admission: RuntimeGenerationAdmission,
@@ -29,24 +30,52 @@ export class SessionRuntimeAdmissionController {
 	}
 
 	/** Work that outlived its bounded quit wait keeps the bundle protected until it has physically ended. */
-	holdBundleUntil(work: Promise<void>): void {
-		this.lateWork.push(work);
+	holdBundleUntil(work: Promise<void>, label = "Session cleanup"): void {
+		const tracked = work.catch((error: unknown) => {
+			process.emitWarning(error instanceof Error ? error : `${label} failed after session shutdown`);
+		});
+		this.lateWork.add(tracked);
+		const settled = () => this.lateWork.delete(tracked);
+		void tracked.then(settled, settled);
 	}
 
-	/** The session calls this only after all required shutdown barriers have succeeded. */
+	async settleForClose(label: string, pending: Promise<void>, afterTimeout?: () => Promise<void>): Promise<boolean> {
+		let settled = true;
+		await settleWithinShutdownBudget(label, pending, undefined, (work) => {
+			settled = false;
+			this.holdBundleUntil(afterTimeout?.() ?? work, label);
+			process.emitWarning(`${label} is still settling after session shutdown`);
+		});
+		return settled;
+	}
+
+	/** Bound the producer wait. Once the producers end, track their cleanup to completion. */
+	async finishClose(
+		producers: readonly Promise<void>[],
+		release: () => void | Promise<void>,
+		label = "session inputs and mutations",
+	): Promise<void> {
+		const cleanup = () => joinShutdownOperations(producers, release);
+		const physical = Promise.allSettled(producers).then(() => undefined);
+		if (await this.settleForClose(label, physical, cleanup)) await cleanup();
+	}
+
+	/** Release after the session's shutdown barriers and any physical late work have settled. */
 	releaseBundle(): void {
-		if (this.lateWork.length === 0) {
+		if (this.lateWork.size === 0) {
 			this.bundleLease?.release();
 			return;
 		}
-		void Promise.all(this.lateWork)
-			.then(() => this.bundleLease?.release())
-			.catch((error: unknown) => {
-				// The quit already resolved, so no caller can receive this; surface it independently.
-				process.emitWarning(error instanceof Error ? error : "Session bundle release threw a non-Error value.", {
-					code: "PI_SESSION_BUNDLE_LATE_RELEASE_FAILED",
-				});
+		const drain = async (): Promise<void> => {
+			while (this.lateWork.size > 0) await Promise.allSettled(this.lateWork);
+			this.bundleLease?.release();
+		};
+		void drain().catch((error: unknown) => {
+			// The quit already resolved, so no caller can receive this; surface it independently.
+			process.emitWarning(error instanceof Error ? error : "Session bundle release threw a non-Error value.", {
+				code: "PI_SESSION_BUNDLE_LATE_RELEASE_FAILED",
 			});
+		});
 	}
 
 	close(): void {

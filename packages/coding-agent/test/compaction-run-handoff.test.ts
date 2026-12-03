@@ -60,6 +60,12 @@ it("keeps input queued during self-compaction for the run that receives the save
 	});
 	provider.register();
 	try {
+		const lease = foreground.beginHistoryRewrite();
+		expect(foreground.isForegroundOccupied).toBe(true);
+		lease[Symbol.dispose]();
+		lease.release();
+		expect(foreground.isForegroundOccupied).toBe(false);
+
 		provider.enqueue(model.id, calls("save note", [{ id: "note", name: note.name, arguments: {} }]));
 		await foreground.runAgentPrompt({ role: "user", content: "Prepare to compact.", timestamp: 1 });
 		expect(provider.requests).toHaveLength(1);
@@ -73,6 +79,14 @@ it("keeps input queued during self-compaction for the run that receives the save
 		expect(agent.state.messages.filter((message) => message === work)).toHaveLength(1);
 		expect(agent.hasQueuedMessages()).toBe(false);
 		provider.assertDrained();
+		foreground.bindInput({
+			hasHandableInput: () => true,
+			handOff: () => {
+				throw new Error("handoff fixture");
+			},
+		});
+		expect(() => foreground.noteInputWaiting()).toThrow("handoff fixture");
+		expect(foreground.isForegroundOccupied).toBe(false);
 	} finally {
 		unsubscribe();
 		foreground.shutdown();

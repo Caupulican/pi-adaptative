@@ -1882,7 +1882,7 @@ it("respects conditional mutationTarget returning undefined for inspect mode and
 	expect(editResult.details.codeMode?.changedPaths).toEqual(["doc.txt"]);
 });
 
-it("keeps FIFO admission order when queued parallelAdmit read re-routes ahead of a later write", async () => {
+it("admits writes while parallel reads are queued, then serializes a reclassified read", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "codemode-reroute-reversed-"));
 	const grepsInAdmit = Promise.withResolvers<void>();
 	const grepAdmitGate = Promise.withResolvers<void>();
@@ -1891,6 +1891,7 @@ it("keeps FIFO admission order when queued parallelAdmit read re-routes ahead of
 	const readAdmitGate = Promise.withResolvers<void>();
 	const readInBody = Promise.withResolvers<void>();
 	const releaseReadBody = Promise.withResolvers<void>();
+	const writeFinished = Promise.withResolvers<void>();
 
 	const admitOrder: string[] = [];
 	const execOrder: string[] = [];
@@ -1932,6 +1933,7 @@ it("keeps FIFO admission order when queued parallelAdmit read re-routes ahead of
 			return `write:${path}`;
 		} finally {
 			active--;
+			writeFinished.resolve();
 		}
 	});
 	const grepTool = fixtureTool("grep", (path) => `grep:${path}`);
@@ -1980,24 +1982,25 @@ it("keeps FIFO admission order when queued parallelAdmit read re-routes ahead of
 	});
 	try {
 		await Promise.race([grepsInAdmit.promise, run]);
-		await new Promise<void>((resolve) => setImmediate(resolve));
+		await Promise.race([writeFinished.promise, run]);
+		expect(admitOrder).toEqual(["write"]);
+		expect(execOrder).toEqual(["write:target.txt"]);
 
-		// Replace read in-place while queued in runParallelAdmission behind 64 grep holds and ahead of laterWrite.
+		// Reclassify the read while the parallel admission pool is still full.
 		tools[0] = mutatingRead;
 		grepAdmitGate.resolve();
 		await Promise.race([Promise.all([grepsFinished.promise, readInAdmit.promise]), run]);
 		await new Promise<void>((resolve) => setImmediate(resolve));
 
-		// Re-routed read must claim its reserved FIFO slot before write admits.
-		expect(admitOrder).toEqual(["read"]);
-		expect(execOrder).toEqual([]);
+		expect(admitOrder).toEqual(["write", "read"]);
+		expect(execOrder).toEqual(["write:target.txt"]);
 
 		readAdmitGate.resolve();
 		await Promise.race([readInBody.promise, run]);
 		await new Promise<void>((resolve) => setImmediate(resolve));
 		expect(active).toBe(1);
 		expect(peak).toBe(1);
-		expect(execOrder).toEqual(["read:target.txt"]);
+		expect(execOrder).toEqual(["write:target.txt", "read:target.txt"]);
 	} finally {
 		grepAdmitGate.resolve();
 		readAdmitGate.resolve();
@@ -2006,8 +2009,8 @@ it("keeps FIFO admission order when queued parallelAdmit read re-routes ahead of
 
 	try {
 		const result = await run;
-		expect(admitOrder).toEqual(["read", "write"]);
-		expect(execOrder).toEqual(["read:target.txt", "write:target.txt"]);
+		expect(admitOrder).toEqual(["write", "read"]);
+		expect(execOrder).toEqual(["write:target.txt", "read:target.txt"]);
 		expect(peak).toBe(1);
 		expect(active).toBe(0);
 		expect(result.details.codeMode?.readOnly).toBe(false);

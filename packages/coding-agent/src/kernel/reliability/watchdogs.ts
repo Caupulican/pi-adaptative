@@ -186,6 +186,40 @@ function outputRepetition(message: AssistantMessage, opts: StreamIdleOptions): n
 	return undefined;
 }
 
+/** Sample hot deltas, and always check the threshold crossing and the end of a block. */
+function repetitionProbe(opts: StreamIdleOptions) {
+	const threshold =
+		(opts.outputRepetitionWindowChars ?? DEFAULT_OUTPUT_REPETITION_WINDOW_CHARS) *
+		(opts.outputRepetitionRepeats ?? DEFAULT_OUTPUT_REPETITION_REPEATS);
+	let block = -1;
+	let chars = 0;
+	let deltas = 0;
+	let checked = false;
+	return (message: AssistantMessage, event: AssistantMessageEvent): number | undefined => {
+		if (threshold <= 0) return undefined;
+		if ("contentIndex" in event && event.contentIndex !== block) {
+			block = event.contentIndex;
+			chars = 0;
+			deltas = 0;
+			checked = false;
+		}
+		if ("delta" in event) {
+			chars += event.delta.length;
+			deltas++;
+			const tail = message.content.at(-1);
+			const length =
+				tail?.type === "text" ? tail.text.length : tail?.type === "thinking" ? tail.thinking.length : chars;
+			if (!checked && length < threshold && tail?.type !== "toolCall") return undefined;
+			if ((checked || tail?.type === "toolCall") && chars < 256 && deltas < 16) return undefined;
+		}
+		const repeats = outputRepetition(message, opts);
+		checked = true;
+		chars = 0;
+		deltas = 0;
+		return repeats;
+	};
+}
+
 /**
  * Wrap a StreamFn so a silently dead connection cannot wedge a turn forever.
  *
@@ -255,6 +289,14 @@ export function withStreamIdleWatchdog(
 		};
 		let streamSetupSettled = false;
 		let terminalPushed = false;
+		let detachPending: (() => void) | undefined;
+		const untilTerminal = <T>(pending: PromiseLike<T>): Promise<T | undefined> =>
+			new Promise((resolve, reject) => {
+				if (terminalPushed) resolve(undefined);
+				else detachPending = () => resolve(undefined);
+				void pending.then(resolve, reject);
+			});
+		const checkRepetition = repetitionProbe(opts);
 		let abortSettlementTimer: NodeJS.Timeout | undefined;
 		const clearAbortSettlementTimer = () => {
 			if (abortSettlementTimer) clearTimeout(abortSettlementTimer);
@@ -263,6 +305,9 @@ export function withStreamIdleWatchdog(
 		const settleTerminal = (event: Extract<AssistantMessageEvent, { type: "done" | "error" }>) => {
 			if (terminalPushed) return;
 			terminalPushed = true;
+			detachPending?.();
+			detachPending = undefined;
+			transportObserver.notify = undefined;
 			clearAbortSettlementTimer();
 			watchdog.disarm();
 			callerSignal?.removeEventListener("abort", onCallerAbort);
@@ -328,6 +373,12 @@ export function withStreamIdleWatchdog(
 			watchdog.touch(opts.firstProgressMs);
 		};
 		const originalOnResponse = streamOptions?.onResponse;
+		const transportObserver = {
+			notify: async (response: ProviderResponse, responseModel: Model<Api>) => {
+				markTransportConfirmed();
+				await originalOnResponse?.(response, responseModel);
+			},
+		} as { notify?: typeof originalOnResponse };
 		const pushAbortFallback = () => {
 			abortSettlementTimer = undefined;
 			if (!callerAborted || terminalPushed) return;
@@ -362,14 +413,17 @@ export function withStreamIdleWatchdog(
 
 		void (async () => {
 			try {
-				const inner = await streamFn(model, context, {
-					...streamOptions,
-					signal: controller.signal,
-					onResponse: async (response: ProviderResponse, responseModel: Model<Api>) => {
-						markTransportConfirmed();
-						await originalOnResponse?.(response, responseModel);
-					},
-				});
+				const inner = await untilTerminal(
+					Promise.resolve(
+						streamFn(model, context, {
+							...streamOptions,
+							signal: controller.signal,
+							onResponse: (response, responseModel) => transportObserver.notify?.(response, responseModel),
+						}),
+					),
+				);
+				detachPending = undefined;
+				if (!inner) return;
 				streamSetupSettled = true;
 				settleReady();
 
@@ -377,40 +431,49 @@ export function withStreamIdleWatchdog(
 				// stream is already terminal in that case, so never attach a late event pump.
 				if (terminalPushed || callerAborted) return;
 				const completedBlocks = new Set<number>();
-				for await (const event of inner) {
-					if (terminalPushed) return;
-					if (event.type === "done" || event.type === "error") {
-						settleTerminal(event);
-						return;
-					}
-					latest = partialFromEvent(event);
-					if (!callerAborted) {
-						const phase = eventProgressPhase(event, completedBlocks);
-						if (phase === undefined) {
-							markTransportConfirmed();
-						} else {
-							const repeats = outputRepetition(latest, opts);
-							if (repeats !== undefined) {
-								settleTerminal({
-									type: "error",
-									reason: "error",
-									error: {
-										...latest,
-										stopReason: "error",
-										errorMessage: `output runaway: the last ${opts.outputRepetitionWindowChars ?? DEFAULT_OUTPUT_REPETITION_WINDOW_CHARS} characters repeated ${repeats} times`,
-									},
-								});
-								controller.abort();
-								return;
-							}
-							currentPhase = phase;
-							currentBoundMs = phase === "quiet" ? opts.quietIdleMs : opts.activeIdleMs;
-							watchdog.touch(currentBoundMs);
+				const iterator = inner[Symbol.asyncIterator]();
+				try {
+					for (;;) {
+						const next = await untilTerminal(iterator.next());
+						detachPending = undefined;
+						if (terminalPushed || !next) return;
+						if (next.done) break;
+						const event = next.value;
+						if (event.type === "done" || event.type === "error") {
+							settleTerminal(event);
+							return;
 						}
+						latest = partialFromEvent(event);
+						if (!callerAborted) {
+							const phase = eventProgressPhase(event, completedBlocks);
+							if (phase === undefined) {
+								markTransportConfirmed();
+							} else {
+								const repeats = checkRepetition(latest, event);
+								if (repeats !== undefined) {
+									settleTerminal({
+										type: "error",
+										reason: "error",
+										error: {
+											...latest,
+											stopReason: "error",
+											errorMessage: `output runaway: the last ${opts.outputRepetitionWindowChars ?? DEFAULT_OUTPUT_REPETITION_WINDOW_CHARS} characters repeated ${repeats} times`,
+										},
+									});
+									controller.abort();
+									return;
+								}
+								currentPhase = phase;
+								currentBoundMs = phase === "quiet" ? opts.quietIdleMs : opts.activeIdleMs;
+								watchdog.touch(currentBoundMs);
+							}
+						}
+						outer.push(event);
 					}
-					outer.push(event);
+					pushFailure();
+				} finally {
+					void Promise.resolve(iterator.return?.()).catch(() => undefined);
 				}
-				pushFailure();
 			} catch (error) {
 				pushFailure(error);
 			}

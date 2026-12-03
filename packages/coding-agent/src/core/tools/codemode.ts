@@ -398,9 +398,11 @@ export function createCodeModeExecuteToolDefinition(
 					if (timeout.signal.aborted && !signal?.aborted) throw timeout.signal.reason;
 					throw error;
 				} finally {
-					bridge.abort();
-					await bridge.drain(undefined, 250);
-					if (!closedReport) closedReport = bridge.close();
+					if (!closedReport) {
+						bridge.abort();
+						await bridge.drain(undefined, 250);
+						closedReport = bridge.close();
+					}
 				}
 			} catch (error) {
 				throw toExecutionError(error, closedReport);
