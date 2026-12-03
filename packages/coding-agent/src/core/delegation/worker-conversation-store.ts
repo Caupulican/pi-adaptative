@@ -64,6 +64,7 @@ import {
 	workerControlOf,
 } from "../../kernel/worker-control-stamp.ts";
 import type { OrchestrationHome } from "../agent-paths.ts";
+import { type CompactionToolSurface, compactionToolActivationDetails } from "../compaction/compaction-entry-details.ts";
 import {
 	type HostEventDeliveryBinding,
 	HostEventError,
@@ -232,6 +233,7 @@ export interface WorkerConversationRetentionPolicy {
 	maxContextTokens: number;
 	/** Shared compaction's retained recent-context target. Must be lower than the maximum. */
 	keepRecentTokens: number;
+	toolActivationSurface?: CompactionToolSurface;
 	/**
 	 * Below the maximum, whether an early compaction pays for itself now (the same priced early band
 	 * root's session lane has); the history the next request would carry is passed.
@@ -250,7 +252,6 @@ export interface WorkerConversationRetentionPolicy {
 	 */
 	getFailedCompactionUsage?: () => Usage | undefined;
 }
-
 interface WorkerConversationRetentionOutcome {
 	status: "within_limit" | "compacted_verified" | "compacted_deterministic" | "cannot_compact";
 	context: SessionContext;
@@ -1680,7 +1681,7 @@ export class WorkerConversation {
 				result.summary,
 				result.firstKeptEntryId,
 				result.tokensBefore,
-				result.details,
+				compactionToolActivationDetails(sessionManager.getBranch(), result, policy.toolActivationSurface),
 				false,
 				result.usage,
 				result.retention,
@@ -2036,7 +2037,6 @@ export class WorkerConversation {
 		return cloneResumeContext(this.resumeContext);
 	}
 }
-
 function assertRetentionPolicy(policy: WorkerConversationRetentionPolicy): void {
 	if (!Number.isSafeInteger(policy.maxContextTokens) || policy.maxContextTokens < 2) {
 		throw new TypeError("Worker conversation maximum context tokens must be an integer of at least 2.");

@@ -7,6 +7,7 @@
 		"packages/coding-agent/test/compaction-sent-context.test.ts",
 		"packages/coding-agent/test/context-gc-policy-snapshot.test.ts",
 		"packages/coding-agent/test/continuous-chat-provider-history.test.ts",
+		"packages/coding-agent/test/goal-loop-controller.test.ts",
 		"packages/coding-agent/test/repo-tier-and-test-guard.test.ts",
 		"packages/coding-agent/test/request-snapshot-fingerprints.test.ts",
 		"packages/coding-agent/test/session-background-append.test.ts",

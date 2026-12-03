@@ -87,6 +87,7 @@ export interface CompactionVerificationCheckStats {
 
 export interface CompactionDetails {
 	ownerHistory?: { version: 1; records: readonly CompactionOwnerInput[] };
+	activatedTools?: readonly string[];
 	readFiles: string[];
 	modifiedFiles: string[];
 	/** Exact user-owned state carried across iterative compactions. */
@@ -96,7 +97,6 @@ export interface CompactionDetails {
 	verificationGateChecks?: Record<string, CompactionVerificationCheckStats>;
 	deterministicGapFills?: number;
 }
-
 /**
  * Extract file operations from messages and previous compaction entries.
  */

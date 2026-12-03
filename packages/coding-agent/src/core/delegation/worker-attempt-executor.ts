@@ -579,7 +579,6 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 	let firstMailboxPoll = true;
 	let ran = false;
 	let terminalOutput: string | undefined;
-
 	const currentUsage = (): AttemptUsageSnapshot =>
 		attemptUsageFromGatewayUsage(
 			options.toolSurface.gateway?.getUsage() ?? {
@@ -625,6 +624,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		let failedCompactionUsage: Usage | undefined;
 		return {
 			...options.retentionPolicy,
+			toolActivationSurface: { model: options.model, tools: attemptTools },
 			generateVerifiedCompaction: async (preparation: Parameters<typeof compact>[0]) => {
 				const compactionUsage = createEmptyUsage();
 				failedCompactionUsage = compactionUsage;

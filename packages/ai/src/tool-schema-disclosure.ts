@@ -361,6 +361,40 @@ function searchResultTools(plan: ToolSchemaDisclosurePlan, message: ToolResultMe
 	return searchDeferredToolSchemas(plan, message.details.query, message.details.maxResults);
 }
 
+/** A name is an activation carried from a checkpoint, never a provider message. */
+export type ToolActivationEvidence = Message | string;
+
+function activateFrom(
+	plan: ToolSchemaDisclosurePlan,
+	evidence: ToolActivationEvidence,
+	activate: (name: string) => void,
+): Tool[] | undefined {
+	if (typeof evidence === "string") activate(evidence);
+	else if (evidence.role === "assistant") {
+		for (const block of evidence.content) if (block.type === "toolCall") activate(block.name);
+	} else if (evidence.role === "toolResult") {
+		const matches = searchResultTools(plan, evidence);
+		for (const tool of matches ?? []) activate(tool.name);
+		return matches;
+	}
+	return undefined;
+}
+
+/** Collect first-use names with the same search resolution used for provider disclosure. */
+export function collectToolActivationNames(
+	plan: ToolSchemaDisclosurePlan,
+	history: Iterable<ToolActivationEvidence>,
+): Iterable<string> {
+	const names = new Set<string>();
+	const offered = new Set(plan.tools.map((tool) => tool.name));
+	for (const evidence of history) {
+		activateFrom(plan, evidence, (name) => {
+			if (typeof evidence === "string" || offered.has(name)) names.add(name);
+		});
+	}
+	return names;
+}
+
 /** Bounded request telemetry. Only trailing search results belong to this provider round trip. */
 export function measureToolSchemaDisclosureRequest(
 	plan: ToolSchemaDisclosurePlan,
@@ -464,7 +498,7 @@ export function discloseToolSchemas(
 	options: {
 		forcedToolName?: string;
 		appendActivated: boolean;
-		activationHistory?: Iterable<Message>;
+		activationHistory?: Iterable<ToolActivationEvidence>;
 		closing?: ClosingToolDisclosure;
 		captureSearchResults?: boolean;
 	},
@@ -484,22 +518,11 @@ export function discloseToolSchemas(
 	const activate = (name: string): void => {
 		if (plan.deferredToolNames.has(name)) activated.add(name);
 	};
-	/** Activates what one message called or loaded; returns the tools a search result loaded, for its rewrite. */
-	const activateFrom = (message: Message): Tool[] | undefined => {
-		if (message.role === "assistant") {
-			for (const block of message.content) if (block.type === "toolCall") activate(block.name);
-			return undefined;
-		}
-		if (message.role !== "toolResult") return undefined;
-		const matches = searchResultTools(plan, message);
-		for (const tool of matches ?? []) activate(tool.name);
-		return matches;
-	};
 	const closing = options.closing;
 	if (closing) {
 		for (const name of closing.surface.activatedToolNames) activate(name);
 	} else {
-		for (const message of options.activationHistory ?? []) activateFrom(message);
+		for (const evidence of options.activationHistory ?? []) activateFrom(plan, evidence, activate);
 	}
 	let messages: Message[] | undefined;
 	const searchResults: DisclosedSearchResult[] | undefined = options.captureSearchResults ? [] : undefined;
@@ -525,7 +548,7 @@ export function discloseToolSchemas(
 			? message.role === "toolResult"
 				? searchResultTools(plan, message)
 				: undefined
-			: activateFrom(message);
+			: activateFrom(plan, message, activate);
 		if (matches === undefined || message.role !== "toolResult") return;
 		const cached = rewrittenSearchResults.get(message);
 		const rewritten: ToolResultMessage =

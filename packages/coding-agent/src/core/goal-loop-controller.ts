@@ -136,6 +136,7 @@ export class GoalLoopController {
 			throw new Error("Goal continuation maxTurns must be a non-negative safe integer; 0 means unbounded.");
 		}
 		let turnsSubmitted = 0;
+		let emptyRunawayTriggers = 0;
 		const emptyPasses = createEmptyPassRunawayTracker();
 		const hasExplicitTurnLimit = options.maxTurns > 0;
 		const now = options.now ?? Date.now;
@@ -243,16 +244,24 @@ export class GoalLoopController {
 			if (result.submitted) {
 				const endedEmpty = this.deps.endedOnEmptyReply ? this.deps.endedOnEmptyReply() : result.endedEmpty === true;
 				if (emptyPasses.record(endedEmpty)) {
+					emptyRunawayTriggers++;
+					const handlesRunaway = this.deps.onEmptyContinuationRunaway !== undefined;
 					try {
 						this.deps.onEmptyContinuationRunaway?.(consecutiveEmptyRepliesStopInfo(MAX_CONSECUTIVE_EMPTY_TURNS));
-					} finally {
+					} catch (error) {
+						this.deps.recordGoalContinuationFailure(error, passAccounting.goalId);
+						throw error;
+					}
+					afterSnapshot = snapshot();
+					// The first handled strike schedules a recovery pass. A second active snapshot cannot keep looping.
+					if (afterSnapshot.continuation.action === "continue" && (!handlesRunaway || emptyRunawayTriggers >= 2)) {
+						this.deps.recordGoalContinuationFailure(
+							new Error("consecutive empty continuation replies"),
+							passAccounting.goalId,
+						);
 						afterSnapshot = snapshot();
 						if (afterSnapshot.continuation.action === "continue") {
-							this.deps.recordGoalContinuationFailure(
-								new Error("consecutive empty continuation replies"),
-								passAccounting.goalId,
-							);
-							afterSnapshot = snapshot();
+							return { turnsSubmitted, stopReason: "turn_errored", finalSnapshot: afterSnapshot };
 						}
 					}
 					if (afterSnapshot.continuation.action !== "continue") {
@@ -262,7 +271,6 @@ export class GoalLoopController {
 							finalSnapshot: afterSnapshot,
 						};
 					}
-					return { turnsSubmitted, stopReason: "turn_errored", finalSnapshot: afterSnapshot };
 				}
 			}
 			if (hasReachedWallClockBudget()) {

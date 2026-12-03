@@ -1,4 +1,4 @@
-import { isRecord, type Message, type Tool } from "@caupulican/pi-ai";
+import { isRecord, type Tool, type ToolActivationEvidence } from "@caupulican/pi-ai";
 import type { TSchema } from "typebox";
 import type { AgentMessage } from "./types.ts";
 
@@ -11,10 +11,24 @@ import type { AgentMessage } from "./types.ts";
  * This is one request-boundary path for native and text tool protocols.
  */
 
+/** Bound checkpoint metadata for unusually large tool catalogs. */
+export function checkpointToolNames(names: readonly unknown[]): string[] {
+	const unique = new Set<string>();
+	// shortcut: cap checkpoint names at 1,024; revisit if larger tool catalogs are supported.
+	for (const name of names.slice(0, 1_024)) {
+		if (typeof name === "string" && name.length > 0 && name.length <= 128) unique.add(name);
+	}
+	return [...unique];
+}
+
 /** Keep activation in transcript order even when the provider history is a pruned projection. */
-export function* toolActivationHistory(messages: readonly AgentMessage[]): Iterable<Message> {
+export function* toolActivationHistory(messages: readonly AgentMessage[]): Iterable<ToolActivationEvidence> {
 	for (const message of messages) {
 		if (message.role === "assistant" || message.role === "toolResult") yield message;
+		else if (message.role === "compactionSummary" && isRecord(message.details)) {
+			const names = message.details.activatedTools;
+			if (Array.isArray(names)) yield* checkpointToolNames(names);
+		}
 	}
 }
 

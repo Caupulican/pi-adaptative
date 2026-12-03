@@ -7,6 +7,7 @@ import {
 	type ClosingToolDisclosure,
 	discloseToolSchemas,
 	forcedToolChoiceName,
+	type ToolActivationEvidence,
 	type ToolSchemaDisclosureDecision,
 } from "./tool-schema-disclosure.ts";
 import type {
@@ -14,7 +15,6 @@ import type {
 	AssistantMessage,
 	AssistantMessageEvent,
 	Context,
-	Message,
 	Model,
 	ProviderStreamOptions,
 	SimpleStreamOptions,
@@ -144,7 +144,7 @@ export function materializeProviderRequest(
 	context: Context,
 	options: StreamOptions | undefined,
 	model?: Model<Api>,
-	toolActivationHistory?: Iterable<Message>,
+	toolActivationHistory?: Iterable<ToolActivationEvidence>,
 	continuation?: "capture" | ClosingToolDisclosure<ProviderToolSurface>,
 ): MaterializedProviderRequest {
 	const closing = typeof continuation === "object" ? continuation : undefined;

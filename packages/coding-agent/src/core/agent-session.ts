@@ -3614,7 +3614,7 @@ export class AgentSession {
 		safely(() => this._localRuntimeController.dispose());
 		safely(() => this._reflection.dispose());
 		const lanesEnded = Promise.resolve().then(() => this._backgroundLanes.abortInFlightLanes());
-		trackRequired(() => this._runtimeAdmission.settleForClose("background lane release", lanesEnded));
+		trackRequired(() => lanesEnded);
 		safely(() => this._providerRequestRuntime.dispose());
 		safely(() => {
 			this.agent.afterToolCall = undefined;

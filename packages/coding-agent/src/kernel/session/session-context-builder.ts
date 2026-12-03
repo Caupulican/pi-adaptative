@@ -417,6 +417,32 @@ export function retainedEntryIdsBeforeCompaction(path: readonly SessionEntry[]):
 	return retained;
 }
 
+/** The visible prefix through the last row replaced by the checkpoint, in its original disclosure order. */
+export function checkpointActivationPrefix(
+	path: readonly SessionEntry[],
+	checkpoint: Pick<
+		CompactionEntry,
+		"firstKeptEntryId" | "retention" | "coveredThroughEntryId" | "summarizedGapEntryIds" | "scopeStartEntryId"
+	>,
+): AgentMessage[] {
+	const projected: CompactionEntry = {
+		type: "compaction",
+		id: "",
+		parentId: path.at(-1)?.id ?? null,
+		timestamp: "",
+		summary: "",
+		tokensBefore: 0,
+		...checkpoint,
+	};
+	const retained = retainedEntryIdsBeforeCompaction([...path, projected]);
+	const rows = sessionContextItems(path);
+	const scopeIndex = path.findIndex(({ id }) => id === checkpoint.scopeStartEntryId);
+	const beforeScope = new Set(path.slice(0, Math.max(0, scopeIndex)).map(({ id }) => id));
+	const scoped = rows.filter(({ entry }) => !beforeScope.has(entry.id));
+	const end = scoped.findLastIndex(({ entry }) => entry.type === "compaction" || !retained.has(entry.id)) + 1;
+	return scoped.slice(0, end).map(({ message }) => message);
+}
+
 /**
  * Build the session context from entries using tree traversal.
  * If leafId is provided, walks from that entry to root.

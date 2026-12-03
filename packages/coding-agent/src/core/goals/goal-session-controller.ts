@@ -199,7 +199,7 @@ export class GoalSessionController {
 			notifyContinuationEvaluated: async (snapshot) => {
 				await this.evaluateShadowRoute(snapshot.continuation.action);
 			},
-			onEmptyContinuationRunaway: (info) => this.deps.onEmptyContinuationRunaway?.(info),
+			onEmptyContinuationRunaway: deps.onEmptyContinuationRunaway?.bind(deps),
 		});
 	}
 

@@ -206,7 +206,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `foreground-lifecycle-controller.ts` | no | (no header comment) |
 | `foreground-recovery-controller.ts` | no | (no header comment) |
 | `foreground-terminal-handoff-controller.ts` | no | (no header comment) |
-| `goal-loop-controller.ts` | no | Goal auto-continuation loop. |
+| `goal-loop-controller.ts` | yes | Goal auto-continuation loop. |
 | `human-input-controller.ts` | no | (no header comment) |
 | `live-reload-custody.ts` | no | Publishes live prompt and tool changes through cache custody at a safe foreground boundary. |
 | `local-prefix-warm-controller.ts` | no | Best-effort, preemptible standing-prefix warmup for loopback OpenAI-compatible models. |
@@ -233,5 +233,5 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `tool-gate-controller.ts` | no | Agent tool-call gate: model-router escalation, autonomy gating, extension tool hooks, and the untrusted-content output boundary. |
 | `tool-protocol-controller.ts` | no | (no header comment) |
 
-52 modules, 0 with a test file of the same name.
+52 modules, 1 with a test file of the same name.
 

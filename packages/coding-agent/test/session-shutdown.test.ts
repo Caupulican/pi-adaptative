@@ -1,5 +1,12 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getModel } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
+import { AuthStorage } from "../src/core/auth-storage.ts";
+import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { RuntimeGenerationAdmission } from "../src/core/runtime-generation-admission.ts";
+import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionRuntimeAdmissionController } from "../src/core/session-runtime-admission-controller.ts";
 import {
 	CLOSING_RUN_SETTLE_MS,
@@ -9,7 +16,65 @@ import {
 	waitForProcessRuntimeShutdown,
 	watchSessionActivation,
 } from "../src/core/session-shutdown.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
 import { SIGNAL_SHUTDOWN_DEADLINE_MS } from "../src/modes/interactive/signal-lifecycle.ts";
+
+it("still reports the worker settlement failure after the independent producer grace expires", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-shutdown-fixture-"));
+	const agentDir = join(cwd, "agent");
+	const settingsManager = SettingsManager.inMemory({
+		memorySystem: "okf",
+		systemOne: { enabled: false },
+		proactivity: { enabled: false },
+		autoLearn: { enabled: false },
+	});
+	const resourceLoader = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager,
+		installMissingPackages: false,
+		noExtensions: true,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+	});
+	try {
+		await resourceLoader.reload();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader,
+			model: getModel("openai", "gpt-4.1"),
+			authStorage: AuthStorage.inMemory({ openai: { type: "api_key", key: "synthetic-shutdown-fixture" } }),
+		});
+		const workerSettlement = Promise.withResolvers<void>();
+		const failure = new Error("Worker fixture attempt physical settlement timed out after 5000ms");
+		const closeLanes = session.backgroundLanes.abortInFlightLanes.bind(session.backgroundLanes);
+		const abort = vi
+			.spyOn(session.backgroundLanes, "abortInFlightLanes")
+			.mockImplementation(() => Promise.all([closeLanes(), workerSettlement.promise]).then(() => undefined));
+		const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		try {
+			const disposal = session.disposeAndWait();
+			const rejected = expect(disposal).rejects.toBe(failure);
+			await vi.advanceTimersByTimeAsync(CLOSING_RUN_SETTLE_MS + 1);
+			expect(abort).toHaveBeenCalledOnce();
+			workerSettlement.reject(failure);
+			await rejected;
+		} finally {
+			workerSettlement.resolve();
+			vi.useRealTimers();
+			await session.disposeAndWait().catch(() => undefined);
+			abort.mockRestore();
+			warning.mockRestore();
+		}
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
 
 it("shares the quit grace across stalled producers and still closes the consumers", async () => {
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });

@@ -7,7 +7,7 @@
  * established regression seams.
  */
 
-import type { Api, Context, Message, Model, SimpleStreamOptions } from "@caupulican/pi-ai";
+import type { Api, Context, Model, SimpleStreamOptions, ToolActivationEvidence } from "@caupulican/pi-ai";
 import { materializeProviderRequest } from "@caupulican/pi-ai/stream";
 import {
 	assessCompactionNeed,
@@ -135,7 +135,7 @@ export function sessionLaneSummarizerRequest(input: {
 	sessionId: string;
 }): StructuredCompactionRequest | undefined {
 	if (!sameCacheLane(input.compactionModel, input.sessionModel)) return undefined;
-	const materialize = (context: Context, activationHistory?: Iterable<Message>) =>
+	const materialize = (context: Context, activationHistory?: Iterable<ToolActivationEvidence>) =>
 		materializeProviderRequest(
 			context,
 			{ textToolCallProtocol: input.textToolCallProtocol },
@@ -155,6 +155,7 @@ export function sessionLaneSummarizerRequest(input: {
 		input.lastSent,
 		input.compactionModel,
 		input.liveMessages,
+		context,
 		(newer) => materialize({ ...(input.lastSent?.context ?? {}), messages: convertToLlm([...newer]) }).messages,
 	);
 	return {
@@ -169,9 +170,16 @@ function extendSentContext(
 	sent: LastSentRequest | undefined,
 	model: Model<Api>,
 	live: readonly AgentMessage[],
+	current: Context,
 	materializeNewer: (newer: readonly AgentMessage[]) => Context["messages"],
 ): Context | undefined {
 	if (!sent || !sameCacheLane(sent.model, model)) return undefined;
+	// A reusable message prefix cannot carry old instructions or grants into the summarizer.
+	if (
+		(sent.context.systemPrompt ?? "") !== (current.systemPrompt ?? "") ||
+		JSON.stringify(sent.context.tools ?? []) !== JSON.stringify(current.tools ?? [])
+	)
+		return undefined;
 	try {
 		sent.assertSourceBranch?.();
 	} catch {

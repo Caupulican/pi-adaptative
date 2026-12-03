@@ -41,6 +41,7 @@ import type { AgentMessage, ThinkingLevel } from "../kernel/types.ts";
 import { combineUsage } from "../kernel/usage.ts";
 import { MaintenanceUsageRetentionError, type UsageComponent } from "../kernel/usage-components.ts";
 import { formatNoModelSelectedMessage } from "./auth-guidance.ts";
+import { compactionToolActivationDetails } from "./compaction/compaction-entry-details.ts";
 import { compactionCallOrigin } from "./compaction/compaction-spend.ts";
 import {
 	compactionCauseWords,
@@ -788,7 +789,6 @@ export class CompactionController {
 		const start = resolveContinuousChatTurnStart(scope.turn, messages);
 		return "error" in start ? undefined : messages.slice(start.index);
 	}
-
 	hasCompactableHistory(): boolean {
 		const settings = this.deps.getAdaptedSettings();
 		const scope = this.compactionScope();
@@ -800,7 +800,6 @@ export class CompactionController {
 		this.compactableHistory = { key, value };
 		return value;
 	}
-
 	isRunning(): boolean {
 		return (
 			this.manualAbortController !== undefined ||
@@ -808,7 +807,6 @@ export class CompactionController {
 			this.autoRunPromise !== undefined
 		);
 	}
-
 	private buildExecutionOptions(
 		preparation: CompactionPreparation,
 		compactionModel: Model<Api>,
@@ -2705,7 +2703,6 @@ export class CompactionController {
 					: result,
 		};
 	}
-
 	private async applyResult(result: CompactionResult, fromExtension: boolean): Promise<string> {
 		// The one commit point of every compaction path: a result that arrives after the session closed (an extension's
 		// `session_before_compact` handler that was still running across the quit) is cancelled here and writes nothing.
@@ -2728,9 +2725,13 @@ export class CompactionController {
 				usage: combineUsage(...received.map((component) => component.usage)),
 				...(this.deps.recordMaintenanceUsage ? { usageReceiptOwned: true as const } : {}),
 			};
-		if (this.deps.decorateCompactionDetails) {
-			applied = { ...applied, details: this.deps.decorateCompactionDetails(applied.details) };
-		}
+		if (this.deps.decorateCompactionDetails) applied.details = this.deps.decorateCompactionDetails(applied.details);
+		const sessionModel = this.deps.getModel();
+		applied.details = compactionToolActivationDetails(
+			this.deps.sessionManager.getBranch(),
+			{ ...applied, scopeStartEntryId },
+			{ model: sessionModel, tools: this.deps.agent.state.tools },
+		);
 		const sessionFile = this.deps.sessionManager.getSessionFile();
 		if (applied.retention?.mode === "original-user" && sessionFile) {
 			const transcriptPointer = `Full pre-compaction transcript: ${sessionFile}`;
@@ -2796,7 +2797,6 @@ export class CompactionController {
 		const turnFloor = scope.kind === "turn" ? this.turnRequestFloorTokens() : undefined;
 		const liveTokensAfter =
 			turnFloor !== undefined ? turnFloor + messageTokensAfter : this.measureLiveContextTokens();
-		const sessionModel = this.deps.getModel();
 		if (sessionModel && messageTokensBefore > 0) {
 			this.deps.recordCompactionOutcome?.({
 				model: sessionModel,

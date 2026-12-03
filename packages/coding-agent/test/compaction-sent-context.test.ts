@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import {
 	type Api,
 	type AssistantMessage,
@@ -5,13 +6,18 @@ import {
 	createEmptyUsage,
 	DEFAULT_RESIDENT_TOOL_SCHEMA_TOKENS,
 	type Model,
+	TOOL_SCHEMA_SEARCH_DETAILS_KIND,
 	TOOL_SCHEMA_SEARCH_NAME,
 	type Tool,
+	type ToolResultMessage,
 } from "@caupulican/pi-ai";
 import { materializeProviderRequest } from "@caupulican/pi-ai/stream";
 import { Type } from "typebox";
 import { expect, it } from "vitest";
+import { PromptPrefixMonitor } from "../src/core/cache-trace.ts";
+import { compactionToolActivationDetails } from "../src/core/compaction/compaction-entry-details.ts";
 import { type LastSentRequest, sessionLaneSummarizerRequest } from "../src/core/compaction-support.ts";
+import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import {
 	advanceMessageContentRevision,
@@ -19,6 +25,9 @@ import {
 	immutableHistoryMessage,
 	withMessageSource,
 } from "../src/kernel/message-revision.ts";
+import { convertToLlm } from "../src/kernel/messages.ts";
+import { toolActivationHistory } from "../src/kernel/provider-tool-projection.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
 
 const model: Model<Api> = {
@@ -70,7 +79,16 @@ it("preserves activated grants when a same-lane summarizer loses the activating 
 		timestamp: 1,
 	};
 	const kept = { role: "user", content: "Keep this evidence.", timestamp: 2 } as const;
-	const liveMessages = [call, kept];
+	const search: ToolResultMessage = {
+		role: "toolResult",
+		toolName: TOOL_SCHEMA_SEARCH_NAME,
+		toolCallId: "fixture-search",
+		content: [{ type: "text", text: "Search result" }],
+		details: { kind: TOOL_SCHEMA_SEARCH_DETAILS_KIND, query: "select:deferred_0", maxResults: 1 },
+		isError: false,
+		timestamp: 1,
+	};
+	const liveMessages = [search, call, kept];
 	const summarize = (grants: Tool[]) =>
 		sessionLaneSummarizerRequest({
 			compactionModel: model,
@@ -83,13 +101,59 @@ it("preserves activated grants when a same-lane summarizer loses the activating 
 			textToolCallProtocol: undefined,
 			sessionId: "foreground",
 		})!.context;
-	const foreground = materializeProviderRequest({ messages: liveMessages, tools }, undefined, model).context;
-	expect(foreground.tools?.at(-1)?.name).toBe("worktree_sync");
+	const send = (messages: AgentMessage[], grants = tools) =>
+		materializeProviderRequest(
+			{ systemPrompt: "Summarize.", messages: convertToLlm(messages), tools: grants },
+			undefined,
+			model,
+			toolActivationHistory(messages),
+		).context;
+	const foreground = send(liveMessages);
+	expect(foreground.tools?.slice(-2).map(({ name }) => name)).toEqual(["deferred_0", "worktree_sync"]);
 	expect(summarize(tools).tools).toEqual(foreground.tools);
 	expect(summarize(tools).messages).toEqual([kept]);
 	expect(summarize(tools.filter(({ name }) => name !== "worktree_sync")).tools?.map(({ name }) => name)).not.toContain(
 		"worktree_sync",
 	);
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
+	manager.appendMessage(search);
+	manager.appendMessage(call);
+	let firstKeptEntryId = manager.appendMessage(kept);
+	const checkpoint = () => {
+		const details = compactionToolActivationDetails(
+			manager.getBranch(),
+			{ firstKeptEntryId, details: { activatedTools: ["deferred_1"] } },
+			{ model, tools },
+		);
+		expect(details).toEqual({ activatedTools: ["deferred_0", "worktree_sync"] });
+		manager.appendCompaction("Fixture checkpoint", firstKeptEntryId, 100, details);
+		return send(manager.buildSessionContext().messages);
+	};
+	const continued = checkpoint();
+	const monitor = new PromptPrefixMonitor();
+	const request = { sessionId: "fixture", conversationId: undefined, lineage: undefined };
+	expect(monitor.check(model, foreground, request)).toBeUndefined();
+	expect(monitor.check(model, continued, request)).toBeUndefined();
+	expect(continued.tools).toEqual(foreground.tools);
+	expect(continued.messages.map(({ role }) => role)).toEqual(["user", "user"]);
+	firstKeptEntryId = manager.appendMessage({ ...kept, content: "Later evidence." });
+	expect(checkpoint().tools).toEqual(foreground.tools);
+	const grants = tools.filter(({ name }) => name !== "worktree_sync");
+	const postCompaction = manager.buildSessionContext().messages;
+	expect(send(postCompaction, grants).tools?.map(({ name }) => name)).not.toContain("worktree_sync");
+	expect(
+		sessionLaneSummarizerRequest({
+			compactionModel: model,
+			sessionModel: model,
+			systemPrompt: "Summarize.",
+			tools: grants,
+			messagesToSummarize: [kept],
+			liveMessages: postCompaction,
+			lastSent: { model, context: continued, sourceMessages: postCompaction },
+			textToolCallProtocol: undefined,
+			sessionId: "foreground",
+		})?.sentContext,
+	).toBeUndefined();
 });
 
 it("extends the accepted prefix through its immediate immutable source only while the branch and revision match", () => {
@@ -99,7 +163,7 @@ it("extends the accepted prefix through its immediate immutable source only whil
 	let sameBranch = true;
 	const sent: LastSentRequest = {
 		model,
-		context: { messages: [raw] },
+		context: { systemPrompt: "Summarize.", messages: [raw] },
 		sourceBoundary: { count: 1, last: acceptedLast },
 		assertSourceBranch: () => {
 			if (!sameBranch) throw new Error("The branch changed.");
@@ -126,7 +190,7 @@ it("drops compaction reuse for an earlier published edit with the same last row"
 	const isCurrent = capturePublishedMessagePrefix(() => agent.state.messages, 2);
 	const sent: LastSentRequest = {
 		model,
-		context: { messages: [{ ...first }, { ...last }] },
+		context: { systemPrompt: "Summarize.", messages: [{ ...first }, { ...last }] },
 		sourceBoundary: { count: 2, last: lastSnapshot },
 		assertSourceBranch: () => {
 			if (!isCurrent()) throw new Error("The accepted provider request prefix changed.");

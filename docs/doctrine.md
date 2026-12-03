@@ -92,7 +92,9 @@ the same granted surface and history. A text tool protocol loads deferred defini
 search results without changing its primer. Workers with a harness catalog of at most three
 deferred tools keep their granted declarations eager and omit the synthetic search tool.
 A same-lane compaction reads tool activations from the live transcript even when its summarized
-messages are pruned. The current grants still decide which declarations it can send.
+messages are pruned. The checkpoint carries ordered activations from the replaced history across
+resume. Current grants decide which declarations it can send. A summarizer reuses a sent prefix
+only while the live instructions and tool declarations match.
 Enforced by: packages/coding-agent/test/request-snapshot-fingerprints.test.ts; packages/coding-agent/test/worker-conversation-cache-retention.test.ts; packages/coding-agent/test/compaction-sent-context.test.ts
 
 **Worker cache routing is shared independently of transcript ownership.** Sibling workers share
@@ -1316,6 +1318,7 @@ Enforced by: packages/coding-agent/src/core/autonomy/test-execution-guard.ts; pa
 is 20 seconds. Independent teardown starts immediately, and non-critical session resource stops
 run concurrently within five seconds. The input and mutation wait has its own five-second budget.
 An admitted runtime mutation retains its extension runner and resource loader until it settles.
+Worker shutdown reports the result of its own bounded settlement directly to the session.
 Cleanup started after an in-time producer join keeps its own completion barriers. Context storage
 waits for its users independently of runtime teardown. A slow memory close keeps its usage consumer,
 and the session bundle is released after physical settlement
@@ -1344,8 +1347,8 @@ Enforced by: packages/coding-agent/src/core/learning/agents-md-stewardship.ts; p
 **Skill repair hard-rejects ephemeral session/temp leaks and surfaces sizing advisories.** `repairSkillFile` rejects embedded session UUIDs/identifiers (except explicit placeholder UUIDs) and OS temp-directory paths, returns front-loaded trigger-cue (>240 chars) and conciseness (>150 lines) warnings, and propagates them through `skill` tool results and AutoLearn reports.
 Enforced by: packages/coding-agent/src/core/skill-repair.ts; packages/coding-agent/src/core/tools/skill.ts; packages/coding-agent/src/core/learning/auto-learn-proposals.ts; packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts
 
-**Consecutive empty/reasoning-only replies halt runaways without worker-to-root goal hijacking.** `EmptyTurnTracker` stops the agent loop after two consecutive non-error turns with neither visible non-commentary text nor tool calls (resetting on intermediate `error`/`aborted` turns), `GoalLoopController` bounds consecutive empty continuation passes, and isolated child completions never invoke foreground goal recovery.
-Enforced by: packages/coding-agent/src/kernel/reliability/empty-turn-guard.ts; packages/coding-agent/src/kernel/agent-loop.ts; packages/coding-agent/src/core/reflection-controller.ts; packages/coding-agent/src/core/goal-loop-controller.ts; packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts
+**Consecutive empty/reasoning-only replies halt runaways without worker-to-root goal hijacking.** `EmptyTurnTracker` stops the agent loop after two consecutive non-error turns with neither visible non-commentary text nor tool calls (resetting on intermediate `error`/`aborted` turns), and isolated child completions never invoke foreground goal recovery. The legacy continuation loop allows one recovery strike and records a failure if the handler is absent or a second strike still leaves the goal active.
+Enforced by: packages/coding-agent/src/kernel/reliability/empty-turn-guard.ts; packages/coding-agent/src/kernel/agent-loop.ts; packages/coding-agent/src/core/reflection-controller.ts; packages/coding-agent/src/core/goal-loop-controller.ts; packages/coding-agent/test/goal-loop-controller.test.ts; packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts
 
 **Worker wall-clock timeouts distinguish `infra_degraded` from task exhaustion.** `RunInfraDegradationTracker` records retry backoff waits and stream stalls (`worker-provider-backoff.ts`, `retry-controller.ts`, `watchdogs.ts`), reclassifies timeouts meeting the lost-time floor/ratio to `infra_degraded` (`provider_transient` -> E5b escalation), emits `autonomy.infra_degraded` telemetry, and aligns bounded `read` continuation `offset=<N>` hints strictly with retained newlines inside the 8 KB byte cap.
 Enforced by: packages/coding-agent/src/kernel/reliability/infra-degradation.ts; packages/coding-agent/src/core/delegation/worker-provider-backoff.ts; packages/coding-agent/src/core/delegation/worker-runner.ts; packages/coding-agent/src/core/tools/read-operation-context.ts; packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts
