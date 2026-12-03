@@ -373,7 +373,7 @@ adds 74 characters to the original 190-character projection. The disclosure esti
 at four characters per token. Wave C's aggregate ceiling is 7,105. Same-turn `assign`, batch status
 by group ID, and enriched `wait_many` results require no input schema growth. The public web
 tools add narrowly scoped allowances: `web_search` projects 612 characters (153 tokens), the
-`webfetch` batch and navigation expansion adds 276 characters (69 tokens), and the two names
+`webfetch` batch, query, and navigation expansion stays within 276 characters (69 tokens), and the two names
 in the delegate worker tool enum pattern add 20 characters (5 tokens). The aggregate ceiling
 is 7,332. The unchanged 4,500-token base subtotal retains the original 73-token `webfetch`
 surface and excludes only the measured web additions. Both web tools require HTTP authority

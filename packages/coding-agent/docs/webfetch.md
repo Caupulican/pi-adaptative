@@ -22,13 +22,14 @@ Pi rejects credentials embedded in URLs. Fetching pages uses no cookies, authori
 
 ## Reading pages
 
-`format` accepts `markdown` (the default), `text`, or `html`. Markdown converts headings, links, code, and GitHub-flavored tables. HTML conversion selects the main readable content by default. Set `extractMain` to `false` to keep surrounding page text. When recursive conversion exceeds its complexity budget, Pi returns a linear text extract with a notice. Raw HTML is returned as data. A missing or invalid charset falls back to UTF-8.
+`format` accepts `markdown` (the default), `text`, or `html`. Markdown converts headings, links, code, and GitHub-flavored tables while removing navigation, forms, inline SVG/canvas chrome, tracking images, same-page heading `#` permalink noise, and elements hidden by supported inline attributes (`hidden`, `aria-hidden="true"`, or inline literal `display`/`visibility` declarations with `!important` cascade; external stylesheets, CSS escapes, and unsupported values are not treated as visible overrides). JSON responses are stream-formatted with 2-space indentation while preserving exact numeric tokens and duplicate keys when both input and formatted output fit within 512 KiB and 64 nesting levels (larger or deeply nested payloads remain raw). Set `extractMain` to `false` to retain surrounding chrome while still pruning scripts, active content, and recognized inline hidden elements. When recursive conversion exceeds its complexity budget, Pi falls back to a linear text extract of the visible text with a notice. Raw HTML is returned as data. A missing or invalid charset falls back to UTF-8.
 
 The downloaded body is capped at 5 MiB, including expanded HTTP content. For supported unencrypted PDFs, Pi extracts text from plain and Flate-compressed streams within separate decompression and text limits. Scanned pages, custom font mappings, and unsupported PDF filters may yield incomplete or empty text.
 
-- `outline: true` lists headings and offsets for Markdown or text. The result reports when the outline exceeds its heading or byte limit.
-- `section` matches a heading name and returns that section through its next peer or parent heading.
-- `cursor` resumes at the absolute character offset in the converted output. Use the returned `nextCursor` with the same conversion and section options.
+- `query` is a focused excerpt view that ranks headings and bounded passages up front within the response byte budget, returning an outline + lead fallback on miss. Use `section` or plain `cursor` for sequential reading.
+- `outline: true` lists headings and offsets for Markdown or text (up to 100 entries in the outline, and up to 16,384 indexed headings for section lookup, reporting when a limit is hit).
+- `section` matches a heading name (exact, prefix, or substring) and returns that section through its next peer or parent heading; missing sections return bounded available headings inside the fenced tool output.
+- `cursor` resumes at the absolute UTF-16 code-unit offset in the converted output, snapped to clean line boundaries. Use the returned `nextCursor` with the same conversion and section options.
 
 Long results return a bounded page and can link a session artifact. Complete navigation results stay inline. The session frames web text as untrusted on direct calls and through Code Mode. Artifact retrieval applies the same trust classification to saved web content.
 

@@ -99,7 +99,7 @@ it("keeps the projected root schema within the delegate, base and aggregate doct
 				properties: Record<string, unknown>;
 				required?: string[];
 			};
-			for (const field of ["urls", "extractMain", "outline", "section", "cursor"])
+			for (const field of ["urls", "extractMain", "outline", "section", "cursor", "query"])
 				delete fetchParameters.properties[field];
 			fetchParameters.required = ["url"];
 			const legacyFetchCharacters = schemaCharacters([{ ...webfetch, description: "Fetch a public web page" }]);

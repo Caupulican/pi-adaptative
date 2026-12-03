@@ -8,7 +8,7 @@ import type { ToolDefinition } from "../extensions/types.ts";
 import { utf8PrefixByBytes } from "../util/bounded-value.ts";
 import { MAX_WEB_TIMEOUT_SECONDS, PublicWebClient } from "../web/public-web-client.ts";
 import { convertWebContentDegrading } from "../web/web-content.ts";
-import { projectWebPage } from "../web/web-page.ts";
+import { projectWebPage, SectionNotFoundError, validateWebPageOptions } from "../web/web-page.ts";
 import { extractWebPdf } from "../web/web-pdf.ts";
 import { createConcurrencyLimiter } from "./search-tool-runtime.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -19,7 +19,7 @@ const webFetchSchema = Type.Object({
 	format: Type.Optional(Type.Union([Type.Literal("markdown"), Type.Literal("text"), Type.Literal("html")])),
 	timeout: Type.Optional(
 		Type.Number({
-			description: "Timeout per URL in seconds (default 30)",
+			description: "Seconds",
 			exclusiveMinimum: 0,
 			maximum: MAX_WEB_TIMEOUT_SECONDS,
 		}),
@@ -29,6 +29,7 @@ const webFetchSchema = Type.Object({
 	outline: Type.Optional(Type.Boolean()),
 	section: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
 	cursor: Type.Optional(Type.Integer({ minimum: 0 })),
+	query: Type.Optional(Type.String({ maxLength: 512 })),
 });
 export type WebFetchInput = Static<typeof webFetchSchema>;
 export interface WebFetchDetails {
@@ -63,17 +64,18 @@ export function createWebFetchToolDefinition(
 		label: "webfetch",
 		readOnly: true,
 		description:
-			"Fetch public HTTP(S) pages or PDFs. Use url or up to eight urls. Markdown is the default. Set extractMain false for the full page. Use outline, section, or the returned cursor to navigate long pages.",
-		promptSnippet: "Fetch public pages with url or urls; use outline, section, cursor",
+			"Fetch pages or PDFs (url or up to 8 urls). Markdown default. Use query, outline, section, or cursor for long pages.",
+		promptSnippet: "Fetch public pages/PDFs",
 		parameters: webFetchSchema,
 		async execute(toolCallId, input, signal) {
-			const { format = "markdown", timeout, outline, section, cursor, extractMain } = input;
+			const { format = "markdown", timeout, outline, section, cursor, extractMain, query } = input;
 			if (!["markdown", "text", "html"].includes(format)) throw new Error("Invalid WebFetch format");
 			if ((input.url === undefined) === (input.urls === undefined)) throw new Error("Supply url or urls");
 			const urls = input.urls ?? [input.url!];
 			if (urls.length < 1 || urls.length > 8) throw new Error("Supply one to eight URLs");
-			const navigating = outline === true || section !== undefined || cursor !== undefined;
-			if ((outline || section !== undefined) && format === "html")
+			validateWebPageOptions({ outline, section, cursor, query });
+			const navigating = outline === true || section !== undefined || cursor !== undefined || query !== undefined;
+			if ((outline || section !== undefined || query !== undefined) && format === "html")
 				throw new Error("Use markdown or text for heading navigation");
 			const accept =
 				format === "html"
@@ -88,10 +90,33 @@ export function createWebFetchToolDefinition(
 					? { content: pdf.content || "No supported PDF text found.", degraded: false }
 					: convertWebContentDegrading(result.text, result.contentType, format, result.url, { extractMain });
 				signal?.throwIfAborted();
-				const page =
-					navigating || Buffer.byteLength(converted.content) > maxBytes
-						? projectWebPage(converted.content, input, maxBytes)
-						: undefined;
+				const source = input.urls ? utf8PrefixByBytes(result.url, 512) : result.url;
+				let page: ReturnType<typeof projectWebPage> | undefined;
+				try {
+					page =
+						navigating || Buffer.byteLength(converted.content) > maxBytes
+							? projectWebPage(converted.content, input, maxBytes)
+							: undefined;
+				} catch (error) {
+					if (!(error instanceof SectionNotFoundError)) throw error;
+					const statusLine = error.indexTruncated
+						? "[Section not found; heading index reached limit and later headings were omitted.]"
+						: "[Section not found]";
+					const headingsText = error.availableHeadings.length
+						? `\n\nAvailable headings:\n${error.availableHeadings.map((heading) => `- ${heading}`).join("\n")}`
+						: "";
+					const fullBody = `${statusLine}${headingsText}`;
+					const body = utf8PrefixByBytes(fullBody, maxBytes);
+					return {
+						text: `Source: ${source}\n\n${body}`,
+						details: {
+							url: result.url,
+							contentType: result.contentType,
+							bytes: result.bytes,
+							truncated: error.indexTruncated || body.length < fullBody.length,
+						},
+					};
+				}
 				const packed =
 					!page || (page.truncated && !outline)
 						? packToolOutput(
@@ -108,9 +133,10 @@ export function createWebFetchToolDefinition(
 							)
 						: undefined;
 				if (input.urls && packed?.artifactId) batchArtifacts.add(packed?.artifactId);
-				const notice = [
+				const coreNotices = [
 					converted.degraded ? "[HTML exceeded the conversion budget; plain-text extract of the same page.]" : "",
 					pdf?.limited ? "[PDF extraction reached its safety limit. Text is partial.]" : "",
+					page?.indexTruncated ? "[Heading index reached limit; later headings omitted.]" : "",
 					outline && page?.truncated ? "[Heading outline truncated. Use section or cursor to continue.]" : "",
 					page?.nextCursor !== undefined ? `Next cursor: ${page.nextCursor} of ${page.totalChars} characters` : "",
 					packed?.artifactId
@@ -122,6 +148,12 @@ export function createWebFetchToolDefinition(
 					.filter(Boolean)
 					.map((line) => `\n${line}`)
 					.join("");
+				const envelopeRemaining = Math.max(0, 1024 - Buffer.byteLength(`Source: ${source}\n\n${coreNotices}`));
+				const clippedAmbiguity =
+					page?.ambiguityNote && envelopeRemaining >= 40
+						? `\n${utf8PrefixByBytes(page.ambiguityNote, envelopeRemaining - 1)}`
+						: "";
+				const notice = `${clippedAmbiguity}${coreNotices}`;
 				const details: WebFetchDetails = {
 					url: result.url,
 					contentType: result.contentType,
@@ -130,7 +162,6 @@ export function createWebFetchToolDefinition(
 					artifactId: packed?.artifactId,
 					...(page ? { nextCursor: page.nextCursor, totalChars: page.totalChars } : {}),
 				};
-				const source = input.urls ? utf8PrefixByBytes(result.url, 768) : result.url;
 				return {
 					text: `Source: ${source}\n\n${page?.content ?? packed?.content ?? converted.content}${notice}`,
 					details,

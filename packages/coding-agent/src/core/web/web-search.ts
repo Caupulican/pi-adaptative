@@ -2,6 +2,7 @@
 import { createConcurrencyLimiter } from "../tools/search-tool-runtime.ts";
 import { sharedWebCache, type WebCache } from "./web-cache.ts";
 import { convertWebContent } from "./web-content.ts";
+import { safeSlicePrefix } from "./web-page.ts";
 import type { WebSearchHit, WebSearchProvider, WebSearchQuery } from "./web-search-providers.ts";
 
 export interface WebSearchInput {
@@ -50,6 +51,10 @@ function matchesDomain(hostname: string, names: readonly string[]): boolean {
 	return names.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`));
 }
 
+function normalizedHost(url: URL): string {
+	return url.hostname.replace(/\.$/u, "").toLowerCase();
+}
+
 function normalizedHit(hit: WebSearchHit, input: WebSearchQuery, cutoff?: number): WebSearchHit | undefined {
 	if (hit.url.length > 2048) return undefined;
 	let url: URL;
@@ -59,31 +64,93 @@ function normalizedHit(hit: WebSearchHit, input: WebSearchQuery, cutoff?: number
 		return undefined;
 	}
 	if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return undefined;
-	const hostname = url.hostname.replace(/\.$/u, "");
+	const hostname = normalizedHost(url);
 	if (
 		matchesDomain(hostname, input.excludeDomains) ||
 		(input.includeDomains.length && !matchesDomain(hostname, input.includeDomains))
 	)
 		return undefined;
 	const date = hit.publishedDate ? Date.parse(hit.publishedDate) : NaN;
-	if (cutoff !== undefined && (!Number.isFinite(date) || date < cutoff)) return undefined;
+	const maxAllowedDate = Date.now() + 86_400_000;
+	if (cutoff !== undefined && (!Number.isFinite(date) || date < cutoff || date > maxAllowedDate)) return undefined;
 	url.hash = "";
 	for (const key of [...url.searchParams.keys()]) {
 		if (/^(utm_|fbclid$|gclid$)/iu.test(key)) url.searchParams.delete(key);
 	}
 	const display = (value: string, limit: number) =>
-		convertWebContent(value.slice(0, limit * 4), "text/html", "text", url.href, { extractMain: false })
-			.replace(/\s+/gu, " ")
-			.trim()
-			.slice(0, limit);
+		safeSlicePrefix(
+			convertWebContent(safeSlicePrefix(value, limit * 4), "text/html", "text", url.href, { extractMain: false })
+				.replace(/\s+/gu, " ")
+				.replace(/(?:\s*\.\.\.\s*){2,}/gu, " ... ")
+				.trim(),
+			limit,
+		);
 	const title = display(hit.title, 240);
 	if (!title) return undefined;
 	return {
 		title,
 		url: url.href,
-		snippet: display(hit.snippet, 640),
+		snippet: display(hit.snippet, 800),
 		...(Number.isFinite(date) ? { publishedDate: new Date(date).toISOString() } : {}),
 	};
+}
+
+function rankAndDiversifyResults(entries: readonly WebSearchResult[], queries: readonly string[]): WebSearchResult[] {
+	if (entries.length === 0) return [];
+	const tokens = [
+		...new Set(
+			(
+				queries
+					.join(" ")
+					.toLowerCase()
+					.match(/[\p{L}\p{N}][\p{L}\p{N}._/-]*/gu) ?? []
+			).filter((token) => token.length >= 2 || /[^\x00-\x7f]/u.test(token)),
+		),
+	].slice(0, 16);
+	const now = Date.now();
+	const recentCutoff = now - 90 * 86_400_000;
+	const maxAllowedDate = now + 86_400_000;
+	const scored = entries.map((entry, index) => {
+		const title = entry.title.toLowerCase();
+		const snippet = entry.snippet.toLowerCase();
+		let path = "";
+		let host = "";
+		try {
+			const parsed = new URL(entry.url);
+			host = normalizedHost(parsed);
+			path = parsed.pathname.toLowerCase();
+		} catch {
+			// URL was already validated by normalizedHit.
+		}
+		let relevance = 0;
+		for (const token of tokens) {
+			if (title.includes(token)) relevance += 2.5;
+			if (snippet.includes(token)) relevance += 1;
+			if (path.includes(token)) relevance += 0.5;
+		}
+		const published = entry.publishedDate ? Date.parse(entry.publishedDate) : NaN;
+		const recency = Number.isFinite(published) && published >= recentCutoff && published <= maxAllowedDate ? 0.5 : 0;
+		return { entry, host, index, score: relevance > 0 ? relevance + recency : 0 };
+	});
+	scored.sort((a, b) => b.score - a.score || a.index - b.index);
+	const primary: WebSearchResult[] = [];
+	const overflow: WebSearchResult[] = [];
+	const unmatched: WebSearchResult[] = [];
+	const hostCounts = new Map<string, number>();
+	for (const { entry, host, score } of scored) {
+		if (score <= 0) {
+			unmatched.push(entry);
+			continue;
+		}
+		const seen = hostCounts.get(host) ?? 0;
+		if (seen < 2) {
+			hostCounts.set(host, seen + 1);
+			primary.push(entry);
+		} else {
+			overflow.push(entry);
+		}
+	}
+	return [...primary, ...overflow, ...unmatched];
 }
 
 export async function searchWeb(
@@ -163,11 +230,13 @@ export async function searchWeb(
 	const results = new Map<string, WebSearchResult>();
 	const failures = new Map<string, SearchFailure>();
 	for (const { value, cached } of batches) {
-		for (const item of value.results) if (!results.has(item.url)) results.set(item.url, { ...item, cached });
+		for (const item of value.results) {
+			if (!results.has(item.url)) results.set(item.url, { ...item, cached });
+		}
 		for (const failure of value.failures) failures.set(`${failure.provider}:${failure.reason}`, failure);
 	}
 	return {
-		results: [...results.values()],
+		results: rankAndDiversifyResults([...results.values()], queries),
 		failures: [...failures.values()],
 		failedQueries: batches.filter(({ value }) => !value.succeeded).length,
 		queryCount: batches.length,

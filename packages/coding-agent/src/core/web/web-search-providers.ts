@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { PublicWebClient, PublicWebHttpError } from "./public-web-client.ts";
+import { convertWebContent } from "./web-content.ts";
 
 export interface WebSearchQuery {
 	query: string;
@@ -182,14 +183,29 @@ export function configuredWebSearchProviders(client = new PublicWebClient(), env
 						json: {
 							query,
 							numResults: limit,
-							contents: { text: { maxCharacters: 512 } },
+							contents: { text: { maxCharacters: 900 }, highlights: { numSentences: 3, highlightsPerUrl: 2 } },
 							...(recencyDays === undefined ? {} : { startPublishedDate: dateSince(recencyDays) }),
 							...(includeDomains.length ? { includeDomains } : {}),
 							...(excludeDomains.length ? { excludeDomains } : {}),
 						},
 					},
 				}),
-				(body) => records(body.results).map((entry) => hit(entry, entry.text, entry.publishedDate)),
+				(body) =>
+					records(body.results).map((entry) => {
+						const baseUrl = typeof entry.url === "string" ? entry.url : "https://exa.ai";
+						const highlights = Array.isArray(entry.highlights)
+							? entry.highlights
+									.filter((item): item is string => typeof item === "string" && item.trim() !== "")
+									.slice(0, 4)
+									.filter(
+										(item) =>
+											convertWebContent(item.slice(0, 1200), "text/html", "text", baseUrl, {
+												extractMain: false,
+											}).trim() !== "",
+									)
+							: [];
+						return hit(entry, highlights.length ? highlights.join(" ... ") : entry.text, entry.publishedDate);
+					}),
 				exa,
 			),
 		);

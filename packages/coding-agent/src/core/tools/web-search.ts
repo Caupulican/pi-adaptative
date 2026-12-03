@@ -6,7 +6,7 @@ import { formatArtifactNotice, packToolOutput } from "../context/tool-output-pac
 import type { ToolDefinition } from "../extensions/types.ts";
 import { fencedUntrustedBlock, UNTRUSTED_WEB_OUTPUT } from "../security/untrusted-boundary.ts";
 import { WebCache } from "../web/web-cache.ts";
-import { searchWeb } from "../web/web-search.ts";
+import { searchWeb, type WebSearchResult } from "../web/web-search.ts";
 import { configuredWebSearchProviders, type WebSearchProvider } from "../web/web-search-providers.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -26,6 +26,35 @@ export interface WebSearchOptions {
 	artifactStore?: ArtifactStore;
 }
 
+function formatSearchEvidence(
+	results: readonly WebSearchResult[],
+	failures: readonly { provider: string; reason: string }[],
+): string {
+	const lines = results.map((item, index) => {
+		let host = "";
+		try {
+			host = new URL(item.url).hostname;
+		} catch {
+			host = "";
+		}
+		const meta = [
+			host,
+			item.publishedDate ? item.publishedDate.slice(0, 10) : undefined,
+			item.provider,
+			item.cached ? "cached" : undefined,
+		]
+			.filter(Boolean)
+			.join(", ");
+		return [`[${index + 1}] ${item.title}${meta ? ` (${meta})` : ""}`, item.url, item.snippet]
+			.filter(Boolean)
+			.join("\n");
+	});
+	const body = lines.length ? lines.join("\n\n") : "No results.";
+	if (!failures.length) return body;
+	const failed = failures.map((failure) => `${failure.provider}: ${failure.reason}`).join("; ");
+	return `${body}\n\nProvider failures: ${failed}`;
+}
+
 export function createWebSearchToolDefinition(options?: WebSearchOptions) {
 	const injected = options?.providers && { providers: options.providers, key: "injected", cache: new WebCache() };
 	const definition: ToolDefinition<typeof webSearchSchema> = {
@@ -39,7 +68,7 @@ export function createWebSearchToolDefinition(options?: WebSearchOptions) {
 			const { providers, key, cache } = injected ?? { ...configuredWebSearchProviders(), cache: undefined };
 			const { results, failures, failedQueries, queryCount } = await searchWeb(input, providers, key, signal, cache);
 			signal?.throwIfAborted();
-			const serialized = JSON.stringify({ results, failures, failedQueries }, null, 2);
+			const serialized = formatSearchEvidence(results, failures);
 			const packed = packToolOutput(
 				{
 					toolName: "web_search",

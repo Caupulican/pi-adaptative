@@ -3,7 +3,8 @@
  */
 import { Parser } from "htmlparser2";
 import TurndownService from "turndown";
-import { OMIT_WEB_ELEMENTS, readableWebHtml } from "./web-readability.ts";
+import { eachMarkdownLine } from "./web-page.ts";
+import { isHiddenWebElement, OMIT_WEB_ELEMENTS, pruneHiddenWebHtml, readableWebHtml } from "./web-readability.ts";
 
 export type WebContentFormat = "markdown" | "text" | "html";
 
@@ -33,9 +34,11 @@ const MAX_HTML_DEPTH = 128;
 const MAX_MARKDOWN_NODES = 100_000;
 const MAX_MARKDOWN_OUTPUT_CHARS = 8 * 1024 * 1024;
 const MAX_MARKDOWN_CONVERSION_WORK = 1_000_000_000;
+const MAX_JSON_FORMAT_BYTES = 512 * 1024;
+const MAX_JSON_DEPTH = 64;
 
-function isHtml(mime: string): boolean {
-	return mime === "text/html" || mime === "application/xhtml+xml";
+function isJsonMime(mime: string): boolean {
+	return mime === "application/json" || mime.endsWith("+json");
 }
 
 function markdownLink(href: string | null | undefined, baseUrl: string): string | undefined {
@@ -91,7 +94,7 @@ function scanHtml(content: string, url: string, mode: "text" | "markdown-budget"
 					characters: characters + (link ? Math.max(0, link.length - attributes.href.length) : 0),
 				});
 			}
-			hidden.push(hidden.at(-1) === true || OMIT_WEB_ELEMENTS.has(name));
+			hidden.push(hidden.at(-1) === true || OMIT_WEB_ELEMENTS.has(name) || isHiddenWebElement(attributes));
 			if (mode === "text" && !hidden.at(-1) && BLOCK.test(name)) {
 				if (/^h[1-6]$/u.test(name)) heading = { depth: hidden.length, level: Number(name[1]), text: [] };
 				else (heading?.text ?? fragments).push("\n");
@@ -124,16 +127,68 @@ function scanHtml(content: string, url: string, mode: "text" | "markdown-budget"
 		.trim();
 }
 
+function normalizeMarkdownWhitespace(markdown: string): string {
+	const lines: string[] = [];
+	let consecutiveBlank = 0;
+
+	const trimLinePreservingHardBreak = (line: string): string => {
+		let end = line.length;
+		while (end > 0 && (line[end - 1] === " " || line[end - 1] === "\t" || line[end - 1] === "\r")) end--;
+		if (end === 0) return "";
+		const hadTwoSpaces = line.length - end >= 2 && line[end] === " " && line[end + 1] === " ";
+		return hadTwoSpaces ? `${line.slice(0, end)}  ` : line.slice(0, end);
+	};
+
+	eachMarkdownLine(markdown, (rawLine, _offset, inFence) => {
+		if (inFence) {
+			consecutiveBlank = 0;
+			lines.push(rawLine);
+			return;
+		}
+		const normalized = trimLinePreservingHardBreak(rawLine);
+		if (!normalized) {
+			if (lines.length > 0 && consecutiveBlank === 0) {
+				lines.push("");
+				consecutiveBlank = 1;
+			}
+			return;
+		}
+		consecutiveBlank = 0;
+		lines.push(normalized);
+	});
+	while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+	return lines.join("\n");
+}
+
 function markdownFromHtml(content: string, url: string): string {
 	const converter = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced", bulletListMarker: "-" });
 	converter.addRule("omit-active-content", {
 		filter: (node) => OMIT_WEB_ELEMENTS.has(node.nodeName.toLowerCase()),
 		replacement: () => "",
 	});
+	converter.addRule("clean-images", {
+		filter: "img",
+		replacement(_text, node) {
+			const alt = (node.getAttribute("alt") ?? "").replace(/\s+/gu, " ").trim();
+			const src = (node.getAttribute("src") ?? "").trim();
+			const width = node.getAttribute("width");
+			const height = node.getAttribute("height");
+			if (!alt || width === "1" || height === "1" || /^data:/iu.test(src)) return "";
+			const link = markdownLink(src, url);
+			return link && link.length <= 240 ? `![${alt.replace(/[[\]]/gu, "")}](${link})` : `[image: ${alt}]`;
+		},
+	});
 	converter.addRule("source-relative-links", {
 		filter: "a",
 		replacement(text, node) {
-			const link = markdownLink(node.getAttribute("href"), url);
+			const trimmed = text.trim();
+			if (!trimmed) return "";
+			const rawHref = node.getAttribute("href")?.trim() ?? "";
+			const aria = node.getAttribute("aria-label") ?? "";
+			if (rawHref.startsWith("#") && (/^(?:#|¶|§|🔗)$/u.test(trimmed) || /permalink/iu.test(aria))) {
+				return "";
+			}
+			const link = markdownLink(rawHref || node.getAttribute("href"), url);
 			return link ? `[${text}](${link})` : text;
 		},
 	});
@@ -161,7 +216,94 @@ function markdownFromHtml(content: string, url: string): string {
 			return `\n\n${[header, `|${" --- |".repeat(width)}`, ...rows].join("\n")}\n\n`;
 		},
 	});
-	return converter.turndown(content);
+	return normalizeMarkdownWhitespace(converter.turndown(content));
+}
+
+function isHtml(mime: string): boolean {
+	return mime === "text/html" || mime === "application/xhtml+xml";
+}
+
+/**
+ * Stream-format JSON linearly preserving exact numeric representations and key order within
+ * strict nesting and emitted byte limits, falling back to raw text on error or bound overflow.
+ */
+function formatJsonContent(content: string): string {
+	if (Buffer.byteLength(content) > MAX_JSON_FORMAT_BYTES) return content;
+	try {
+		JSON.parse(content);
+	} catch {
+		return content;
+	}
+	const out: string[] = [];
+	const stack: string[] = [];
+	let emittedBytes = 0;
+	const utf8Bytes = (value: string): number => Buffer.byteLength(value);
+	const emit = (chunk: string): boolean => {
+		emittedBytes += utf8Bytes(chunk);
+		if (emittedBytes > MAX_JSON_FORMAT_BYTES) return false;
+		out.push(chunk);
+		return true;
+	};
+	let inString = false;
+	let escaped = false;
+	for (let i = 0; i < content.length; i++) {
+		const code = content.charCodeAt(i);
+		let ch = content[i]!;
+		if (code >= 0xd800 && code <= 0xdbff && i + 1 < content.length) {
+			const low = content.charCodeAt(i + 1);
+			if (low >= 0xdc00 && low <= 0xdfff) {
+				ch += content[i + 1]!;
+				i++;
+			}
+		}
+		if (inString) {
+			if (!emit(ch)) return content;
+			if (escaped) {
+				escaped = false;
+			} else if (ch === "\\") {
+				escaped = true;
+			} else if (ch === '"') {
+				inString = false;
+			}
+			continue;
+		}
+		if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") continue;
+		if (ch === '"') {
+			inString = true;
+			if (!emit(ch)) return content;
+			continue;
+		}
+		if (ch === "{" || ch === "[") {
+			if (stack.length >= MAX_JSON_DEPTH) return content;
+			stack.push(ch);
+			let next = i + 1;
+			while (next < content.length && /\s/u.test(content[next]!)) next++;
+			const closing = ch === "{" ? "}" : "]";
+			if (content[next] === closing) {
+				stack.pop();
+				i = next;
+				if (!emit(ch + closing)) return content;
+			} else if (!emit(`${ch}\n${"  ".repeat(stack.length)}`)) {
+				return content;
+			}
+			continue;
+		}
+		if (ch === "}" || ch === "]") {
+			stack.pop();
+			if (!emit(`\n${"  ".repeat(stack.length)}${ch}`)) return content;
+			continue;
+		}
+		if (ch === ",") {
+			if (!emit(`,\n${"  ".repeat(stack.length)}`)) return content;
+			continue;
+		}
+		if (ch === ":") {
+			if (!emit(": ")) return content;
+			continue;
+		}
+		if (!emit(ch)) return content;
+	}
+	return out.join("");
 }
 
 /** Convert without executing scripts or loading resources; Markdown is metered first and refused past its budget. */
@@ -172,10 +314,11 @@ export function convertWebContent(
 	url: string,
 	options: { extractMain?: boolean } = {},
 ): string {
-	if (!isHtml(mime) || format === "html") return content;
+	if (format === "html") return content;
+	if (!isHtml(mime)) return isJsonMime(mime) ? formatJsonContent(content) : content;
 	if (format === "text" && options.extractMain === false) return scanHtml(content, url, "text");
 	scanHtml(content, url, "markdown-budget");
-	const readable = options.extractMain === false ? content : readableWebHtml(content);
+	const readable = options.extractMain === false ? pruneHiddenWebHtml(content) : readableWebHtml(content);
 	return format === "text" ? scanHtml(readable, url, "text") : markdownFromHtml(readable, url);
 }
 

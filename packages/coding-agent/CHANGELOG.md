@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Improved
+
+- `webfetch` prunes chrome, inline hidden DOM subtrees, active elements, data-URI or tracking images, and same-page permalink noise up front, adds `query`-focused passage extraction, supports exact or fuzzy `section` lookup with bounded available-heading feedback, preserves nested Markdown code fences across LF/CRLF/CR text, and stream-formats bounded JSON responses while keeping numeric precision and key order.
+- `web_search` requests Exa highlight excerpts with visible-text fallback, ranks hits by query relevance with per-host diversity, and formats compact search evidence blocks.
+
 ## [0.105.14] - 2026-12-03
 
 ### Added
