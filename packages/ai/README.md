@@ -867,7 +867,7 @@ const litellmModel: Model<'openai-completions'> = {
   }
 };
 
-// Example: Custom endpoint with headers (bypassing Cloudflare bot detection)
+// Example: Custom endpoint with custom headers
 const proxyModel: Model<'anthropic-messages'> = {
   id: 'claude-sonnet-5-5',
   name: 'Claude Sonnet 5.5 (Proxied)',
@@ -880,8 +880,7 @@ const proxyModel: Model<'anthropic-messages'> = {
   contextWindow: 200000,
   maxTokens: 8192,
   headers: {
-    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
-    'X-Custom-Auth': 'bearer-token-here'
+    'X-Custom-Header': 'value'
   }
 };
 

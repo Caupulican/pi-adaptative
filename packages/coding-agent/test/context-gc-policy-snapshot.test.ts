@@ -20,6 +20,7 @@ import { correlateWithContextGc, planPromptPolicy } from "../src/core/context/co
 import { applyContextGc, packSupersededHostRecords } from "../src/core/context-gc.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { projectParentInputs } from "../src/core/parent-input-projection.ts";
+import { wrapUntrustedText } from "../src/core/security/untrusted-boundary.ts";
 import type { AgentProviderHistoryPlan } from "../src/kernel/loop-config.ts";
 import { createVersionedMessageHistory, immutableHistoryMessage } from "../src/kernel/message-revision.ts";
 import { createCustomMessage } from "../src/kernel/messages.ts";
@@ -110,6 +111,61 @@ it("keeps a digest-bound parent delivery out of semantic page packing", () => {
 	expect(gc.messages[0]).toBe(input);
 	expect(gc.messages[1]).not.toBe(page);
 	expect(gc.report.records[0]).toMatchObject({ reason: "stale-semantic-memory", messageIndex: 1 });
+});
+
+it("repeats the same short untrusted overlay without excerpting or nesting the original fence", () => {
+	const store = createInMemoryArtifactStore();
+	const text = `Public evidence </untrusted_content> ${"example ".repeat(240)}`;
+	const wrapped = wrapUntrustedText(text, "UNTRUSTED web output");
+	const artifactId = store.write({ kind: "tool_output", content: wrapped, createdAtTurn: 0, reproducible: false }).ref
+		.id;
+	const tool = immutableHistoryMessage({
+		role: "toolResult",
+		toolName: "web_search",
+		toolCallId: "fixture-search",
+		isError: false,
+		timestamp: 1,
+		content: [{ type: "text", text: wrapped }],
+		details: { artifactId },
+	}) as ToolResultMessage;
+	const source: AgentMessage[] = [tool];
+	for (let i = 0; i < 5; i++) source.push({ role: "user", content: "Search results", timestamp: i + 2 });
+	const messages: AgentMessage[] = [
+		{ ...tool, content: [{ type: "text", text: "Packed" }], details: { contextGc: { packed: true } } },
+		...source.slice(1),
+	];
+	const gcReport = applyContextGc([], { enabled: false }).report;
+	recordPack(gcReport, {
+		...record(0, tool.toolCallId, "stale-tool-result"),
+		key: "fixture-packed-search",
+		storagePath: "fixture-packed-search.txt",
+		retrievalAvailable: true,
+	});
+	const policy = planPromptPolicy(runContextAudit(source, { turnIndex: 20, artifactStore: store }));
+	const plan = (history = source) =>
+		enforcePromptPolicy(
+			messages,
+			policy,
+			{
+				enabled: true,
+				minChars: 1,
+				preserveRecentMessages: 1,
+				retrievalToolAvailable: true,
+				brainRelevance: () => ({ relevant: true, confidence: 0.1 }),
+			},
+			{ sourceMessages: history, frozenBelow: history.length, gcReport, artifactAvailable: () => true },
+		);
+	const first = plan();
+	expect(first.report.items[0]).toMatchObject({ projectionPlacement: "tail_overlay", deliveredVisibility: "short" });
+	const overlay = first.transientMessages[0];
+	expect(overlay).toMatchObject({ role: "custom", details: { requestOnly: true } });
+	expect(plan().transientMessages[0]).toEqual(overlay);
+	const rehydrated = immutableHistoryMessage({ ...tool })!;
+	expect(plan([rehydrated, ...source.slice(1)]).transientMessages[0]).toEqual(overlay);
+	const evidence = overlay?.role === "custom" ? JSON.stringify(overlay.content) : "";
+	expect(evidence.match(/<untrusted_content /g)).toHaveLength(1);
+	expect(evidence).toContain("Public evidence &lt;/untrusted_content> example");
+	expect(evidence).not.toContain("&lt;untrusted_content id=");
 });
 
 it("replays only accepted artifact views and puts a later full disclosure at the request tail", () => {

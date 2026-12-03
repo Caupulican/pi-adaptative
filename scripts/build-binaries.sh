@@ -170,7 +170,7 @@ for platform in "${PLATFORMS[@]}"; do
     cp dist/modes/interactive/assets/* "$OUTPUT_DIR/$platform/assets/"
     cp -r dist/core/export-html "$OUTPUT_DIR/$platform/"
     cp -r dist/bundled-resources "$OUTPUT_DIR/$platform/"
-    cp -r docs "$OUTPUT_DIR/$platform/"
+    node ../../scripts/copy-release-docs.mjs "$OUTPUT_DIR/$platform"
     cp -r examples "$OUTPUT_DIR/$platform/"
 
     case "$platform" in

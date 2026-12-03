@@ -16,6 +16,10 @@
           "path": "usage.md"
         },
         {
+          "title": "Public web tools",
+          "path": "webfetch.md"
+        },
+        {
           "title": "Providers",
           "path": "providers.md"
         },

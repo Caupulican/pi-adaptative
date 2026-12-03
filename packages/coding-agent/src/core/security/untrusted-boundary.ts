@@ -64,12 +64,28 @@ const fencedText = new WeakMap<TextContent, { original: string; wrapped: string 
 export const UNTRUSTED_WEB_OUTPUT = "UNTRUSTED web output";
 
 /** Render and mark an exact host-owned block. Untrusted markup cannot establish this provenance. */
-export function fencedUntrustedBlock(block: TextContent, source: string): TextContent {
+export function fencedUntrustedBlock(block: TextContent, source: string, nonce?: string): TextContent {
 	const known = fencedText.get(block);
 	if (known?.wrapped === block.text) return block;
-	const wrapped = { ...block, text: wrapUntrustedText(block.text, source) };
+	const wrapped = { ...block, text: wrapUntrustedText(block.text, source, { nonce }) };
 	fencedText.set(wrapped, { original: block.text, wrapped: wrapped.text });
 	return wrapped;
+}
+
+/** Extract evidence for re-fencing a preview, including fences serialized in session history. */
+export function toolTextForPreview(block: TextContent): string {
+	const known = fencedText.get(block);
+	if (known?.wrapped === block.text) return known.original;
+	const headerEnd = block.text.indexOf("\n");
+	const header = block.text.slice(0, headerEnd);
+	const closing = `\n</${UNTRUSTED_BOUNDARY_TAG}>`;
+	// A serialized fence has no host provenance. This only strips framing for an untrusted preview.
+	return /^<untrusted_content id="[a-f0-9]{32}" source="[^"]*" policy="/.test(header) &&
+		header.includes(` policy="${escapeAttr(UNTRUSTED_FENCE_POLICY)}"`) &&
+		header.endsWith(">") &&
+		block.text.endsWith(closing)
+		? block.text.slice(headerEnd + 1, -closing.length)
+		: block.text;
 }
 
 /** A host fence retains the original evidence text, without trusting lookalike markup or edits to the block. */
@@ -80,9 +96,13 @@ export function isUnchangedToolText(block: TextContent, original: string): boole
 }
 
 /** Fence tool-origin text once, preserving images and already-fenced host blocks. */
-export function fenceToolOutput(toolName: string, content: (TextContent | ImageContent)[]): typeof content {
+export function fenceToolOutput(
+	toolName: string,
+	content: (TextContent | ImageContent)[],
+	nonce?: string,
+): typeof content {
 	if (classifyToolTrust(toolName) !== "untrusted") return content;
 	const source = toolName === "web_search" || toolName === "webfetch" ? UNTRUSTED_WEB_OUTPUT : `tool:${toolName}`;
-	const wrapped = content.map((block) => (block.type === "text" ? fencedUntrustedBlock(block, source) : block));
+	const wrapped = content.map((block) => (block.type === "text" ? fencedUntrustedBlock(block, source, nonce) : block));
 	return wrapped.some((block, index) => block !== content[index]) ? wrapped : content;
 }

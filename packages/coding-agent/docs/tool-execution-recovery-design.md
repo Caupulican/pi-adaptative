@@ -3,7 +3,7 @@
 Status: this pass implements a smaller Astra-corrected slice. Deferred work is marked below and is not an acceptance requirement for this pass.
 Owner: one choke point per layer below. No per-incident string hardcodes.
 
-Measured live: session `01a0a4cc-a620-7a9a-83b5-c001fe2bc54d` (2026-09-15, pi-adaptative).
+In the session used for this analysis, the tools reported:
 29 `isError` tool results plus 1 unlisted rejected replay (`task_steps` selector `7` repeated after the gate blocked the unchanged call).
 
 ## Problem
@@ -27,7 +27,7 @@ Counts are `isError` toolResults in that session. Unlisted = rejected, not execu
 | 1 | goal | increment with no unused evidence | live catalog not in recovery contract |
 | 1 | goal | `Unknown evidence 'ev-…'` | live catalog not listed |
 | 1+4 | task_steps | selector `7` not found (1 executed, 4 rejected unlisted) | ordinal after compact; no control-plane recovery |
-| 1 | read | `file_not_found` `/home mar/caudev/…workbench-controller.test.ts` | path spelling; write-create action wrongly loaded |
+| 1 | read | `file_not_found` `<workspace>/project src/controller.test.ts` | path spelling; write-create action wrongly loaded |
 | 3 | tool_task | wait throw (`no ci.yml run`, HTTP 404, release.mjs) | catch returns `isError` without `errorKind` |
 | 1 | skill | load of excluded `autonomous-execution` | policy refuse, retryable-looking error |
 | 1 | memory | USER.md `insufficient_observations` | policy refuse, retryable-looking error |
@@ -76,7 +76,7 @@ Invariant: a failed tool publishes what went wrong. Other tools may attach actio
 
 Shape repair may reshape invalid args. Execution may not invent values, but it may apply a **unique existing candidate**:
 
-- path: `/home mar/caudev/...` exists uniquely as `/home/caudev/...` after space→`/` (and alias expansion, NFC, `~`).
+- path: `<workspace>/project src/index.ts` exists uniquely as `<workspace>/project/src/index.ts` after resolving the separator, alongside path alias, NFC and home-directory expansion.
 - entity: omitted/ambiguous selector with exactly one live match (open requirement, current step).
 - source: `oldText` unique in current bytes after newline/indent normalize.
 
@@ -84,7 +84,7 @@ Today the edit tool already returns current-line evidence and says "re-match old
 
 ### D5. Host identity and checker coverage are silent
 
-`scripts/github-origin.mjs` pins `gh` at precommit. Runtime `gh` / `tool_task` still resolve Actions to the earendil-works/pi parent when `gh-resolved` is unset (MEMORY.md). Last session: wait for `ci.yml` listed other workflows, then HTTP 404 on `repos/1035029907/actions/runs/17785100764`.
+The pre-commit hook resolves the configured repository explicitly. Runtime workflow lookup could instead select the upstream repository, causing a wait to list unrelated workflows and return HTTP 404 when it looked up a run.
 
 Biome `files.includes` has no `scripts/**`. `biome check scripts/*.mjs` completes with "No files were processed" and is stored as `exit_1`.
 
@@ -181,11 +181,11 @@ After a classified failure, the next-turn hint may boost tools named by **applic
 
 ## Oracle
 
-A fixture replay of the 01a0a4cc error classes:
+A fixture replay of the recorded error classes:
 
 1. Thrown bash `exit_1` (plain duck-typed error object) keeps vitest/biome/git output; no `[harness]` MUST record; governor still refuses identical replay until another tool succeeds.
 2. `tool_task` wait throw is `operation_outcome`; timeout/404 text remains; no MUST ledger; next_action names origin/workflow identity when `gh` is the command.
-3. `read` of `/home mar/caudev/…existing-file.ts` unique-repairs to `/home/caudev/…` and succeeds; write-create is not in loaded actions.
+3. `read` of `<workspace>/project src/existing-file.ts` unique-repairs to `<workspace>/project/src/existing-file.ts` and succeeds; write-create is not in loaded actions.
 4. Two existing spaced-vs-slash paths → no path repair.
 5. `edit` oldText unique after indent normalize applies once with teach note; two matches → bounce with current evidence, no write-create.
 6. `task_steps` `"7"` after compact names the tombstone and current id; identical retry is rejected; loaded action lists live ids.
@@ -210,7 +210,7 @@ A fixture replay of the 01a0a4cc error classes:
 
 - Kernel execution-error classification (`packages/coding-agent/src/kernel`): duck-type execution error; missing errorKind rejected; operation_outcome not rewritten. Kernel tests were removed 2026-10-04; rebuilt only on owner request.
 - `packages/ai` execution-repair unique/non-unique path, entity, rematch.
-- `packages/coding-agent/test` recovery-gate action matching after kind split; task_steps tombstone; goal live catalog; tool_task catch kind; skill/memory policy discard; biome coverage notice; gh origin pin at runtime (fake git/gh); pathUniqueNormalize on spaced `/home …`.
+- `packages/coding-agent/test` recovery-gate action matching after kind split; task_steps tombstone; goal live catalog; tool_task catch kind; skill/memory policy discard; biome coverage notice; gh origin pin at runtime (fake git/gh); pathUniqueNormalize on a spaced path under `<workspace>`.
 - Negative controls in each file.
 
 ## Astra corrections (applied)
@@ -221,7 +221,7 @@ Independent review FAIL. Required changes in this implementation:
 - `tool_task` catch and invalid task id stay `tool_failure`, with explicit `errorKind`. Do not blanket `operation_outcome` on wait throws.
 - Split write create onto `filesystem.file.missing.create`. Read miss stays `filesystem.file.exists` so ls locate attaches and write create does not.
 - Entity resolution stays in existing selectors. Compacted ordinals get an archive-aware diagnostic; no unique-fill of an explicit missing id onto an unrelated sole entity.
-- No post-success biome format. No space-deleting path rewrite (`/home mar/caudev` is not `/home/caudev`).
+- No post-success biome format. Path recovery preserves intentional spaces in path names.
 - Runtime `gh` pin is session-start via `pinGithubOriginForSession`; do not rewrite explicit `-R` foreign repos.
 - L5 tool-selection recovery hint is out of this pass.
 

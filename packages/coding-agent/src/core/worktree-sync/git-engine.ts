@@ -66,7 +66,7 @@ import {
 	writeLandingTransaction,
 	writeLane,
 } from "./store.ts";
-
+import { unlinkWorkerDependencies, workerDependencyReceipt } from "./worker-dependency-links.ts";
 export type WorktreeSyncExec = (
 	command: string,
 	args: string[],
@@ -475,7 +475,6 @@ export async function releaseLane(deps: WorktreeSyncEngineDeps, args: ReleaseLan
 				message: `lane '${lane.laneKey}' is owned by another live session (pid ${lane.owner?.pid}); only its owner may release it`,
 			};
 		}
-
 		const facts = await deriveLaneFacts(deps, ctx, lane);
 		let landed = true;
 		if (facts.branchSha) {
@@ -498,8 +497,12 @@ export async function releaseLane(deps: WorktreeSyncEngineDeps, args: ReleaseLan
 					`land it first, or pass confirm:"yes-discard-lane" to discard`,
 			};
 		}
-
 		if (facts.worktreePresent) {
+			const cleanupError = await unlinkWorkerDependencies(
+				lane.worktreePath,
+				workerDependencyReceipt(ctx.paths.lanesDir, lane),
+			).catch(String);
+			if (cleanupError) return { code: "git_error", message: cleanupError };
 			const removeArgs = ["worktree", "remove", ...(unlandedWork ? ["--force"] : []), lane.worktreePath];
 			const remove = await runGit(deps, ctx.topLevel, removeArgs);
 			if (remove.code !== 0) return gitError(`git worktree remove failed for lane '${lane.laneKey}'`, remove);

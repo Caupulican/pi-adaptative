@@ -366,15 +366,28 @@ it("holds live reload until the foreground is cold and drops a changed session g
 	await live.request("skills", apply);
 	cache.flushColdMoment("compaction");
 	expect(apply).not.toHaveBeenCalled();
+	expect(cache.classify({ lane: "foreground", prefixIntact: false }).classification).toBe("unsanctioned");
 	busy = false;
 	cache.flushColdMoment("turn boundary");
 	expect(apply).toHaveBeenCalledOnce();
+	expect(cache.classify({ lane: "foreground", prefixIntact: false })).toMatchObject({
+		classification: "sanctioned",
+		kind: "live-reload:skills",
+	});
 	busy = true;
 	await live.request("skills", apply);
 	generation++;
 	busy = false;
 	cache.flushColdMoment("changed branch");
 	expect(apply).toHaveBeenCalledOnce();
+	expect(cache.classify({ lane: "foreground", prefixIntact: false }).classification).toBe("unsanctioned");
+	await live.request("settings-prompt", () => false);
+	expect(cache.classify({ lane: "foreground", prefixIntact: false }).classification).toBe("unsanctioned");
+	await live.request("settings-prompt", () => true);
+	expect(cache.classify({ lane: "foreground", prefixIntact: false })).toMatchObject({
+		classification: "sanctioned",
+		kind: "live-reload:settings-prompt",
+	});
 });
 
 it("scopes previously judged proof to its candidate and reads legacy tokens", () => {

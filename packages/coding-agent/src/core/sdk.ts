@@ -87,6 +87,7 @@ import { createCredentialTextRedactor, redactCredentialValues } from "./secrets/
 import { conditionalPayloadHook } from "./secrets/credential-request-projection.ts";
 import { acquireOpeningSessionLease, observeSessionCleanupRelease } from "./session-open-lease.ts";
 import { isWorkerSession } from "./session-role.ts";
+import { watchSessionActivation } from "./session-shutdown.ts";
 import { resolveSessionStanding, type SessionStanding, sessionCapabilities } from "./session-standing.ts";
 import type {
 	ProfileDefinitionInput,
@@ -111,19 +112,18 @@ import { time } from "./timings.ts";
 import type { BashOperations } from "./tools/schemas/bash.ts";
 import { SYSTEM_TIMER_SOURCE, type TimerSource } from "./util/timer-port.ts";
 import type { WorktreeSyncEnginePorts } from "./worktree-sync/runtime.ts";
-
 /** What a session is created with; its host's own decisions are `SessionHostOptions`. */
 export interface CreateAgentSessionOptions extends SessionHostOptions {
+	/** Cancels startup and closes a constructed session before the host retires shared resources. */
+	activationSignal?: AbortSignal;
 	/** Working directory for project-local discovery. Default: process.cwd() */
 	cwd?: string;
 	/** Global config directory. Default: the session manager's (its storage roots), else ~/.pi/agent; never another. */
 	agentDir?: string;
-
 	/** Auth storage for credentials. Default: AuthStorage.create(agentDir/auth.json) */
 	authStorage?: AuthStorage;
 	/** Model registry. Default: ModelRegistry.create(authStorage, agentDir/models.json) */
 	modelRegistry?: ModelRegistry;
-
 	/** Model to use. Default: from settings, else first available */
 	model?: Model<Api>;
 	/** Thinking level. Default: from settings, then the model's declared default, else 'medium'. */
@@ -352,6 +352,8 @@ export {
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
 	// The SDK root: a session is the program for an embedder, so it owns built-in provider registration.
 	registerBuiltInApiProviders();
+	const { activationSignal } = options;
+	activationSignal?.throwIfAborted();
 	const cwd = resolvePath(options.cwd ?? options.sessionManager?.getCwd() ?? process.cwd());
 	// One agent directory: the session manager's storage roots name it, and `agentDir` only where no manager is given.
 	const agentDir = resolvePath(
@@ -360,13 +362,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	if (options.agentDir && canonicalPath(options.agentDir) !== canonicalPath(agentDir))
 		throw new Error("createAgentSession: agentDir is not the directory its session manager's storage roots name.");
 	let resourceLoader = options.resourceLoader;
-
 	// Use provided or create AuthStorage and ModelRegistry
 	const authPath = options.agentDir ? configFile(agentDir, "auth.json") : undefined;
 	const modelsPath = options.agentDir ? configFile(agentDir, "models.json") : undefined;
 	const authStorage = options.authStorage ?? AuthStorage.create(authPath);
 	const modelRegistry = options.modelRegistry ?? ModelRegistry.create(authStorage, modelsPath);
-
 	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
 	configureHarnessLog(agentDir, settingsManager);
 	bindSavedBedrockScope(settingsManager, modelRegistry);
@@ -769,7 +769,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				sessionManager.appendThinkingLevelChange(thinkingLevel);
 				await runSessionHook("session_start");
 			}
-
 			let steeringPlane = systemOneEnabled ? options.steeringPlane : undefined;
 			const adaptiveReadiness = options.adaptiveReadiness;
 			const objectiveExecutionController = options.objectiveExecutionController;
@@ -784,8 +783,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// Phase A — Core session construction (AgentSession, runtimeUpdates, skillVault, extensionRunner, backgroundLanes)
 			// The account catalog's refresh asks the providers while the session starts; the first turn waits for the answer
 			// before anything is routed.
+			activationSignal?.throwIfAborted();
 			void accountModels.refresh();
-
 			// A throwing constructor can already have live resources; retain its hold until process exit.
 			bundleTransferred = true;
 			const session = new AgentSession({
@@ -837,6 +836,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					(steeringPlane || systemOneController ? new AdaptiveRuntimeReadiness({ isUnbound: true }) : undefined),
 			});
 			constructed = session;
+			using _activation = watchSessionActivation(session, activationSignal);
 			sessionRef.current = session;
 			// The AgentSession constructor builds the first runner; a reload swaps it through the same ref.
 			const getExtensionRunner = (): ExtensionRunner => {
@@ -847,7 +847,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			};
 			session.setWorkEvidenceJournal(createSessionWorkEvidenceJournal(() => sessionManager));
 			await session.recoverGoalWorkEvidence();
-
+			activationSignal?.throwIfAborted();
 			// Phase B — Adaptive runtime late binding to live session-owned ports
 			if ((steeringPlane || systemOneController) && !options.adaptiveReadiness) {
 				const persistentPath = steeringCertificatesFile(agentDir);
@@ -1146,7 +1146,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 				session.attachAdaptiveRuntime({ ...stack, charter });
 			}
-
 			if (systemOneController) {
 				const readActiveRepository = () => {
 					const repositoryRoot = readWorkRepositoryRoot(session.taskCwd) ?? session.taskCwd;
@@ -1212,11 +1211,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			// File-store memory tools exist only after providers initialize. Do this here so an SDK session
 			// that never calls bindExtensions still has the requested `memory` tool when the grant allows it.
+			activationSignal?.throwIfAborted();
 			await session.initializeMemory();
+			activationSignal?.throwIfAborted();
 			const extensionsResult = resourceLoader.getExtensions();
 			if (options.backgroundInputStartup !== "host") session.startBackgroundInputs();
 			observeSessionCleanupRelease(session, sessionManager);
-
 			return {
 				session,
 				sessionManager,

@@ -41,6 +41,7 @@ behavior change once set. Settings live under `worktreeSync` in `settings.json`:
 | `maxLanes` | `64` | Active-lane ceiling; `create_lane` refuses beyond it. Any positive integer is accepted. |
 | `worktreesRoot` | agent-paths default | Overrides the lane-checkout root. |
 | `workerLand` | `"deny"` | `"allow"` lets a WORKER session (see "Identity, UAC, and zero footprint" below) run `land` on its own bound lane; still subject to normal freshness/ownership gating. |
+| `linkDependencies` | `false` | Link entries from ignored dependency directories backed by verified read-only Linux mounts into in-process worker lanes. |
 
 `syncPolicy` values:
 
@@ -158,19 +159,13 @@ branch off main before it is admitted, through the same engine as every other la
   stays the explicit `release_lane` `confirm: "yes-discard-lane"` decision (G11). A lane a refused start never
   used is removed at once.
 
-**By design, isolation applies to clean repositories without in-tree dependency directories.** A lane is a fresh
-checkout of main, so it is only the same code the worker would have seen when the checkout is on main and
-clean, and it only lets the worker run the project's checks when the project keeps no installed dependencies in
-the checkout. A dirty checkout, or one with `node_modules`, `.venv` or `venv` in it, keeps the shared checkout,
-with the attribution, overlap and tamper findings below instead of isolation. The host never symlinks
-`node_modules` (or any dependency directory) into a lane: a link into the shared tree lets the lane's installs
-and builds write back into the checkout it was meant to be isolated from, which is the baseline-contamination
-trap, and a lane-local install is a project decision the host does not make. In full, the worker stays in the
-shared checkout when:
+Isolation requires a clean checkout on main. A fresh lane starts without dependencies installed in the
+shared checkout. Set `worktreeSync.linkDependencies` to `true` to make ignored `node_modules`, `.venv`,
+or `venv` available to the lane. Pi verifies read-only Linux mounts and the dependency tree's symlink
+targets before adding links. The worker stays in the shared checkout when:
 
-- the checkout is not on main, or has uncommitted or untracked changes (they would be invisible in the lane);
-- installed dependencies live in the checkout (`node_modules`, `.venv`, `venv`): a fresh lane has none, so the
-  worker could not run the project's checks;
+- the checkout is off main or has uncommitted or untracked changes;
+- installed dependencies are present and linking is disabled, or Pi cannot verify and create the links;
 - the directory is not a git repository, or the engine refuses the lane (for example `max_lanes_reached`);
 - the root granted write roots (`writePaths`) outside the lane: it means the worker to write the shared
   checkout, so the lane is removed and the worker runs there. Root instructions that name absolute

@@ -2014,10 +2014,7 @@ export class AgentSession {
 			getReflectionSignal: () => this._reflectionAbort.signal,
 			resolveTextToolCallProtocol: (model) => this._resolveModelToolProtocol(model).protocol,
 			archivePromotedSkill: (name, expectedDigest) => this.archivePromotedSkill(name, expectedDigest),
-			refreshLiveSkills: () => {
-				const refresh = () => this._resourceLoader.refreshSkills?.();
-				if (!this._cache.liveReload.deferWhileBusy("skills", refresh)) refresh();
-			},
+			refreshLiveSkills: () => this._cache.refreshLiveSkills(() => this._resourceLoader.refreshSkills?.()),
 			getEvolutionEngine: () => this._semanticPlane.recordingSemanticEngine(),
 			getEvolutionUserKeys: () => this.credentialExposureBoundary.getSensitiveValues?.(),
 			changeLearningExtension: (...args) =>
@@ -3900,12 +3897,13 @@ export class AgentSession {
 	}
 
 	// System-prompt construction lives in SystemPromptBuilder (see system-prompt-builder.ts).
-	private _refreshBaseSystemPrompt(): void {
+	private _refreshBaseSystemPrompt(): boolean {
 		const previousBaseSystemPrompt = this._baseSystemPrompt;
 		this._baseSystemPrompt = this._systemPromptBuilder.rebuildSystemPrompt(this.getActiveToolNames());
 		if (this.agent.state.systemPrompt === previousBaseSystemPrompt) {
 			this.agent.state.systemPrompt = this._baseSystemPrompt;
 		}
+		return this._baseSystemPrompt !== previousBaseSystemPrompt;
 	}
 
 	// =========================================================================

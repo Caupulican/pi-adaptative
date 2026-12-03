@@ -3,6 +3,16 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
 
+/** Both base and extended SQLite BUSY (5) and LOCKED (6) errors are retryable. */
+export function isSqliteBusy(error: unknown): boolean {
+	if (typeof error !== "object" || error === null) return false;
+	const { code, errcode } = error as { code?: unknown; errcode?: unknown };
+	if (typeof code === "string" && /^SQLITE_(?:BUSY|LOCKED)(?:_|$)/.test(code)) return true;
+	if (typeof errcode !== "number") return false;
+	const primary = errcode & 0xff;
+	return primary === 5 || primary === 6;
+}
+
 export interface SqliteStatement {
 	get(...params: unknown[]): Record<string, unknown> | undefined;
 	all(...params: unknown[]): Record<string, unknown>[];

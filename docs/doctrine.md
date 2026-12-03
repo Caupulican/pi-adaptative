@@ -1351,7 +1351,9 @@ Enforced by: packages/coding-agent/src/kernel/reliability/infra-degradation.ts; 
 
 | Date | Change |
 |---|---|
-| 2026-12-03 | Added bounded parallel worker dispatch, 48 estimated schema tokens for slice scopes and dependencies, live queue and batch status, and bounded warm-up for shared provider prefixes. |
+| 2026-12-03 | Consolidated live reload around cache custody, kept untrusted web output fenced through evidence storage and retrieval, and made the Brazilian Portuguese catalogue load on demand. |
+| 2026-12-03 | Added public web search and shared safe retrieval, scoped dependency linking to verified read-only mounts, and accounted for the expanded public web and worker schemas. |
+| 2026-12-03 | Added bounded parallel worker dispatch, 66 estimated schema tokens for slice scopes and dependencies, live queue and batch status, and bounded warm-up for shared provider prefixes. |
 | 2026-12-03 | Scoped the five-second shutdown wait to producers, tracked context teardown separately, and added transform-cache retention coverage for directories created after startup. |
 | 2026-12-03 | Separated independent shutdown from input-dependent release, set a 20-second signal deadline, and added retention fixtures for on-disk SQLite reclamation, continuous-chat image references, and work-run lease protection. |
 | 2026-11-29 | Added near-duplicate (`>= 0.7`) skill header suppression and top-3 default turn discovery (`DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS = 3` within `8` LRU slots), skill repair hygiene auditing, consecutive empty-turn runaway stop guard (`consecutive_empty_replies`), `infra_degraded` retry/stall timeout attribution, and read continuation `nextOffset` hints. |

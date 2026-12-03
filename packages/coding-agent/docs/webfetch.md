@@ -1,4 +1,8 @@
-# WebFetch
+# Public web tools
+
+`web_search` finds public pages using configured providers or Wikipedia by default. See [environment variables](usage.md#environment-variables) to enable Brave, Tavily, Exa, or SearXNG.
+
+## Fetching pages
 
 `webfetch` reads public pages and PDFs when the model and active profile allow it. The tool requires `network.http` on both root and worker surfaces.
 

@@ -331,8 +331,8 @@ A verified owner can select the same bot and schedule from the phone. After a sc
 
 ## Bot names
 
-A bot has an id and a display name. The id is the stable handle (`trello-scout`: what you type after `@` and in `/bot msg`);
-the display name is what the roster shows (`Trello Scout`). A bot made on the fly with no id (the orchestrator's `bot`
+A bot has an id and a display name. The id is the stable handle (`issue-scout`: what you type after `@` and in `/bot msg`);
+the display name is what the roster shows (`Issue Scout`). A bot made on the fly with no id (the orchestrator's `bot`
 tool) is named from its purpose, its description or soul (`release-notes-writer`), and a
 taken name gets a number (`release-notes-writer-2`); the answer says which id it chose. `/bot rename <id> <name...>` changes
 the display name only. The roster row shows the name and its badges; the selected bot's model appears as a hint on the line

@@ -1,7 +1,25 @@
 /** Links only ignored dependencies backed by a demonstrably read-only mount. */
-import { lstat, mkdir, opendir, readFile, readlink, realpath, rmdir, stat, symlink, unlink } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { type BigIntStats, constants, lstatSync, readlinkSync, rmdirSync, unlinkSync } from "node:fs";
+import {
+	lstat,
+	mkdir,
+	open,
+	opendir,
+	readdir,
+	readFile,
+	readlink,
+	realpath,
+	stat,
+	symlink,
+	unlink,
+} from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { writeFileAtomic } from "../util/atomic-file.ts";
+import type { LaneRegistration } from "./codes.ts";
 import type { WorktreeSyncEngineDeps } from "./git-engine.ts";
+
+export const INSTALLED_DEPENDENCY_DIRECTORIES: readonly string[] = ["node_modules", ".venv", "venv"];
 
 function covers(root: string, path: string): boolean {
 	return root === path || path.startsWith(root.endsWith(sep) ? root : root + sep);
@@ -85,16 +103,20 @@ export async function linkWorkerDependencies(
 	source: string,
 	destination: string,
 	names: readonly string[],
+	receiptFile: string,
 ): Promise<void> {
-	const links: string[] = [];
-	const directories: string[] = [];
+	if (!names.length) return;
+	const worktreeIdentity = await fileIdentity(destination);
+	if (!worktreeIdentity) throw new Error("Worker worktree is missing or replaced");
+	const directories: DependencyDirectory[] = [];
 	try {
 		for (const name of names) {
 			const gitOptions = { cwd: destination, signal: deps.signal, timeout: 15_000, maxBuffer: 16 * 1024 };
 			const path = join(destination, name);
 			// Exclusive creation keeps rollback from touching entries owned by the checkout or another caller.
 			await mkdir(path);
-			directories.push(path);
+			const directory: DependencyDirectory = { name, identity: await fileIdentity(path), links: [] };
+			directories.push(directory);
 			const ignored = await deps.exec("git", ["check-ignore", "--quiet", "--", `${name}/`], gitOptions);
 			if (ignored.code !== 0) throw new Error(`${name} is not ignored in the lane checkout`);
 			for await (const entry of await opendir(join(source, name))) {
@@ -102,14 +124,107 @@ export async function linkWorkerDependencies(
 				const target = join(entry.parentPath, entry.name);
 				const link = join(path, entry.name);
 				await symlink(target, link, (await stat(target)).isDirectory() ? "dir" : "file");
-				links.push(link);
+				directory.links.push({ name: entry.name, identity: await fileIdentity(link, "link"), target });
 			}
 			const status = await deps.exec("git", ["status", "--porcelain", "--", name], gitOptions);
 			if (status.code !== 0 || status.stdout.trim()) throw new Error(`${name} is visible in lane Git status`);
 		}
+		await writeFileAtomic(receiptFile, JSON.stringify({ worktreeIdentity, directories }));
 	} catch (error) {
-		await Promise.allSettled(links.map((path) => unlink(path)));
-		await Promise.allSettled(directories.map((path) => rmdir(path)));
+		if (directories.length) {
+			try {
+				await removeRecordedDirectories(destination, worktreeIdentity, directories);
+			} catch (cleanupError) {
+				throw new AggregateError([error, cleanupError], "Worker dependency linking and rollback failed");
+			}
+		}
 		throw error;
 	}
+}
+
+interface DependencyDirectory {
+	name: string;
+	identity: string;
+	links: { name: string; identity: string; target: string }[];
+}
+
+function ignoreMissing(error: NodeJS.ErrnoException): undefined {
+	if (error.code !== "ENOENT") throw error;
+}
+
+async function fileIdentity(path: string, kind: "link" | "directory" = "directory"): Promise<string> {
+	const entry = await lstat(path, { bigint: true }).catch(ignoreMissing);
+	return entry && (kind === "link" ? entry.isSymbolicLink() : entry.isDirectory()) ? statsIdentity(entry) : "";
+}
+
+function statsIdentity(entry: BigIntStats): string {
+	return `${entry.dev}:${entry.ino}:${entry.birthtimeNs}`;
+}
+
+/** The receipt lives in the repo registry, outside the lane checkout. */
+export function workerDependencyReceipt(
+	lanesDir: string,
+	lane: Pick<LaneRegistration, "laneKey" | "createdAt">,
+): string {
+	const creation = createHash("sha256").update(lane.createdAt).digest("hex").slice(0, 16);
+	return join(lanesDir, `${lane.laneKey}-${creation}.dependency-links`);
+}
+
+async function removeRecordedDirectories(
+	worktreePath: string,
+	worktreeIdentity: string,
+	directories: readonly DependencyDirectory[],
+): Promise<void> {
+	// Linking requires Linux mount evidence. Directory descriptors keep cleanup anchored even if a lane path is renamed.
+	const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+	await using worktree = await open(worktreePath, flags);
+	if (statsIdentity(await worktree.stat({ bigint: true })) !== worktreeIdentity) {
+		throw new Error("Worker worktree was replaced");
+	}
+	for (const directory of directories) {
+		if (!INSTALLED_DEPENDENCY_DIRECTORIES.includes(directory.name) || !directory.identity) {
+			throw new Error("Invalid worker dependency receipt");
+		}
+		const path = join(`/proc/self/fd/${worktree.fd}`, directory.name);
+		await using opened = await open(path, flags).catch(ignoreMissing);
+		if (!opened) continue;
+		if (statsIdentity(await opened.stat({ bigint: true })) !== directory.identity) {
+			throw new Error(`Worker dependency directory was replaced: ${directory.name}`);
+		}
+		const anchor = `/proc/self/fd/${opened.fd}`;
+		const links = new Map(directory.links.map((link) => [link.name, link]));
+		const entries = await readdir(anchor);
+		const ownedLinkAt = (name: string) => {
+			const link = links.get(name);
+			const child = join(anchor, name);
+			const entry = lstatSync(child, { bigint: true });
+			if (
+				!entry.isSymbolicLink() ||
+				statsIdentity(entry) !== link?.identity ||
+				readlinkSync(child) !== link.target
+			) {
+				throw new Error(`Worker dependency directory contains an unowned entry: ${directory.name}/${name}`);
+			}
+			return child;
+		};
+		// Check the whole layout first, then revalidate immediately before each nonrecursive deletion.
+		for (const name of entries) ownedLinkAt(name);
+		for (const name of entries) unlinkSync(ownedLinkAt(name));
+		if (statsIdentity(lstatSync(path, { bigint: true })) !== directory.identity) {
+			throw new Error(`Worker dependency directory was replaced: ${directory.name}`);
+		}
+		rmdirSync(path);
+	}
+}
+
+/** Unlink only lane-owned entries, preserving the checkout when no ownership receipt exists. */
+export async function unlinkWorkerDependencies(worktreePath: string, receiptFile: string): Promise<void> {
+	const raw = await readFile(receiptFile, "utf8").catch(ignoreMissing);
+	if (raw === undefined) return;
+	const { worktreeIdentity, directories } = JSON.parse(raw) as {
+		worktreeIdentity: string;
+		directories: DependencyDirectory[];
+	};
+	await removeRecordedDirectories(worktreePath, worktreeIdentity, directories);
+	await unlink(receiptFile);
 }

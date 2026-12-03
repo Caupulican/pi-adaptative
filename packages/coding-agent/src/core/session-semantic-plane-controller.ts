@@ -6,6 +6,7 @@
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { decisionLedgerFile } from "./agent-paths.ts";
 import { createRetentionDecisionEngine } from "./compaction/retention-decision-engine.ts";
+import { isSqliteBusy } from "./context/sqlite-database.ts";
 import { isRequestSpendRefusal } from "./cost/request-spend-budget.ts";
 import type { SemanticDecisionEngine } from "./decision/engine.ts";
 import { DecisionLedgerStore } from "./operator-projection/decision-ledger-store.ts";
@@ -33,13 +34,6 @@ export interface SessionSemanticPlaneControllerDeps {
 	readonly source?: SystemOneSessionSource;
 	readonly controller?: SystemOneController;
 	readonly steeringPlane?: SystemOneSteeringPlane;
-}
-
-/** node:sqlite reports a locked (5) or busy (6) database as ERR_SQLITE_ERROR with that errcode. */
-function isSqliteBusy(error: unknown): boolean {
-	if (typeof error !== "object" || error === null) return false;
-	const { code, errcode } = error as { code?: unknown; errcode?: unknown };
-	return code === "ERR_SQLITE_ERROR" && (errcode === 5 || errcode === 6);
 }
 
 export class SessionSemanticPlaneController {

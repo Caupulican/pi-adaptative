@@ -6,6 +6,8 @@ import {
 	NON_CRITICAL_SHUTDOWN_STEP_MS,
 	runBoundedShutdownStep,
 	settleClosingSessionMemory,
+	waitForProcessRuntimeShutdown,
+	watchSessionActivation,
 } from "../src/core/session-shutdown.ts";
 import { SIGNAL_SHUTDOWN_DEADLINE_MS } from "../src/modes/interactive/signal-lifecycle.ts";
 
@@ -84,6 +86,38 @@ it("defers an overdue memory writer and releases its consumer after the physical
 	} finally {
 		vi.useRealTimers();
 	}
+});
+
+it("closes runtime admission at the signal budget and observes physical cleanup failures", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+	try {
+		const disposal = Promise.withResolvers<void>();
+		const closeAdmission = vi.fn();
+		const waiting = waitForProcessRuntimeShutdown(disposal.promise, 50, closeAdmission);
+		const timeout = expect(waiting).rejects.toThrow("exceeded the signal shutdown budget");
+		await vi.advanceTimersByTimeAsync(49);
+		expect(closeAdmission).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		await timeout;
+		expect(closeAdmission).toHaveBeenCalledOnce();
+		const failure = new Error("late fixture failure");
+		disposal.reject(failure);
+		await Promise.resolve();
+		expect(warning).toHaveBeenCalledWith(failure);
+	} finally {
+		warning.mockRestore();
+		vi.useRealTimers();
+	}
+});
+
+it("closes an initializing session on signal until the activation hands it back", () => {
+	const activation = new AbortController();
+	const session = { dispose: vi.fn() };
+	using _watch = watchSessionActivation(session, activation.signal);
+	expect(session.dispose).not.toHaveBeenCalled();
+	activation.abort();
+	expect(session.dispose).toHaveBeenCalledOnce();
 });
 
 it("awaits required cleanup past the producer deadline when inputs settle in time", async () => {

@@ -145,6 +145,22 @@ it("fits and promotes only a strict held-out improvement from grounded split dat
 	expect(refreshVerificationCalibration(repository, true)).toMatchObject({ status: "calibration_cooldown" });
 });
 
+it("retries calibration reconciliation after transient SQLite contention", () => {
+	using database = openSqliteDatabase({ databasePath: ":memory:" });
+	initializeVerificationCalibrationSchema(database);
+	const repository = new VerificationCalibrationStore(database);
+	const observations = vi.spyOn(repository, "listGroundedObservations").mockImplementationOnce(() => {
+		throw Object.assign(new Error("database is busy"), { code: "ERR_SQLITE_ERROR", errcode: 261 });
+	});
+	const active = vi.spyOn(repository, "getActiveCalibration");
+	const port = createVerificationCalibrationLoop(() => repository);
+	expect(port.getActiveCalibration()).toBeUndefined();
+	expect(active).not.toHaveBeenCalled();
+	port.getActiveCalibration();
+	expect(observations).toHaveBeenCalledTimes(2);
+	expect(active).toHaveBeenCalled();
+});
+
 it("links the exact host receipt and rolls back a calibration-only admission on contradicted proof", async () => {
 	using database = openSqliteDatabase({ databasePath: ":memory:" });
 	initializeVerificationCalibrationSchema(database);

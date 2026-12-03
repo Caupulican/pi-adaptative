@@ -18,10 +18,10 @@ Mandatory findings require receiving-lane reproduction, repair when confirmed, a
 
 - `objective_primary` (default whenever System One is bound): each continuation pass evaluates one
   objective route and executes it. The route comes from deterministic facts (cancellation, budget,
-  running attempts, the ledger's stall reading) and System One's judgments (`JEV-004`: work
+  running attempts, the ledger's stall reading) and System One's judgments about work
   remaining, missing work class, evidence sufficient, semantic progress, strategy repetition, context
   stale, independent worker required, capability escalation, capability gap suspected, completion
-  plausible).
+  plausible.
 - `objective_shadow`: the legacy continuation drives; the route is evaluated for disagreement
   telemetry only.
 - `legacy_goal` (default without System One): the legacy continuation alone.
@@ -93,9 +93,8 @@ verification obligations before it evaluates. That store is a projection, not a 
 Completion cannot pass an empty or disconnected objective, empty required criteria on a real
 objective, or unresolved verification.
 
-Production owners: SteeringPlane JEV-001..003 for admission, JEV-004 for routing, JEV-024 and the
-completion transaction for objective-loop completion (JEV-025/026 ask the same packs only when no
-transaction verdict exists: a mechanical or reviewer profile, an evaluator exception, or a plane without a completion transaction), JEV-041.. for semantic dedup. The goal tool first proves its
+The steering plane judges admission, chooses the objective route, and checks for duplicate
+evidence. The completion transaction evaluates the completion evidence when available. The goal tool first proves its
 deterministic requirements and checks, then asks `SystemOneController` to evaluate the same canonical
 completion view without persisting a terminal state. Every completion request reruns current proof;
 a previous rejection never latches an owner question. Received completion findings take priority in
@@ -250,9 +249,9 @@ heuristic.
 
 | Decision | Program | Where |
 |---|---|---|
-| Is this operation harmful or off-request | `JEV-OPERATION-EFFECT` | shell-command gate |
-| Which route next | `JEV-004` | objective loop |
-| Is the goal complete, is each claim shown | `JEV-024`, completion transaction (`JEV-025`/`JEV-026` without one), completion account | goal completion |
+| Is this operation harmful or off-request | operation effect | shell-command gate |
+| Which route next | objective routing | objective loop |
+| Is the goal complete, is each claim shown | completion evidence and account | goal completion |
 | Does the answer's claim stand | claim check | after every answer |
 | Does new code duplicate existing code | `system-one:code_duplicate` | edit review |
 | Which tool results to keep when compacting | `retention_eval_v2` | compaction |
@@ -742,15 +741,11 @@ and does not acquire root provenance during hydration. This advisory disposition
 evidence or discharge mandatory same-lane verification, and grants no permission, certificate proof
 or finding resolution. Independent authorized work continues while evidence is gathered.
 
-## Verification
-
-See `docs/doctrine.md`, section "System One", for the invariants; the tests that pinned them were removed on 2026-10-04 and are rebuilt by area.
-
 ## Where a judgment may stop work
 
-`system-one/authority-line.ts` is the one table. Reversible work, and an operation code could not classify, proceeds past a doubt or an outage
-with the doubt visible; an ambiguous judgment asks for evidence at most `GATHER_MORE_LIMIT` (2) times
-per evidence revision. Received nonpassing JEV-024..028 judgments require verification in the
+Reversible work and operations with no recognized category can proceed with the unresolved judgment
+visible. An ambiguous judgment requests more evidence at most twice per evidence revision. Completion
+findings that fail the judgment require verification in the
 receiving lane in both policy modes. They keep completion open without dispatching a substitute
 verifier or opening an owner-question latch. A bound completion transaction holds if either evidence-matrix stage or
 the account evaluator is unavailable, in either steering mode. The diagnostic remains an evaluator problem; it neither
@@ -797,8 +792,7 @@ verifier inspected nothing or its last test run failed.
 
 A worker holding `systemone` confirms findings with atomic System One questions and lists what stays
 unsettled in its result's `inconclusive`, instead of rounding it up or rewording a question to pass.
-Each item climbs a ladder (`system-one/unsettled-ladder.ts`), at most two System One passes, each with
-evidence the last one did not have:
+Each finding receives up to two System One passes with additional evidence for the second pass.
 
 1. System One judges the item against the worker's own tool results: two one-condition Nouls,
    "shown true" and "shown false". Only a `hard_pass` band settles it, either way.

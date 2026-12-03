@@ -29,15 +29,16 @@ export class LiveReloadCustody {
 		this.prepareRuntime = prepareRuntime;
 	}
 
-	request(kind: string, apply: () => void | Promise<void>, sanctionOnApply?: false): Promise<void> {
+	request(kind: string, apply: () => boolean | Promise<void>, sanctionOnApply?: false): Promise<void> {
 		const generation = this.generation();
+		const custodyKind = `live-reload:${kind}`;
 		const applied: { result?: Promise<void> } = {};
 		let returned = false;
 		const admit = (): "applied" | "deferred" =>
 			this.custody.request({
-				kind: `live-reload:${kind}`,
+				kind: custodyKind,
 				reason: "live resources changed",
-				sanctionOnApply,
+				sanctionOnApply: false,
 				admitted: !this.busy(),
 				apply: () => {
 					if (this.generation() !== generation) return;
@@ -46,11 +47,18 @@ export class LiveReloadCustody {
 						admit();
 						return;
 					}
-					const result = (async () => apply())();
+					const result = (async () => {
+						const changed = apply();
+						if (typeof changed === "object") await changed;
+						if (changed !== false && sanctionOnApply !== false && this.generation() === generation) {
+							this.custody.sanction(custodyKind, "live resources changed");
+						}
+					})();
 					if (returned) void result.catch((error: unknown) => this.warn(String(error)));
 					applied.result = result;
 				},
 			});
+		if (!this.busy()) this.custody.withdraw(custodyKind);
 		const outcome = admit();
 		returned = true;
 		return outcome === "applied" ? Promise.resolve(applied.result) : Promise.resolve();
@@ -106,8 +114,15 @@ export class LiveReloadCustody {
 
 	deferWhileBusy(kind: string, apply: () => void): boolean {
 		if (!this.busy()) return false;
-		void this.request(kind, apply).catch((error) => this.warn(String(error)));
+		this.requestPromptChange(kind, () => {
+			apply();
+			return true;
+		});
 		return true;
+	}
+
+	requestPromptChange(kind: string, apply: () => boolean): void {
+		void this.request(kind, apply).catch((error: unknown) => this.warn(String(error)));
 	}
 
 	/**

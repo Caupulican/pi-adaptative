@@ -1,5 +1,6 @@
 /** Grounds verification observations and manages the offline calibration lifecycle. */
 import { createHash } from "node:crypto";
+import { isSqliteBusy } from "../context/sqlite-database.ts";
 import { isNoulProbability } from "../decision/noul.ts";
 import { calibrateVerificationSideQuestions, type SideQuestionFixture } from "./evals/side-questions-calibration.ts";
 import type {
@@ -196,8 +197,8 @@ export function createVerificationCalibrationLoop(
 		try {
 			const repository = getRepository();
 			return repository ? action(repository) : undefined;
-		} catch {
-			calibrationAvailable = false;
+		} catch (error) {
+			if (!isSqliteBusy(error)) calibrationAvailable = false;
 			return undefined;
 		}
 	}

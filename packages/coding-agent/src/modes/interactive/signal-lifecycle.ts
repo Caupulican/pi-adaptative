@@ -17,9 +17,10 @@ import type { TUI } from "@caupulican/pi-tui";
 import chalk from "chalk";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import { writeRejectionRecord } from "../../core/crash-record.ts";
-import { disposeHttpDispatcher } from "../../core/http-dispatcher.ts";
+import { disposeHttpDispatcher, HTTP_DISPOSAL_GRACE_MS } from "../../core/http-dispatcher.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { declareExit, exitProcess, type ProcessEndReason } from "../../core/process-end-recorder.ts";
+import { runBoundedShutdownStep } from "../../core/session-shutdown.ts";
 import { causeHeadline, describeCause, errorDetail, neutralizeControls } from "../../core/terminal-warnings.ts";
 import { disposeUnclaimedCliPowerShellWarmStart } from "../../core/tools/early-powershell-session.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
@@ -115,6 +116,9 @@ const PROCESS_IO: SignalLifecycleIo = {
 /** Longest rejection detail rendered into the transcript; enough for a stack, short of flooding it. */
 const MAX_REJECTION_DETAIL = 2_000;
 export const SIGNAL_SHUTDOWN_DEADLINE_MS = 20_000;
+const TERMINAL_DRAIN_MS = 1_000;
+const SIGNAL_EXIT_RESERVE_MS = 250;
+const SIGNAL_WARM_START_GRACE_MS = 1_000;
 
 /**
  * Owns the process-level lifecycle state of an interactive session: whether shutdown has begun and the
@@ -210,10 +214,11 @@ export class SignalLifecycle {
 		if (this.shuttingDown || this.terminalOutcome) return;
 		this.shuttingDown = true;
 		try {
+			const deadlineAt = this.io.timers.now() + SIGNAL_SHUTDOWN_DEADLINE_MS;
 			this.deadline = this.io.timers.setTimeout(() => this.forceShutdownDeadline(), SIGNAL_SHUTDOWN_DEADLINE_MS, {
 				keepAlive: true,
 			});
-			await this.runShutdown(options);
+			await this.runShutdown(deadlineAt, options);
 		} catch (error: unknown) {
 			this.finishTerminal(1, "shutdown-failed", [
 				() => {
@@ -229,7 +234,7 @@ export class SignalLifecycle {
 		}
 	}
 
-	private async runShutdown(options?: { fromSignal?: boolean }): Promise<void> {
+	private async runShutdown(deadlineAt: number, options?: { fromSignal?: boolean }): Promise<void> {
 		// Only the termination-signal listeners go: the dead-terminal, uncaught-exception and rejection guards stay armed while the
 		// cleanup steps run, because a terminal that dies during the drain or stop, or a stray rejection during the bounded dispose,
 		// must still reach them (the process ends at the exit below).
@@ -249,12 +254,35 @@ export class SignalLifecycle {
 			// A cleanup failure must not skip the terminal restore: stop() also releases the closing warnings the dispose collected, so
 			// skipping it would lose those disclosures and leave the terminal in raw mode. Every step runs and every failure is reported.
 			const forceRemovals = this.installForceListeners();
+			const remaining = (reserved: number) => Math.max(1, deadlineAt - this.io.timers.now() - reserved);
+			const terminalReserve = TERMINAL_DRAIN_MS + SIGNAL_EXIT_RESERVE_MS;
 			try {
 				await this.runCleanupSteps([
-					["PowerShell warm-start disposal", () => disposeUnclaimedCliPowerShellWarmStart()],
-					["session runtime disposal", () => this.port.runtimeHost.dispose()],
-					["HTTP dispatcher disposal", () => disposeHttpDispatcher()],
-					["terminal input drain", () => this.port.ui.terminal.drainInput(1000)],
+					[
+						"PowerShell warm-start disposal",
+						() =>
+							runBoundedShutdownStep(
+								"PowerShell warm-start disposal",
+								disposeUnclaimedCliPowerShellWarmStart,
+								SIGNAL_WARM_START_GRACE_MS,
+							),
+					],
+					[
+						"session runtime disposal",
+						() =>
+							this.port.runtimeHost.dispose({
+								remainingMs: remaining(terminalReserve + HTTP_DISPOSAL_GRACE_MS),
+							}),
+					],
+					[
+						"HTTP dispatcher disposal",
+						() => disposeHttpDispatcher(Math.min(HTTP_DISPOSAL_GRACE_MS, remaining(terminalReserve))),
+					],
+					[
+						"terminal input drain",
+						() =>
+							this.port.ui.terminal.drainInput(Math.min(TERMINAL_DRAIN_MS, remaining(SIGNAL_EXIT_RESERVE_MS))),
+					],
 					["terminal restoration", () => this.stopOnce()],
 				]);
 			} finally {
@@ -278,7 +306,7 @@ export class SignalLifecycle {
 		try {
 			await this.runCleanupSteps([
 				["PowerShell warm-start disposal", () => disposeUnclaimedCliPowerShellWarmStart()],
-				["terminal input drain", () => this.port.ui.terminal.drainInput(1000)],
+				["terminal input drain", () => this.port.ui.terminal.drainInput(TERMINAL_DRAIN_MS)],
 				["terminal restoration", () => this.stopOnce()],
 				["session runtime disposal", () => this.port.runtimeHost.dispose()],
 				["HTTP dispatcher disposal", () => disposeHttpDispatcher()],

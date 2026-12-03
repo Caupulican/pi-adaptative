@@ -360,6 +360,10 @@ pi --tools read,grep,find,ls -p "Review the code"
 pi --exclude-tools ask_question
 ```
 
+### Public web search
+
+`web_search` uses the configured search providers and defaults to Wikipedia when none are configured. It requires `network.http`. Use `webfetch` to read a result page or PDF. See [Public web tools](webfetch.md).
+
 ### Environment Variables
 
 | Variable | Description |
@@ -371,6 +375,10 @@ pi --exclude-tools ask_question
 | `PI_SKIP_VERSION_CHECK` | Skip the Pi version update check at startup. This prevents the GitHub Releases latest-version request |
 | `PI_CACHE_RETENTION` | Set to `long` for extended prompt cache where supported |
 | `BW_SESSION` | Optional Bitwarden CLI session key for autonomous activation in a new Pi process |
+| `BRAVE_SEARCH_API_KEY` | Enable Brave Search |
+| `TAVILY_API_KEY` | Enable Tavily search |
+| `EXA_API_KEY` | Enable Exa search |
+| `SEARXNG_URL` | Enable search through a public SearXNG instance |
 | `VISUAL`, `EDITOR` | External editor for Ctrl+G |
 
 ## Design Principles

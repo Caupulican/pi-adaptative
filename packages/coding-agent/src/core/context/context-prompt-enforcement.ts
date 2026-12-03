@@ -29,11 +29,13 @@
  * strictly worse than leaving the raw content in place.
  */
 
+import { createHash } from "node:crypto";
+import type { ToolResultMessage } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import { immutableHistoryMessage, isImmutableHistoryMessage } from "../../kernel/message-revision.ts";
 import { HOST_REQUEST_ONLY_DETAILS } from "../../kernel/transient-records.ts";
-import { fenceToolOutput } from "../security/untrusted-boundary.ts";
+import { classifyToolTrust, fenceToolOutput, toolTextForPreview } from "../security/untrusted-boundary.ts";
 import { type AcceptedPromptPreviews, acceptedPreview } from "./accepted-prompt-previews.ts";
 import {
 	type ContextRelevanceScope,
@@ -186,18 +188,52 @@ function buildStubText(toolName: string, originalChars: number, ids: readonly st
 	return `[content replaced by prompt-policy: originally ${originalChars} chars from a stale ${toolName} tool result. Retrieve the full output with artifact_retrieve using artifactId "${ids[0]}".]`;
 }
 
-function buildPreviewText(
-	visibility: "short" | "long",
-	toolName: string,
-	originalText: string,
-	ids: readonly string[],
-	hasInline = false,
-): string {
+type PreviewVisibility = "short" | "long";
+type ToolPreview = { chars: number; originalChars: number; text: string };
+const toolPreviews = new WeakMap<ToolResultMessage, Partial<Record<PreviewVisibility, ToolPreview>>>();
+
+function untrustedPreviewSource(message: ToolResultMessage): string {
+	return message.content.flatMap((block) => (block.type === "text" ? [toolTextForPreview(block)] : [])).join("\n");
+}
+
+function toolPreview(
+	message: ToolResultMessage,
+	visibility: PreviewVisibility,
+	originalSnapshot?: string,
+): ToolPreview {
+	const cached = originalSnapshot === undefined ? toolPreviews.get(message) : undefined;
+	const existing = cached?.[visibility];
+	if (existing) return existing;
+	const untrusted = classifyToolTrust(message.toolName) === "untrusted";
+	const originalText = originalSnapshot ?? (untrusted ? untrustedPreviewSource(message) : getToolResultText(message));
 	const maxChars = visibility === "short" ? CONTEXT_VISIBILITY_SHORT_CHARS : CONTEXT_VISIBILITY_LONG_CHARS;
 	const preview = contextVisibilityExcerpt(originalText, maxChars);
-	const [excerpt] = fenceToolOutput(toolName, [{ type: "text", text: preview }]);
+	const nonce = untrusted
+		? createHash("sha256")
+				.update(JSON.stringify([message.toolCallId, visibility, preview]))
+				.digest("hex")
+				.slice(0, 32)
+		: undefined;
+	const [excerpt] = fenceToolOutput(message.toolName, [{ type: "text", text: preview }], nonce);
+	const result = {
+		chars: preview.length,
+		originalChars: originalText.length,
+		text: excerpt.type === "text" ? excerpt.text : preview,
+	};
+	if (originalSnapshot === undefined) toolPreviews.set(message, { ...cached, [visibility]: result });
+	return result;
+}
+
+function buildPreviewText(
+	visibility: PreviewVisibility,
+	message: ToolResultMessage,
+	ids: readonly string[],
+	hasInline: boolean,
+	originalSnapshot: string | undefined,
+): string {
+	const preview = toolPreview(message, visibility, originalSnapshot);
 	const label = ids.length > 1 || hasInline ? "Archived content" : "Full content";
-	return `[query-time context visibility ${visibility}: showing ${preview.length} of ${originalText.length} chars from a stale ${toolName} tool result. ${label}: ${retrievalInstruction(ids)}.]\n${excerpt.type === "text" ? excerpt.text : preview}`;
+	return `[query-time context visibility ${visibility}: showing ${preview.chars} of ${preview.originalChars} chars from a stale ${message.toolName} tool result. ${label}: ${retrievalInstruction(ids)}.]\n${preview.text}`;
 }
 
 function buildFullProjectionText(toolName: string, originalText: string, ids: readonly string[]): string {
@@ -395,6 +431,10 @@ export function enforcePromptPolicy(
 		}
 		// Direct callers may supply mutable rows and a verdict callback. Capture their original text before the callback.
 		const mutableText = isImmutableHistoryMessage(sourceMessage) ? undefined : getToolResultText(sourceMessage);
+		const mutablePreviewText =
+			mutableText !== undefined && classifyToolTrust(sourceMessage.toolName) === "untrusted"
+				? untrustedPreviewSource(sourceMessage)
+				: mutableText;
 		const { originalChars, excerpt } =
 			mutableText === undefined
 				? getToolResultPolicyText(sourceMessage)
@@ -467,17 +507,20 @@ export function enforcePromptPolicy(
 				continue;
 			}
 			const deliveredVisibility = retrievalId ? decision.selected : "full";
-			const originalText = mutableText ?? getToolResultText(sourceMessage);
 			const overlayText =
 				deliveredVisibility === "short" || deliveredVisibility === "long"
 					? buildPreviewText(
 							deliveredVisibility,
-							sourceMessage.toolName,
-							originalText,
+							sourceMessage,
 							retrievalIds,
 							inline.length > 0,
+							mutablePreviewText,
 						)
-					: buildFullProjectionText(sourceMessage.toolName, originalText, retrievalIds);
+					: buildFullProjectionText(
+							sourceMessage.toolName,
+							mutableText ?? getToolResultText(sourceMessage),
+							retrievalIds,
+						);
 			transientMessages.push(
 				projectionMessage(sourceMessage, overlayText, {
 					selectedVisibility: deliveredVisibility,
@@ -571,10 +614,10 @@ export function enforcePromptPolicy(
 							? buildStubText(sourceMessage.toolName, originalChars, artifactIds, inline.length > 0)
 							: buildPreviewText(
 									decision.selected,
-									sourceMessage.toolName,
-									mutableText ?? getToolResultText(sourceMessage),
+									sourceMessage,
 									artifactIds,
 									inline.length > 0,
+									mutablePreviewText,
 								),
 				},
 				...inline,

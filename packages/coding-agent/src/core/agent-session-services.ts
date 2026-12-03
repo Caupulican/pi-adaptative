@@ -52,6 +52,7 @@ export interface CreateAgentSessionServicesOptions {
  */
 export interface CreateAgentSessionFromServicesOptions {
 	services: AgentSessionServices;
+	activationSignal?: AbortSignal;
 	sessionManager: SessionManager;
 	sessionStartEvent?: SessionStartEvent;
 	model?: Model<any>;
@@ -260,6 +261,7 @@ export async function createAgentSessionFromServices(
 		modelRegistry: options.services.modelRegistry,
 		resourceLoader: options.services.resourceLoader,
 		sessionManager: options.sessionManager,
+		activationSignal: options.activationSignal,
 		model: options.model,
 		thinkingLevel: options.thinkingLevel,
 		serviceTier: options.serviceTier,

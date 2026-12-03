@@ -1,3 +1,6 @@
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { UserMessage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import type { LaneRecord } from "../src/core/autonomy/lane-tracker.ts";
@@ -8,10 +11,58 @@ import { markWorkerBirthBoundary } from "../src/core/delegation/worker-prefix-wa
 import { assignBatchContext, createAssignBatchBinder } from "../src/core/tools/assign-batch-context.ts";
 import { createDelegateToolDefinition, type DelegateToolDependencies } from "../src/core/tools/delegate.ts";
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
+import { linkWorkerDependencies, unlinkWorkerDependencies } from "../src/core/worktree-sync/worker-dependency-links.ts";
 import { bindToolCallBatch } from "../src/kernel/tool-call-batch.ts";
 import type { AgentToolCall } from "../src/kernel/types.ts";
 
 const assignCall = (id: string): AgentToolCall => ({ type: "toolCall", id, name: "assign", arguments: {} });
+
+it.skipIf(process.platform !== "linux")(
+	"unlinks a lane's owned dependency overlay and preserves unowned entries",
+	async () => {
+		const root = await mkdtemp(join(tmpdir(), "worker-overlay-"));
+		try {
+			const source = join(root, "source");
+			const lane = join(root, "lane");
+			const receipt = join(root, "fixture-receipt");
+			const original = join(source, "node_modules", "dependency");
+			const overlay = join(lane, "node_modules");
+			await mkdir(join(source, "node_modules"), { recursive: true });
+			await mkdir(lane);
+			await writeFile(original, "read-only source fixture");
+			await linkWorkerDependencies(
+				{
+					cwd: source,
+					worktreesBaseDir: root,
+					options: { maxLanes: 1, linkDependencies: true },
+					exec: async () => ({
+						code: 0,
+						stdout: "",
+						stderr: "",
+						killed: false,
+						stdoutTruncated: false,
+						stderrTruncated: false,
+					}),
+				},
+				source,
+				lane,
+				["node_modules"],
+				receipt,
+			);
+			const unowned = join(overlay, "local-file");
+			await writeFile(unowned, "keep");
+			await expect(unlinkWorkerDependencies(lane, receipt)).rejects.toThrow("unowned entry");
+			expect(await readFile(unowned, "utf8")).toBe("keep");
+			expect((await lstat(join(overlay, "dependency"))).isSymbolicLink()).toBe(true);
+			await rm(unowned);
+			await unlinkWorkerDependencies(lane, receipt);
+			await expect(lstat(overlay)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await readFile(original, "utf8")).toBe("read-only source fixture");
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	},
+);
 
 it("rotates a refused first assign and gives its first admitted sibling the specialist route", async () => {
 	const calls = ["a", "b", "c"].map(assignCall);

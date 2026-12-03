@@ -2,7 +2,7 @@
 
 ### Added
 
-- Code Mode exposes structured tool-result data, bounded concurrent mapping, and local YAML, diff, and SHA-256 helpers.
+- Code Mode exposes structured tool-result data, bounded concurrent mapping, and local YAML, diff, and content-hash helpers.
 
 - Search public sources with one query or a batch. Filter by domain or date and see which provider returned each result.
 - Fetch several pages in parallel, read supported PDFs as text, and use heading outlines, sections, or cursors to navigate long pages.

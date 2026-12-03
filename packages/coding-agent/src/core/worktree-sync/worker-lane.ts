@@ -20,6 +20,7 @@
 import { existsSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { findRepositoryGitPaths, safeRealpathSync } from "../autonomy/path-scope.ts";
+import { withFileLock } from "../util/atomic-file.ts";
 import type { LaneFacts, LaneRegistration } from "./codes.ts";
 import {
 	createLane,
@@ -32,10 +33,12 @@ import {
 import { WORKTREE_LANE_KEY_PATTERN } from "./lane-binding.ts";
 import { bindRegisteredLaneWorker } from "./lane-ownership.ts";
 import { listLanes, readLane, readLaneSync, type SyncStorePaths, syncStorePaths } from "./store.ts";
-import { linkWorkerDependencies, readOnlyDependencies } from "./worker-dependency-links.ts";
-
-/** Directories whose presence in the checkout means the project's dependencies are installed in-tree. */
-const INSTALLED_DEPENDENCY_DIRECTORIES = ["node_modules", ".venv", "venv"] as const;
+import {
+	INSTALLED_DEPENDENCY_DIRECTORIES,
+	linkWorkerDependencies,
+	readOnlyDependencies,
+	workerDependencyReceipt,
+} from "./worker-dependency-links.ts";
 
 export type WorkerLaneIneligibleReason =
 	| "not_a_git_repo"
@@ -131,7 +134,25 @@ export async function createWorkerLane(
 	const created = await createLane(deps, { requirementId });
 	if (created.code !== "ok") return { kind: "shared", reason: created.code, message: created.message };
 	try {
-		await linkWorkerDependencies(deps, context.topLevel, created.lane.worktreePath, dependencies);
+		if (dependencies.length) {
+			await withFileLock(
+				context.paths.lifecycleLockFile,
+				async () => {
+					const lane = await readLane(context.paths, created.lane.laneKey);
+					if (lane?.status !== "active" || lane.createdAt !== created.lane.createdAt || lane.boundLaneId) {
+						throw new Error("Worker lane changed before dependency linking");
+					}
+					await linkWorkerDependencies(
+						deps,
+						context.topLevel,
+						lane.worktreePath,
+						dependencies,
+						workerDependencyReceipt(context.paths.lanesDir, lane),
+					);
+				},
+				{ signal: deps.signal },
+			);
+		}
 	} catch (error) {
 		// Cleanup needs its own lifetime even if the caller stopped during link creation.
 		await discardUnusedWorkerLane({ ...deps, signal: undefined }, created.lane.worktreePath);

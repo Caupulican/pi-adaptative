@@ -905,7 +905,7 @@ export async function main(args: string[], options?: MainOptions) {
 			const scopedModels =
 				modelPatterns && modelPatterns.length > 0 ? await resolveModelScope(modelPatterns, modelRegistry) : [];
 			return prepareAgentSessionRuntime({
-				activate: async (freshManager) => {
+				activate: async (freshManager, activationSignal) => {
 					const {
 						options: sessionOptions,
 						cliThinkingFromModel,
@@ -950,10 +950,10 @@ export async function main(args: string[], options?: MainOptions) {
 							authStorage.setRuntimeApiKey(launchModel.provider, parsed.apiKey);
 						}
 					}
-
 					const created = await createAgentSessionFromServices({
 						services,
 						sessionManager: freshManager,
+						activationSignal,
 						sessionStartEvent,
 						serviceTier: sessionOptions.serviceTier,
 						// Never owned by an orchestration profile: the pool is the operator's Models configuration.

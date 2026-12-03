@@ -30,7 +30,11 @@ import {
 } from "./orchestration-homes.ts";
 import type { CreateAgentSessionResult } from "./sdk.ts";
 import { assertSessionCwdExists } from "./session-cwd.ts";
-import { emitBoundedSessionShutdown, stopSessionResourceBounded } from "./session-shutdown.ts";
+import {
+	type RuntimeShutdownProgress,
+	shutdownSessionRuntime,
+	waitForProcessRuntimeShutdown,
+} from "./session-shutdown.ts";
 import {
 	refuseHostedSessionFile,
 	SessionReplacementCallbackError,
@@ -51,7 +55,7 @@ export interface CreateAgentSessionRuntimeResult extends CreateAgentSessionResul
 
 /** Prepared resources have no session recovery effects until the previous session has retired. */
 export interface PreparedAgentSessionRuntime {
-	activate(sessionManager: SessionManager): Promise<CreateAgentSessionRuntimeResult>;
+	activate(sessionManager: SessionManager, signal?: AbortSignal): Promise<CreateAgentSessionRuntimeResult>;
 	dispose(): void | Promise<void>;
 }
 
@@ -72,13 +76,6 @@ interface AgentSessionRuntimeState {
 	services: AgentSessionServices;
 	diagnostics: AgentSessionRuntimeDiagnostic[];
 	modelFallbackMessage?: string;
-}
-
-interface RuntimeShutdownProgress {
-	shutdownEventEmitted: boolean;
-	stoppedResources: Set<AgentSessionRuntimeResource>;
-	hostInvalidated: boolean;
-	sessionDisposed: boolean;
 }
 
 /** What a session resource may read about the active session; the runtime that built the session supplies it. */
@@ -143,10 +140,13 @@ export function prepareAgentSessionRuntime(options: PreparedAgentSessionRuntime)
 	let transferred = false;
 	let closed = false;
 	return {
-		activate(sessionManager) {
+		activate(sessionManager, signal) {
 			if (closed || activation)
 				return Promise.reject(new Error("Prepared session runtime activation is unavailable."));
-			activation = Promise.resolve().then(() => options.activate(sessionManager));
+			activation = Promise.resolve().then(() => {
+				signal?.throwIfAborted();
+				return options.activate(sessionManager, signal);
+			});
 			void activation.then(
 				() => {
 					transferred = true;
@@ -299,8 +299,9 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 	private _replacementInFlight: Promise<unknown> | undefined;
 	private _disposeInFlight: Promise<void> | undefined;
 	private _disposeStarted = false;
+	private readonly replacementActivation = new AbortController();
 	private _disposed = false;
-	private readonly disposeProgress: RuntimeShutdownProgress = {
+	private readonly disposeProgress: RuntimeShutdownProgress<AgentSessionRuntimeResource> = {
 		shutdownEventEmitted: false,
 		stoppedResources: new Set(),
 		hostInvalidated: false,
@@ -607,6 +608,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 		let completed = false;
 		try {
 			return await withSessionBundleLeases(held, async () => {
+				this.assertReplacementOpen();
 				entered = true;
 				try {
 					await this.teardownCurrent(options.reason, options.targetSessionFile);
@@ -627,7 +629,9 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 					// reload it after physical retirement, before constructing any branch-bound recovery owner.
 					if (file && file === previous.session.sessionFile && existsSync(file))
 						prepared.sessionManager.setSessionFile(file);
-					result = await prepared.runtime.activate(prepared.sessionManager);
+					this.assertReplacementOpen();
+					result = await prepared.runtime.activate(prepared.sessionManager, this.replacementActivation.signal);
+					this.assertReplacementOpen();
 					this.apply(result);
 					await this.activateReplacement(options);
 				} catch (activationError: unknown) {
@@ -641,7 +645,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 								: {}),
 						},
 						options,
-						result !== undefined,
+						result !== undefined && this._session === result.session,
 					);
 					throw new SessionReplacementRuntimeError(
 						"activation",
@@ -652,7 +656,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 					);
 				}
 				this.flushDiscardedWarnings();
-				if (options.withSession) {
+				if (!this.replacementActivation.signal.aborted && options.withSession) {
 					try {
 						await options.withSession(this.session.createReplacedSessionContext());
 					} catch (callbackError: unknown) {
@@ -721,12 +725,19 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 		this._modelFallbackMessage = result.modelFallbackMessage;
 	}
 
-	private async activateReplacement(options: SessionReplacementCommitOptions): Promise<void> {
-		if (this.rebindSession) {
-			await this.rebindSession(this.session);
+	private assertReplacementOpen(): void {
+		this.replacementActivation.signal.throwIfAborted();
+	}
+
+	private async activateReplacement(options?: SessionReplacementCommitOptions): Promise<void> {
+		this.assertReplacementOpen();
+		if (this.rebindSession) await this.rebindSession(this.session);
+		this.assertReplacementOpen();
+		await options?.beforeSessionResourcesStart?.(this.session);
+		for (const resource of this.sessionResources) {
+			this.assertReplacementOpen();
+			await resource.start(this.session, this);
 		}
-		await options.beforeSessionResourcesStart?.(this.session);
-		for (const resource of this.sessionResources) await resource.start(this.session, this);
 	}
 
 	private async restorePreviousAfterRuntimeFailure(
@@ -775,6 +786,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 		let restored: CreateAgentSessionRuntimeResult | undefined;
 		let restoration: PreparedAgentSessionRuntime | undefined;
 		try {
+			this.assertReplacementOpen();
 			restoration = await this.createRuntime({
 				cwd: previous.services.cwd,
 				agentDir: previous.services.agentDir,
@@ -785,10 +797,11 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 					previousSessionFile: failed.sessionManager.getSessionFile(),
 				},
 			});
-			restored = await restoration.activate(previous.sessionManager);
+			this.assertReplacementOpen();
+			restored = await restoration.activate(previous.sessionManager, this.replacementActivation.signal);
+			this.assertReplacementOpen();
 			this.apply(restored);
-			if (this.rebindSession) await this.rebindSession(this.session);
-			for (const resource of this.sessionResources) await resource.start(this.session, this);
+			await this.activateReplacement();
 			// Only a fully restored session takes the warnings; a failure before this keeps them for the error the host shows.
 			this.flushDiscardedWarnings();
 		} catch (recoveryError: unknown) {
@@ -850,54 +863,21 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 			: undefined;
 	}
 
-	private async shutdownRuntime(
+	private shutdownRuntime(
 		target: RuntimeShutdownTarget,
 		reason: SessionShutdownEvent["reason"],
 		targetSessionFile: string | undefined,
-		options: { stopResources: boolean; invalidateHost: boolean; progress?: RuntimeShutdownProgress },
+		options: {
+			stopResources: boolean;
+			invalidateHost: boolean;
+			progress?: RuntimeShutdownProgress<AgentSessionRuntimeResource>;
+		},
 	): Promise<unknown[]> {
-		const errors: unknown[] = [];
-		const progress =
-			options.progress ??
-			({
-				shutdownEventEmitted: false,
-				stoppedResources: new Set(),
-				hostInvalidated: false,
-				sessionDisposed: false,
-			} satisfies RuntimeShutdownProgress);
-		if (!progress.shutdownEventEmitted) {
-			try {
-				await emitBoundedSessionShutdown(target.getExtensionRunner(), reason, targetSessionFile);
-				progress.shutdownEventEmitted = true;
-			} catch (error: unknown) {
-				errors.push(error);
-			}
-		}
-		if (options.stopResources) {
-			const resources = this.sessionResources.filter((resource) => !progress.stoppedResources.has(resource));
-			const stopped = await Promise.allSettled(resources.map(stopSessionResourceBounded));
-			for (const [index, result] of stopped.entries()) {
-				if (result.status === "fulfilled") progress.stoppedResources.add(resources[index]!);
-				else errors.push(result.reason);
-			}
-		}
-		if (options.invalidateHost && !progress.hostInvalidated) {
-			try {
-				this.beforeSessionInvalidate?.();
-				progress.hostInvalidated = true;
-			} catch (error: unknown) {
-				errors.push(error);
-			}
-		}
-		if (!progress.sessionDisposed) {
-			try {
-				await target.session.disposeAndWait({ drainClosingWarnings: false });
-				progress.sessionDisposed = true;
-			} catch (error: unknown) {
-				errors.push(error);
-			}
-		}
-		return errors;
+		return shutdownSessionRuntime(target, reason, targetSessionFile, {
+			resources: options.stopResources ? this.sessionResources : [],
+			invalidateHost: options.invalidateHost ? () => this.beforeSessionInvalidate?.() : undefined,
+			progress: options.progress,
+		});
 	}
 
 	private runSessionReplacement<T>(operation: () => Promise<T>): Promise<T> {
@@ -1155,7 +1135,15 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 		return { cancelled: false };
 	}
 
-	async dispose(): Promise<void> {
+	/** The process may stop waiting after closing admission; the runtime still owns physical cleanup. */
+	dispose(options?: { remainingMs: number }): Promise<void> {
+		if (!options) return this.disposeRuntime();
+		this._disposeStarted = true;
+		this.replacementActivation.abort(new Error("Process shutdown interrupted session replacement"));
+		return waitForProcessRuntimeShutdown(this.disposeRuntime(), options.remainingMs, () => this._session.dispose());
+	}
+
+	private async disposeRuntime(): Promise<void> {
 		if (this._disposeInFlight) return this._disposeInFlight;
 		if (this._disposed) return;
 		this._disposeStarted = true;

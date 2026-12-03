@@ -73,7 +73,7 @@ export interface SessionCacheControllerDeps {
 	prepareLiveReload?(): Promise<void>;
 	liveExtensionChange?(path: string | undefined, action: "unload" | "load" | "reconcile"): Promise<void>;
 	advancePromptDate(): boolean;
-	refreshBaseSystemPrompt(): void;
+	refreshBaseSystemPrompt(): boolean;
 	resetSanitizerPrefixHorizon(): void;
 	previewWorkerModel(): Model<Api> | undefined;
 	getGoalState(): GoalState | undefined;
@@ -127,8 +127,19 @@ export class SessionCacheController {
 	}
 
 	refreshSettingsPrompt(): void {
-		const refresh = this.deps.refreshBaseSystemPrompt;
-		if (!this.liveReload.deferWhileBusy("settings-prompt", refresh)) refresh();
+		this.requestPromptRefresh("settings-prompt");
+	}
+
+	refreshLiveSkills(refresh: () => void): void {
+		this.requestPromptRefresh("skills", refresh);
+	}
+
+	private requestPromptRefresh(kind: string, refresh?: () => void): void {
+		this.liveReload.requestPromptChange(kind, () => {
+			refresh?.();
+			const changed = this.deps.refreshBaseSystemPrompt();
+			return changed && !this.isSystemPromptCold(undefined);
+		});
 	}
 
 	recordLastSentRequest({

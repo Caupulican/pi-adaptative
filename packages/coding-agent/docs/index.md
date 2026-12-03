@@ -53,7 +53,7 @@ For the full first-run flow, see [Quickstart](quickstart.md).
 - [Extensions](extensions.md) - TypeScript modules for tools, commands, events, and custom UI.
 - [Persistent provider collaboration](pi-collaboration.md) - interactive native-provider teams with terminal/question handoffs.
 - [Runtime updates](runtime-updates.md) - autonomous hot reload, verified restart and bounded recovery.
-- [WebFetch](webfetch.md) - bounded public-web retrieval and HTML conversion.
+- [Public web tools](webfetch.md) - search, fetch, and convert public pages.
 - [Subscription image generation](image-generation.md) - ChatGPT image generation and edits with durable local artifacts.
 - [Task worker presets](worker-profiles.md) - optional immutable session presets for root-managed leaf workers with host-owned execution grants.
 - [Skills](skills.md) - Agent Skills for reusable on-demand capabilities.
@@ -82,7 +82,6 @@ For the full first-run flow, see [Quickstart](quickstart.md).
 
 - [Windows](windows.md)
 - [Transient work directory](work-directory.md) - multi-tenant runtime output, leases, and retention.
-- [Storage lifecycle design](storage-lifecycle-design.md) - bounded maintenance, cleanup safety, database tradeoffs, and implementation/verification instructions.
 - [tmux](tmux.md)
 - [Terminal setup](terminal-setup.md)
 - [Shell aliases](shell-aliases.md)

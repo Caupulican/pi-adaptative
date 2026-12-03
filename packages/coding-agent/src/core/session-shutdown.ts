@@ -1,7 +1,96 @@
+import { addAbortListener } from "node:events";
 import type { ExtensionRunner, SessionShutdownEvent } from "./extensions/index.ts";
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import { interfaceText } from "./language/interface-text.ts";
 import { monotonicNow } from "./util/timer-port.ts";
+
+/** Retain cancellation custody between constructing the session and handing it back to the runtime. */
+export function watchSessionActivation(session: { dispose(): void }, signal?: AbortSignal): Disposable | undefined {
+	if (!signal) return;
+	signal.throwIfAborted();
+	return addAbortListener(signal, () => {
+		try {
+			session.dispose();
+		} catch (error) {
+			process.emitWarning(error instanceof Error ? error : "Cancelled session activation disposal failed");
+		}
+	});
+}
+
+export interface RuntimeShutdownProgress<Resource> {
+	shutdownEventEmitted: boolean;
+	stoppedResources: Set<Resource>;
+	hostInvalidated: boolean;
+	sessionDisposed: boolean;
+}
+
+/** Retry unfinished teardown steps while keeping each step's failure separate. */
+export async function shutdownSessionRuntime<Resource extends { stop(): void | Promise<void> }>(
+	target: {
+		getExtensionRunner(): ExtensionRunner;
+		session: { disposeAndWait(options: { drainClosingWarnings: false }): Promise<void> };
+	},
+	reason: SessionShutdownEvent["reason"],
+	targetSessionFile: string | undefined,
+	options: {
+		resources: readonly Resource[];
+		invalidateHost?: () => void;
+		progress?: RuntimeShutdownProgress<Resource>;
+	},
+): Promise<unknown[]> {
+	const errors: unknown[] = [];
+	const progress = options.progress ?? {
+		shutdownEventEmitted: false,
+		stoppedResources: new Set<Resource>(),
+		hostInvalidated: false,
+		sessionDisposed: false,
+	};
+	if (!progress.shutdownEventEmitted) {
+		try {
+			await emitBoundedSessionShutdown(target.getExtensionRunner(), reason, targetSessionFile);
+			progress.shutdownEventEmitted = true;
+		} catch (error: unknown) {
+			errors.push(error);
+		}
+	}
+	const resources = options.resources.filter((resource) => !progress.stoppedResources.has(resource));
+	const stopped = await Promise.allSettled(resources.map(stopSessionResourceBounded));
+	for (const [index, result] of stopped.entries()) {
+		if (result.status === "fulfilled") progress.stoppedResources.add(resources[index]!);
+		else errors.push(result.reason);
+	}
+	if (options.invalidateHost && !progress.hostInvalidated) {
+		try {
+			options.invalidateHost();
+			progress.hostInvalidated = true;
+		} catch (error: unknown) {
+			errors.push(error);
+		}
+	}
+	if (!progress.sessionDisposed) {
+		try {
+			await target.session.disposeAndWait({ drainClosingWarnings: false });
+			progress.sessionDisposed = true;
+		} catch (error: unknown) {
+			errors.push(error);
+		}
+	}
+	return errors;
+}
+
+/** A signal timeout closes admission before HTTP teardown and leaves the in-flight runtime's cleanup owned. */
+export async function waitForProcessRuntimeShutdown(
+	pending: Promise<void>,
+	remainingMs: number,
+	closeAdmission: () => void,
+): Promise<void> {
+	if (await runSettlesWithin(pending, remainingMs)) return pending;
+	void pending.catch((error: unknown) => {
+		process.emitWarning(error instanceof Error ? error : "Late session runtime disposal failed");
+	});
+	closeAdmission();
+	throw new Error("Session runtime disposal exceeded the signal shutdown budget");
+}
 
 export interface SessionShutdownTracker {
 	readonly completion: Promise<void>;
