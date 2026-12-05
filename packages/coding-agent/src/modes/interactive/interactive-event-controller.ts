@@ -27,7 +27,6 @@ import {
 } from "./components/activity-lane.ts";
 import { AssistantMessageComponent } from "./components/assistant-message.ts";
 import { CountdownTimer } from "./components/countdown-timer.ts";
-import type { CustomEditor } from "./components/custom-editor.ts";
 import type { FooterComponent } from "./components/footer.ts";
 import type { MarkdownTransformFn } from "./components/markdown-transform.ts";
 import { type ReplyBylineTracker, replyByline, replyModelRef } from "./components/reply-byline.ts";
@@ -83,13 +82,12 @@ export interface InteractiveEventControllerSettingsSource {
 	getShowTerminalProgress(): boolean;
 }
 
-/** What the event controller needs from the interactive host; the streaming reply and retry/compaction escape state it owns itself. */
+/** What the event controller needs from the interactive host to render session activity. */
 export interface InteractiveEventPort {
 	readonly hasHumanAudience: boolean;
 	readonly ui: TUI;
 	readonly footer: FooterComponent;
 	readonly footerDataProvider: FooterDataProvider;
-	readonly defaultEditor: CustomEditor;
 	readonly statusContainer: Container;
 	readonly chatContainer: Container;
 	readonly activityLane: ActivityLaneComponent | undefined;
@@ -154,8 +152,7 @@ type ToolProgress = Extract<AgentSessionEvent, { type: "tool_execution_update" }
 
 /**
  * Single owner for AgentSessionEvent -> terminal UI state transitions. Owns the streaming reply being
- * drawn (component, message, throttle clock and timer) and the escape handlers it swaps in during retry
- * and compaction; only this class writes them.
+ * drawn (component, message, throttle clock and timer) and the retry countdown.
  */
 export class InteractiveEventController {
 	private readonly port: InteractiveEventPort;
@@ -166,9 +163,7 @@ export class InteractiveEventController {
 	private readonly streamingAliases = new StreamingPathAliasDisplay();
 	private readonly toolProgress = new Map<string, { component: ToolExecutionState; event: ToolProgress }>();
 	private toolProgressTimer?: ReturnType<typeof setTimeout>;
-	private retryEscapeHandler: (() => void) | undefined;
 	private retryCountdown: CountdownTimer | undefined;
-	private autoCompactionEscapeHandler: (() => void) | undefined;
 
 	constructor(port: InteractiveEventPort) {
 		this.port = port;
@@ -234,15 +229,9 @@ export class InteractiveEventController {
 		this.port.runtimeStatus.loadingAnimation = value;
 	}
 
-	private clearRetryControls(): void {
-		if (this.retryEscapeHandler) {
-			this.port.defaultEditor.onEscape = this.retryEscapeHandler;
-			this.retryEscapeHandler = undefined;
-		}
-		if (this.retryCountdown) {
-			this.retryCountdown.dispose();
-			this.retryCountdown = undefined;
-		}
+	private clearRetryCountdown(): void {
+		this.retryCountdown?.dispose();
+		this.retryCountdown = undefined;
 	}
 
 	private updateCommentaryActivity(message: AssistantMessage): void {
@@ -364,7 +353,7 @@ export class InteractiveEventController {
 				this.port.clearActiveToolCalls();
 				this.port.getWorkbench()?.clearRunning();
 				if (this.port.getSettings().getShowTerminalProgress()) this.port.ui.terminal.setProgress(true);
-				this.clearRetryControls();
+				this.clearRetryCountdown();
 				this.port.activityLane?.remove("runtime:retry");
 				if (this.port.runtimeStatus.isWorkingVisible) {
 					if (this.port.runtimeStatus.indicatorOptions) {
@@ -696,8 +685,6 @@ export class InteractiveEventController {
 
 			case "compaction_start": {
 				if (this.port.getSettings().getShowTerminalProgress()) this.port.ui.terminal.setProgress(true);
-				this.autoCompactionEscapeHandler = this.port.defaultEditor.onEscape;
-				this.port.defaultEditor.onEscape = () => this.port.getSession().abortCompaction();
 				if (!this.loadingAnimation) this.port.runtimeStatus.stopWorkingLoader();
 				const cancelHint = interfaceText().notices.toCancel(keyText("app.interrupt"));
 				const label =
@@ -720,10 +707,6 @@ export class InteractiveEventController {
 
 			case "compaction_end": {
 				if (this.port.getSettings().getShowTerminalProgress()) this.port.ui.terminal.setProgress(false);
-				if (this.autoCompactionEscapeHandler) {
-					this.port.defaultEditor.onEscape = this.autoCompactionEscapeHandler;
-					this.autoCompactionEscapeHandler = undefined;
-				}
 				if (event.aborted) {
 					this.port.activityLane?.finish("runtime:compaction", "neutral", {
 						id: "runtime:compaction",
@@ -771,9 +754,7 @@ export class InteractiveEventController {
 			}
 
 			case "auto_retry_start": {
-				this.retryEscapeHandler = this.port.defaultEditor.onEscape;
-				this.port.defaultEditor.onEscape = () => this.port.getSession().abortRetry();
-				this.retryCountdown?.dispose();
+				this.clearRetryCountdown();
 				const retryMessage = (seconds: number) =>
 					interfaceText().notices.retryCountdown(
 						event.attempt,
@@ -852,7 +833,7 @@ export class InteractiveEventController {
 				break;
 			}
 			case "auto_retry_end":
-				this.clearRetryControls();
+				this.clearRetryCountdown();
 				this.loadingAnimation?.setMessage(this.port.runtimeStatus.getWorkingLoaderMessage());
 				this.port.activityLane?.finish("runtime:retry", event.success ? "success" : "failure", {
 					id: "runtime:retry",

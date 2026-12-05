@@ -1,5 +1,6 @@
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { CustomMessage } from "../kernel/index.ts";
+import { SessionAppendCommittedError } from "../kernel/session/session-append-receipt.ts";
 import type { WorkerHostVerdict } from "./autonomy/contracts.ts";
 import type { LaneTerminalStatus } from "./autonomy/lane-tracker.ts";
 import {
@@ -521,7 +522,14 @@ export class ForegroundTerminalHandoffController {
 				releaseLease = false;
 				return;
 			}
-			await this.deps.sendCustomMessage(plan.message, { triggerTurn: false, deliverAs: "followUp" }, lease);
+			try {
+				await this.deps.sendCustomMessage(plan.message, { triggerTurn: false, deliverAs: "followUp" }, lease);
+			} catch (error) {
+				if (!(error instanceof SessionAppendCommittedError)) throw error;
+				this.deps.warn(
+					`Background terminal handoff committed on disk with post-append warning: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
 			// No turn follows this handoff, so no turn end will flush the owner items its workers buffered.
 			try {
 				await this.deps.flushOwnerItems(lease);
@@ -563,6 +571,7 @@ export class ForegroundTerminalHandoffController {
 				...(record.attemptId ? { attemptId: record.attemptId } : {}),
 				...(origin ? { served: { sessionId: origin.sessionId, leafId: origin.leafId } } : {}),
 				status: record.status,
+				...(record.ownerDirect ? { ownerDirect: true as const } : {}),
 				...(record.reasonCode ? { reasonCode: record.reasonCode } : {}),
 				...(record.reasonDetail ? { reasonDetail: record.reasonDetail } : {}),
 				...(outputArtifact ? { outputArtifact } : {}),

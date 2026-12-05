@@ -7,11 +7,13 @@ import {
 } from "@caupulican/pi-ai/history-work";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import {
+	composeRequestGuards,
 	dispatchGuardedProviderRequest,
 	materializeProviderRequest,
 	ProviderResponseAccountScope,
 	startMaterializedProviderStream,
 	streamSimple,
+	throwIfAbortedOrAuthorityRefused,
 } from "@caupulican/pi-ai/stream";
 import type { Api, AssistantMessage, Context, Message, Model } from "@caupulican/pi-ai/types";
 import {
@@ -318,14 +320,7 @@ export async function resolveProviderRequestAuthOptions(
 	if (model.provider !== config.model.provider || model.id !== config.model.id) {
 		throw new Error("Request authentication cannot change the routed model identity");
 	}
-	const requestGuard =
-		resolved?.requestGuard && config.requestGuard
-			? (requestModel: typeof model, signal: AbortSignal | undefined): undefined => {
-					resolved.requestGuard?.(requestModel, signal);
-					config.requestGuard?.(requestModel, signal);
-					return undefined;
-				}
-			: (resolved?.requestGuard ?? config.requestGuard);
+	const requestGuard = composeRequestGuards(resolved?.requestGuard, config.requestGuard);
 	return {
 		model,
 		apiKey,
@@ -1111,7 +1106,7 @@ export async function startPlannedAgentProviderRequestWithId(
 				},
 				signal,
 			);
-			signal?.throwIfAborted();
+			throwIfAbortedOrAuthorityRefused(config.model, signal, requestAuth.requestGuard);
 			requestAuth.requestGuard?.(config.model, signal);
 			const responseAccountScope = new ProviderResponseAccountScope();
 			const stream = (await startMaterializedProviderStream(
@@ -1130,8 +1125,12 @@ export async function startPlannedAgentProviderRequestWithId(
 						: {}),
 					...(plan.isDispatchCurrent !== undefined || config.resolveResponseMode !== undefined
 						? {
-								requestGuard: (model: Model<Api>, dispatchSignal: AbortSignal | undefined): undefined => {
-									requestAuth.requestGuard?.(model, dispatchSignal);
+								requestGuard: (
+									model: Model<Api>,
+									dispatchSignal: AbortSignal | undefined,
+									activeApiKey?: string,
+								): undefined => {
+									requestAuth.requestGuard?.(model, dispatchSignal, activeApiKey);
 									if (config.resolveResponseMode?.(sourceContext) !== responseMode)
 										throw new Error("Provider response policy changed before dispatch; retry the request.");
 									if (!isContextPlanDispatchCurrent(plan))

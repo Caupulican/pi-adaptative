@@ -646,6 +646,7 @@ export class WorkerRecoveryCoordinator {
 			...(attempt.dispatch.subscriptions?.length ? { subscriptions: attempt.dispatch.subscriptions } : {}),
 			...(attempt.dispatch.receiptOrigin ? { receiptOrigin: attempt.dispatch.receiptOrigin } : {}),
 			...(attempt.dispatch.turnOrigin ? { turnOrigin: attempt.dispatch.turnOrigin } : {}),
+			...(attempt.dispatch.ownerDirect === true ? { ownerDirect: true as const } : {}),
 			profileId: attempt.dispatch.profileId,
 			...(attempt.dispatch.parentAgentId ? { parentAgentId: attempt.dispatch.parentAgentId } : {}),
 			...(durableVerificationOfTaskId ? { verificationOfTaskId: durableVerificationOfTaskId } : {}),

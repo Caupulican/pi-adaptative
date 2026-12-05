@@ -235,10 +235,27 @@ for (const [index, site] of sitesDocument.sites.entries()) {
 
 const resolved = [];
 const filesScanned = walkTypeScriptFiles(scopeDirectory);
+const OUTBOX_MINT_FILE = "packages/coding-agent/src/kernel/outbox.ts";
+const OUTBOX_CAST_PATTERNS = [
+	/\bas\s+(?:unknown\s+as\s+)?OutboxClaim\b/,
+	/<\s*OutboxClaim\b/,
+	/\bOUTBOX_CLAIM_BRAND\b/,
+];
 for (const path of filesScanned) {
 	const file = repoRelative(root, path);
-	const lines = readFileSync(path, "utf8").split(/\r?\n/);
+	const raw = readFileSync(path, "utf8");
+	const lines = raw.split(/\r?\n/);
 	const source = { file, lines, lineStarts: lineStartsOf(lines), masked: undefined };
+	if (file !== OUTBOX_MINT_FILE) {
+		const maskedLines = maskedSource(source).split("\n");
+		maskedLines.forEach((maskedLine, index) => {
+			if (OUTBOX_CAST_PATTERNS.some((pattern) => pattern.test(maskedLine))) {
+				failures.push(
+					`${file}:${index + 1}: OutboxClaim capability tokens may only be minted inside ${OUTBOX_MINT_FILE}; route through claimThenEffect().`,
+				);
+			}
+		});
+	}
 	lines.forEach((line, index) => {
 		if (isCommentLine(line)) return;
 		for (const transport of TRANSPORT_TOKENS) {

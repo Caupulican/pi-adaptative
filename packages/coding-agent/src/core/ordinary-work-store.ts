@@ -159,26 +159,35 @@ export class OrdinaryWorkStore {
 		expected: OrdinaryWorkRecord,
 		lease: OrdinaryWorkLease,
 		now: number,
-		kind: "acquire" | "continue" | "answer_only" | { readonly reporting: OrdinaryReportingRequirements },
+		kind:
+			| "acquire"
+			| "continue"
+			| "answer_only"
+			| { readonly reporting: OrdinaryReportingRequirements }
+			| { readonly recover: string | null },
 	): OrdinaryWorkRecord | undefined {
-		const continuation = kind !== "acquire";
+		const isRecovery = typeof kind === "object" && "recover" in kind;
+		const continuation = kind !== "acquire" && !isRecovery;
+		const revisionStep = isRecovery ? 0 : 1;
 		return withSqliteTransaction(
 			this.database,
 			() => {
-				const reporting = typeof kind === "object";
+				const reporting = typeof kind === "object" && "reporting" in kind;
 				const changed =
 					reporting && ordinaryReportingChangedAtSettlement(ORDINARY_REPORTING_RESERVATION, kind.reporting);
-				const reservation = reporting
-					? ORDINARY_REPORTING_RESERVATION
-					: kind === "answer_only"
-						? ORDINARY_ANSWER_RESERVATION
-						: null;
+				const reservation = isRecovery
+					? kind.recover
+					: reporting
+						? ORDINARY_REPORTING_RESERVATION
+						: kind === "answer_only"
+							? ORDINARY_ANSWER_RESERVATION
+							: null;
 				const nextLease = changed ? undefined : lease;
 				const spend = Number(continuation && !changed);
 				const row = this.database
 					.prepare(`UPDATE ordinary_work SET
 					lease_id = ?, lease_pid = ?, lease_start_time = ?, lease_hostname = ?, lease_machine_id = ?,
-					updated_at = ?, revision = revision + 1,
+					updated_at = ?, revision = revision + ?,
 					generation = generation + ?, continuation_count = continuation_count + ?, status = ?, reason = ?
 					WHERE session_id = ? AND opening_entry_id = ? AND revision = ? AND generation = ?
 					AND status NOT IN ('fulfilled', 'cancelled') AND lease_id IS ?
@@ -192,6 +201,7 @@ export class OrdinaryWorkStore {
 						nextLease?.hostname ?? null,
 						nextLease?.machineId ?? null,
 						now,
+						revisionStep,
 						spend,
 						spend,
 						changed ? "unverified" : "active",

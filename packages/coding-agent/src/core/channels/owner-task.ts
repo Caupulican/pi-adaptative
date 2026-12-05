@@ -144,6 +144,14 @@ export interface OwnerTaskCommand {
 	terminalDraft?: string;
 	/** The owner pool reserves the per-turn ceiling until the run settles. */
 	spend?: { readonly reserved: number; usd: number };
+	/** Exact holder tuple currently executing this command to prevent dual live replay. */
+	claimedBy?: {
+		readonly sessionId: string;
+		readonly pid: number;
+		readonly at: number;
+		readonly gen?: string;
+		readonly claimId?: string;
+	};
 }
 
 export const MAX_PHONE_TASK_COMMANDS = 32;
@@ -187,7 +195,18 @@ export function isTaskCommand(v: unknown): v is OwnerTaskCommand {
 				v.spend.reserved >= 0 &&
 				typeof v.spend.usd === "number" &&
 				Number.isFinite(v.spend.usd) &&
-				v.spend.usd >= 0))
+				v.spend.usd >= 0)) &&
+		(v.claimedBy === undefined ||
+			(isPlainRecord(v.claimedBy) &&
+				typeof v.claimedBy.sessionId === "string" &&
+				typeof v.claimedBy.pid === "number" &&
+				Number.isSafeInteger(v.claimedBy.pid) &&
+				v.claimedBy.pid >= 0 &&
+				typeof v.claimedBy.at === "number" &&
+				Number.isSafeInteger(v.claimedBy.at) &&
+				v.claimedBy.at >= 0 &&
+				(v.claimedBy.gen === undefined || typeof v.claimedBy.gen === "string") &&
+				(v.claimedBy.claimId === undefined || typeof v.claimedBy.claimId === "string")))
 	);
 }
 

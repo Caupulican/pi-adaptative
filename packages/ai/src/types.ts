@@ -145,6 +145,8 @@ export interface ProviderResponseTicket {
 	/** Terminal callbacks must be synchronous and infallible; retain their own diagnostics. */
 	complete(message: AssistantMessage): void;
 	failed(error: unknown): void;
+	markPreWire?(): void;
+	markWireSent?(): void;
 }
 
 export interface ProviderResponseObserver {
@@ -184,7 +186,7 @@ export interface StreamOptions {
 	 * and credential loading. Throw to withhold the request. Consumed before provider dispatch;
 	 * asynchronous guards are invalid. Does not cancel requests already handed to a provider.
 	 */
-	requestGuard?: (model: Model<Api>, signal: AbortSignal | undefined) => undefined;
+	requestGuard?: (model: Model<Api>, signal: AbortSignal | undefined, activeApiKey?: string) => undefined;
 	apiKey?: string;
 	/**
 	 * Non-secret host identity for the exact credential frozen into this request. Infrastructure

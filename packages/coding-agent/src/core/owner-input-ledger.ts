@@ -84,9 +84,9 @@ export interface OwnerInputOutcome {
 const NEXT_STATES: Readonly<Record<OwnerInputState, readonly OwnerInputState[]>> = {
 	accepted: ["judged", "pending", "own_turn", "withdrawn", "held", "cancelled", "refused"],
 	judged: ["pending", "own_turn", "withdrawn", "held", "cancelled", "refused"],
-	pending: ["handed", "withdrawn", "held", "cancelled"],
+	pending: ["handed", "withdrawn", "held", "cancelled", "refused"],
 	own_turn: ["delivered", "uncertain", "held", "cancelled", "refused"],
-	handed: ["delivered", "uncertain", "withdrawn", "held"],
+	handed: ["delivered", "uncertain", "withdrawn", "held", "refused"],
 	uncertain: ["delivered"],
 	held: ["withdrawn"],
 	delivered: [],
@@ -153,6 +153,7 @@ export class OwnerInputLedger {
 	/** Every input that has not reached a terminal; a held input stays until the owner takes it back. */
 	private readonly records = new Map<OwnerInputId, InputRecord>();
 	private readonly deliveredListeners = new Set<(delivery: OwnerInputDelivery) => void>();
+	private readonly undeliveredListeners = new Set<(id: OwnerInputId, end: OwnerInputEnd) => void>();
 	private readonly reportFailure: (message: string) => void;
 
 	/**
@@ -246,11 +247,13 @@ export class OwnerInputLedger {
 		const firstEnd = record.state !== "held";
 		this.transition(id, record, end.state);
 		record.onDelivered.length = 0;
-		if (firstEnd)
-			this.runEffects(
-				record.onUndelivered.splice(0).map((effect) => () => effect(end)),
-				`Owner input ${id} ended ${end.state}`,
-			);
+		const effects = [
+			...(firstEnd ? record.onUndelivered.splice(0).map((effect) => () => effect(end)) : []),
+			...(TERMINAL_STATES.has(end.state)
+				? [...this.undeliveredListeners].map((listener) => () => listener(id, end))
+				: []),
+		];
+		if (effects.length > 0) this.runEffects(effects, `Owner input ${id} ended ${end.state}`);
 		return true;
 	}
 
@@ -262,6 +265,14 @@ export class OwnerInputLedger {
 	/** Runs once, when the input first ends without being delivered (held included); never when it is delivered. */
 	whenUndelivered(id: OwnerInputId, effect: (end: OwnerInputEnd) => void): void {
 		this.openRecord(id).onUndelivered.push(effect);
+	}
+
+	/** Called when any input ends at a terminal undelivered state (withdrawn, cancelled, refused). */
+	onUndelivered(listener: (id: OwnerInputId, end: OwnerInputEnd) => void): () => void {
+		this.undeliveredListeners.add(listener);
+		return () => {
+			this.undeliveredListeners.delete(listener);
+		};
 	}
 
 	/** Called once per delivered input, in delivery order, after the input's own delivered effects. */

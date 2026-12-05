@@ -100,7 +100,7 @@ import {
 	type WorkerModelRouteSource,
 	type WorkerResultContract,
 } from "./contracts.ts";
-import { DISPATCH_FIELDS, objectiveRouteOriginFields } from "./dispatch-request-fields.ts";
+import { DISPATCH_FIELDS, objectiveRouteOriginFields, ownerDirectDispatchField } from "./dispatch-request-fields.ts";
 import { assertModelTransferSnapshotBinding, modelTransferAttemptFieldsFromValue } from "./model-transfer.ts";
 import { orchestrationModelBindingFromValue } from "./profile-registry.ts";
 import { retentionArchiveIdsField } from "./retention-event.ts";
@@ -424,6 +424,10 @@ export function dispatchFromValue(value: unknown, label: string): OrchestrationD
 	if (brief && !dispatchTextStatesBrief(instructions, brief)) {
 		throw new DurableTaskRuntimeError(`${label}.brief does not render its instructions.`);
 	}
+	const goalRequirementKeys =
+		dispatch.goalRequirementKeys === undefined
+			? undefined
+			: dispatchIdentifierArray(dispatch.goalRequirementKeys, `${label}.goalRequirementKeys`);
 	return {
 		...objectiveRouteOriginFields(dispatch.objectiveRouteOrigin),
 		taskId: dispatchIdentifier(dispatch.taskId, `${label}.taskId`),
@@ -437,19 +441,13 @@ export function dispatchFromValue(value: unknown, label: string): OrchestrationD
 			? {}
 			: { receiptOrigin: workerReceiptOriginFromValue(dispatch.receiptOrigin) }),
 		...(dispatch.turnOrigin === undefined ? {} : { turnOrigin: dispatchTurnOrigin(dispatch.turnOrigin, label) }),
+		...ownerDirectDispatchField(dispatch.ownerDirect, label),
 		...(parentAgentId ? { parentAgentId } : {}),
 		requirementIds:
 			dispatch.requirementIds === undefined
 				? []
 				: dispatchIdentifierArray(dispatch.requirementIds, `${label}.requirementIds`),
-		...(dispatch.goalRequirementKeys !== undefined
-			? {
-					goalRequirementKeys: dispatchIdentifierArray(
-						dispatch.goalRequirementKeys,
-						`${label}.goalRequirementKeys`,
-					),
-				}
-			: {}),
+		...(goalRequirementKeys !== undefined ? { goalRequirementKeys } : {}),
 		...(executionKind ? { executionKind } : {}),
 		...(logicalLaneId ? { logicalLaneId } : {}),
 		...(typeof dispatch.dispatchSequence === "number" ? { dispatchSequence: dispatch.dispatchSequence } : {}),

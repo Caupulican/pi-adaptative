@@ -253,6 +253,8 @@ export interface AwayChannelServing {
 	capReason(now: number): Worded | undefined;
 	/** Whether the host's turns spend metered (API) dollars (`isMeteredSpend`); absent: they do. */
 	spendsMetered?(): boolean;
+	/** Whether the away host or supervisor is shutting down and must not admit or route new turns. */
+	readonly isShuttingDown?: () => boolean;
 }
 
 /** The daemon's host runs on a model whose spend is not metered: its turns away reserve none of the away bound. */

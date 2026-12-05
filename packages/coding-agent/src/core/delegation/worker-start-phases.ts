@@ -17,6 +17,7 @@
  */
 
 import { isAbsolute, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import type { Api, Model } from "@caupulican/pi-ai";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
@@ -58,6 +59,7 @@ export type WorkerStartMaterialized =
 			record: LaneRecord;
 			modelPinBypass?: WorkerRole;
 			startSettled?: Promise<readonly WorkerModelMove[]>;
+			replayed?: true;
 	  };
 
 /** The parent's answer for one start. */
@@ -264,16 +266,24 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 	}
 
 	/** The parent's start: prepare, then materialize at once. */
-	start(request: WorkerDelegationRequest, signal?: AbortSignal): Promise<QueuedWorkerAttemptOutcome> {
+	start(
+		request: WorkerDelegationRequest,
+		signal: AbortSignal | undefined,
+		inFlight: Map<string, InFlightWorkerStart>,
+		replayId: string | undefined,
+	): Promise<QueuedWorkerAttemptOutcome> {
 		if (this.port.closed.aborted) return Promise.resolve({ started: false, skipReason: "session_disposed" });
+		if (signal?.aborted) return Promise.resolve(workerStartAborted);
 		const captured = this.port.capture(request);
-		return this.port.admitted(
-			() => this.startCaptured(captured, signal),
-			() => ({
-				started: false,
-				skipReason: this.port.closed.aborted ? "session_disposed" : "worker_start_aborted",
-			}),
-			signal,
+		return coalesceWorkerStart(inFlight, replayId, captured, signal, (prepared, startSignal) =>
+			this.port.admitted(
+				() => this.startCaptured(prepared, startSignal),
+				() => ({
+					started: false,
+					skipReason: this.port.closed.aborted ? "session_disposed" : "worker_start_aborted",
+				}),
+				startSignal,
+			),
 		);
 	}
 
@@ -382,6 +392,7 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 			this.discard(this.port.laneDirectory(selected.admission));
 			return outcome;
 		}
+		if (outcome.replayed) this.discard(this.port.laneDirectory(selected.admission));
 		return this.localStart(outcome.record);
 	}
 
@@ -408,6 +419,11 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 		if (selected.kind === "refused") return { started: false, skipReason: selected.skipReason };
 		// A reused specialist's turn or a replayed start can be queued too: its record says why, like a fresh lane's.
 		if (selected.kind === "existing") return { started: true, record: this.port.withWaitReason(selected.record) };
+		if (signal?.aborted) {
+			selected.releaseAllocation?.();
+			await this.port.discardLaneDirectory(this.port.laneDirectory(selected.admission));
+			return workerStartAborted;
+		}
 		const similar = this.port.similarLaneIds(request);
 		let outcome: WorkerStartMaterialized;
 		try {
@@ -419,6 +435,10 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 			// A start that never ran leaves its fresh worktree lane unused: remove it.
 			await this.port.discardLaneDirectory(this.port.laneDirectory(selected.admission));
 			return outcome;
+		}
+		if (outcome.replayed) {
+			await this.port.discardLaneDirectory(this.port.laneDirectory(selected.admission));
+			return { started: true, record: this.port.withWaitReason(outcome.record) };
 		}
 		const { startSettled, ...started } = outcome;
 		// Wait for the start credential result so a scheduled replacement is reported as pending admission.
@@ -469,4 +489,76 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 			);
 		});
 	}
+}
+
+/** Coalesces session-scoped in-flight starts while preserving conflicting-command admission. */
+export interface InFlightWorkerStart {
+	readonly request: WorkerDelegationRequest;
+	readonly promise: Promise<QueuedWorkerAttemptOutcome>;
+	readonly controller: AbortController;
+	waiters: number;
+}
+
+const workerStartAborted = { started: false, skipReason: "worker_start_aborted" } as const;
+
+function awaitWorkerStart(
+	promise: Promise<QueuedWorkerAttemptOutcome>,
+	signal: AbortSignal | undefined,
+	onAbort?: () => void,
+): Promise<QueuedWorkerAttemptOutcome> {
+	if (!signal) return promise;
+	return new Promise((resolve, reject) => {
+		const aborted = () => {
+			onAbort?.();
+			resolve(workerStartAborted);
+		};
+		if (signal.aborted) aborted();
+		else signal.addEventListener("abort", aborted, { once: true });
+		void promise.then(
+			(outcome) => {
+				signal.removeEventListener("abort", aborted);
+				resolve(outcome);
+			},
+			(error) => {
+				signal.removeEventListener("abort", aborted);
+				reject(error);
+			},
+		);
+	});
+}
+
+function coalesceWorkerStart(
+	inFlight: Map<string, InFlightWorkerStart>,
+	key: string | undefined,
+	request: WorkerDelegationRequest,
+	signal: AbortSignal | undefined,
+	start: (
+		captured: WorkerDelegationRequest,
+		startSignal: AbortSignal | undefined,
+	) => Promise<QueuedWorkerAttemptOutcome>,
+): Promise<QueuedWorkerAttemptOutcome> {
+	if (signal?.aborted) return Promise.resolve(workerStartAborted);
+	if (!key) return start(request, signal);
+	let flight = inFlight.get(key);
+	if (flight && (flight.controller.signal.aborted || !isDeepStrictEqual(flight.request, request))) {
+		// A differing command or a new waiter after cancellation gets a fresh admission decision.
+		const retry = () => coalesceWorkerStart(inFlight, key, request, signal, start);
+		return awaitWorkerStart(flight.promise.then(retry, retry), signal);
+	}
+	if (!flight) {
+		// Keep the captured request and its receipt authority.
+		const controller = new AbortController();
+		const promise = Promise.resolve()
+			.then(() => start(request, controller.signal))
+			.finally(() => {
+				if (inFlight.get(key)?.promise === promise) inFlight.delete(key);
+			});
+		flight = { request, promise, controller, waiters: 0 };
+		inFlight.set(key, flight);
+	}
+	const shared = flight;
+	shared.waiters++;
+	return awaitWorkerStart(shared.promise, signal, () => {
+		if (--shared.waiters === 0) shared.controller.abort(signal?.reason);
+	});
 }

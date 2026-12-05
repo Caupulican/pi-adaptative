@@ -56,12 +56,20 @@ export function assertObjectiveRouteOwner(
 		throw new Error("Objective worker route belongs to another session or objective.");
 }
 
+/** Strictly decodes the optional host-only `ownerDirect` marker allowed on persisted dispatches. */
+export function ownerDirectDispatchField(value: unknown, label: string): { ownerDirect?: true } {
+	if (value === undefined) return {};
+	if (value !== true) throw new TypeError(`${label}.ownerDirect must be true.`);
+	return { ownerDirect: true };
+}
+
 export const DISPATCH_FIELDS = new Set([
 	"objectiveRouteOrigin",
 	"knowledgeReferences",
 	"subscriptions",
 	"receiptOrigin",
 	"turnOrigin",
+	"ownerDirect",
 	"taskId",
 	"profileId",
 	"instructions",

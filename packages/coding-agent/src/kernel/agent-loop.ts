@@ -282,12 +282,18 @@ export async function runAgentLoop(
 	const newMessages: AgentMessage[] = [];
 	const currentContext = snapshotRequestContext(context, config);
 	const atLimit = providerTurnLimitReached(config, continuationState);
+	let turnStarted = false;
 	await emit({ type: "agent_start" });
 	for (const prompt of prompts) {
 		if ((await config.admitQueuedInput?.(prompt, signal)) === false) continue;
-		if (!atLimit && newMessages.length === 0) await emit({ type: "turn_start" });
+		if (!atLimit && !turnStarted) {
+			await emit({ type: "turn_start" });
+			turnStarted = true;
+			if ((await config.admitQueuedInput?.(prompt, signal)) === false) continue;
+		}
 		await emit({ type: "message_start", message: prompt });
 		await emit({ type: "message_end", message: prompt });
+		if ((await config.admitQueuedInput?.(prompt, signal)) === false) continue;
 		newMessages.push(prompt);
 	}
 	if (atLimit) {
@@ -298,7 +304,7 @@ export async function runAgentLoop(
 		await emit({ type: "agent_end", messages: newMessages });
 		return newMessages;
 	}
-	if (prompts.length === 0) await emit({ type: "turn_start" });
+	if (prompts.length === 0 && !turnStarted) await emit({ type: "turn_start" });
 
 	currentContext.requestOpening = continuationState.requestOpening = selectRequestOpening(
 		newMessages.length ? newMessages : currentContext.messages.slice(-1),
@@ -458,26 +464,13 @@ async function runLoop(
 		};
 		continuationState.providerRequestPrefixState = providerRequestPrefixState;
 	}
-	// Announce a transient record `provider-request-planner.ts` just committed to durable history, on
-	// THIS run's own `emit` - the same `message_start`/`message_end` pairing `pendingMessages` below
-	// uses, so a host's existing message persistence (whatever already keeps its transcript in sync
-	// with `message_end`) picks a committed record up without new host-side code. See
-	// `onTransientRecordsCommitted`'s doc comment in types.ts for why this needs to exist at all: a
-	// record folded only into `sourceContext.messages` survives THIS run but is invisible to a host
-	// that rebuilds its own snapshot from its own persisted transcript between turns.
-	//
-	// Also pushes onto `newMessages` (this run's own "what did I add" record, returned from
-	// `agentLoop`/`agentLoopContinue` and used to seed the next turn - see its declaration in the
-	// caller) - not just `currentContext.messages`, which `provider-request-planner.ts`'s
-	// `adoptReplannedMessages` already keeps in sync via `sourceContext`, so pushing there too would
-	// duplicate the entry. Before this, `newMessages` silently disagreed with this run's OWN event
-	// stream about what was added: anything committed only into `sourceContext.messages` (every
-	// transient record) was invisible to `newMessages` while fully visible via `message_end`. Harmless
-	// while nothing distinguished the two views; a real defect once something did - a consumer that
-	// builds its own transcript by listening to `message_end` (as a worker's completion-callback
-	// evidence check does) legitimately expects it to match what this same run officially returned as
-	// new, and a mismatch there is this run's own inconsistency, not that consumer's to special-case
-	// around.
+	// Announce a transient record `provider-request-planner.ts` just committed to durable history, on THIS run's own
+	// `emit` (same `message_start`/`message_end` pairing `pendingMessages` uses), so host transcript persistence picks it
+	// up without new host code. See `onTransientRecordsCommitted` in types.ts: folding only into `sourceContext.messages`
+	// is invisible to hosts that rebuild snapshots from persisted transcripts between turns.
+	// Also pushes onto `newMessages` (returned from `agentLoop`/`agentLoopContinue`), not `currentContext.messages`,
+	// which `adoptReplannedMessages` already updates via `sourceContext`. Otherwise `newMessages` disagrees with
+	// `message_end` listeners (such as worker completion-callback evidence checks).
 	const emitCommittedTransientRecords = async (records: AgentMessage[]): Promise<void> => {
 		for (const message of records) {
 			await emit({ type: "message_start", message });
@@ -485,12 +478,9 @@ async function runLoop(
 			newMessages.push(message);
 		}
 	};
-	// Inject once, before the first request: every later `config = {...config, ...}` clone below
-	// (the `prepareNextTurn` model/reasoning swap) copies both references forward unchanged, so the
-	// "already sent" mark in provider-request-planner.ts survives a config clone instead of resetting
-	// to 0 on every turn a host's `prepareNextTurn` touches (see `ProviderRequestPrefixState`), and the
-	// commit-announcement hook stays bound to THIS run's `emit` rather than reverting to whatever (if
-	// anything) `initialConfig` held.
+	// Inject once before the first request: later `config = {...config, ...}` clones (`prepareNextTurn`) copy both
+	// references forward unchanged, keeping `ProviderRequestPrefixState` marks and binding `onTransientRecordsCommitted`
+	// to THIS run's `emit` rather than reverting to `initialConfig`.
 	config = {
 		...config,
 		providerRequestPrefixState,
@@ -530,25 +520,30 @@ async function runLoop(
 	);
 	let lastSuccessfulTextProtocolBatch: SuccessfulTextProtocolBatch | undefined;
 	let previousAssistantForDegenerateCollapse: AssistantMessage | undefined;
+	let openTurnStarted = true;
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 	const processPendingMessages = async (beforeFirst?: () => Promise<void>): Promise<boolean> => {
 		const admitted: AgentMessage[] = [];
-		// Only an owner/user turn can change authority or intent. Internal custom steering and
-		// follow-up messages must not re-admit a known-bad unchanged operation. Count every owner
-		// message so live admission stays byte-for-byte aligned with transcript restoration.
+		let started = false;
+		// Only an owner/user turn can change authority or intent; custom steering/follow-ups must not re-admit
+		// unchanged operations. Count every owner message so live admission aligns with transcript restoration.
 		for (const message of pendingMessages) {
 			if ((await config.admitQueuedInput?.(message, signal)) === false) continue;
-			if (admitted.length === 0) await beforeFirst?.();
-			admitted.push(message);
-			if (message.role === "user" && !isExternalEvidenceMessage(message)) {
-				toolFailureRecoveryGate.noteWorldAdvance();
-				// An owner turn mid-run is a new subject: earlier failures stay active but stop
-				// marking this subject's answer as unresolved (see beginSubject).
-				verificationObligations.beginSubject();
+			if (!started && beforeFirst) {
+				started = true;
+				await beforeFirst();
+				if ((await config.admitQueuedInput?.(message, signal)) === false) continue;
 			}
 			await emit({ type: "message_start", message });
 			await emit({ type: "message_end", message });
+			if ((await config.admitQueuedInput?.(message, signal)) === false) continue;
+			admitted.push(message);
+			if (message.role === "user" && !isExternalEvidenceMessage(message)) {
+				toolFailureRecoveryGate.noteWorldAdvance();
+				// Owner turn mid-run starts a new subject: earlier failures stay active, not unresolved (beginSubject).
+				verificationObligations.beginSubject();
+			}
 			currentContext.messages.push(message);
 			newMessages.push(message);
 			verificationObligations.record([message]);
@@ -574,15 +569,12 @@ async function runLoop(
 		// Inner loop: process tool calls and steering messages
 		while (hasMoreToolCalls || pendingMessages.length > 0) {
 			if (providerTurnLimit > 0 && continuationState.providerTurns >= providerTurnLimit) {
-				// Preserve already-dequeued steering, but do not announce an assistant turn that will
-				// never start. A turn is one provider response plus its tools/results.
+				// Preserve already-dequeued steering without announcing an unstarted assistant turn (1 response + tools).
 				await processPendingMessages();
 				await emitProviderTurnLimitStop(config, continuationState, newMessages, emit);
 				return;
 			}
-			// A host halt: keep what was already dequeued, tell the model why it stopped, and spend one
-			// tool-free request on its own report. Checked before turn_start because the closing turn
-			// opens its own.
+			// A host halt: keep dequeued input, tell the model why it stopped, and spend one tool-free closing report.
 			const haltRequest = config.getHaltRequest?.();
 			if (haltRequest) {
 				// Find a retried halt before fresh steering can obscure the instruction from the previous attempt.
@@ -618,7 +610,10 @@ async function runLoop(
 			}
 			// Process pending messages (inject before next assistant response).
 			const startTurn = async () => {
-				if (!firstTurn) await emit({ type: "turn_start" });
+				if (!openTurnStarted) {
+					openTurnStarted = true;
+					await emit({ type: "turn_start" });
+				}
 				firstTurn = false;
 			};
 			if (hasMoreToolCalls) await startTurn();
@@ -626,10 +621,8 @@ async function runLoop(
 			if (!hasMoreToolCalls && !admitted) break;
 			if (followsCanonicalHistory) refreshCanonicalHistory();
 			continuationState.providerTurns++;
-			// Obligation instructions ride the trailing region (see `AgentContext.trailingInstruction`
-			// and `provider-request-planner.ts`), never `systemPrompt`: that set changes as obligations
-			// appear and resolve, and systemPrompt sits at byte zero of the request, where a change
-			// invalidates the provider's cached prefix for the whole conversation.
+			// Obligation instructions ride the trailing region (`AgentContext.trailingInstruction`, `provider-request-planner.ts`),
+			// never `systemPrompt`: changing it as obligations appear/resolve would bust byte-0 prefix caching.
 			const requestContext: AgentContext = {
 				...currentContext,
 				trailingInstruction: verificationObligations.requestInstruction(),
@@ -652,6 +645,7 @@ async function runLoop(
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
 				continuationState.emptyTurnTracker?.reset();
 				await emit({ type: "turn_end", message, toolResults: [] });
+				openTurnStarted = false;
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
@@ -704,6 +698,7 @@ async function runLoop(
 					await emit({ type: "message_end", message: failure, origin: "local" });
 					newMessages.push(failure);
 					await emit({ type: "turn_end", message: failure, toolResults });
+					openTurnStarted = false;
 					await emit({ type: "agent_end", messages: newMessages });
 					return;
 				}
@@ -740,6 +735,7 @@ async function runLoop(
 			if (verificationBlocksCompletion && !signal?.aborted) hasMoreToolCalls = true;
 
 			await emit({ type: "turn_end", message, toolResults });
+			openTurnStarted = false;
 			if (typeof batchHandoff === "object") {
 				const reportSignal =
 					signal && batchHandoff.signal

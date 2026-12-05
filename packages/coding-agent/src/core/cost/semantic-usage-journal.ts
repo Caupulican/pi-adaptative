@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isSessionIdentity, visitSessionEntriesAsync } from "../../kernel/session/session-manager.ts";
+import { truncateWithEllipsis } from "../provider-tool-text.ts";
 import type { TypeSafeUsageReceipt, UnresolvedUsageRequest } from "../review/system-one-review-port.ts";
 import {
 	isReceiptCount,
@@ -56,6 +57,46 @@ const MAX_SIDECAR_BYTES =
 const MAX_SESSION_FILE_CHARS = 4096;
 const MAX_SUMMARY_RECOVERY_JOBS = 256;
 const MAX_ACTIVE_SUMMARY_RECOVERY_SCANS = 2;
+const MAX_RETIRED_IDS = 4096;
+const MAX_RETIRED_SHARDS = 8;
+const MAX_RETIRED_PROOF_BYTES = 512 * 1024;
+const CAUSE_MAX_CHARS = 200;
+
+export interface JournalFailure {
+	readonly reason: "storage_refused" | "storage_corrupt" | "capacity" | "invalid_receipt";
+	readonly cause: string;
+}
+
+const JOURNAL_REASON: Record<SemanticUsageJournalError["reason"], JournalFailure["reason"]> = {
+	unavailable: "storage_refused",
+	corrupt: "storage_corrupt",
+	capacity: "capacity",
+};
+
+export function boundedCause(text: string): string {
+	return truncateWithEllipsis(text.trim() || "unknown error", CAUSE_MAX_CHARS);
+}
+
+export function causeOf(error: unknown): string {
+	return boundedCause(error instanceof Error ? error.message : String(error));
+}
+
+export function classifyJournalFailure(error: unknown): JournalFailure {
+	if (error instanceof SemanticUsageJournalError) {
+		return { reason: JOURNAL_REASON[error.reason], cause: boundedCause(error.message) };
+	}
+	return { reason: "storage_refused", cause: boundedCause(`usage journal write failed: ${errorCodeOf(error)}`) };
+}
+
+export function journalRefusalOf(receipt: TypeSafeUsageReceipt, record: JournalRecord): JournalFailure | undefined {
+	if (parseTypeSafeUsageReceipt(receipt) === undefined) {
+		return { reason: "invalid_receipt", cause: "the receipt is outside the usage record format" };
+	}
+	if (journalRecordBytes(record) > SEMANTIC_USAGE_JOURNAL_MAX_RECORD_BYTES) {
+		return { reason: "capacity", cause: "the usage record exceeds its journal size bound" };
+	}
+	return undefined;
+}
 /**
  * Lock policy: at most four attempts, 5/10/20 ms apart, about 35 ms when the lock is held. That bound is POSIX only. On
  * win32 each sidecar write also retries its rename and its lock release (win32-transient-fs.ts: 9 retries, 10 to 200 ms),
@@ -119,14 +160,30 @@ export type SummarySpendReceiptRead =
 			readonly provider?: string;
 			readonly model?: string;
 	  }
-	| { readonly kind: "unresolved" | "missing" | "unknown"; readonly reason?: string };
+	| { readonly kind: "unresolved" | "missing" | "unknown"; readonly reason?: string }
+	| { readonly kind: "undispatched" };
 
 export type { UnresolvedUsageRequest } from "../review/system-one-review-port.ts";
+
+export function sameUnresolvedRequest(a: UnresolvedUsageRequest, b: UnresolvedUsageRequest): boolean {
+	const { undispatched: _ua, ...restA } = a;
+	const { undispatched: _ub, ...restB } = b;
+	return isDeepStrictEqual(restA, restB);
+}
 
 export function parseUnresolvedUsageRequest(value: unknown): UnresolvedUsageRequest | undefined {
 	if (
 		!isPlainRecord(value) ||
-		!hasOnlyKeys(value, ["requestId", "provider", "model", "route", "origin", "startedAt", "summarySpendPending"])
+		!hasOnlyKeys(value, [
+			"requestId",
+			"provider",
+			"model",
+			"route",
+			"origin",
+			"startedAt",
+			"summarySpendPending",
+			"undispatched",
+		])
 	)
 		return undefined;
 	const { requestId, provider, model, route, startedAt } = value;
@@ -140,7 +197,8 @@ export function parseUnresolvedUsageRequest(value: unknown): UnresolvedUsageRequ
 		!Number.isFinite(Date.parse(startedAt)) ||
 		(route !== undefined && !isSystemOneUsageRoute(route)) ||
 		(value.summarySpendPending !== undefined && value.summarySpendPending !== true) ||
-		(value.summarySpendPending === true && route !== "history_summary")
+		(value.summarySpendPending === true && route !== "history_summary") ||
+		(value.undispatched !== undefined && value.undispatched !== true)
 	)
 		return undefined;
 	return {
@@ -151,6 +209,7 @@ export function parseUnresolvedUsageRequest(value: unknown): UnresolvedUsageRequ
 		origin,
 		startedAt,
 		...(value.summarySpendPending === true ? { summarySpendPending: true } : {}),
+		...(value.undispatched === true ? { undispatched: true } : {}),
 	};
 }
 
@@ -627,11 +686,13 @@ function summarySpendState(
 	}
 	const unresolved = document.unresolved?.find((request) => request.requestId === receiptId);
 	if (unresolved) {
-		return unresolved.route === "history_summary" &&
-			unresolved.summarySpendPending === true &&
-			unresolved.origin.sessionId === identity.sessionId
-			? { kind: "unresolved" }
-			: { kind: "unknown", reason: "request_identity_mismatch" };
+		if (
+			unresolved.route !== "history_summary" ||
+			unresolved.summarySpendPending !== true ||
+			unresolved.origin.sessionId !== identity.sessionId
+		)
+			return { kind: "unknown", reason: "request_identity_mismatch" };
+		return unresolved.undispatched === true ? { kind: "undispatched" } : { kind: "unresolved" };
 	}
 	return { kind: "missing" };
 }
@@ -726,7 +787,7 @@ export function reconcileCanonicalSummarySpend(
 				"corrupt",
 				"canonical summary recovery conflicts with the standing receipt",
 			);
-		if (unresolved && !isDeepStrictEqual(unresolved, request))
+		if (unresolved && !sameUnresolvedRequest(unresolved, request))
 			throw new SemanticUsageJournalError("corrupt", "canonical summary reservation changed before recovery");
 		if (!standing && !unresolved) return current;
 		return retainRecordChange(slot, record, {})(current);
@@ -835,8 +896,12 @@ export function acknowledgeSummarySpend(
 	});
 }
 
-/** Retire only a meter-bound reservation proven to have had no provider response. */
-export function cancelUndispatchedSummarySpend(identity: SemanticUsageLedgerIdentity, receiptId: string): void {
+function mutateUndispatchedSummarySpend(
+	identity: SemanticUsageLedgerIdentity,
+	receiptId: string,
+	conflictMessage: string,
+	apply: (current: JournalDocument, request: UnresolvedUsageRequest, slot: JournalSlot) => JournalDocument | undefined,
+): void {
 	const slot = journalSlotOf(identity);
 	if (!slot || !isReceiptText(receiptId))
 		throw new SemanticUsageJournalError("corrupt", "summary reservation has no valid session identity");
@@ -846,7 +911,7 @@ export function cancelUndispatchedSummarySpend(identity: SemanticUsageLedgerIden
 			current.records.some((record) => record.reportId === receiptId) ||
 			current.conflicts.some((conflict) => conflict.reportId === receiptId)
 		)
-			throw new SemanticUsageJournalError("corrupt", "a summary receipt prevents reservation cancellation");
+			throw new SemanticUsageJournalError("corrupt", conflictMessage);
 		const request = current.unresolved?.find((item) => item.requestId === receiptId);
 		if (!request) return current;
 		if (
@@ -855,12 +920,219 @@ export function cancelUndispatchedSummarySpend(identity: SemanticUsageLedgerIden
 			request.origin.sessionId !== identity.sessionId
 		)
 			throw new SemanticUsageJournalError("corrupt", "summary reservation identity does not match");
-		const unresolved = current.unresolved!.filter((item) => item.requestId !== receiptId);
-		if (!current.records.length && !current.conflicts.length && !current.droppedConflicts && !unresolved.length)
-			return undefined;
-		const { unresolved: _removed, ...rest } = current;
-		return { ...rest, updatedAt: new Date().toISOString(), ...(unresolved.length ? { unresolved } : {}) };
+		return apply(current, request, slot);
 	});
+}
+
+/** Durably mark a meter-bound reservation as undispatched before its spend circuit commits. */
+export function markUndispatchedSummarySpend(identity: SemanticUsageLedgerIdentity, receiptId: string): void {
+	mutateUndispatchedSummarySpend(
+		identity,
+		receiptId,
+		"a summary receipt prevents undispatched marking",
+		(current, request) => {
+			if (request.undispatched === true) return current;
+			const unresolved = current.unresolved!.map((item) =>
+				item.requestId === receiptId ? { ...item, undispatched: true as const } : item,
+			);
+			return { ...current, updatedAt: new Date().toISOString(), unresolved };
+		},
+	);
+}
+
+function retiredProofPath(slot: JournalSlot, shard?: number): string {
+	return shard === undefined ? `${slot.path}.retired` : `${slot.path}.retired.${shard}`;
+}
+
+function readRetiredIdsFromPathStrict(path: string, slot: JournalSlot): Set<string> {
+	let text: string;
+	try {
+		if (statSync(path).size > MAX_RETIRED_PROOF_BYTES) {
+			throw new SemanticUsageJournalError("corrupt", "usage retirement proof exceeds its size bound");
+		}
+		text = readFileSync(path, "utf8");
+	} catch (error) {
+		if (isMissingFileError(error)) return new Set();
+		if (error instanceof SemanticUsageJournalError) throw error;
+		throw new SemanticUsageJournalError("unavailable", `usage retirement proof read failed: ${errorCodeOf(error)}`);
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		throw new SemanticUsageJournalError("corrupt", "usage retirement proof is corrupt: not valid JSON");
+	}
+	if (
+		!isPlainRecord(parsed) ||
+		!hasOnlyKeys(parsed, ["version", "sessionId", "headerTimestamp", "ids"]) ||
+		parsed.version !== 1 ||
+		parsed.sessionId !== slot.sessionId ||
+		parsed.headerTimestamp !== slot.headerTimestamp ||
+		!Array.isArray(parsed.ids) ||
+		parsed.ids.length > MAX_RETIRED_IDS
+	) {
+		throw new SemanticUsageJournalError("corrupt", "usage retirement proof is corrupt: does not match its schema");
+	}
+	const ids = new Set<string>();
+	for (const item of parsed.ids) {
+		if (!isReceiptText(item)) {
+			throw new SemanticUsageJournalError("corrupt", "usage retirement proof is corrupt: invalid receipt id");
+		}
+		ids.add(item);
+	}
+	return ids;
+}
+
+function readRetiredIds(slot: JournalSlot): Set<string> {
+	const all = new Set<string>();
+	for (let shard: number | undefined; ; shard = (shard ?? 0) + 1) {
+		try {
+			for (const id of readRetiredIdsFromPathStrict(retiredProofPath(slot, shard), slot)) all.add(id);
+		} catch {
+			/* Keep remaining fence intact when a proof shard is unreadable or corrupt. */
+		}
+		if (shard === MAX_RETIRED_SHARDS) break;
+	}
+	return all;
+}
+
+function encodeRetiredProof(slot: JournalSlot, ids: readonly string[]): string {
+	return `${JSON.stringify({ version: 1, sessionId: slot.sessionId, headerTimestamp: slot.headerTimestamp, ids })}\n`;
+}
+
+function writeRetiredProof(path: string, encoded: string): void {
+	try {
+		writeFileAtomicSync(path, encoded);
+	} catch (error) {
+		throw new SemanticUsageJournalError("unavailable", `usage retirement proof write failed: ${errorCodeOf(error)}`);
+	}
+}
+
+function hasArchivedRetiredId(slot: JournalSlot, receiptId: string): boolean {
+	for (let shard = 1; shard <= MAX_RETIRED_SHARDS; shard++) {
+		try {
+			if (readRetiredIdsFromPathStrict(retiredProofPath(slot, shard), slot).has(receiptId)) return true;
+		} catch {
+			/* Ignore unreadable or corrupt archived shards; only skip when positively verified archived. */
+		}
+	}
+	return false;
+}
+
+export function recordRetiredSummaryIdLocked(slot: JournalSlot, receiptId: string): void {
+	const path = retiredProofPath(slot);
+	let existing: Set<string>;
+	try {
+		existing = readRetiredIdsFromPathStrict(path, slot);
+	} catch (error) {
+		if (hasArchivedRetiredId(slot, receiptId)) return;
+		if (!(error instanceof SemanticUsageJournalError) || error.reason !== "corrupt") {
+			throw error;
+		}
+		moveCorruptJournalAside(path);
+		existing = new Set();
+	}
+	if (existing.has(receiptId) || hasArchivedRetiredId(slot, receiptId)) return;
+	const ids = [...existing, receiptId];
+	const encoded = encodeRetiredProof(slot, ids);
+	if (ids.length <= MAX_RETIRED_IDS && Buffer.byteLength(encoded, "utf8") <= MAX_RETIRED_PROOF_BYTES) {
+		writeRetiredProof(path, encoded);
+		return;
+	}
+	if (existing.size === 0) {
+		throw new SemanticUsageJournalError("capacity", "usage retirement proof is full");
+	}
+	let shardPath: string | undefined;
+	for (let shard = 1; shard <= MAX_RETIRED_SHARDS; shard++) {
+		const candidate = retiredProofPath(slot, shard);
+		if (!existsSync(candidate)) {
+			shardPath = candidate;
+			break;
+		}
+	}
+	const freshEncoded = encodeRetiredProof(slot, [receiptId]);
+	if (!shardPath || Buffer.byteLength(freshEncoded, "utf8") > MAX_RETIRED_PROOF_BYTES) {
+		throw new SemanticUsageJournalError("capacity", "usage retirement proof is full");
+	}
+	try {
+		renameSync(path, shardPath);
+	} catch (error) {
+		throw new SemanticUsageJournalError("unavailable", `usage retirement proof rotate failed: ${errorCodeOf(error)}`);
+	}
+	writeRetiredProof(path, freshEncoded);
+}
+
+export function hasSummaryUnresolvedCandidate(unresolved: ReadonlyMap<string, UnresolvedUsageRequest>): boolean {
+	for (const request of unresolved.values()) {
+		if (request.undispatched === true || request.summarySpendPending === true) return true;
+	}
+	return false;
+}
+
+export function retiredUndispatchedRequestIds(
+	slot: JournalSlot,
+	unresolved: ReadonlyMap<string, UnresolvedUsageRequest>,
+): string[] {
+	if (!hasSummaryUnresolvedCandidate(unresolved)) return [];
+	let needsRetiredProof = false;
+	for (const request of unresolved.values()) {
+		if (request.summarySpendPending === true && request.undispatched !== true) {
+			needsRetiredProof = true;
+			break;
+		}
+	}
+	let document: JournalDocument | undefined;
+	try {
+		document = readJournal(slot);
+	} catch {
+		return [];
+	}
+	const retiredIds = needsRetiredProof ? readRetiredIds(slot) : undefined;
+	const retired: string[] = [];
+	for (const [id, request] of unresolved) {
+		if (request.undispatched !== true && request.summarySpendPending !== true) continue;
+		const stillStanding =
+			document?.unresolved?.some((item) => item.requestId === id) === true ||
+			document?.records.some((record) => record.reportId === id) === true ||
+			document?.conflicts.some((conflict) => conflict.reportId === id) === true;
+		if (stillStanding) continue;
+		if (request.undispatched === true || retiredIds?.has(id)) retired.push(id);
+	}
+	return retired;
+}
+
+type UndispatchedSummarySpendListener = (identity: SemanticUsageLedgerIdentity, receiptId: string) => void;
+const undispatchedSummarySpendListeners = new Set<UndispatchedSummarySpendListener>();
+
+export function onUndispatchedSummarySpendCancelled(listener: UndispatchedSummarySpendListener): () => void {
+	undispatchedSummarySpendListeners.add(listener);
+	return () => {
+		undispatchedSummarySpendListeners.delete(listener);
+	};
+}
+
+/** Retire only a meter-bound reservation proven to have had no provider response. */
+export function cancelUndispatchedSummarySpend(identity: SemanticUsageLedgerIdentity, receiptId: string): void {
+	mutateUndispatchedSummarySpend(
+		identity,
+		receiptId,
+		"a summary receipt prevents reservation cancellation",
+		(current, _request, slot) => {
+			recordRetiredSummaryIdLocked(slot, receiptId);
+			const unresolved = current.unresolved!.filter((item) => item.requestId !== receiptId);
+			if (!current.records.length && !current.conflicts.length && !current.droppedConflicts && !unresolved.length)
+				return undefined;
+			const { unresolved: _removed, ...rest } = current;
+			return { ...rest, updatedAt: new Date().toISOString(), ...(unresolved.length ? { unresolved } : {}) };
+		},
+	);
+	for (const listener of [...undispatchedSummarySpendListeners]) {
+		try {
+			listener(identity, receiptId);
+		} catch {
+			/* Cancellation listeners cannot interrupt spend-meter retirement. */
+		}
+	}
 }
 
 /**

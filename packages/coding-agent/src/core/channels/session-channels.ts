@@ -1,22 +1,4 @@
-/**
- * The one owner of a root session's channels: which registered providers start, what an inbound event may do, how
- * admitted messages become a turn, and where the turn's answer goes.
- *
- * Fail closed throughout. A provider starts only under an explicit `channels.<name>` policy the owner wrote (global or
- * directory profile) and only in the one open session that serves the channel. An event is acknowledged to the
- * provider only after the channel journal holds it. Only a verified, allowlisted sender's message can start a turn,
- * and it arrives as a third party's words (`sendUserMessage` with an origin): the origin gate treats the run as theirs.
- * The answer goes back to the same address only when the owner set `replyMode: "auto"`; otherwise it waits as a draft
- * the owner releases with the `channel_reply` tool.
- *
- * The owner channel (`ownerSenders`, `owner-channel.ts`) is the one exception, and only while the session wiring hands
- * in its three owner dependencies: a message `ownerAdmission` admits is the owner's words. A control word among them
- * (`owner-control.ts`) is answered here and never becomes a turn; any other is delivered as an owner turn through
- * `ownerDelivery`, under the channel's owner spend pool and a `live` closure, and its answer goes back to that private
- * chat. Without `ownerSenders` or without the wiring, every path is the third-party one above. The owner's chat is
- * pushed what concerns its own turns (`owner-push.ts`: held drafts, the bounds, stops and held answers) and the calls
- * that wait on the owner in a session (`owner-waiting-notices.ts`).
- */
+/** Root-session channel coordinator: providers, admission, turn routing, and outbox-backed replies/drafts. */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { claimThenEffect } from "../../kernel/outbox.ts";
@@ -26,10 +8,8 @@ import type { SendUserMessageOptions } from "../extensions/types.ts";
 import {
 	type ChannelMessage,
 	type ChannelProvider,
-	type ChannelProviderStatus,
 	GatewayRegistry,
 	type JobSchedulerProvider,
-	type LifecycleOutcome,
 } from "../gateways/channel-provider.ts";
 import {
 	type HarnessNoticeKind,
@@ -37,51 +17,93 @@ import {
 	transcriptKeepsNotices,
 	wordedNotice,
 } from "../harness-notice.ts";
-import { englishText, type InterfaceText, interfaceText } from "../language/interface-text.ts";
-import { isProcessAlive } from "../process-liveness.ts";
-import { boundedRedactedDiagnosticText, hasMaskableSecretText } from "../security/secret-text.ts";
+import { englishText, interfaceText } from "../language/interface-text.ts";
+import { hasMaskableSecretText } from "../security/secret-text.ts";
+import { branchHoldsTurnRef } from "../turn-origin.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
-import { type AwayChannelServing, awayHostUnmetered, channelServedBy } from "./away-channels.ts";
+import { type AwayChannelServing, awayHostUnmetered } from "./away-channels.ts";
 import { type BatchBranchSource, type BatchOutcome, meteredSpendUsd } from "./batch-outcome.ts";
-import { createBuiltInChannelProvider, isBuiltInChannel, isShippedChannelProvider } from "./built-in-providers.ts";
+import { settleChannelDraft } from "./channel-draft-send.ts";
 import {
-	type ChannelAwayUntold,
 	type ChannelBatchRecord,
 	type ChannelDraftRecord,
-	type ChannelGapRecord,
 	ChannelJournal,
 	type ChannelJournalState,
 	type ChannelPendingMessage,
-	type ChannelUntold,
+	type ChannelPendingOwnerControl,
 	channelDayUsage,
-	clearOffer,
-	DAY_MS,
 	digest,
 	isDraftOpen,
-	isUntoldEmpty,
-	MAX_PENDING_MESSAGES,
-	markTold,
-	PENDING_EXPIRY_MS,
-	recordGap,
-	untoldRecords,
 } from "./channel-journal.ts";
 import {
-	composeChannelBatch,
-	composeOwnerBatch,
-	formatChannelReply,
-	type InboundChannelEvent,
-	isAdmittedKind,
-	MAX_REPLY_CHARS,
+	admitInboundChannelMessage,
+	adoptSessionChannelRecovery,
+	applyChannelStartOutcome,
+	applyChannelStatusUpdate,
+	batchMayAnswer,
+	checkHeldControlWake,
+	collectChannelStates,
+	deleteLiveHolder,
+	enqueueInboundOwnerControl,
+	isChannelHeldAgainst,
+	isChannelServedElsewhere,
+	isPreemptedHostBusy,
+	observeChannelDraftNotice,
+	observeChannelGapNotice,
+	observeOwnerUnansweredNotice,
+	observeUnknownChannelSender,
+	offerHolds,
+	offerOwnerChannelBatch,
+	offerThirdPartyChannelBatch,
 	parseInboundChannelEvent,
-	plainLabel,
+	pickWaitingChannelBatch,
+	producerLive,
 	readChannelReply,
+	recordIgnoredInboundEvent,
+	refreshChannelTaskAuthority,
+	sendInFlight,
+	sessionLive,
+	setLocalChannelSession,
+	syncBuiltInChannels,
+	takeChannelHold,
+	tellChannelUntold,
+	throwFullChannelJournal,
+	updateChannelRuntimeState,
 } from "./channel-message.ts";
+import {
+	applyBatchSettlement,
+	buildAcceptedBatch,
+	buildAndSettleDraft,
+	channelJournalWakeAt,
+	clearOfferedBatchMarks,
+	collectChannelJournalSummaries,
+	computeOwnerBoundPush,
+	expireUnofferedPending,
+	formatDraftFailureReason,
+	hasPendingLateOwnerBatch,
+	ownerAnswerDraftReason,
+	peekNextDeferredOwnerControl,
+	projectChannelDraftViews,
+	projectHeldSenderViews,
+	readHeldPendingOwnerControl,
+	reconcileDeadAndLandedAcceptedBatches,
+	reconcileLandedOfferedBatches,
+	recordAcceptedChannelBatch,
+	recordPendingOwnerControl,
+	resolveReplySendPlan,
+	sessionHoldsTurnRef,
+	settleClosedChannelBatches,
+	superviseRecoverableOwnerBatches,
+	thirdPartyAnswerDraftReason,
+} from "./channel-outbox-helpers.ts";
 import {
 	type ChannelPolicyResolution,
 	explicitChannels,
+	hasExplicitChannelPolicy,
 	isValidChannelName,
 	type ResolvedChannelPolicy,
 } from "./channel-policy.ts";
+import { channelSendDisposition } from "./channel-transport.ts";
 import type {
 	ChannelDraftView,
 	ChannelHeldSenderView,
@@ -89,6 +111,45 @@ import type {
 	ChannelRuntimeState,
 	ChannelStateView,
 } from "./channel-views.ts";
+import {
+	buildApprovalBatchRecord,
+	type ChannelRetryBackoff,
+	clearNoticeOnlyChannelRetry,
+	clearSessionUnbufferedReplyFences,
+	collectRetainedRecoveryChannels,
+	computeNextChannelWakeAt,
+	deliverChannelOwnerTurn,
+	drainChannelPendingControls,
+	type ExpectedChannelHolder,
+	fencedControlDigests,
+	fencedControlWakeAt,
+	hasForeignLiveAcceptedBatch,
+	hasUnbackedRecovery,
+	isChannelBackedOff,
+	matchesHolder,
+	pruneSettledUnheldRetries,
+	recordChannelRetry,
+	scanUnattemptedActiveControls,
+	seedAttemptedControlDigests,
+	trackPendingApprovalCallback,
+	unregisterSessionRecovery,
+} from "./control-fence-store.ts";
+import {
+	type ChannelCustodyState,
+	cancelPendingHolderRelease,
+	controlRecoveryDir,
+	flushControlRecovery,
+	handoffControlRecovery,
+	hasControlRecoveryFor,
+	hasOrphanedRecoveryForSession,
+	mergeControlRecovery,
+	orphanedReplyDigestsForChannel,
+	type PendingControlRecovery,
+	type PendingControlRollback,
+	type PendingDecisionReply,
+	parkChannelControlRecovery,
+	releaseChannelHold,
+} from "./control-recovery-store.ts";
 import { JournalDirWatch } from "./journal-dir-watch.ts";
 import {
 	listedOwnerDigests,
@@ -108,34 +169,33 @@ import type {
 	OwnerChannelControl,
 	OwnerChannelOrigin,
 	OwnerChannelStop,
-	OwnerControl,
-	OwnerDecisionBy,
 	OwnerDraftView,
 	OwnerQuotaAllowance,
 	SessionChannelsOwnerDeps,
 } from "./owner-channel-types.ts";
 import {
-	approvalTurnText,
-	decideOwnerDraft,
-	MAX_STATUS_DRAFTS,
-	ownerBatchesByRef,
+	buildPendingOwnerControl,
+	deliverOwnerApprovalBatch,
+	deliverPendingControlReply,
+	deliverTaskAdmissionReply,
+	hasAnyUnattemptedDueControl,
+	isOwnerSenderAuthorized,
 	parseOwnerControl,
-	presentDraft,
-	readOwnerControlStatus,
+	presentHeldChannelDraft,
+	recordAndDeliverControlReply,
+	runDraftOwnerControl,
+	runStatusOwnerControl,
+	runStopOwnerControl,
 	sendOwnerControlReply,
+	syncOwnerAuthorityNotice,
 } from "./owner-control.ts";
-import { type LateAnswerPass, oweLateAnswer, routeLateAnswers } from "./owner-late-answers.ts";
+import { hasOwedLateAnswer, type LateAnswerPass, routeLateAnswers } from "./owner-late-answers.ts";
 import { OwnerMeteredMoves, type OwnerMoveRun } from "./owner-metered-moves.ts";
 import {
-	channelAwayNotice,
 	channelCapWords,
-	channelStateNotice,
 	nameableSenderId,
-	ownerHeldPush,
 	ownerRefusalWords,
-	ownerStatusReply,
 	ownerStopPush,
-	senderNotice,
 	type Worded,
 } from "./owner-notice-text.ts";
 import { OwnerPush } from "./owner-push.ts";
@@ -151,53 +211,10 @@ import { sendReplyParts } from "./reply-parts.ts";
 
 /** Pending drafts per channel; past it the channel delivers nothing new until the owner sends or dismisses some. */
 const MAX_PENDING_DRAFTS = 32;
-/** New senders per channel the owner is told about in 24 hours, each once. */
-const MAX_SENDER_NOTICES_PER_DAY = 3;
+const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-/** Sessions of this process that serve a channel: a holder with this process's pid is live only while listed here. */
-const liveHolders = new Map<string, string>();
 /** Sessions of this process serving channels: a channel one of them gives up is offered to the others at once. */
 const startedSessions = new Set<SessionChannels>();
-
-/**
- * How long a message stays marked as offered to another session that still runs: past it the mark is freed, so a
- * process whose id was reused cannot silence a conversation. A live offerer accepts within moments (only a preempted
- * daemon host offers while it does not hold the channel, and it runs no other turn).
- */
-const OFFER_STALE_MS = 60 * 60 * 1000;
-
-/** Whether the journal's holder still serves: one of this process's is live only while listed in `liveHolders`. */
-function holderLive(journalPath: string, holder: NonNullable<ChannelJournalState["holder"]>): boolean {
-	return holder.pid === process.pid ? liveHolders.get(journalPath) === holder.sessionId : isProcessAlive(holder.pid);
-}
-
-/** Whether a session recorded with its process still runs: one of this process's only while it serves channels. */
-function sessionLive(sessionId: string, pid: number | undefined): boolean {
-	if (pid === undefined) return false;
-	if (pid !== process.pid) return isProcessAlive(pid);
-	for (const session of startedSessions) if (session.sessionId() === sessionId) return true;
-	return false;
-}
-
-/** Whether an accepted batch's turn may still answer: its session runs by `pid`; with no known process, for its day. */
-function batchMayAnswer(batch: ChannelBatchRecord, pid: number | undefined, now: number): boolean {
-	return pid === undefined ? now - batch.acceptedAt < DAY_MS : sessionLive(batch.sessionId, pid);
-}
-
-/** Whether a message's offer still holds: the session it is offered to runs and the offer is not stale. */
-function offerHolds(entry: ChannelPendingMessage, now: number): boolean {
-	return (
-		entry.offeredTo !== undefined &&
-		sessionLive(entry.offeredTo, entry.offeredPid) &&
-		now - (entry.offeredAt ?? 0) < OFFER_STALE_MS
-	);
-}
-
-/** Whether a draft's claimed send is still in flight: the session that claimed it still runs in its process. */
-function sendInFlight(draft: ChannelDraftRecord): boolean {
-	const by = draft.sendingBy;
-	return draft.state === "sending" && by !== undefined && sessionLive(by.sessionId, by.pid);
-}
 
 /** What the delivery pass found in the journal for this session. */
 type DeliveryPick =
@@ -210,9 +227,6 @@ type DeliveryPick =
 			readonly batchId: string;
 			readonly owner: boolean;
 	  };
-/** Not-yet-shown drafts one `status` presents again. */
-const MAX_STATUS_PRESENTATIONS = 3;
-
 /** An owner turn this session offered or runs: its `live` closure, its spend observer, whether it was stopped. */
 interface OwnerRun extends OwnerMoveRun {
 	readonly ownerSessionId?: string;
@@ -236,10 +250,7 @@ export interface SessionChannelsDeps extends SessionChannelsOwnerDeps, Pick<Batc
 	subscribeForegroundActivity(listener: () => void): () => void;
 	isForegroundBusy(): boolean;
 	sendUserMessage(text: string, options: SendUserMessageOptions): Promise<void>;
-	/**
-	 * Whether the owner is told: the notice is kept for their next turn (`HarnessNoticeController.observe`). `onLost`
-	 * hears, once, that a notice reported kept was dropped unsaved after all.
-	 */
+	/** Whether the owner is told (`HarnessNoticeController.observe`); `onLost` fires once if dropped unsaved. */
 	observeNotice(
 		kind: HarnessNoticeKind,
 		read: () => HarnessNoticeObservation | undefined,
@@ -255,11 +266,7 @@ export interface SessionChannelsDeps extends SessionChannelsOwnerDeps, Pick<Batc
 	timers?: TimerPort;
 	/** The clock of the one expiry alarm (`channel-expiry`); the system clock when omitted. */
 	wakeTimers?: TimerPort;
-	/**
-	 * Set for the daemon's host while no session is open (`away-channel-host.ts`): it serves a channel only while no open
-	 * session does and yields to one at once, marks its batches and drafts `away`, and delivers a turn only while
-	 * `capReason` (the away spend bound) gives no reason to wait.
-	 */
+	/** Set for the daemon's host while no open session serves; tracks away marks and spend bounds. */
 	away?: AwayChannelServing;
 }
 
@@ -274,6 +281,10 @@ interface ChannelRuntime {
 	connection?: string;
 	/** The daemon's host yielded the channel to an open session and still routes the batches it accepted. */
 	draining?: boolean;
+	/** True after this session yielded custody to another live holder; cleared on fresh acquisition. */
+	yielded?: boolean;
+	/** Exact `state.holder.gen` token captured when this session acquired custody. */
+	holderGen?: string;
 }
 
 export class SessionChannels {
@@ -298,14 +309,10 @@ export class SessionChannels {
 	private readonly wrapperNames = new Set<string>();
 	/** Per channel taken over from the daemon's host: that host's session, whose last turns still write drafts. */
 	private readonly followed = new Map<string, string>();
-	/**
-	 * The watch on the journal directory of an open session while it follows a preempted host, wants a channel another
-	 * session serves, or serves the owner's: a journal's change tells the drafts that host writes, takes a channel given
-	 * up in another process at once, and sends a notice another session left for the owner. The daemon's host has its
-	 * own watch (`away-channel-host.ts`).
-	 */
+	/** Watch on the journal directory for open sessions; daemon hosts use their own watch (`away-channel-host.ts`). */
 	private readonly dirWatch = new JournalDirWatch({
 		dir: () => channelsDir(this.deps.getAgentDir()),
+		extraDirs: () => [controlRecoveryDir(this.deps.getAgentDir())],
 		onChange: () => this.journalChanged(),
 		onFailure: (reason) =>
 			this.deps.warn(
@@ -318,6 +325,9 @@ export class SessionChannels {
 	private readonly waitingNotices: OwnerWaitingNotices;
 	/** Owner turns this session offered or runs, by batch id (`ref`). */
 	private readonly ownerRuns = new Map<string, OwnerRun>();
+	private readonly runningControls = new Set<string>();
+	private readonly pendingApprovalDigests = new Map<string, Set<string>>();
+	private readonly ownedBatchGens = new Set<string>();
 	/** The owner pool's hold on the owner session's moves to metered models, while this session serves. */
 	private readonly ownerMoves: OwnerMeteredMoves;
 	/** The held-draft subscription and the control handle it is on. */
@@ -326,22 +336,51 @@ export class SessionChannels {
 	private readonly ownerNotices = new Map<string, string>();
 	/** The one alarm for the earliest time a held item expires or a bound lifts (`armWake`); none while nothing is due. */
 	private wake: { readonly at: number; readonly handle: unknown } | undefined;
+	/** Bounded retry backoff in ms when a work() pass or channel throws; resets on a clean pass. */
+	private workRetryMs = 1_000;
+	/** Next scheduled retry deadline for faulted channels; preserved across unrelated events until cleared or fired. */
+	private workRetryAt: number | undefined;
+	/** True when a channel `admit` faulted on journal read and needs `refreshChannels()` once the wake fires. */
+	private admitRetryNeeded = false;
+	/** Claimed control-reply rollbacks deferred after a journal write failure, keyed by `channel:eventDigest`. */
+	private readonly pendingControlRollbacks = new Map<string, PendingControlRollback>();
+	/** Deferred approval/lapse control replies whose journal write failed asynchronously, keyed by `channel:eventDigest`. */
+	private readonly pendingDecisionReplies = new Map<string, PendingDecisionReply>();
+	/** Channels whose `.recovery.json` sidecar has been adopted and remains unlinked only after flush completes. */
+	private readonly persistedRecoveryChannels = new Set<string>();
+	/** Per-channel exponential fault backoff (`1s -> 2s -> ... -> 60s`), isolated from healthy channels. */
+	private readonly channelRetries = new Map<string, ChannelRetryBackoff>();
 	/** The cause the last reading of the subscription's usage failed with, told once (`ownerQuota`); none after one read. */
 	private usageUnreadTold: string | undefined;
 
 	constructor(deps: SessionChannelsDeps) {
 		this.deps = deps;
+		const checkJournalCustody = (name: string, expected?: ExpectedChannelHolder): "held" | "not_held" | "fault" => {
+			if (!this.runtimes.get(name)?.holding) return "not_held";
+			try {
+				return this.holdsJournal(name, expected) ? "held" : "not_held";
+			} catch {
+				return "fault";
+			}
+		};
+		const checkCustody = (name: string, expected?: ExpectedChannelHolder): "held" | "not_held" | "fault" => {
+			const state = this.runtimes.get(name)?.state;
+			return state === "armed" || state === "capped" ? checkJournalCustody(name, expected) : "not_held";
+		};
 		this.ownerPush = new OwnerPush({
 			journal: (name) => this.journal(name),
 			provider: (name) => this.registry.getChannel(name),
 			ownerPolicy: (name) => this.ownerPolicy(name),
 			ownerChannels: () => [...deps.getChannelPolicies().keys()].filter((name) => this.ownerPolicy(name)),
-			serves: (name) => {
-				const runtime = this.runtimes.get(name);
-				return runtime?.holding === true && (runtime.state === "armed" || runtime.state === "capped");
-			},
+			checkCustody,
+			checkJournalCustody,
+			serves: (name, expected) => checkCustody(name, expected) === "held",
+			expectedHolder: (name) => (this.runtimes.get(name)?.holding ? this.expectedHolder(name) : undefined),
+			isProducerLive: (sid, pid, gen) => producerLive(sid, pid, gen),
+			onRetryScheduled: () => this.scheduleWork(),
 			now: () => this.now(),
 			warn: (message) => deps.warn(message),
+			onFault: (name) => this.armFaultWake(name, "notice"),
 		});
 		this.waitingNotices = new OwnerWaitingNotices({
 			push: this.ownerPush,
@@ -361,8 +400,33 @@ export class SessionChannels {
 		this.registry = new GatewayRegistry({
 			onDiagnostic: (message) => deps.warn(message),
 			admitChannel: (name) => this.admit(name),
-			onChannelStart: (name, outcome, reason) => this.onChannelStart(name, outcome, reason),
-			onChannelStatus: (name, status) => this.onChannelStatus(name, status),
+			onChannelStarting: (name) => {
+				const rt = this.started ? this.runtime(name) : undefined;
+				if (!rt || (rt.state === "suspended" && rt.connection !== undefined)) return;
+				if (rt.state !== "armed" && rt.state !== "capped" && rt.state !== "starting")
+					this.setState(name, "starting");
+			},
+			onChannelStart: (name, outcome, reason) => {
+				if (!this.started) return;
+				applyChannelStartOutcome(
+					this.runtime(name),
+					this.registry.getChannel(name),
+					outcome,
+					reason,
+					(s, d) => this.setState(name, s, d),
+					() => this.scheduleWork(),
+				);
+				if (outcome !== "fulfilled" && this.runtime(name).holding) this.scheduleWork();
+			},
+			onChannelStatus: (name, status) => {
+				if (this.started)
+					applyChannelStatusUpdate(
+						this.runtime(name),
+						status,
+						(s, d) => this.setState(name, s, d),
+						() => this.scheduleWork(),
+					);
+			},
 		});
 	}
 
@@ -414,10 +478,7 @@ export class SessionChannels {
 		}
 	}
 
-	/**
-	 * What the owner pool's bounds read of the session's model now (`readOwnerQuota`): the one reading every decision below
-	 * uses. A reading that fails is told once per cause until a reading succeeds (`usageUnreadTold`).
-	 */
+	/** Read the owner pool's current quota (`readOwnerQuota`); failures warn once per cause until one succeeds. */
 	private ownerQuota(policy: ResolvedChannelPolicy): OwnerQuotaAllowance {
 		return readOwnerQuota(this.deps.ownerDelivery, policy, (unread) => {
 			if (unread !== undefined && unread !== this.usageUnreadTold)
@@ -426,13 +487,19 @@ export class SessionChannels {
 		});
 	}
 
-	/** Why no owner turn of the channel may start now (`ownerRefusalWords`); undefined when one may. Reads the state given. */
-	private ownerTurnRefusal(name: string, policy: ResolvedChannelPolicy, state: ChannelJournalState, now: number) {
+	/** Why no owner turn may start now (`ownerRefusalWords`), optionally skipping dollar capacity checks. */
+	private ownerTurnRefusal(
+		name: string,
+		policy: ResolvedChannelPolicy,
+		state: ChannelJournalState,
+		now: number,
+		skipDollars = false,
+	) {
 		return ownerRefusalWords(name, policy, {
 			authority: this.ownerPolicy(name) !== undefined,
 			emergencyStop: () => this.emergencyStopEngaged(),
 			quota: () => this.ownerQuota(policy),
-			room: (quota) => ownerRoom(name, state, policy, now, !ownerDollarsApply(quota)),
+			room: (quota) => ownerRoom(name, state, policy, now, skipDollars || !ownerDollarsApply(quota)),
 		});
 	}
 
@@ -455,74 +522,44 @@ export class SessionChannels {
 	registerChannel(provider: ChannelProvider): void {
 		this.wrapperNames.add(provider.name);
 		// The registry stops the shipped provider it replaces; that provider's last report is not the wrapper's.
-		if (this.builtIns.delete(provider.name)) {
-			const runtime = this.runtimes.get(provider.name);
-			if (runtime) runtime.connection = undefined;
-		}
+		if (this.builtIns.delete(provider.name) && this.runtimes.has(provider.name))
+			this.runtime(provider.name).connection = undefined;
 		this.registry.registerChannel(provider);
 		this.refreshTaskAuthority(provider.name);
+		if (this.started) this.adoptChannelRecovery(provider.name);
 	}
 
 	registerScheduler(provider: JobSchedulerProvider): void {
 		this.registry.registerScheduler(provider);
 	}
 
-	/**
-	 * Register the shipped transport of each built-in channel under an explicit policy that no wrapper serves, and retire
-	 * it when that policy is gone. An unreadable policy for a built-in channel is told to the owner like a wrapper's.
-	 */
+	/** Register shipped transports for explicit built-in channels not covered by wrappers; retire when removed. */
 	private syncBuiltIns(): void {
-		const policies = this.deps.getChannelPolicies();
-		for (const name of new Set([...policies.keys(), ...this.builtIns.keys(), ...this.runtimes.keys()])) {
-			if (!isBuiltInChannel(name) || this.wrapperNames.has(name)) continue;
-			const resolution = policies.get(name);
-			const policy =
-				resolution?.kind === "policy" && resolution.policy.mode === "explicit" ? resolution.policy : undefined;
-			if (policy) {
-				if (this.builtIns.has(name)) continue;
-				const provider = createBuiltInChannelProvider(name, policy, {
-					agentDir: this.deps.getAgentDir(),
-					warn: (message) => this.deps.warn(message),
-					...(this.deps.timers ? { timers: this.deps.timers } : {}),
-				});
-				if (!provider) continue;
-				this.builtIns.set(name, provider);
-				this.registry.registerChannel(provider);
-				continue;
-			}
-			if (this.builtIns.delete(name)) void this.registry.unregisterChannel(name);
-			if (this.runtimes.has(name)) this.dropHold(name);
-			if (resolution?.kind === "invalid") {
-				const runtime = this.runtime(name);
-				if (runtime.state !== "invalid" || runtime.detail !== resolution.reason)
-					this.setState(name, "invalid", resolution.reason);
-			} else if (this.runtimes.get(name)?.draining !== true && this.runtimes.delete(name)) {
-				// A runtime still routing its last turn is removed by a later pass, once that turn is settled.
-				this.deps.observeNotice("channel-state", () => ({ scope: name, state: "clear" }));
-			}
-		}
+		syncBuiltInChannels({
+			policies: this.deps.getChannelPolicies(),
+			builtIns: this.builtIns,
+			runtimes: this.runtimes,
+			wrapperNames: this.wrapperNames,
+			agentDir: this.deps.getAgentDir(),
+			warn: (message) => this.deps.warn(message),
+			timers: this.deps.timers,
+			register: (provider) => this.registry.registerChannel(provider),
+			unregister: (name) => void this.registry.unregisterChannel(name),
+			dropHold: (name) => this.dropHold(name),
+			getRuntime: (name) => this.runtime(name),
+			setState: (name, state, detail) => this.setState(name, state, detail),
+			observeNotice: this.deps.observeNotice,
+		});
 	}
 
 	/** Every registered channel and what it is doing, and a built-in one whose policy cannot be read; read-only. */
 	getStates(): ChannelStateView[] {
-		const names = new Set(this.registry.channelNames);
-		for (const [name, runtime] of this.runtimes)
-			if (runtime.state === "invalid" && isBuiltInChannel(name)) names.add(name);
-		return [...names].map((name) => {
-			const runtime = this.runtimes.get(name);
-			return {
-				name,
-				state: runtime?.state ?? (this.started ? "not_configured" : "stopped"),
-				...(runtime?.detail ? { detail: runtime.detail } : {}),
-			};
-		});
+		return collectChannelStates(this.registry.channelNames, this.runtimes, this.started);
 	}
 
 	/** Whether any channel has an explicit policy: the release tool is offered only then. */
 	hasExplicitPolicy(): boolean {
-		for (const resolution of this.deps.getChannelPolicies().values())
-			if (resolution.kind === "policy" && resolution.policy.mode === "explicit") return true;
-		return false;
+		return hasExplicitChannelPolicy(this.deps.getChannelPolicies());
 	}
 
 	/** Start serving the session's channels, hands-off, once it binds; only a session that serves channels starts them. */
@@ -532,6 +569,7 @@ export class SessionChannels {
 		this.startedAt = this.now();
 		this.toolsOfferRelease = this.hasExplicitPolicy();
 		startedSessions.add(this);
+		setLocalChannelSession(this, true);
 		this.unsubscribes.push(
 			this.deps.subscribeSettings(() => this.onSettingsChanged()),
 			this.deps.subscribeForegroundActivity(() => this.onActivity()),
@@ -546,53 +584,181 @@ export class SessionChannels {
 		this.syncOwnerSubscription();
 		this.syncBuiltIns();
 		void this.registry.start((name, message) => this.receive(name, message));
+		for (const name of new Set([...this.deps.getChannelPolicies().keys(), ...this.registry.channelNames]))
+			this.adoptChannelRecovery(name);
 	}
 
-	/**
-	 * Stop every provider and give up every channel this session serves. Bounded by the registry's lifecycle timeout.
-	 * The daemon's host settles the batches it accepted here, after its session's turn ended: an answer becomes a draft,
-	 * any other outcome is unanswered with what the turn spent. An open session's accepted batches are settled, with a
-	 * gap the owner is told, by the next session that finds this one gone.
-	 */
+	private armFaultWake(channel?: string, scope: "notice" | "work" = "work"): void {
+		if (channel !== undefined) recordChannelRetry(this.channelRetries, channel, this.now(), scope);
+		else this.noteWorkFault();
+		if (!this.routing) this.armWake();
+	}
+
+	private adoptChannelRecovery(name: string): boolean {
+		return adoptSessionChannelRecovery({
+			agentDir: this.deps.getAgentDir(),
+			channel: name,
+			persistedChannels: this.persistedRecoveryChannels,
+			started: this.started,
+			disposed: this.deps.isDisposed(),
+			eligible: Boolean(this.policy(name) && this.registry.getChannel(name)),
+			hasSibling: Boolean(this.custodySibling(name)),
+			readJournal: () => {
+				const j = this.journal(name);
+				return { path: j.path, holder: j.read().result.holder };
+			},
+			heldAgainst: (path, holder, sid) => this.heldAgainst(path, holder, sid, this.runtime(name).yielded === true),
+			sessionId: this.sessionId(),
+			runtimeState: this.runtime(name).state,
+			adopt: (recovery) => this.adoptPendingControlRecovery(recovery),
+			warn: this.deps.warn,
+			onFault: () => this.armFaultWake(),
+		});
+	}
+
+	private custodyState(channel: string): ChannelCustodyState {
+		if (this.deps.isDisposed()) return "unheld";
+		try {
+			return this.holdsJournal(channel) ? "held" : "unheld";
+		} catch {
+			return "fault";
+		}
+	}
+
+	private custodySibling(channel: string): SessionChannels | undefined {
+		return [...startedSessions].find(
+			(other) =>
+				other !== this &&
+				other.deps.getAgentDir() === this.deps.getAgentDir() &&
+				other.custodyState(channel) === "held",
+		);
+	}
+
+	private handoffRecovery(channel?: string, keepFailedInMaps = false): ReadonlySet<string> {
+		const failed = handoffControlRecovery(
+			this.deps.getAgentDir(),
+			this.pendingControlRollbacks,
+			this.pendingDecisionReplies,
+			(ch) => this.custodySibling(ch),
+			this.deps.warn,
+			{ channel, keepFailedInMaps, persistedChannels: this.persistedRecoveryChannels },
+		);
+		if (keepFailedInMaps && failed.size > 0) this.armFaultWake();
+		return failed;
+	}
+
+	private expectedHolder(name: string): ExpectedChannelHolder {
+		return { sessionId: this.sessionId(), pid: process.pid, gen: this.runtime(name).holderGen };
+	}
+
+	private parkRecovery(rollback?: PendingControlRollback, reply?: PendingDecisionReply): void {
+		parkChannelControlRecovery({
+			agentDir: this.deps.getAgentDir(),
+			started: this.started,
+			persistedChannels: this.persistedRecoveryChannels,
+			rollbacks: this.pendingControlRollbacks,
+			replies: this.pendingDecisionReplies,
+			findSibling: (ch) => this.custodySibling(ch),
+			journal: (ch) => this.journal(ch),
+			now: this.now(),
+			warn: this.deps.warn,
+			onFaultWake: () => this.armFaultWake(),
+			rollback,
+			reply,
+		});
+	}
+
+	/** Merge unflushed control recovery items from a stopping session and arm the recovery wake. */
+	adoptPendingControlRecovery(recovery: PendingControlRecovery): void {
+		if (
+			!mergeControlRecovery(
+				this.pendingControlRollbacks,
+				this.pendingDecisionReplies,
+				recovery,
+				this.persistedRecoveryChannels,
+				this.deps.getAgentDir(),
+			)
+		)
+			return;
+		this.noteWorkFault();
+		this.armWake();
+	}
+
+	/** Stop every provider and give up held channels; daemon host settles closed batches while open sessions leave gaps. */
 	async stop(): Promise<void> {
 		const wasStarted = this.started;
 		this.started = false;
 		startedSessions.delete(this);
-		for (const unsubscribe of this.unsubscribes.splice(0)) unsubscribe();
-		this.draftSubscription?.unsubscribe();
-		this.draftSubscription = undefined;
-		// Their `live` closures answer false from here on (`isServing`); the runs themselves are aborted.
-		for (const [ref, run] of this.ownerRuns) this.stopOwnerRun(ref, run, undefined);
-		this.transcriptWait?.();
-		this.transcriptWait = undefined;
-		this.clearWake();
-		this.waitingNotices.stop();
-		this.followed.clear();
-		this.syncDirWatch();
-		await this.registry.stop();
-		if (!wasStarted) return;
-		for (const [name, runtime] of this.runtimes) {
-			if (this.deps.away) this.settleOnClose(name);
-			if (runtime.holding) this.releaseHold(name);
-			if (runtime.state !== "stopped")
-				harnessLog.info("channels", "a channel stopped", { channel: name, from: runtime.state });
-			runtime.state = "stopped";
-			runtime.draining = false;
-			runtime.connection = undefined;
+		try {
+			for (const unsubscribe of this.unsubscribes.splice(0)) unsubscribe();
+			this.draftSubscription?.unsubscribe();
+			this.draftSubscription = undefined;
+			// Their `live` closures answer false from here on (`isServing`); the runs themselves are aborted.
+			for (const [ref, run] of this.ownerRuns) this.stopOwnerRun(ref, run, undefined);
+			this.transcriptWait?.();
+			this.transcriptWait = undefined;
+			this.clearWake();
+			this.workRetryMs = 1_000;
+			this.workRetryAt = undefined;
+			this.admitRetryNeeded = false;
+			this.waitingNotices.stop();
+			this.followed.clear();
+			this.runningControls.clear();
+			this.channelRetries.clear();
+			this.syncDirWatch();
+			await this.registry.stop();
+			if (!wasStarted) {
+				this.pendingControlRollbacks.clear();
+				this.pendingDecisionReplies.clear();
+				this.persistedRecoveryChannels.clear();
+				return;
+			}
+			this.flushRecoveryPass(false, () => {});
+			for (const [name, runtime] of this.runtimes) {
+				if (this.deps.away) this.settleOnClose(name);
+				if (runtime.holding) this.releaseHold(name);
+				if (runtime.state !== "stopped")
+					harnessLog.info("channels", "a channel stopped", { channel: name, from: runtime.state });
+				runtime.state = "stopped";
+				runtime.draining = false;
+				runtime.connection = undefined;
+			}
+			this.handoffRecovery();
+			this.persistedRecoveryChannels.clear();
+			clearSessionUnbufferedReplyFences({
+				channels: [...this.runtimes.keys()],
+				journal: (ch) => this.journal(ch),
+				agentDir: this.deps.getAgentDir(),
+				holder: { sessionId: this.sessionId(), pid: process.pid },
+				ownedGens: new Set(this.ownedBatchGens),
+				now: () => this.now(),
+				replies: this.pendingDecisionReplies,
+				isLiveBatch: batchMayAnswer,
+				orphanedReplyDigests: orphanedReplyDigestsForChannel,
+				pendingDigests: (ch) => this.pendingApprovalDigests.get(ch),
+			});
+		} finally {
+			unregisterSessionRecovery(this.persistedRecoveryChannels);
+			setLocalChannelSession(this, false);
+			for (const other of startedSessions) if (other !== this) queueMicrotask(() => other.scheduleWork());
 		}
 	}
 
 	private settleOnClose(name: string): void {
-		const sessionId = this.sessionId();
 		const now = this.now();
 		try {
-			for (const batch of this.journal(name).read().result.batches) {
-				if (batch.state !== "accepted" || batch.sessionId !== sessionId) continue;
-				const outcome = readChannelReply(this.deps, name, batch, now);
-				if (outcome.kind === "answered")
-					this.keepDraft(name, batch, outcome.text, "the daemon stopped serving the channel", outcome.usd);
-				else this.settleBatch(name, batch.id, "unanswered", outcome.usd, undefined);
-			}
+			settleClosedChannelBatches({
+				journal: this.journal(name),
+				sessionId: this.sessionId(),
+				ownsBatch: (b) => this.ownsBatch(b),
+				now,
+				readOutcome: (batch) => readChannelReply(this.deps, name, batch, now),
+				hasLateAnswer: (batchId, entryId) => hasOwedLateAnswer(this.latePass(name), batchId, entryId),
+				hasRecoverableBatch: (batchId) => this.deps.ownerDelivery?.hasRecoverableBatch?.(name, batchId) === true,
+				keepDraft: (b, t, u, late) =>
+					this.keepDraft(name, b, t, "the daemon stopped serving the channel", u, { lateAnswerAfter: late }),
+				settleUnanswered: (batch, usd) => this.settleBatch(name, batch, "unanswered", usd, undefined),
+			});
 		} catch (error) {
 			this.deps.warn(
 				`Channel ${name}: the turns this host accepted could not be settled (${error instanceof Error ? error.message : String(error)}); the next session that serves the channel settles them.`,
@@ -601,19 +767,15 @@ export class SessionChannels {
 	}
 
 	private setState(name: string, state: ChannelRuntimeState, detail?: string, worded?: Worded): void {
-		const runtime = this.runtime(name);
-		runtime.state = state;
-		runtime.detail = detail;
-		const notice = channelStateNotice(name, state, detail, {
-			connectionLost: detail !== undefined && runtime.connection === detail,
+		updateChannelRuntimeState({
+			name,
+			runtime: this.runtime(name),
+			state,
+			detail,
+			worded,
 			builtIn: this.builtIns.has(name),
-			...(worded ? { worded } : {}),
+			observeNotice: this.deps.observeNotice,
 		});
-		this.deps.observeNotice("channel-state", () => ({ scope: name, state: notice ?? "clear" }));
-		const fields = { channel: name, state, reason: detail };
-		if (state === "suspended" || state === "invalid" || state === "capped")
-			harnessLog.warn("channels", "a channel changed to a degraded state", fields);
-		else harnessLog.info("channels", "a channel changed state", fields);
 		this.syncDirWatch();
 	}
 
@@ -640,48 +802,50 @@ export class SessionChannels {
 			if (runtime.state !== "ignored") this.setState(name, "ignored");
 			return this.dropHold(name);
 		}
-		if (this.deps.away && this.servedElsewhere(name)) {
-			// The daemon's host never writes the journal while an open session serves the channel: that session's own
-			// writes wake it, and a write of its own would wake it again.
+		const yieldHeld = (detail?: string): false => {
 			if (runtime.holding) {
-				runtime.holding = false;
-				runtime.draining = true;
-				this.scheduleWork();
+				this.endChannelHold(name, true);
+				this.handoffRecovery(name, this.started);
+				if (this.deps.away) this.scheduleWork();
 			}
-			if (runtime.state !== "served_elsewhere")
-				this.setState(name, "served_elsewhere", "an open session took it over");
+			if (runtime.state !== "served_elsewhere") this.setState(name, "served_elsewhere", detail);
 			return false;
-		}
-		if (!runtime.holding) {
-			try {
-				if (!this.takeHold(name)) {
-					if (runtime.state !== "served_elsewhere") this.setState(name, "served_elsewhere");
-					return false;
-				}
-			} catch (error) {
-				this.setState(
-					name,
-					"suspended",
-					`its journal is unavailable: ${error instanceof Error ? error.message : String(error)}`,
-				);
+		};
+		try {
+			if (runtime.holding && !this.holdsJournal(name))
+				return yieldHeld(this.deps.away ? "an open session took it over" : undefined);
+			if (this.deps.away && this.servedElsewhere(name)) return yieldHeld("an open session took it over");
+			if (!runtime.holding && !this.takeHold(name)) {
+				if (runtime.state !== "served_elsewhere") this.setState(name, "served_elsewhere");
 				return false;
 			}
+		} catch (error) {
+			this.setState(
+				name,
+				"suspended",
+				`its journal is unavailable: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			this.admitRetryNeeded = true;
+			this.noteWorkFault();
+			this.armWake();
+			return false;
 		}
-		// A started provider that reported a lost connection stays suspended until it reports it is back.
-		const reported = runtime.state === "suspended" && runtime.connection !== undefined;
-		if (runtime.state !== "armed" && runtime.state !== "capped" && runtime.state !== "starting" && !reported)
-			this.setState(name, "starting");
+		this.adoptChannelRecovery(name);
 		return true;
 	}
 
 	/** Whether another live session holds the channel, read without writing the journal. */
 	private servedElsewhere(name: string): boolean {
-		const journal = this.journal(name);
-		const holder = journal.read().result.holder;
-		return holder !== undefined && holder.sessionId !== this.sessionId() && holderLive(journal.path, holder);
+		const runtime = this.runtime(name);
+		const expected =
+			runtime.yielded && !runtime.holding
+				? { sessionId: this.sessionId(), pid: process.pid, gen: "" }
+				: this.expectedHolder(name);
+		return isChannelServedElsewhere(this.journal(name), expected);
 	}
 
 	private dropHold(name: string): false {
+		this.channelRetries.delete(name);
 		this.ownerNotice(name, undefined);
 		const runtime = this.runtime(name);
 		runtime.connection = undefined;
@@ -690,21 +854,21 @@ export class SessionChannels {
 	}
 
 	/** Whether another live session holds the channel that this one may not take from it. */
-	private heldAgainst(journalPath: string, holder: ChannelJournalState["holder"], sessionId: string): boolean {
-		return (
-			holder !== undefined &&
-			holder.sessionId !== sessionId &&
-			holderLive(journalPath, holder) &&
-			(this.deps.away !== undefined || !holder.away)
+	private heldAgainst(
+		journalPath: string,
+		holder: ChannelJournalState["holder"],
+		sessionId: string,
+		yielded = false,
+	): boolean {
+		return isChannelHeldAgainst(
+			journalPath,
+			holder,
+			{ sessionId, pid: process.pid, ...(yielded ? { gen: "" } : {}) },
+			this.deps.away !== undefined,
 		);
 	}
 
-	/**
-	 * Settle as unanswered the accepted batches of sessions that no longer run (by the process each batch records, or
-	 * the previous holder's for a batch recorded before that); one gap tells them, and one more the daemon's among them
-	 * (`away`), whoever settles them. A batch with no known process is kept for the day its turn may still answer in. A
-	 * live session's batches stay its own, a preempted host's included.
-	 */
+	/** Settle accepted batches of dead processes into gaps, leaving live sessions' and unknown-process day batches intact. */
 	private settleDeadBatches(
 		name: string,
 		state: ChannelJournalState,
@@ -712,159 +876,81 @@ export class SessionChannels {
 		now: number,
 		previousHolder?: ChannelJournalState["holder"],
 	): void {
-		let orphaned = 0;
-		let orphanedAway = 0;
-		for (const batch of state.batches) {
-			if (batch.state !== "accepted" || batch.sessionId === sessionId) continue;
-			const pid = batch.pid ?? (batch.sessionId === previousHolder?.sessionId ? previousHolder.pid : undefined);
-			if (batchMayAnswer(batch, pid, now)) continue;
-			batch.state = "unanswered";
-			if (batch.away) orphanedAway++;
-			else orphaned++;
-		}
-		if (orphaned > 0)
-			state.gaps.push({
-				id: digest(`${name}:unanswered:${sessionId}:${now}`).slice(0, 16),
-				reason: "unanswered",
-				count: orphaned,
-				at: now,
-			});
-		if (orphanedAway > 0)
-			recordGap(state, {
-				id: digest(`${name}:unanswered-away:${sessionId}:${now}`).slice(0, 16),
-				reason: "unanswered",
-				count: orphanedAway,
-				at: now,
-				away: true,
-			});
+		reconcileDeadAndLandedAcceptedBatches({
+			name,
+			state,
+			sessionId,
+			now,
+			batchMayAnswer,
+			previousHolder,
+			ownsBatch: (b) => this.ownsBatch(b),
+			source: this.deps,
+		});
 	}
 
-	/**
-	 * Record this session as the channel's serving session unless another live one holds it. A holder whose process is
-	 * gone is replaced; batches it accepted and never answered become one gap (their turns are in its transcript). An open
-	 * session takes a channel the daemon's host serves at once: that host keeps routing the batches it accepted. A
-	 * refusal is read without the journal's lock, so a watcher waiting for the channel wakes no other watcher.
-	 */
+	/** Claim channel hold unless another live session holds it; preempts away hosts and settles dead batches. */
 	private takeHold(name: string): boolean {
 		const sessionId = this.sessionId();
 		const journal = this.journal(name);
-		const journalPath = journal.path;
 		const away = this.deps.away !== undefined;
-		if (this.heldAgainst(journalPath, journal.read().result.holder, sessionId)) return false;
-		const now = this.now();
-		const update = journal.update(now, (state) => {
-			const holder = state.holder;
-			if (this.heldAgainst(journalPath, holder, sessionId)) return undefined;
-			const preempted =
-				holder && holder.sessionId !== sessionId && holderLive(journalPath, holder) ? holder.sessionId : undefined;
-			takeTaskChannel(state, sessionId, away, this.ownerPolicy(name));
-			this.settleDeadBatches(name, state, sessionId, now, holder);
-			return { preempted };
-		});
-		this.afterJournal(name, update.reset);
-		if (!update.result) return false;
-		liveHolders.set(journalPath, sessionId);
 		const runtime = this.runtime(name);
+		const now = this.now();
+		const res = takeChannelHold({
+			journal,
+			sessionId,
+			away,
+			yielded: runtime.yielded === true,
+			now,
+			takeChannel: (state) => takeTaskChannel(state, sessionId, away, this.ownerPolicy(name)),
+			settleDead: (state, prev) => this.settleDeadBatches(name, state, sessionId, now, prev),
+			hasForeignBatch: (state, self) => hasForeignLiveAcceptedBatch(state, self, now, batchMayAnswer),
+			afterJournal: (reset) => this.afterJournal(name, reset),
+		});
+		if (!res) return false;
+		cancelPendingHolderRelease(this.deps.getAgentDir(), name, sessionId);
 		runtime.holding = true;
 		runtime.draining = false;
-		const { preempted } = update.result;
-		if (preempted !== undefined) {
-			// The preempted host of this process yields now; one in the daemon's process wakes on the journal's change.
+		runtime.yielded = false;
+		runtime.holderGen = res.holderGen;
+		if (res.holderGen) this.ownedBatchGens.add(res.holderGen);
+		if (res.preempted !== undefined) {
 			this.offerToOthers();
-			this.followPreempted(name, preempted);
+			this.followed.set(name, res.preempted);
+			this.followStep(name, res.preempted);
+			this.syncDirWatch();
 		} else if (!away) this.tellUntold(name);
 		return true;
 	}
 
-	/**
-	 * The host this session took the channel from still routes the turns it had accepted or was offering, and their
-	 * answers become drafts: follow the journal (reading only) until none of its turns is left, then tell what the
-	 * daemon left, so that summary holds those drafts too. A turn that host accepts after the preemption is followed too.
-	 * Each journal change the directory watch sees and each work pass take a step, so the follow ends without the watch.
-	 */
-	private followPreempted(name: string, preempted: string): void {
-		this.followed.set(name, preempted);
-		this.followStep(name, preempted);
-		this.syncDirWatch();
+	/** Reads only; follow ends once no non-recovering accepted batch or live offer of the preempted host may answer. */
+	private followStep(name: string, preempted: string): boolean {
+		const busy = isPreemptedHostBusy(name, this.journal(name), preempted, this.now());
+		if (busy === undefined) return false;
+		if (!busy) {
+			this.followed.delete(name);
+			this.syncDirWatch();
+			this.tellUntold(name);
+			this.scheduleWork();
+		}
+		return true;
 	}
 
-	/**
-	 * Reads only. The follow ends once the preempted host has no turn that may still answer (an accepted batch of a
-	 * live session, a live offer that is not stale: what `settleDeadBatches` and `pickDelivery` keep); what it left is
-	 * then told. A host that died leaves nothing to wait for.
-	 */
-	private followStep(name: string, preempted: string): void {
-		const state = this.journal(name).read().result;
-		const now = this.now();
-		const busy =
-			state.batches.some(
-				(batch) =>
-					batch.state === "accepted" && batch.sessionId === preempted && batchMayAnswer(batch, batch.pid, now),
-			) || state.pending.some((entry) => entry.offeredTo === preempted && offerHolds(entry, now));
-		if (busy) return;
-		this.followed.delete(name);
-		this.syncDirWatch();
-		this.tellUntold(name);
-	}
-
-	/**
-	 * Tell the owner what the channel's journal holds that no session told: each gap of the channel's open sessions (or
-	 * a reset) by itself, and in one summary what the daemon's host left (its gaps, pending drafts and held messages)
-	 * unless this session still follows that host's interrupted turn. Only the session the journal names the holder
-	 * tells, and only while its transcript can keep a notice; until then it waits for the session's next saved entry.
-	 * The same locked journal update that decides to tell the records marks them told, so no session tells one twice,
-	 * and a notice the session did not keep, or kept and then lost unsaved, takes its marks back, so the next pass or
-	 * session tells it.
-	 */
+	/** Tell the owner what the channel journal holds that no session has told yet (unless still following a preempted host). */
 	private tellUntold(name: string): void {
 		if (!this.started || this.deps.away || this.deps.isDisposed()) return;
-		const sessionId = this.sessionId();
-		const journal = this.journal(name);
-		const withAway = !this.followed.has(name);
-		try {
-			const read = journal.read().result;
-			if (read.holder?.sessionId !== sessionId || isUntoldEmpty(untoldRecords(read, withAway))) return;
-			if (!transcriptKeepsNotices(this.deps.getSessionManager())) {
-				this.awaitTranscript();
-				return;
-			}
-			const now = this.now();
-			const update = journal.update(now, (state) => {
-				if (state.holder?.sessionId !== sessionId) return undefined;
-				const untold = untoldRecords(state, withAway);
-				if (isUntoldEmpty(untold)) return undefined;
-				markTold(state, untold, true);
-				return untold;
-			});
-			this.afterJournal(name, update.reset);
-			const untold = update.result;
-			if (!untold) return;
-			const lostGaps = untold.gaps.filter(
-				(gap) => !this.noticeGap(name, gap, () => this.unmarkTold(name, { gaps: [gap] })),
-			);
-			const away = untold.away;
-			const lostAway =
-				away && !this.noticeAway(name, away, sessionId, now, () => this.unmarkTold(name, { gaps: [], away }))
-					? away
-					: undefined;
-			if (lostGaps.length > 0 || lostAway)
-				this.unmarkTold(name, { gaps: lostGaps, ...(lostAway ? { away: lostAway } : {}) });
-		} catch (error) {
-			this.deps.warn(
-				`Channel ${name}: what its journal recorded could not be told yet (${error instanceof Error ? error.message : String(error)}); a later pass tells it.`,
-			);
-		}
-	}
-
-	/** Take back the told marks of records whose notice the owner does not get: the next pass or session tells them. */
-	private unmarkTold(name: string, back: ChannelUntold): void {
-		try {
-			this.afterJournal(name, this.journal(name).update(this.now(), (state) => markTold(state, back, false)).reset);
-		} catch (error) {
-			this.deps.warn(
-				`Channel ${name}: records whose notice was not kept stay marked told (${error instanceof Error ? error.message : String(error)}); no session tells them again.`,
-			);
-		}
+		tellChannelUntold({
+			name,
+			journal: this.journal(name),
+			sessionId: this.sessionId(),
+			expectedHolder: this.expectedHolder(name),
+			now: () => this.now(),
+			withAway: !this.followed.has(name),
+			keepsNotices: transcriptKeepsNotices(this.deps.getSessionManager()),
+			onAwaitTranscript: () => this.awaitTranscript(),
+			afterJournal: (reset) => this.afterJournal(name, reset),
+			observeNotice: this.deps.observeNotice,
+			warn: this.deps.warn,
+		});
 	}
 
 	/** Run the work pass again at the session's next saved entry: a notice saved before it would wait unkept. */
@@ -877,66 +963,81 @@ export class SessionChannels {
 		});
 	}
 
-	private noticeGap(name: string, gap: ChannelGapRecord, onLost?: () => void): boolean {
-		const state = wordedNotice(`gap:${name}:${gap.id}`, (words) =>
-			words.notices.channels.gap(name, gap.reason, gap.count),
-		);
-		return this.deps.observeNotice("channel-gap", () => ({ scope: `${name}:${gap.id}`, state }), onLost);
-	}
-
-	/**
-	 * One notice of what the daemon's host left: its drafts by id and reason, the messages it dropped and the
-	 * conversations it left unanswered, and the messages it held, counted by reason; never a sender's id, label or words.
-	 * As many drafts are named as fit the notice's one bounded line, the rest are counted.
-	 */
-	private noticeAway(
-		name: string,
-		away: ChannelAwayUntold,
-		sessionId: string,
-		now: number,
-		onLost: () => void,
-	): boolean {
-		const told = [...away.gaps.map((gap) => gap.id), ...away.drafts.map((draft) => draft.id)].join(",");
-		const id = digest(`${name}:away:${sessionId}:${now}:${told}:${JSON.stringify(away.held)}`).slice(0, 16);
-		const notice = channelAwayNotice(`away:${name}:${id}`, name, away);
-		if (!notice) return true;
-		return this.deps.observeNotice("channel-gap", () => ({ scope: `${name}:away:${id}`, state: notice }), onLost);
-	}
-
-	/**
-	 * Open the journal directory's watch while this open session follows a host, waits for a channel, or serves one that
-	 * carries owner authority (another session may leave the owner a notice there); else close it.
-	 */
+	/** Watch the journal directory while following a host, waiting on a channel, or serving owner authority. */
 	private syncDirWatch(): void {
-		const watched = ([name, runtime]: [string, ChannelRuntime]) =>
-			runtime.state === "served_elsewhere" || (runtime.holding && this.ownerPolicy(name) !== undefined);
+		const watched = ([, runtime]: [string, ChannelRuntime]) =>
+			runtime.state === "served_elsewhere" || runtime.holding;
 		this.dirWatch.sync(
 			this.started && !this.deps.away && (this.followed.size > 0 || [...this.runtimes].some(watched)),
 		);
 	}
 
+	private wakeControls(): boolean {
+		if (!this.started || this.deps.isDisposed() || this.deps.away?.isShuttingDown?.()) return false;
+		const { wake, failed } = checkHeldControlWake(this.deps.getAgentDir(), this.runtimes, (ch) => this.journal(ch));
+		if (wake) this.scheduleWork();
+		return failed;
+	}
+
+	/** Wake a work pass when a held channel has pending deferred owner controls; arms bounded retry on read faults. */
+	wakePendingControls(): void {
+		if (this.wakeControls()) this.armFaultWake();
+	}
+
+	private noteWorkFault(): void {
+		const now = this.now();
+		if (this.workRetryAt !== undefined && this.workRetryAt > now) return;
+		this.workRetryAt = now + this.workRetryMs;
+		this.workRetryMs = Math.min(60_000, this.workRetryMs * 2);
+	}
+
+	private refreshChannels(): void {
+		void this.registry.refreshChannels().catch((error: unknown) => {
+			harnessLog.warn("channels", "channel ownership could not be refreshed", { reason: errText(error) });
+		});
+	}
+
+	private async drainNotices(name: string, holder?: ExpectedChannelHolder): Promise<boolean> {
+		const ok = await this.ownerPush.drain(name, holder);
+		if (!ok) recordChannelRetry(this.channelRetries, name, this.now(), "notice");
+		return ok;
+	}
+
+	/** Re-syncs channels, drains notices, wakes pending controls, and recomputes expiry wakes after journal edits. */
+	handleExternalJournalChange(channels: Iterable<string> = this.runtimes.keys(), priorFailed = false): void {
+		for (const name of channels) {
+			if (isChannelBackedOff(this.channelRetries, name, this.now())) continue;
+			void this.drainNotices(name).then(
+				(ok) => {
+					if (!ok) return this.armFaultWake(name, "notice");
+					clearNoticeOnlyChannelRetry(this.channelRetries, name);
+					if (!this.routing) this.armWake();
+				},
+				() => this.armFaultWake(name, "notice"),
+			);
+		}
+		this.wakePendingControls();
+		if (priorFailed) this.armFaultWake();
+		else if (!this.routing) this.armWake();
+	}
+
 	private journalChanged(): void {
-		for (const [name, preempted] of this.followed) this.followStep(name, preempted);
+		let failed = false;
+		for (const [name, preempted] of this.followed) if (!this.followStep(name, preempted)) failed = true;
 		// Admission reads the journal before it locks it, so a channel still served elsewhere costs no write here.
-		if ([...this.runtimes.values()].some((runtime) => runtime.state === "served_elsewhere"))
-			void this.registry.refreshChannels();
-		// A notice another session left for the owner is sent by the session that serves the channel.
-		for (const name of this.runtimes.keys()) void this.ownerPush.drain(name);
+		if ([...this.runtimes.values()].some((runtime) => runtime.state === "served_elsewhere")) this.refreshChannels();
+		this.handleExternalJournalChange(this.runtimes.keys(), failed);
 		this.syncDirWatch();
 	}
 
 	/** Another session of this process waiting on a channel, or yielding one, re-reads it past the caller's stack. */
 	private offerToOthers(): void {
-		for (const other of startedSessions)
-			if (other !== this) queueMicrotask(() => void other.registry.refreshChannels());
+		for (const other of startedSessions) if (other !== this) queueMicrotask(() => other.refreshChannels());
 	}
 
-	/**
-	 * Re-read who serves each channel: the daemon's host calls it when a channel journal changed or a holder's process
-	 * may have ended. Starts what this session may now serve and stops what an open session took over.
-	 */
+	/** Re-read channel ownership (starts newly servable channels and stops any taken over by another session). */
 	refresh(): void {
-		if (this.started) void this.registry.refreshChannels();
+		if (this.started) this.refreshChannels();
 	}
 
 	/** The policies changed outside the settings files (a hub was joined or left): read them again. */
@@ -944,95 +1045,79 @@ export class SessionChannels {
 		this.onSettingsChanged();
 	}
 
-	/** The journal names another holder: stop delivering, keep routing what this session accepted, and re-admit. */
-	private lostHold(name: string): void {
+	private endChannelHold(name: string, yielded = false): ChannelJournal {
+		this.channelRetries.delete(name);
 		const runtime = this.runtime(name);
+		const gen = runtime.holderGen;
 		runtime.holding = false;
 		runtime.draining = true;
-		const journalPath = this.journal(name).path;
-		if (liveHolders.get(journalPath) === this.sessionId()) liveHolders.delete(journalPath);
-		void this.registry.refreshChannels();
+		runtime.holderGen = undefined;
+		if (yielded) runtime.yielded = true;
+		const journal = this.journal(name);
+		deleteLiveHolder(journal.path, { sessionId: this.sessionId(), gen });
+		return journal;
+	}
+
+	/** The journal names another holder: stop delivering, keep routing what this session accepted, and re-admit. */
+	private lostHold(name: string): void {
+		this.endChannelHold(name, true);
+		this.handoffRecovery(name, this.started);
+		this.refreshChannels();
 	}
 
 	/** Give the channel up; the batches this session accepted are still routed while it runs (`draining`). */
 	private releaseHold(name: string): void {
 		this.followed.delete(name);
 		this.syncDirWatch();
-		const runtime = this.runtime(name);
-		runtime.holding = false;
-		runtime.draining = true;
-		const journal = this.journal(name);
-		if (liveHolders.get(journal.path) === this.sessionId()) liveHolders.delete(journal.path);
-		try {
-			const sessionId = this.sessionId();
-			journal.update(this.now(), (state) => {
-				if (state.holder?.sessionId === sessionId) state.holder = undefined;
-			});
-		} catch (error) {
-			this.deps.warn(
-				`Channel ${name} could not release its journal: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
-		// Another session of this process waiting on the channel takes it now, not at its next settings change. Past
-		// this stack, so its journal update never runs inside this one's start gate or stop.
+		const expectedHolder = { sessionId: this.sessionId(), pid: process.pid, gen: this.runtime(name).holderGen };
+		releaseChannelHold({
+			agentDir: this.deps.getAgentDir(),
+			channel: name,
+			expectedHolder,
+			journal: this.endChannelHold(name),
+			now: () => this.now(),
+			started: this.started,
+			rollbacks: this.pendingControlRollbacks,
+			replies: this.pendingDecisionReplies,
+			handoff: (keepFailedInMaps) => this.handoffRecovery(name, keepFailedInMaps),
+			warn: this.deps.warn,
+			onPendingActive: () => this.armFaultWake(),
+		});
 		this.offerToOthers();
 		this.scheduleWork();
 	}
 
-	private onChannelStart(name: string, outcome: LifecycleOutcome, reason: string | undefined): void {
-		if (!this.started) return;
-		const runtime = this.runtime(name);
-		if (outcome === "fulfilled") {
-			// A provider may report a lost connection before its start settles.
-			if (runtime.connection !== undefined) this.setState(name, "suspended", runtime.connection);
-			else this.setState(name, "armed");
-			this.scheduleWork();
-			return;
-		}
-		runtime.connection = undefined;
-		// Only a shipped transport's rejection is shown: its text is Pi's own words. A wrapper's may carry remote text, and
-		// a notice enters the owner's turn unfenced.
-		const shown =
-			reason !== undefined && isShippedChannelProvider(this.registry.getChannel(name))
-				? boundedRedactedDiagnosticText(reason)
-				: undefined;
-		this.setState(name, "suspended", outcome === "timed_out" ? "its start timed out" : (shown ?? "its start failed"));
-	}
-
-	/** The started provider lost or regained what it receives on; messages it already handed over are unaffected. */
-	private onChannelStatus(name: string, status: ChannelProviderStatus): void {
-		if (!this.started) return;
-		const runtime = this.runtime(name);
-		if (status.state === "connected") {
-			if (runtime.connection === undefined) return;
-			runtime.connection = undefined;
-			if (runtime.state === "suspended") {
-				this.setState(name, "armed");
-				this.scheduleWork();
-			}
-			return;
-		}
-		const reason = boundedRedactedDiagnosticText(status.reason) ?? "the provider gave no reason";
-		if (runtime.connection === reason && runtime.state === "suspended") return;
-		runtime.connection = reason;
-		// While its start is pending the start's outcome decides; it reads the reason recorded here.
-		if (runtime.state !== "starting") this.setState(name, "suspended", reason);
+	private fencedDigests(name: string): Set<string> {
+		const journal = this.journal(name);
+		return fencedControlDigests({
+			agentDir: this.deps.getAgentDir(),
+			channel: name,
+			state: journal.read().result,
+			journalPath: journal.path,
+			holder: this.expectedHolder(name),
+			now: this.now(),
+			isLiveBatch: batchMayAnswer,
+			isLiveHolder: (_path, by) => sessionLive(by.sessionId, by.pid),
+			hasOrphanedReply: hasOrphanedRecoveryForSession,
+		});
 	}
 
 	private refreshTaskAuthority(name: string): void {
 		if (!this.runtime(name).holding) return;
 		const policy = this.ownerPolicy(name);
-		const hash = policy ? digest(policyFingerprint(policy)) : undefined;
-		this.journal(name).update(this.now(), (state) => {
-			if (state.holder?.sessionId === this.sessionId()) state.holder.ownerPolicy = hash;
-		});
+		refreshChannelTaskAuthority(
+			this.journal(name),
+			this.now(),
+			this.expectedHolder(name),
+			policy ? digest(policyFingerprint(policy)) : undefined,
+		);
 	}
 
 	private onSettingsChanged(): void {
 		for (const name of this.runtimes.keys()) this.refreshTaskAuthority(name);
 		if (!this.started) return;
 		this.syncBuiltIns();
-		void this.registry.refreshChannels();
+		this.refreshChannels();
 		this.scheduleWork();
 		const offerRelease = this.hasExplicitPolicy();
 		if (offerRelease === this.toolsOfferRelease || !this.deps.refreshTools) return;
@@ -1062,61 +1147,207 @@ export class SessionChannels {
 	}
 
 	private async work(): Promise<void> {
-		if (!this.started || this.deps.isDisposed()) return;
+		if (!this.started || this.deps.isDisposed() || this.deps.away?.isShuttingDown?.()) return;
 		if (this.routing) {
 			this.rerun = true;
 			return;
 		}
 		this.routing = true;
 		this.rerun = false;
+		const attemptedControls = new Map<string, Set<string>>();
+		const failedChannels = new Set<string>();
+		let passFailed = false;
+		const sid = this.sessionId();
+		const ownerSid = this.deps.getOwnerSessionManager?.()?.getSessionId?.() ?? sid;
+		const stopping = () => this.deps.away?.isShuttingDown?.() === true;
+		const recoveryFaultChannels = new Set<string>();
+		const failChannel = (ch: string) => {
+			failedChannels.add(ch);
+			recordChannelRetry(this.channelRetries, ch, this.now(), "work");
+		};
 		try {
+			for (const name of this.runtimes.keys())
+				if (!isChannelBackedOff(this.channelRetries, name, this.now()) && !this.adoptChannelRecovery(name)) {
+					recoveryFaultChannels.add(name);
+					failChannel(name);
+				}
+			this.flushRecoveryPass(true, failChannel);
 			// A follow ends here too, so a directory watch that failed or saw nothing withholds no summary.
-			for (const [name, preempted] of this.followed) this.followStep(name, preempted);
-			// The owner kill switches: a turn whose authority lapsed (policy changed or gone, sender unlisted, transport
-			// replaced, emergency stop engaged) is aborted at the first pass that sees it.
+			for (const [name, preempted] of this.followed) if (!this.followStep(name, preempted)) failedChannels.add(name);
+			// Owner kill switches: abort any run whose authority lapsed.
 			this.syncOwnerSubscription();
 			for (const [ref, run] of this.ownerRuns)
 				if (!run.stopped && !run.live()) this.stopOwnerRun(ref, run, "authority");
 			for (const [name, runtime] of this.runtimes) {
 				if (!runtime.holding && !runtime.draining) continue;
-				// A channel whose policy went mid-turn still routes that turn: its answer becomes a draft.
-				const policy = this.policy(name);
-				if (runtime.holding) this.ownerNotice(name, policy);
-				const state = this.journal(name).read().result;
-				const waiting = await this.routeReplies(name, policy, state.batches);
-				await routeLateAnswers(this.latePass(name), state.batches, (batch, text) =>
-					this.sendOwnerAnswer(name, policy, batch, text, 0, "replied"),
-				);
-				if (!runtime.holding || !policy) {
-					if (!waiting && !runtime.offering) runtime.draining = false;
-					continue;
-				}
-				const provider = this.registry.getChannel(name);
-				if (provider && this.deps.ownerTasks && state.ownerTaskCommands?.length)
-					await drainTaskControls(
-						this.deps.ownerTasks,
-						state.ownerTaskCommands,
-						this.journal(name),
-						this.deps.getAgentDir(),
-						name,
-						this.now(),
-						(sender, hash) =>
-							digest(policyFingerprint(policy)) === hash && this.ownerLive(name, sender, policy)(),
-						(chat, key, text) => sendOwnerControlReply(this.deps.warn, name, provider, chat, key, text, true),
+				if (isChannelBackedOff(this.channelRetries, name, this.now())) continue;
+				try {
+					const holder = this.expectedHolder(name);
+					if (runtime.holding && !this.holdsJournal(name, holder)) {
+						this.lostHold(name);
+						continue;
+					}
+					// Removed policy mid-turn still routes remaining answers as drafts.
+					const policy = this.policy(name);
+					if (runtime.holding) this.ownerNotice(name, policy);
+					const state = this.journal(name).read().result;
+					const waiting = await this.routeReplies(name, policy, state.batches);
+					await routeLateAnswers(
+						this.latePass(name),
+						this.journal(name).read().result.batches,
+						(batch, text) =>
+							this.sendOwnerAnswer(
+								name,
+								policy,
+								batch,
+								text,
+								0,
+								batch.state === "drafted" ? "drafted" : "replied",
+							),
+						(id) => this.endOwnerRun(id, true),
 					);
-				if (runtime.state === "armed" || runtime.state === "capped") this.deliverNext(name, policy);
-				this.tellUntold(name);
-				void this.ownerPush.drain(name);
+					if (stopping()) break;
+					if (!runtime.holding || !policy) {
+						if (runtime.holding && !(await this.drainNotices(name, holder))) failedChannels.add(name);
+						const current = this.journal(name).read().result;
+						if (
+							!waiting &&
+							!hasPendingLateOwnerBatch(current, sid, (b) => this.ownsBatch(b)) &&
+							!runtime.offering
+						)
+							runtime.draining = false;
+						if (!failedChannels.has(name)) this.channelRetries.delete(name);
+						continue;
+					}
+					const provider = this.registry.getChannel(name);
+					if (provider && this.deps.ownerTasks && state.ownerTaskCommands?.length)
+						await drainTaskControls(
+							this.deps.ownerTasks,
+							state.ownerTaskCommands,
+							this.journal(name),
+							this.deps.getAgentDir(),
+							name,
+							this.now(),
+							(sender, hash) =>
+								this.holdsJournal(name, holder) &&
+								digest(policyFingerprint(policy)) === hash &&
+								this.ownerLive(name, sender, policy)(),
+							(chat, key, text, authorize) =>
+								sendOwnerControlReply(this.deps.warn, name, provider, chat, key, text, true, authorize).then(
+									() => undefined,
+								),
+							() => stopping(),
+							{
+								expectedHolder: holder,
+								holdsJournal: () => this.holdsJournal(name, holder),
+								isClaimLive: (claim) => producerLive(claim.sessionId, claim.pid, claim.gen),
+								onClaimReleased: () => {
+									if (this.started && !this.deps.isDisposed()) this.armFaultWake();
+									for (const other of startedSessions)
+										if (other !== this) queueMicrotask(() => other.scheduleWork());
+								},
+							},
+						);
+					if (stopping()) break;
+					if (provider && !stopping() && !recoveryFaultChannels.has(name)) {
+						const attempted = seedAttemptedControlDigests({
+							rollbacks: this.pendingControlRollbacks,
+							replies: this.pendingDecisionReplies,
+							fenced: this.fencedDigests(name),
+							channel: name,
+						});
+						attemptedControls.set(name, attempted);
+						await drainChannelPendingControls({
+							isStopping: stopping,
+							isHolding: () => runtime.holding,
+							peekNext: () =>
+								peekNextDeferredOwnerControl(this.journal(name), holder, ownerSid, this.now(), attempted),
+							eventDigest: (d) => d.eventDigest,
+							attempted,
+							runControl: (d) => this.runOwnerControl(name, d, provider),
+							onFailed: () => failChannel(name),
+						});
+						if (stopping()) break;
+					}
+					if (runtime.state === "armed" || runtime.state === "capped") this.deliverNext(name, policy);
+					if (runtime.holding)
+						superviseRecoverableOwnerBatches({
+							name,
+							policy,
+							journal: this.journal(name),
+							sessionId: sid,
+							ownsBatch: (batch) => this.ownsBatch(batch),
+							expectedHolder: holder,
+							now: this.now(),
+							ownerRuns: this.ownerRuns,
+							source: this.deps,
+							isHolding: () => !stopping() && this.holdsJournal(name, holder),
+							ownerLive: (senderDigest) => this.ownerLive(name, senderDigest, policy),
+							canAdmit: (at) =>
+								this.ownerTurnRefusal(name, policy, this.journal(name).read().result, at, true) === undefined,
+							readNow: () => this.now(),
+							hasRoom: (current, now) => this.ownerTurnRefusal(name, policy, current, now) === undefined,
+							perTurnLimitUsd: ownerDollarsApply(this.ownerQuota(policy))
+								? policy.ownerMaxUsdPerTurn
+								: undefined,
+							onUsage: (ref, usd) => this.onOwnerUsage(ref, usd),
+							onStarted: () => this.onOwnerStarted(name),
+							onStop: (ref, run, why) => this.stopOwnerRun(ref, run as OwnerRun, why),
+						});
+					this.tellUntold(name);
+					if (!(await this.drainNotices(name, holder))) failedChannels.add(name);
+					if (!failedChannels.has(name)) this.channelRetries.delete(name);
+				} catch (error) {
+					failChannel(name);
+					this.deps.warn(`Channel ${name} delivery failed: ${errText(error)}`);
+				}
 			}
 			this.waitingNotices.touch();
 		} catch (error) {
+			passFailed = true;
 			this.deps.warn(`Channel delivery failed: ${error instanceof Error ? error.message : String(error)}`);
 		} finally {
 			this.routing = false;
+			let scanFailed = false;
+			if (!this.rerun && !passFailed && this.started && !this.deps.isDisposed() && !stopping()) {
+				const scan = scanUnattemptedActiveControls({
+					runtimes: this.runtimes,
+					failedChannels,
+					isEligible: (n) =>
+						Boolean(this.policy(n) && this.registry.getChannel(n)) &&
+						!isChannelBackedOff(this.channelRetries, n, this.now()),
+					journal: (n) => this.journal(n),
+					attemptedControls,
+					expectedHolder: (n) => this.expectedHolder(n),
+					checkDue: (active, onError) => hasAnyUnattemptedDueControl(active, sid, ownerSid, this.now(), onError),
+				});
+				this.rerun = scan.rerun;
+				scanFailed = scan.scanFailed;
+			}
+			pruneSettledUnheldRetries(this.channelRetries, this.runtimes, failedChannels, this.retainedRecovery());
+			const globalFailed =
+				passFailed ||
+				scanFailed ||
+				this.admitRetryNeeded ||
+				hasUnbackedRecovery(
+					this.channelRetries,
+					this.pendingControlRollbacks.values(),
+					this.pendingDecisionReplies.values(),
+					this.now(),
+				);
+			if (globalFailed) this.noteWorkFault();
+			this.armWake(!globalFailed && failedChannels.size === 0);
 			if (this.rerun) this.scheduleWork();
-			this.armWake();
 			this.syncDirWatch();
 		}
+	}
+
+	private retainedRecovery(): Set<string> {
+		return collectRetainedRecoveryChannels(
+			this.pendingControlRollbacks.values(),
+			this.pendingDecisionReplies.values(),
+			this.persistedRecoveryChannels,
+		);
 	}
 
 	private clearWake(): void {
@@ -1125,56 +1356,59 @@ export class SessionChannels {
 		this.wake = undefined;
 	}
 
-	/**
-	 * The earliest future moment a held item of a channel this session serves needs another pass without any event
-	 * arriving: a waiting message passing its day (it becomes a gap), and, while the channel holds new messages at its
-	 * bound, the moment the oldest charge leaves the 24-hour window. A moment already past is left to the pass that
-	 * follows the event which kept it (a pass cannot expire what its channel is not in a state to deliver).
-	 */
-	private nextWakeAt(now: number): number | undefined {
-		let earliest: number | undefined;
-		const consider = (at: number | undefined) => {
-			if (at !== undefined && at > now && (earliest === undefined || at < earliest)) earliest = at;
-		};
-		for (const [name, runtime] of this.runtimes) {
-			if (!runtime.holding || (runtime.state !== "armed" && runtime.state !== "capped")) continue;
-			try {
-				const state = this.journal(name).read().result;
-				for (const entry of state.pending) consider(entry.admittedAt + PENDING_EXPIRY_MS);
-				for (const command of state.ownerTaskCommands ?? [])
-					if (command.state !== "finished") consider(command.admittedAt + DAY_MS);
-				if (runtime.state !== "capped") continue;
-				consider(turnUsageHold(this.deps)?.retryAt);
-				for (const batch of state.batches) if (batch.owner !== true) consider(batch.acceptedAt + DAY_MS);
-				const policy = this.policy(name);
-				const quota = policy && this.ownerPolicy(name) ? this.ownerQuota(policy) : undefined;
-				if (policy && quota) consider(ownerRoom(name, state, policy, now, !ownerDollarsApply(quota)).oldestUntil);
-				if (quota?.kind === "exhausted") consider(quota.retryAt);
-			} catch (error) {
+	private nextWakeAt(now: number): { readonly at: number | undefined; readonly failed: boolean } {
+		return computeNextChannelWakeAt({
+			runtimes: this.runtimes,
+			now,
+			channelRetries: this.channelRetries,
+			retainedRecoveryChannels: this.retainedRecovery(),
+			readWakeAt: (name, runtime) => {
+				const capped = runtime.state === "capped";
+				const policy = capped ? this.policy(name) : undefined;
+				return channelJournalWakeAt(
+					name,
+					this.journal(name).read().result,
+					now,
+					capped,
+					policy,
+					policy && this.ownerPolicy(name) ? this.ownerQuota(policy) : undefined,
+					capped ? turnUsageHold(this.deps)?.retryAt : undefined,
+					(batch) => this.ownsBatch(batch),
+				);
+			},
+			readFencedWakeAt: (name) =>
+				fencedControlWakeAt(this.journal(name).read().result, this.expectedHolder(name), now),
+			onFault: (channel, error) =>
 				harnessLog.warn("channels", "a channel journal could not be read for its expiry wake", {
-					channel: name,
-					reason: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
-		return earliest;
+					channel,
+					reason: errText(error),
+				}),
+		});
 	}
 
-	/**
-	 * Keep one alarm on the schedule port for what `nextWakeAt` finds, re-armed after every pass (a pass is what changes
-	 * the journal): it fires one more pass, which expires the message or finds the bound lifted, so a channel at rest
-	 * needs no inbound event, activity or settings change to notice time passing, and nothing polls.
-	 */
-	private armWake(): void {
+	/** Arm one expiry/unlock or fault-retry timer so resting channels recover without polling. */
+	private armWake(resetOnClean = false): void {
 		if (!this.started) return;
 		const now = this.now();
-		const at = this.nextWakeAt(now);
+		const { at: next, failed: expiryFailed } = this.nextWakeAt(now);
+		if (expiryFailed) this.noteWorkFault();
+		else if (resetOnClean) {
+			this.workRetryAt = undefined;
+			this.workRetryMs = 1_000;
+		}
+		const retryAt = this.workRetryAt !== undefined && this.workRetryAt > now ? this.workRetryAt : undefined;
+		const at = retryAt !== undefined && (next === undefined || retryAt < next) ? retryAt : next;
 		if (this.wake?.at === at) return;
 		this.clearWake();
 		if (at === undefined) return;
 		const handle = (this.deps.wakeTimers ?? SYSTEM_TIMER_PORT).setTimeout(() => {
 			if (this.wake?.handle !== handle) return;
 			this.wake = undefined;
+			if (this.workRetryAt !== undefined && this.now() >= this.workRetryAt) this.workRetryAt = undefined;
+			if (this.admitRetryNeeded) {
+				this.admitRetryNeeded = false;
+				this.refreshChannels();
+			}
 			harnessLog.debug("channels", "the expiry wake fired");
 			this.onActivity();
 		}, at - now);
@@ -1190,22 +1424,15 @@ export class SessionChannels {
 
 	/** An inbound event, from the provider's own handler. Resolves once the journal holds it; throws to make it redeliver. */
 	private async receive(name: string, raw: ChannelMessage): Promise<void> {
-		const policy = this.started ? this.policy(name) : undefined;
+		const policy = this.started && !this.deps.away?.isShuttingDown?.() ? this.policy(name) : undefined;
 		if (!policy || !this.runtime(name).holding) throw new Error(`Channel ${name} is not admitted in this session.`);
 		const now = this.now();
 		const parsed = parseInboundChannelEvent(raw, now);
 		const journal = this.journal(name);
+		const expectedHolder = this.expectedHolder(name);
 		if (!parsed.ok) {
-			journal.update(now, (state) => {
-				state.ignoredTotal++;
-			});
-			this.deps.warn(
-				`Channel ${name} delivered an event the harness cannot read (${parsed.reason}); it is ignored.`,
-			);
-			harnessLog.warn("channels", "an inbound event could not be read; it is ignored", {
-				channel: name,
-				reason: parsed.reason,
-			});
+			if (!recordIgnoredInboundEvent(journal, name, parsed.reason, now, this.deps.warn, expectedHolder))
+				this.lostHold(name);
 			return;
 		}
 		const event = parsed.event;
@@ -1219,9 +1446,13 @@ export class SessionChannels {
 		const senderDigest = owner ? ownerSenderDigest(name, event.senderId, provider) : undefined;
 		let taskAdmission: TaskAdmission | undefined;
 		const namedId = nameableSenderId(name, event.senderId, senderIds);
+		const sessionId = this.sessionId();
+		const ownerSessionId = this.deps.getOwnerSessionManager?.()?.getSessionId?.() ?? sessionId;
+		let pendingControl: ChannelPendingOwnerControl | undefined;
 		const update = journal.update(now, (state) => {
+			if (!matchesHolder(state.holder, expectedHolder)) return "not_holder" as const;
 			if (state.seen.some((entry) => entry.d === eventDigest)) return "duplicate" as const;
-			if (senderDigest !== undefined) {
+			if (senderDigest !== undefined)
 				taskAdmission = admitOwnerConversation(
 					this.deps.ownerTasks,
 					state,
@@ -1230,96 +1461,77 @@ export class SessionChannels {
 					policy,
 					this.ownerLive(name, senderDigest, policy)(),
 				);
-			}
 			// A control word is answered by the harness and never waits for a turn; the seen record keeps it once.
 			if (control || taskAdmission) {
 				state.seen.push({ d: eventDigest, at: now, outcome: "delivered" });
+				if (control && senderDigest !== undefined && !taskAdmission) {
+					pendingControl = buildPendingOwnerControl({
+						event,
+						eventDigest,
+						senderDigest,
+						control,
+						now,
+						ownerSessionId,
+						sessionId,
+						channel: name,
+						batches: state.batches,
+						ownerRuns: this.ownerRuns,
+					});
+					recordPendingOwnerControl(state, pendingControl);
+				}
 				return "control" as const;
 			}
-			const held = (reason: "unverified" | "not_allowed" | "burst") => {
-				state.held.push({ sender: digest(event.senderId).slice(0, 16), kind: event.kind, reason, at: now });
-				state.heldTotal++;
-				state.seen.push({ d: eventDigest, at: now, outcome: "held" });
-				harnessLog.info("channels", "an inbound message was held, not delivered", { channel: name, reason });
-				// Counted for the owner's next session, which tells what the daemon's host left (`tellUntold`).
-				if (this.deps.away) state.awayHeld = { ...state.awayHeld, [reason]: (state.awayHeld?.[reason] ?? 0) + 1 };
-				return "held" as const;
-			};
-			if (!isAdmittedKind(event.kind)) {
-				state.ignoredTotal++;
-				state.seen.push({ d: eventDigest, at: now, outcome: "ignored" });
-				return "ignored" as const;
-			}
-			if (!event.verified) return held("unverified");
-			// No owner reads the daemon's host: a sender's one notice a day is left for an open session to give.
-			if (this.deps.away && !allowlisted) return held("not_allowed");
-			if (!allowlisted) {
-				// The owner learns of a verified sender from the harness, at most once a day per sender, a few a day.
-				const sender = digest(event.senderId).slice(0, 16);
-				const recent = state.onboarding.filter((entry) => now - entry.at < DAY_MS);
-				const tell = !recent.some((entry) => entry.sender === sender) && recent.length < MAX_SENDER_NOTICES_PER_DAY;
-				// An id the notice does not name is kept for the owner's `channel_reply` `list` until the entry ages out.
-				if (tell)
-					state.onboarding.push({ sender, at: now, ...(namedId === undefined ? { id: event.senderId } : {}) });
-				held("not_allowed");
-				return tell ? ("tell_owner" as const) : ("held" as const);
-			}
-			const inConversation = state.pending.filter((entry) => entry.conversationKey === event.conversationKey).length;
-			if (inConversation >= policy.maxPendingPerConversation) return held("burst");
-			if (state.pending.length >= MAX_PENDING_MESSAGES) return "full" as const;
-			const pending: ChannelPendingMessage = {
+			return admitInboundChannelMessage({
+				state,
+				name,
+				event,
 				eventDigest,
-				conversationKey: event.conversationKey,
-				address: event.address,
-				senderId: event.senderId,
-				senderLabel: event.senderLabel,
-				verified: event.verified,
-				kind: event.kind,
-				text: event.text,
-				receivedAt: event.receivedAt,
-				admittedAt: now,
-				...(owner ? { owner: true as const } : {}),
-			};
-			state.pending.push(pending);
-			state.seen.push({ d: eventDigest, at: now, outcome: "pending" });
-			return "pending" as const;
+				now,
+				away: Boolean(this.deps.away),
+				allowlisted,
+				owner,
+				namedId,
+				maxPendingPerConversation: policy.maxPendingPerConversation,
+			});
 		});
 		this.afterJournal(name, update.reset);
-		if (update.result === "full") {
-			harnessLog.warn("channels", "the channel journal is full; an inbound message is refused", {
-				channel: name,
-				pending: MAX_PENDING_MESSAGES,
-			});
-			this.deps.observeNotice("channel-state", () => ({
-				scope: name,
-				state: wordedNotice(`${name}:full`, (words) => words.notices.channels.full(name, MAX_PENDING_MESSAGES)),
-			}));
-			throw new Error(`Channel ${name} journal is full.`);
-		}
+		if (update.result === "not_holder") throw new Error(`Channel ${name} is no longer held by this session.`);
+		if (update.result === "full") throwFullChannelJournal(name, this.deps.observeNotice);
 		if (update.result === "pending") {
 			harnessLog.debug("channels", "an inbound message was admitted", { channel: name, owner });
 			this.scheduleWork();
 		}
-		if (update.result === "tell_owner") this.noticeSender(name, event.senderId, namedId, now);
+		if (update.result === "tell_owner")
+			observeUnknownChannelSender(this.deps.observeNotice, name, event.senderId, namedId, now);
 		// Answered past the provider's handler, which resolves once the journal holds the event.
 		if (taskAdmission && senderDigest !== undefined) {
-			const admission = taskAdmission;
-			if (admission.pending) this.scheduleWork();
-			else if (provider && admission.reply && this.ownerLive(name, senderDigest, policy)())
-				await sendOwnerControlReply(this.deps.warn, name, provider, event, eventDigest, admission.reply, true);
+			const ownerLive = this.ownerLive(name, senderDigest, policy);
+			await deliverTaskAdmissionReply({
+				warn: this.deps.warn,
+				name,
+				provider,
+				event,
+				eventDigest,
+				pending: taskAdmission.pending === true,
+				reply: taskAdmission.reply,
+				isOwnerLive: ownerLive,
+				canSend: () =>
+					this.holdsJournal(name, expectedHolder) && !this.deps.away?.isShuttingDown?.() && ownerLive(),
+				scheduleWork: () => this.scheduleWork(),
+			});
 			return;
 		}
-		if (update.result === "control" && control && provider && senderDigest !== undefined)
-			queueMicrotask(() => void this.runOwnerControl(name, event, eventDigest, senderDigest, control, provider));
-	}
-
-	/** Name at most a platform-assigned id and the key: never the sender's label, words or an id they chose. */
-	private noticeSender(name: string, senderId: string, namedId: string | undefined, at: number): void {
-		const sender = digest(senderId).slice(0, 16);
-		this.deps.observeNotice("channel-sender", () => ({
-			scope: `${name}:${sender}`,
-			state: senderNotice(`sender:${name}:${sender}:${at}`, name, namedId),
-		}));
+		const queuedControl = pendingControl;
+		if (update.result === "control" && queuedControl && provider)
+			enqueueInboundOwnerControl(
+				name,
+				() => this.runOwnerControl(name, queuedControl, provider),
+				this.deps.warn,
+				() => {
+					this.noteWorkFault();
+					this.armWake();
+				},
+			);
 	}
 
 	/** Why the channel delivers no third party's turn now (`channelCapWords`), or undefined. Reads the state it is given. */
@@ -1330,13 +1542,7 @@ export class SessionChannels {
 		return channelCapWords(name, policy, { wakes, usd, openDrafts, maxDrafts: MAX_PENDING_DRAFTS, usage });
 	}
 
-	/**
-	 * What the journal holds for this session's next delivery, settling on the way what no longer waits: messages past
-	 * their day (a gap), offers of a session that is gone or past `OFFER_STALE_MS` (this session's own, none being made
-	 * now), and the accepted batches of sessions that no longer run. A conversation another live session is being
-	 * offered stays its own. A message to deliver is marked offered to this session in the same change, so no other
-	 * session delivers it meanwhile, and only while the journal names this session the holder.
-	 */
+	/** Settles stale offers/dead accepted batches before picking the next waiting third-party or owner turn. */
 	private pickDelivery(
 		name: string,
 		policy: ResolvedChannelPolicy,
@@ -1344,94 +1550,52 @@ export class SessionChannels {
 		sessionId: string,
 		now: number,
 	): DeliveryPick {
-		if (state.holder?.sessionId !== sessionId) return { kind: "not_holder" };
+		if (!matchesHolder(state.holder, this.expectedHolder(name))) return { kind: "not_holder" };
 		// An earlier build rewriting the holder drops the daemon's role; without it an open session would not take over.
-		if (this.deps.away && !state.holder.away) state.holder.away = true;
-		const expired = state.pending.filter((entry) => now - entry.admittedAt >= PENDING_EXPIRY_MS);
-		if (expired.length > 0) {
-			const gone = new Set(expired.map((entry) => entry.eventDigest));
-			state.pending = state.pending.filter((entry) => !gone.has(entry.eventDigest));
-			for (const entry of state.seen) if (gone.has(entry.d)) entry.outcome = "expired";
-			const messages = expired.filter((entry) => entry.kind === "message").length;
-			if (messages > 0)
-				recordGap(state, {
-					id: digest(`${name}:expired:${[...gone].join(",")}`).slice(0, 16),
-					reason: "expired",
-					count: messages,
-					at: now,
-					...(this.deps.away ? { away: true as const } : {}),
-				});
-		}
-		for (const entry of state.pending)
-			if (entry.offeredTo !== undefined && (entry.offeredTo === sessionId || !offerHolds(entry, now)))
-				clearOffer(entry);
-		this.settleDeadBatches(name, state, sessionId, now);
-		// One turn per channel at a time: its reply is routed before the next batch is offered.
-		if (state.batches.some((batch) => batch.state === "accepted" && batch.sessionId === sessionId))
-			return { kind: "busy" };
-		const elsewhere = new Set(
-			state.pending.filter((entry) => entry.offeredTo !== undefined).map((entry) => entry.conversationKey),
-		);
-		// A bound holds messages; with none waiting there is nothing to hold and nothing to tell.
-		const waiting = state.pending.filter(
-			(entry) => entry.kind === "message" && !elsewhere.has(entry.conversationKey),
-		);
-		if (waiting.length === 0) return { kind: "idle" };
-		// Two pools: the third parties' bounds (and the away bound) never hold an owner message, the owner pool never a
-		// third party's. An owner message whose sender is no longer listed waits and expires; it is never a third party's.
+		if (this.deps.away && state.holder && !state.holder.away) state.holder.away = true;
 		const provider = this.registry.getChannel(name);
-		const thirdPartyCap = waiting.some((entry) => entry.owner !== true)
-			? (this.capReason(name, policy, state, now) ?? this.deps.away?.capReason(now))
-			: undefined;
-		const ownerWaiting = waiting.filter((entry) => entry.owner === true);
-		const ownerCap = ownerWaiting.length > 0 ? this.ownerTurnRefusal(name, policy, state, now) : undefined;
-		const ownerListed = (entry: ChannelPendingMessage) =>
-			entry.verified === true && senderListed(policy.ownerSenders, entry.senderId, provider);
-		const first = waiting.find((entry) =>
-			entry.owner === true ? ownerCap === undefined && ownerListed(entry) : thirdPartyCap === undefined,
-		);
-		if (!first) {
-			// The state's detail and the journal's record are English; the owner's notice is in the interface language.
-			const worded: Worded =
-				thirdPartyCap ?? ownerCap ?? ((text: InterfaceText) => text.notices.channels.owner.sendersUnlisted(name));
-			return { kind: "capped", cap: worded(englishText()), worded };
-		}
-		const owner = first.owner === true;
-		// One batch is one conversation and one authority: a forward from the owner's chat is never in an owner batch.
-		const batch = state.pending
-			.filter(
-				(entry) =>
-					entry.conversationKey === first.conversationKey &&
-					(entry.owner === true) === owner &&
-					(!owner || ownerListed(entry)),
-			)
-			.slice(0, policy.maxBatch);
-		// The batch's id rides on the turn's origin record, so routing finds the turn whatever became of its text.
-		const batchId = digest(`${name}:${batch.map((entry) => entry.eventDigest).join(",")}`).slice(0, 24);
-		for (const entry of batch) {
-			entry.offeredTo = sessionId;
-			entry.offeredPid = process.pid;
-			entry.offeredAt = now;
-			entry.offeredBatch = batchId;
-			entry.offeredAway = this.deps.away ? true : undefined;
-			entry.offeredUnmetered = awayHostUnmetered(this.deps.away) ? true : undefined;
-		}
-		return { kind: "deliver", batch: structuredClone(batch), batchId, owner };
+		reconcileLandedOfferedBatches({
+			state,
+			name,
+			sessionId,
+			now,
+			offerHolds,
+			source: this.deps,
+			away: Boolean(this.deps.away),
+			awayUnmetered: awayHostUnmetered(this.deps.away),
+			resolveOwnerMeta: (latest) => ({
+				senderDigest: ownerSenderDigest(name, latest.senderId, provider),
+				...(ownerDollarsApply(this.ownerQuota(policy)) ? {} : { quota: true as const }),
+			}),
+		});
+		expireUnofferedPending(state, name, now, Boolean(this.deps.away));
+		this.settleDeadBatches(name, state, sessionId, now);
+		return pickWaitingChannelBatch({
+			name,
+			state,
+			sessionId,
+			now,
+			maxBatch: policy.maxBatch,
+			ownerListed: (entry) => entry.verified === true && senderListed(policy.ownerSenders, entry.senderId, provider),
+			thirdPartyCap: () => this.capReason(name, policy, state, now) ?? this.deps.away?.capReason(now),
+			ownerCap: () => this.ownerTurnRefusal(name, policy, state, now),
+			ownerSessionId: this.deps.getOwnerSessionManager?.()?.getSessionId?.() ?? sessionId,
+			away: Boolean(this.deps.away),
+			awayUnmetered: awayHostUnmetered(this.deps.away),
+		});
 	}
 
-	/**
-	 * Deliver the conversation with the oldest waiting message as one third-party turn. The journal is read first and
-	 * locked only when the pass changes it or delivers: a pass with nothing to do writes nothing, so it wakes no watcher.
-	 */
+	/** Deliver the oldest waiting conversation; reads journal first and locks only on mutation or delivery. */
 	private deliverNext(name: string, policy: ResolvedChannelPolicy): void {
 		const runtime = this.runtime(name);
-		if (runtime.offering) return;
+		if (runtime.offering || this.deps.away?.isShuttingDown?.()) return;
 		const sessionId = this.sessionId();
 		const now = this.now();
 		const journal = this.journal(name);
 		const read = journal.read();
 		let state = read.result;
 		const before = JSON.stringify(state);
+		const beforeBatches = JSON.stringify(state.batches);
 		let pick = this.pickDelivery(name, policy, state, sessionId, now);
 		if (read.reset || pick.kind === "deliver" || JSON.stringify(state) !== before) {
 			const update = journal.update(now, (current) => {
@@ -1441,14 +1605,20 @@ export class SessionChannels {
 			this.afterJournal(name, update.reset);
 			pick = update.result.pick;
 			state = update.result.state;
+			if (JSON.stringify(state.batches) !== beforeBatches) this.scheduleWork();
 		}
 		// The daemon's host reports the gaps it sees to the daemon; an open session tells them to the owner (`tellUntold`).
-		if (this.deps.away) for (const gap of state.gaps) if (gap.at >= this.startedAt) this.noticeGap(name, gap);
+		if (this.deps.away)
+			for (const gap of state.gaps)
+				if (gap.at >= this.startedAt) observeChannelGapNotice(this.deps.observeNotice, name, gap);
 		if (pick.kind === "not_holder") {
 			this.lostHold(name);
 			return;
 		}
-		this.pushOwnerBound(name, policy, state, now);
+		if (this.ownerPolicy(name)) {
+			const push = computeOwnerBoundPush(name, policy, state, now, this.ownerQuota(policy));
+			if (push) void this.ownerPush.push(name, push.key, push.text);
+		}
 		if (pick.kind === "capped") {
 			if (runtime.state !== "capped" || runtime.detail !== pick.cap)
 				this.setState(name, "capped", pick.cap, pick.worded);
@@ -1460,73 +1630,52 @@ export class SessionChannels {
 		else this.offer(name, pick.batch, pick.batchId);
 	}
 
-	/**
-	 * Tell the owner's chat, once per oldest charge, that owner messages wait at the owner pool's daily bound and when
-	 * room returns; nothing while no owner message waits.
-	 */
-	private pushOwnerBound(name: string, policy: ResolvedChannelPolicy, state: ChannelJournalState, now: number): void {
-		// An offered message is already a turn's: only messages the bound holds back count.
-		const held = state.pending.some(
-			(entry) => entry.owner === true && entry.kind === "message" && entry.offeredTo === undefined,
-		);
-		if (!this.ownerPolicy(name) || !held) return;
-		const quota = this.ownerQuota(policy);
-		const push = ownerHeldPush(name, policy, ownerRoom(name, state, policy, now, !ownerDollarsApply(quota)), quota);
-		if (push) void this.ownerPush.push(name, push.key, push.text);
-	}
-
 	/** Free the offer marks of a batch this session did not deliver. */
 	private unmarkOffer(name: string, batchId: string, sessionId: string): void {
 		try {
-			this.journal(name).update(this.now(), (state) => {
-				for (const entry of state.pending)
-					if (entry.offeredBatch === batchId && entry.offeredTo === sessionId) clearOffer(entry);
-			});
+			this.journal(name).update(this.now(), (state) => clearOfferedBatchMarks(state, batchId, sessionId));
 		} catch {
 			// Left marked: the next delivery pass of the channel's holder frees it.
 		}
 	}
 
-	/** The record of a batch the turn of `sessionId` (the session it was offered to) accepted; it answers `latest`. */
+	/** The record of a batch the turn of this session accepted; it answers `latest`. */
 	private acceptedBatch(
+		name: string,
 		batchId: string,
-		sessionId: string,
 		latest: Pick<ChannelPendingMessage, "conversationKey" | "address">,
 		eventDigests: readonly string[],
 		allowlisted: boolean,
 		now: number,
-		ownerRun?: OwnerRun,
+		ownerRun?: { readonly ownerSessionId?: string },
+		holderGen = this.runtime(name).holderGen,
 	): ChannelBatchRecord {
-		const ownerSessionId = ownerRun?.ownerSessionId;
-		return {
-			...(ownerRun ? { owner: true as const } : {}),
-			...(ownerSessionId && ownerSessionId !== sessionId ? { ownerSessionId } : {}),
-			id: batchId,
-			sessionId,
-			pid: process.pid,
-			conversationKey: latest.conversationKey,
-			address: latest.address,
-			eventDigests: [...eventDigests],
+		return buildAcceptedBatch({
+			batchId,
+			sessionId: this.sessionId(),
+			latest,
+			eventDigests,
 			allowlisted,
-			acceptedAt: now,
-			state: "accepted",
-			...(this.deps.away ? { away: true as const } : {}),
-		};
+			now,
+			away: Boolean(this.deps.away),
+			holderGen,
+			ownerRun,
+		});
 	}
 
 	/** Record an accepted batch: its messages leave the pending list as delivered, the batch is kept once. */
-	private recordAccepted(name: string, batch: ChannelBatchRecord, now: number): void {
-		const delivered = new Set(batch.eventDigests);
+	private recordAccepted(name: string, batch: ChannelBatchRecord, now: number, requireHeld = false): boolean {
 		try {
-			this.journal(name).update(now, (state) => {
-				state.pending = state.pending.filter((entry) => !delivered.has(entry.eventDigest));
-				for (const entry of state.seen) if (delivered.has(entry.d)) entry.outcome = "delivered";
-				if (!state.batches.some((existing) => existing.id === batch.id)) state.batches.push(batch);
-			});
+			return this.journal(name).update(now, (state) => {
+				if (requireHeld && !matchesHolder(state.holder, this.expectedHolder(name))) return false;
+				recordAcceptedChannelBatch(state, batch);
+				return true;
+			}).result;
 		} catch (error) {
 			this.deps.warn(
 				`Channel ${name}: a delivered batch was not recorded (${error instanceof Error ? error.message : String(error)}); it may be delivered again.`,
 			);
+			return false;
 		}
 	}
 
@@ -1534,60 +1683,27 @@ export class SessionChannels {
 	private offer(name: string, messages: readonly ChannelPendingMessage[], batchId: string): void {
 		const runtime = this.runtime(name);
 		const sessionId = this.sessionId();
-		const delivered = messages.map((message) => message.eventDigest);
-		const unmark = () => this.unmarkOffer(name, batchId, sessionId);
-		const composed = composeChannelBatch(name, messages);
-		const latest = messages[messages.length - 1];
-		if (!latest || !isValidChannelName(name)) {
-			unmark();
-			return;
-		}
-		harnessLog.info("channels", "a turn was offered", { channel: name, messages: messages.length, batch: batchId });
-		const sender = plainLabel(composed.senderLabel) || "unknown sender";
-		runtime.offering = true;
-		let answered = false;
-		const onAccepted = (accepted: boolean) => {
-			if (answered) return;
-			answered = true;
-			runtime.offering = false;
-			if (!accepted) {
-				unmark();
-				harnessLog.warn("channels", "a turn was not accepted; it is offered again", {
-					channel: name,
-					batch: batchId,
-				});
-				this.deps.warn(`Channel ${name}: the session did not accept a delivery; it is offered again later.`);
-				return;
-			}
-			const now = this.now();
-			// A third party's turn the daemon serves on a subscription reserves none of the away bound until it moves to a
-			// metered model (an owner turn's `quota` is its own pool's reading).
-			const base = this.acceptedBatch(batchId, sessionId, latest, delivered, composed.verified, now);
-			this.recordAccepted(name, awayHostUnmetered(this.deps.away) ? { ...base, quota: true } : base, now);
-		};
-		void this.deps
-			.sendUserMessage(composed.text, {
-				deliverAs: "followUp",
-				processSlashCommands: false,
-				origin: { channel: name, sender, verified: composed.verified, text: composed.ownerText, ref: batchId },
-				onAccepted,
-			})
-			.then(
-				() => onAccepted(false),
-				(error: unknown) => {
-					if (!answered)
-						this.deps.warn(
-							`Channel ${name}: delivery failed (${error instanceof Error ? error.message : String(error)}); it is offered again later.`,
-						);
-					onAccepted(false);
-				},
-			);
+		offerThirdPartyChannelBatch({
+			name,
+			messages,
+			batchId,
+			validName: isValidChannelName(name),
+			isAwayUnmetered: () => awayHostUnmetered(this.deps.away),
+			holdsTurnRef: branchHoldsTurnRef(this.deps.getSessionManager(), batchId),
+			now: () => this.now(),
+			setOffering: (offering) => {
+				runtime.offering = offering;
+			},
+			unmarkOffer: () => this.unmarkOffer(name, batchId, sessionId),
+			makeBatch: (latest, delivered, verified, at) =>
+				this.acceptedBatch(name, batchId, latest, delivered, verified, at),
+			recordAccepted: (batch, at) => this.recordAccepted(name, batch, at),
+			sendUserMessage: (text, opts) => this.deps.sendUserMessage(text, opts),
+			warn: this.deps.warn,
+		});
 	}
 
-	/**
-	 * Hand an owner batch the journal marked offered to this session to the owner delivery: one header line and the
-	 * owner's words, the owner-channel origin, and the `live` closure. Recorded once accepted, with its spend observed.
-	 */
+	/** Hand an offered owner batch to `ownerDelivery`, recording its accepted batch and spend observer. */
 	private offerOwner(
 		name: string,
 		policy: ResolvedChannelPolicy,
@@ -1596,110 +1712,73 @@ export class SessionChannels {
 	): void {
 		const runtime = this.runtime(name);
 		const sessionId = this.sessionId();
-		const delivery = this.deps.ownerDelivery;
 		const latest = messages[messages.length - 1];
-		if (!delivery || !latest || !isValidChannelName(name)) {
-			this.unmarkOffer(name, batchId, sessionId);
-			return;
-		}
-		const provider = this.registry.getChannel(name);
-		const senderDigest = ownerSenderDigest(name, latest.senderId, provider);
-		const delivered = messages.map((message) => message.eventDigest);
-		runtime.offering = true;
-		this.deliverOwnerTurn(
+		const ownerSession = this.deps.getOwnerSessionManager?.() ?? this.deps.getSessionManager();
+		const senderDigest = latest ? ownerSenderDigest(name, latest.senderId, this.registry.getChannel(name)) : "";
+		offerOwnerChannelBatch({
 			name,
-			{ channel: name, senderDigest, ref: batchId, ...(policy.ownerFullAuthority ? { full: true as const } : {}) },
-			composeOwnerBatch(name, messages),
-			this.ownerLive(name, senderDigest, policy),
-			false,
-			(accepted, run) => {
-				runtime.offering = false;
-				if (!accepted) {
-					this.unmarkOffer(name, batchId, sessionId);
-					this.deps.warn(
-						`Channel ${name}: the session did not accept an owner message; it is offered again later.`,
-					);
-					return false;
-				}
-				const now = this.now();
-				const base = this.acceptedBatch(batchId, sessionId, latest, delivered, true, now, run);
-				const quota = ownerDollarsApply(this.ownerQuota(policy)) || run.metered ? {} : { quota: true as const };
-				this.recordAccepted(name, { ...base, senderDigest, ...quota }, now);
-				return true;
+			messages,
+			batchId,
+			validName: isValidChannelName(name),
+			hasDelivery: Boolean(this.deps.ownerDelivery),
+			holdsTurnRef: sessionHoldsTurnRef(ownerSession, batchId),
+			isDollarMetered: ownerDollarsApply(this.ownerQuota(policy)),
+			senderDigest,
+			fullAuthority: policy.ownerFullAuthority === true,
+			ownerLive: this.ownerLive(name, senderDigest, policy),
+			isShuttingDown: () => this.deps.away?.isShuttingDown?.() === true,
+			holdsJournal: () => this.holdsJournal(name),
+			now: () => this.now(),
+			setOffering: (offering) => {
+				runtime.offering = offering;
 			},
-		);
+			unmarkOffer: () => this.unmarkOffer(name, batchId, sessionId),
+			makeBatch: (l, delivered, at, run) => this.acceptedBatch(name, batchId, l, delivered, true, at, run),
+			recordAccepted: (batch, at, requireHeld) => this.recordAccepted(name, batch, at, requireHeld),
+			deliverTurn: (origin, text, live, onAccepted) =>
+				this.deliverOwnerTurn(name, origin, text, live, false, onAccepted),
+			ownerSessionId: ownerSession.getSessionId?.(),
+			warn: this.deps.warn,
+		});
 	}
 
-	/**
-	 * Deliver one owner turn (the owner's words, or the approval of the draft `approval`, whose request the run answers)
-	 * and keep its run: `live` and the spend observer while it runs. `onAccepted` records it; its answer is routed like
-	 * any batch's. A turn whose `live` already answers false when accepted is aborted at once.
-	 */
+	/** Deliver one owner turn (message or approval) with `live` and spend observation; aborts immediately if `live` is false. */
 	private deliverOwnerTurn(
 		name: string,
 		origin: OwnerChannelOrigin,
 		text: string,
 		live: () => boolean,
 		approval: false | Pick<OwnerDraftView, "requestEntryId">,
-		onAccepted: (accepted: boolean, run: OwnerRun) => boolean,
+		onAccepted: (accepted: boolean, run: OwnerRun) => number | false,
+		onCommitted?: (committed: boolean) => void,
+		expectedHolder?: ExpectedChannelHolder,
 	): void {
-		const delivery = this.deps.ownerDelivery;
-		const ownerSessionId = this.deps.getOwnerSessionManager?.().getSessionId?.();
-		const run: OwnerRun = { name, live, ownerSessionId, accepted: false, stopped: false };
-		if (!delivery) {
-			onAccepted(false, run);
-			return;
-		}
-		this.ownerRuns.set(origin.ref, run);
-		// A stop ends the ref's authority for good: a still-queued batch, guarded calls that raced the abort and later runs
-		// that inherit the ref are refused at the edge.
-		const guarded = () => !run.stopped && live();
-		let answered = false;
-		const accept = (accepted: boolean) => {
-			if (answered) return;
-			answered = true;
-			const fields = { channel: name, ref: origin.ref, approval: approval !== false };
-			if (accepted) harnessLog.info("channels", "an owner turn started", fields);
-			else harnessLog.warn("channels", "an owner turn was not accepted", fields);
-			if (!onAccepted(accepted, run)) {
-				this.ownerRuns.delete(origin.ref);
-				return;
-			}
-			run.accepted = true;
-			try {
-				const usage = (usd: number) => this.onOwnerUsage(origin.ref, usd);
-				run.unobserve = delivery.observeRunUsage(origin.ref, usage, () => this.onOwnerStarted(run.name));
-			} catch (error) {
-				// Without its spend observer the turn has no per-turn bound: it is stopped.
-				this.deps.warn(
-					`Channel ${name}: an owner turn's spend cannot be observed (${error instanceof Error ? error.message : String(error)}); it is stopped.`,
-				);
-				this.stopOwnerRun(origin.ref, run, undefined);
-				return;
-			}
-			// Stopped before its run existed: the earlier abort found nothing to end, so the run is ended now.
-			if (run.stopped) {
-				this.abortOwnerRun(origin.ref, name, run.stopped);
-				// A stopped core routes nothing more: nothing would settle the batch that ends the observation.
-				if (!this.started) run.unobserve?.();
-			} else if (!run.live()) this.stopOwnerRun(origin.ref, run, "authority");
-			this.scheduleWork();
-		};
-		try {
-			if (approval) delivery.deliverApproval(text, origin, guarded, accept, approval.requestEntryId);
-			else delivery.deliver(text, origin, guarded, accept);
-		} catch (error) {
-			this.deps.warn(
-				`Channel ${name}: an owner turn was not delivered (${error instanceof Error ? error.message : String(error)}).`,
-			);
-			accept(false);
-		}
+		const holder = expectedHolder ?? this.expectedHolder(name);
+		deliverChannelOwnerTurn({
+			name,
+			origin,
+			text,
+			live,
+			approval,
+			delivery: this.deps.ownerDelivery,
+			ownerSessionId: this.deps.getOwnerSessionManager?.().getSessionId?.(),
+			ownerRuns: this.ownerRuns,
+			createRun: (ownerSessionId) => ({ name, live, ownerSessionId, accepted: false, stopped: false }),
+			now: () => this.now(),
+			started: () => this.started,
+			holdsJournal: () => this.holdsJournal(name, holder),
+			onAccepted,
+			onCommitted,
+			onUsage: (ref, usd) => this.onOwnerUsage(ref, usd),
+			onStarted: () => this.onOwnerStarted(name),
+			abortRun: (ref, stop) => this.abortOwnerRun(ref, name, stop),
+			stopRun: (ref, run, why) => this.stopOwnerRun(ref, run, why),
+			scheduleWork: () => this.scheduleWork(),
+			warn: this.deps.warn,
+		});
 	}
 
-	/**
-	 * The spend of an owner turn grew: past the per-turn bound, or with its authority gone, it is stopped. A stopped
-	 * turn that still spends is aborted again: spend after the stop means the abort did not end it.
-	 */
+	/** Stop an owner turn that passed its per-turn bound or lost authority; re-abort if spend continues. */
 	private onOwnerUsage(ref: string, usd: number): void {
 		const run = this.ownerRuns.get(ref);
 		if (!run) return;
@@ -1708,8 +1787,7 @@ export class SessionChannels {
 			return;
 		}
 		const policy = this.policy(run.name);
-		// Metered spend stops past the per-turn dollar bound (`usd` counts it alone), a turn reserved by its move to a metered
-		// model's too (`OwnerMeteredMoves`); a subscription's turn stops once its usage windows are exhausted, at any spend.
+		// Stop metered turns at ownerMaxUsdPerTurn; stop subscription turns when usage quota exhausts.
 		const quota = policy && this.ownerQuota(policy);
 		const dollars = quota !== undefined && (ownerDollarsApply(quota) || run.metered === true);
 		if (!policy || !quota) this.stopOwnerRun(ref, run, "bound");
@@ -1726,19 +1804,13 @@ export class SessionChannels {
 
 	private abortOwnerRun(ref: string, name: string, stop: OwnerChannelStop): void {
 		try {
-			this.deps.ownerDelivery?.abortRun(ref, stop);
+			this.deps.ownerDelivery?.abortRun(ref, stop, name);
 		} catch (error) {
-			this.deps.warn(
-				`Channel ${name}: an owner turn could not be aborted (${error instanceof Error ? error.message : String(error)}).`,
-			);
+			this.deps.warn(`Channel ${name}: an owner turn could not be aborted (${errText(error)}).`);
 		}
 	}
 
-	/**
-	 * Abort an owner turn (or the run its offer would open). Its spend stays observed until its batch settles, so a run
-	 * the abort missed is aborted again; the aborted turn settles unanswered with its spend when its outcome is routed.
-	 * The owner's chat is told why, when it still holds owner authority.
-	 */
+	/** Abort an owner turn (or its offer), keeping spend observed until settled and notifying the owner if authorized. */
 	private stopOwnerRun(ref: string, run: OwnerRun, why: "bound" | "quota" | "authority" | "owner" | undefined): void {
 		if (!run.stopped) {
 			const fields = { channel: run.name, ref, reason: why ?? "the session stopped" };
@@ -1763,27 +1835,25 @@ export class SessionChannels {
 		this.scheduleWork();
 	}
 
-	private endOwnerRun(ref: string): void {
+	private endOwnerRun(ref: string, release = false): void {
 		const run = this.ownerRuns.get(ref);
-		if (!run) return;
-		run.unobserve?.();
-		this.ownerRuns.delete(ref);
+		if (run) {
+			run.unobserve?.();
+			this.ownerRuns.delete(ref);
+		}
+		if (release) this.deps.ownerDelivery?.releaseRun?.(ref);
 	}
 
-	/**
-	 * Settle this session's delivered batches whose turn ended; resolves whether any still waits for its turn. Reads the
-	 * journal without its lock: only a settlement writes. With no policy (it went mid-turn) an answer becomes a draft.
-	 */
+	/** Settle accepted turns whose answer arrived; returns whether any stay pending. */
 	private async routeReplies(
 		name: string,
 		policy: ResolvedChannelPolicy | undefined,
 		batches: ChannelBatchRecord[],
 	): Promise<boolean> {
-		const sessionId = this.sessionId();
 		const now = this.now();
 		let waiting = false;
 		for (const batch of batches) {
-			if (batch.state !== "accepted" || batch.sessionId !== sessionId) continue;
+			if (batch.state !== "accepted" || !this.ownsBatch(batch)) continue;
 			const outcome = readChannelReply(this.deps, name, batch, now);
 			if (outcome.kind === "waiting") {
 				waiting = true;
@@ -1797,43 +1867,31 @@ export class SessionChannels {
 				usd: outcome.usd,
 				...(outcome.kind === "unanswered" ? { reason: outcome.reason } : {}),
 			}));
-			if (batch.owner === true) {
-				await this.routeOwnerReply(name, policy, batch, outcome);
-				continue;
+			if (batch.owner === true) await this.routeOwnerReply(name, policy, batch, outcome);
+			else if (outcome.kind === "unanswered") {
+				if (this.settleBatch(name, batch, "unanswered", outcome.usd, undefined))
+					this.deps.observeNotice("channel-reply", () => ({
+						scope: `${name}:${batch.id}`,
+						state: wordedNotice(`unanswered:${name}:${batch.id}`, (words) =>
+							words.notices.channels.unanswered(name, outcome.reason),
+						),
+					}));
+			} else {
+				const provider = this.registry.getChannel(name);
+				const draftReason = thirdPartyAnswerDraftReason(
+					policy,
+					batch.allowlisted,
+					hasMaskableSecretText(outcome.text),
+					provider,
+					this.runtime(name).state === "armed" || this.runtime(name).state === "capped",
+				);
+				await this.deliverReply(name, batch, outcome.text, outcome.usd, provider, draftReason);
 			}
-			if (outcome.kind === "unanswered") {
-				if (!this.settleBatch(name, batch.id, "unanswered", outcome.usd, undefined)) continue;
-				this.deps.observeNotice("channel-reply", () => ({
-					scope: `${name}:${batch.id}`,
-					state: wordedNotice(`unanswered:${name}:${batch.id}`, (words) =>
-						words.notices.channels.unanswered(name, outcome.reason),
-					),
-				}));
-				continue;
-			}
-			const provider = this.registry.getChannel(name);
-			const draftReason = !policy
-				? "the channel's policy was removed"
-				: policy.replyMode !== "auto"
-					? "replyMode is draft"
-					: !batch.allowlisted
-						? "a sender was not verified and allowlisted"
-						: hasMaskableSecretText(outcome.text)
-							? "the reply contains a secret-shaped value"
-							: !provider || (this.runtime(name).state !== "armed" && this.runtime(name).state !== "capped")
-								? "the channel is not running"
-								: undefined;
-			await this.deliverReply(name, batch, outcome.text, outcome.usd, provider, draftReason);
 		}
 		return waiting;
 	}
 
-	/**
-	 * Keep a turn's answer as a draft for `draftReason`, or when it cannot be sent as is; otherwise mark the batch replied
-	 * and send it, keeping it as a draft when sending fails. A late answer (`from` replied) was claimed before, by its
-	 * cleared mark (`owner-late-answers.ts`). Drafted: kept as a draft without being sent; unsent: another pass settled the
-	 * batch, or the send failed and left a draft.
-	 */
+	/** Saves a draft or marks the batch replied and sends parts cleanly. */
 	private async deliverReply(
 		name: string,
 		batch: ChannelBatchRecord,
@@ -1841,151 +1899,191 @@ export class SessionChannels {
 		usd: number,
 		provider: ChannelProvider | undefined,
 		draftReason: string | undefined,
-		from: "accepted" | "replied" = "accepted",
+		from: "accepted" | "replied" | "drafted" = "accepted",
+		lateAnswerAfter?: string,
+		authorize?: () => boolean,
 	): Promise<"sent" | "drafted" | "unsent"> {
-		const formatted = formatChannelReply(text, provider?.capabilities);
-		const reason =
-			draftReason ?? (formatted.ok ? undefined : `the reply is ${formatted.reason.replaceAll("_", " ")}`);
-		if (reason || !formatted.ok || !provider) {
-			this.keepDraft(name, batch, text, reason ?? "the channel is not running", usd, from);
+		const plan = resolveReplySendPlan(text, provider, draftReason);
+		const lateAnswer = from !== "accepted";
+		if (!plan.ok) {
+			this.keepDraft(name, batch, text, plan.reason, usd, { from, lateAnswer, lateAnswerAfter });
 			return "drafted";
 		}
-		// Recorded before sending: a crash mid-send loses the reply rather than sending it twice.
-		if (from === "accepted" && !this.settleBatch(name, batch.id, "replied", usd, undefined)) return "unsent";
-		let accepted: readonly string[] = [];
+		const onFail = (draftState: "pending" | "sending") => (claim: { accepted: readonly string[] }, error: unknown) =>
+			this.keepDraft(name, batch, text, formatDraftFailureReason(plan.provider, error), 0, {
+				from: from === "accepted" ? "replied" : from,
+				accepted: claim.accepted,
+				draftState,
+				lateAnswer,
+			});
 		try {
-			await sendReplyParts(provider, batch, formatted.parts, [], (digests) => {
-				accepted = digests;
+			const run = await claimThenEffect({
+				claim: () =>
+					!lateAnswer && !this.settleBatch(name, batch, "replied", usd, undefined, "accepted", lateAnswerAfter)
+						? undefined
+						: { accepted: [] as readonly string[] },
+				effect: (claim, token) =>
+					sendReplyParts(
+						plan.provider,
+						batch,
+						plan.parts,
+						token,
+						[],
+						(digests) => {
+							claim.accepted = digests;
+						},
+						authorize,
+					),
+				classifyFailure: channelSendDisposition,
+				release: onFail("pending"),
+				onReleaseFailed: (error) =>
+					this.deps.warn(`Channel ${name}: failed reply draft could not be saved (${errText(error)}).`),
+				onUnknownOutcome: onFail("sending"),
+				settle: () =>
+					harnessLog.info("channels", "a reply was sent", {
+						channel: name,
+						batch: batch.id,
+						parts: plan.parts.length,
+					}),
 			});
-			harnessLog.info("channels", "a reply was sent", {
-				channel: name,
-				batch: batch.id,
-				parts: formatted.parts.length,
-			});
-		} catch (error) {
-			// Only a shipped transport's error is kept: its text is Pi's own words. A wrapper's may carry remote text,
-			// and the reason reaches the owner's notices unfenced.
-			const said = isShippedChannelProvider(provider)
-				? boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error))
-				: undefined;
-			this.keepDraft(name, batch, text, said ? `sending failed: ${said}` : "sending failed", 0, "replied", accepted);
+			return run.kind === "skipped" ? "unsent" : "sent";
+		} catch {
 			return "unsent";
 		}
-		return "sent";
 	}
 
-	/**
-	 * Settle an owner turn that ended. An answer sent while the request still works (a worker it launched runs on) owes
-	 * the chat the request's final answer (`owner-late-answers.ts`).
-	 */
+	/** Settle an ended owner turn; answers sent while sub-work continues track late-answer cursors. */
 	private async routeOwnerReply(
 		name: string,
 		policy: ResolvedChannelPolicy | undefined,
 		batch: ChannelBatchRecord,
 		outcome: Exclude<BatchOutcome, { readonly kind: "waiting" }>,
 	): Promise<void> {
-		this.endOwnerRun(batch.id);
+		const lateAfter =
+			outcome.kind === "answered" &&
+			outcome.entryId &&
+			hasOwedLateAnswer(this.latePass(name), batch.id, outcome.entryId)
+				? outcome.entryId
+				: undefined;
+		this.endOwnerRun(batch.id, lateAfter !== undefined || outcome.kind === "unanswered");
 		if (outcome.kind === "unanswered") {
-			if (!this.settleBatch(name, batch.id, "unanswered", outcome.usd, undefined)) return;
-			this.deps.observeNotice("channel-reply", () => ({
-				scope: `${name}:${batch.id}`,
-				state: wordedNotice(`unanswered:${name}:${batch.id}`, (words) =>
-					words.notices.channels.ownerUnanswered(name, outcome.reason),
-				),
-			}));
-			// An aborted turn was stopped by its bound, a kill switch or `stop`: each tells the chat itself. A turn an
-			// approval turn of the same channel joined goes on in that turn, whose answer the chat gets.
-			if (outcome.reason !== "aborted" && outcome.reason !== "owner_channel_joined")
-				void this.ownerPush.push(
-					name,
-					`unanswered:${batch.id}`,
-					`Your message got no answer (${outcome.reason.replaceAll("_", " ")}).`,
-				);
+			const ownerNotice =
+				outcome.reason !== "aborted" && outcome.reason !== "owner_channel_joined"
+					? {
+							key: `unanswered:${batch.id}`,
+							text: `Your message got no answer (${outcome.reason.replaceAll("_", " ")}).`,
+						}
+					: undefined;
+			if (!this.settleBatch(name, batch, "unanswered", outcome.usd, undefined, "accepted", undefined, ownerNotice))
+				return;
+			observeOwnerUnansweredNotice(
+				this.deps.observeNotice,
+				(c) => void this.ownerPush.drain(c),
+				name,
+				batch.id,
+				outcome.reason,
+			);
 			return;
 		}
-		const delivery = await this.sendOwnerAnswer(name, policy, batch, outcome.text, outcome.usd, "accepted");
-		if (delivery === "sent" && outcome.entryId) oweLateAnswer(this.latePass(name), batch.id, outcome.entryId);
+		await this.sendOwnerAnswer(name, policy, batch, outcome.text, outcome.usd, "accepted", lateAfter);
 	}
 
-	/**
-	 * An owner answer goes back to the owner's private chat whatever `replyMode` says, while the channel still holds owner
-	 * authority for that sender; it waits as a draft when the policy went, the authority lapsed, the channel is not running
-	 * or it cannot be sent as is, and when it looks like it holds a secret (the chat is told it waits).
-	 */
+	/** Routes one owner answer to private chat while live, or saves it as a draft when policy/authority/secret blocks sending. */
 	private async sendOwnerAnswer(
 		name: string,
 		policy: ResolvedChannelPolicy | undefined,
 		batch: ChannelBatchRecord,
 		text: string,
 		usd: number,
-		from: "accepted" | "replied",
+		from: "accepted" | "replied" | "drafted",
+		lateAnswerAfter?: string,
 	): Promise<"sent" | "drafted" | "unsent"> {
+		const expectedHolder = this.expectedHolder(name);
 		const provider = this.registry.getChannel(name);
 		const ownerPolicy = this.ownerPolicy(name);
 		const secret = hasMaskableSecretText(text);
-		const draftReason = !policy
-			? "the channel's policy was removed"
-			: !ownerPolicy ||
-					batch.senderDigest === undefined ||
-					!listedOwnerDigests(name, ownerPolicy, provider).has(batch.senderDigest)
-				? "the owner authority of the channel is off"
-				: secret
-					? "the reply contains a secret-shaped value"
-					: !provider || (this.runtime(name).state !== "armed" && this.runtime(name).state !== "capped")
-						? "the channel is not running"
-						: undefined;
-		const delivery = await this.deliverReply(name, batch, text, usd, provider, draftReason, from);
+		const draftReason = ownerAnswerDraftReason(
+			policy,
+			ownerPolicy,
+			batch.senderDigest,
+			ownerPolicy ? listedOwnerDigests(name, ownerPolicy, provider) : undefined,
+			secret,
+			provider,
+			this.runtime(name).state === "armed" || this.runtime(name).state === "capped",
+		);
+		const delivery = await this.deliverReply(
+			name,
+			batch,
+			text,
+			usd,
+			provider,
+			draftReason,
+			from,
+			lateAnswerAfter,
+			() =>
+				isOwnerSenderAuthorized(
+					name,
+					batch.senderDigest,
+					provider,
+					this.ownerPolicy(name),
+					this.registry.getChannel(name),
+					this.holdsJournal(name, expectedHolder) && !this.deps.away?.isShuttingDown?.(),
+				),
+		);
 		if (delivery === "drafted" && secret)
 			void this.ownerPush.push(
 				name,
 				`held:${batch.id}`,
 				"Answer held: it looks like it contains a secret; read it at the terminal (channel_reply).",
+				expectedHolder,
 			);
 		return delivery;
 	}
 
-	/** The owed answers of `name`, read from the hosting session's control handle (`owner-late-answers.ts`). */
 	private latePass(name: string): LateAnswerPass {
 		return {
 			name,
 			journal: this.journal(name),
 			now: this.now(),
 			sessionId: this.sessionId(),
+			readNow: () => this.now(),
+			ownsBatch: (batch) => this.ownsBatch(batch),
+			holdsForeground: (id) => this.deps.ownerDelivery?.holdsForeground(id) === true,
 			control: () => (ownerChannelWired(this.deps) ? this.deps.ownerControl?.() : undefined),
 			meteredUsd: (spend) => meteredSpendUsd(spend, this.deps.getModelRegistry?.()),
 		};
 	}
 
-	/**
-	 * Move one batch from `from` (accepted, or replied for a send that failed) to `state`, adding what its turn spent and
-	 * its draft; whether it moved. A batch another pass already settled is left as it is, so nothing is settled twice. A
-	 * conversation the daemon's host leaves unanswered is also a gap, for the owner's next session to be told.
-	 */
 	private settleBatch(
 		name: string,
-		batchId: string,
+		batch: string | Pick<ChannelBatchRecord, "id" | "holderGen" | "acceptanceId">,
 		state: ChannelBatchRecord["state"],
 		usd: number,
 		draft: ChannelDraftRecord | undefined,
 		from: ChannelBatchRecord["state"] = "accepted",
+		lateAnswerAfter?: string,
+		ownerNotice?: { readonly key: string; readonly text: string },
 	): boolean {
 		const now = this.now();
-		return this.journal(name).update(now, (journal) => {
-			const batch = journal.batches.find((entry) => entry.id === batchId);
-			if (!batch || batch.state !== from) return false;
-			batch.state = state;
-			if (usd > 0) batch.usd = (batch.usd ?? 0) + usd;
-			if (draft && !journal.drafts.some((entry) => entry.id === draft.id)) journal.drafts.push(draft);
-			if (state === "unanswered" && this.deps.away)
-				recordGap(journal, {
-					id: digest(`${name}:unanswered-away:${batchId}`).slice(0, 16),
-					reason: "unanswered",
-					count: 1,
-					at: now,
-					away: true,
-				});
-			return true;
-		}).result;
+		const batchId = typeof batch === "string" ? batch : batch.id;
+		return this.journal(name).update(now, (journal) =>
+			applyBatchSettlement({
+				journal,
+				name,
+				batchId,
+				state,
+				usd,
+				draft,
+				from,
+				now,
+				away: Boolean(this.deps.away),
+				lateAnswerAfter,
+				ownerNotice,
+				...(typeof batch === "string"
+					? {}
+					: { expectedHolderGen: batch.holderGen, expectedAcceptanceId: batch.acceptanceId }),
+			}),
+		).result;
 	}
 
 	private keepDraft(
@@ -1994,74 +2092,106 @@ export class SessionChannels {
 		text: string,
 		reason: string,
 		usd: number,
-		from: ChannelBatchRecord["state"] = "accepted",
-		accepted: readonly string[] = [],
+		options?: {
+			readonly from?: ChannelBatchRecord["state"];
+			readonly accepted?: readonly string[];
+			readonly draftState?: "pending" | "sending";
+			readonly lateAnswer?: boolean;
+			readonly lateAnswerAfter?: string;
+		},
 	): void {
-		const draft: ChannelDraftRecord = {
-			id: digest(`draft:${name}:${batch.id}`).slice(0, 10),
-			batchId: batch.id,
-			conversationKey: batch.conversationKey,
-			address: batch.address,
-			text: text.length > MAX_REPLY_CHARS ? `${text.slice(0, MAX_REPLY_CHARS)} [cut by the harness]` : text,
-			reason,
-			createdAt: this.now(),
-			state: "pending",
-			...(this.deps.away ? { away: true as const } : {}),
-			...(accepted.length > 0 ? { deliveredParts: [...accepted] } : {}),
-		};
-		if (!this.settleBatch(name, batch.id, "drafted", usd, draft, from)) return;
-		const fields = { channel: name, draft: draft.id, reason };
-		if (from === "replied") harnessLog.warn("channels", "a reply that failed to send waits as a draft", fields);
-		else harnessLog.info("channels", "a reply waits as a draft", fields);
-		this.deps.observeNotice("channel-reply", () => ({
-			scope: `${name}:${batch.id}`,
-			state: wordedNotice(`draft:${name}:${draft.id}`, (words) =>
-				words.notices.channels.draftWaits(name, draft.id, reason),
+		const from = options?.from ?? "accepted";
+		const now = this.now();
+		const draft = this.journal(name).update(now, (j) =>
+			buildAndSettleDraft(
+				j,
+				name,
+				batch,
+				text,
+				reason,
+				usd,
+				from,
+				now,
+				Boolean(this.deps.away),
+				options?.accepted ?? [],
+				options?.draftState ?? "pending",
+				options?.lateAnswer ?? false,
+				options?.lateAnswerAfter,
 			),
-		}));
+		).result;
+		if (!draft) return;
+		observeChannelDraftNotice(this.deps.observeNotice, name, batch.id, draft.id, reason, from);
 	}
 
-	/**
-	 * Tell the owner once that listed owner senders hold no authority: the transport cannot verify them (not the shipped
-	 * Telegram or Slack one), or this session cannot host owner turns (the wiring is absent). Cleared when either is fixed
-	 * or the list is emptied; an unchanged state observes nothing.
-	 */
+	/** Warn once per channel while listed owner senders lack authority; clear when fixed or emptied. */
 	private ownerNotice(name: string, policy: ResolvedChannelPolicy | undefined): void {
-		const off =
-			policy === undefined || policy.ownerSenders.length === 0
-				? undefined
-				: !ownerAuthority(this.registry.getChannel(name), policy)
-					? "ownerUnverifiable"
-					: !ownerChannelWired(this.deps)
-						? "ownerUnhostable"
-						: undefined;
-		// The episode is named by the model's English line, so a change of the interface language tells nothing again.
-		const notice = off === undefined ? undefined : wordedNotice("", (words) => words.notices.channels[off](name));
-		const text = notice?.text;
-		if ((this.ownerNotices.get(name) ?? "") === (text ?? "")) return;
-		if (text) this.ownerNotices.set(name, text);
-		else this.ownerNotices.delete(name);
-		this.deps.observeNotice("channel-state", () => ({
-			scope: `${name}:owner`,
-			state: notice ? { ...notice, reason: `${name}:owner:${notice.text}` } : "clear",
-		}));
+		syncOwnerAuthorityNotice({
+			name,
+			policy,
+			provider: this.registry.getChannel(name),
+			deps: this.deps,
+			ownerNotices: this.ownerNotices,
+		});
+	}
+
+	private holdsJournal(name: string, expected?: ExpectedChannelHolder): boolean {
+		const runtime = this.runtimes.get(name);
+		if (!runtime?.holding) return false;
+		return (
+			(expected?.gen === undefined || runtime.holderGen === expected.gen) &&
+			matchesHolder(this.journal(name).read().result.holder, expected ?? this.expectedHolder(name))
+		);
+	}
+
+	private ownsBatch(batch: ChannelBatchRecord): boolean {
+		return (
+			batch.sessionId === this.sessionId() &&
+			(batch.pid === undefined || batch.pid === process.pid) &&
+			(batch.holderGen === undefined || this.ownedBatchGens.has(batch.holderGen))
+		);
+	}
+
+	/** Whether `gen` belongs to any journal hold generation acquired by this session instance. */
+	hasOwnedGen(gen: string): boolean {
+		return this.ownedBatchGens.has(gen);
+	}
+
+	private readOwnerControl(): OwnerChannelControl | undefined {
+		try {
+			return this.deps.ownerControl?.();
+		} catch {
+			return undefined;
+		}
 	}
 
 	/** Hear the drafts the hosting session holds through its current control handle; re-subscribe when it changes. */
 	private syncOwnerSubscription(): void {
-		let control: OwnerChannelControl | undefined;
-		try {
-			control = this.started && ownerChannelWired(this.deps) ? this.deps.ownerControl?.() : undefined;
-		} catch {
-			control = undefined;
-		}
+		const control = this.started && ownerChannelWired(this.deps) ? this.readOwnerControl() : undefined;
 		if (this.draftSubscription?.control === control) return;
 		this.draftSubscription?.unsubscribe();
 		this.draftSubscription = undefined;
 		if (!control) return;
 		try {
 			const unsubscribe = control.onDraftHeld((view) => {
-				queueMicrotask(() => void this.presentDraft(view));
+				queueMicrotask(() => {
+					if (this.started)
+						void presentHeldChannelDraft({
+							view,
+							runtimes: this.runtimes,
+							ownerPolicy: (name) => this.ownerPolicy(name),
+							readBatches: (name) => this.journal(name).read().result.batches,
+							present: (name, id, body, key, sender, rated) =>
+								this.ownerPush.present(name, id, body, key, sender, rated),
+							onError: (channel, error) => {
+								harnessLog.warn("channels", "a held draft could not be presented", {
+									channel,
+									reason: errText(error),
+								});
+								this.noteWorkFault();
+								this.armWake();
+							},
+						});
+				});
 			});
 			this.draftSubscription = { control, unsubscribe };
 		} catch (error) {
@@ -2071,404 +2201,273 @@ export class SessionChannels {
 		}
 	}
 
-	/** Show a draft an owner turn of a channel this session serves held, to the chat that turn came from. */
-	private async presentDraft(view: OwnerDraftView): Promise<void> {
-		const ref = view.origin.ref;
-		if (!this.started || ref === undefined) return;
-		for (const [name, runtime] of this.runtimes) {
-			if (!runtime.holding || view.origin.k !== "owner-channel" || view.origin.channel !== name) continue;
-			const policy = this.ownerPolicy(name);
-			const batch = policy ? ownerBatchesByRef(this.journal(name).read().result.batches, ref).get(ref) : undefined;
-			// Shown only to the identity whose message opened the run, in the chat that message came from.
-			if (!policy || batch?.senderDigest === undefined) continue;
-			await this.ownerPush.present(
-				name,
-				view.id,
-				presentDraft(view, policy.ownerTerminalOnlyClasses),
-				batch.conversationKey,
-				batch.senderDigest,
-				true,
-			);
-		}
+	private flushRecoveryPass(activeWork: boolean, onFailedChannel: (channel: string) => void): void {
+		flushControlRecovery({
+			replies: this.pendingDecisionReplies,
+			rollbacks: this.pendingControlRollbacks,
+			agentDir: this.deps.getAgentDir(),
+			persistedChannels: this.persistedRecoveryChannels,
+			journal: (ch) => this.journal(ch),
+			now: () => this.now(),
+			warn: this.deps.warn,
+			currentSessionId: this.sessionId(),
+			currentHolder: (ch) => this.expectedHolder(ch),
+			canHold: (ch) => this.policy(ch) !== undefined && this.registry.getChannel(ch) !== undefined,
+			onFailedChannel,
+			onRetryScheduled: () => this.wakeOtherControlSessions(activeWork),
+			onUnauthorizedApplied: () => this.wakeOtherControlSessions(),
+			onReplyRecorded: () => this.wakeOtherControlSessions(),
+			shouldSkipChannel: activeWork ? (ch) => isChannelBackedOff(this.channelRetries, ch, this.now()) : undefined,
+			reclaim: {
+				custodyState: (ch) => this.custodyState(ch),
+				findSibling: (ch) => this.custodySibling(ch),
+				keepFailedInMaps: activeWork,
+			},
+		});
+	}
+
+	private wakeOtherControlSessions(scheduleSelf = false): void {
+		if (scheduleSelf) this.scheduleWork();
+		for (const other of startedSessions) if (other !== this) queueMicrotask(() => other.wakePendingControls());
 	}
 
 	/** Answer one owner control word; it never becomes a turn. Replies go to the chat it came from. */
 	private async runOwnerControl(
 		name: string,
-		event: InboundChannelEvent,
-		eventDigest: string,
-		admittedSenderDigest: string,
-		control: OwnerControl,
+		pending: ChannelPendingOwnerControl,
 		admittedProvider: ChannelProvider,
-	): Promise<void> {
+	): Promise<boolean> {
+		if (this.deps.away?.isShuttingDown?.()) return true;
+		if (!this.adoptChannelRecovery(name)) return false;
+		const { event, eventDigest, senderDigest, control } = pending;
+		const currentOwnerSid = this.deps.getOwnerSessionManager?.()?.getSessionId?.() ?? this.sessionId();
+		const journal = this.journal(name);
+		const expectedHolder = this.expectedHolder(name);
+		let current: ChannelPendingOwnerControl | undefined;
+		try {
+			current = readHeldPendingOwnerControl(journal, expectedHolder, currentOwnerSid, eventDigest, this.now());
+		} catch (error) {
+			this.deps.warn(`Channel ${name}: deferred owner control could not be read (${errText(error)}).`);
+			this.noteWorkFault();
+			this.armWake();
+			return false;
+		}
+		if (!current) return true;
 		const policy = this.started ? this.policy(name) : undefined;
 		const provider = this.registry.getChannel(name);
-		if (
-			!policy ||
-			!provider ||
-			provider !== admittedProvider ||
-			!ownerChannelWired(this.deps) ||
-			!ownerAdmission(provider, event, policy)
-		)
-			return;
-		const senderDigest = ownerSenderDigest(name, event.senderId, provider);
-		if (senderDigest !== admittedSenderDigest) return;
-		const reply = (text: string, key: string) =>
-			sendOwnerControlReply(this.deps.warn, name, provider, event, key, text, true);
+		const isOwnerAuthorized = (livePolicy = this.started ? this.policy(name) : undefined): boolean =>
+			this.started &&
+			!this.deps.isDisposed() &&
+			!this.deps.away?.isShuttingDown?.() &&
+			this.holdsJournal(name, expectedHolder) &&
+			livePolicy !== undefined &&
+			provider !== undefined &&
+			this.registry.getChannel(name) === provider &&
+			ownerChannelWired(this.deps) &&
+			ownerAdmission(provider, event, livePolicy) &&
+			ownerSenderDigest(name, event.senderId, provider) === senderDigest;
+		if (!policy || !provider || provider !== admittedProvider) return true;
 		try {
+			if (!isOwnerAuthorized(policy)) return true;
+		} catch (error) {
+			this.deps.warn(`Channel ${name}: deferred owner control custody could not be checked (${errText(error)}).`);
+			this.armFaultWake();
+			return false;
+		}
+		const controlKey = `${name}:${eventDigest}`;
+		if (hasControlRecoveryFor(this.pendingControlRollbacks, this.pendingDecisionReplies, name, eventDigest))
+			return false;
+		if (this.runningControls.has(controlKey)) return true;
+		this.runningControls.add(controlKey);
+		let keepLocked = false;
+		let deliveryOk = true;
+		const replyBase = {
+			journal,
+			sessionId: this.sessionId(),
+			expectedHolder,
+			name,
+			provider,
+			event,
+			eventDigest,
+			warn: this.deps.warn,
+			now: () => this.now(),
+			isAuthorized: () => isOwnerAuthorized(),
+			onRetryScheduled: () => this.wakeOtherControlSessions(true),
+			onRollbackFailed: (rollback: PendingControlRollback) => this.parkRecovery(rollback),
+		};
+		const recordAndDeliver = async (replyText: string): Promise<boolean> => {
+			const ok = await recordAndDeliverControlReply({ ...replyBase, replyText });
+			if (!ok) deliveryOk = false;
+			return ok;
+		};
+		try {
+			if (current.decisionReply !== undefined) {
+				const res = await deliverPendingControlReply(replyBase);
+				return res !== "rollback_failed" && res !== "fault";
+			}
+			if (this.fencedDigests(name).has(eventDigest)) return true;
 			if (control.kind === "status") {
-				const status = this.ownerStatus(name, policy, event, senderDigest);
-				await reply(status.reply, eventDigest);
-				for (const view of status.present)
-					await this.ownerPush.present(
-						name,
-						view.id,
-						presentDraft(view, policy.ownerTerminalOnlyClasses),
-						event.conversationKey,
-						senderDigest,
-						false,
-					);
-				return;
+				const now = this.now();
+				const state = journal.read().result;
+				await runStatusOwnerControl({
+					name,
+					policy,
+					state,
+					event,
+					senderDigest,
+					quota: this.ownerQuota(policy),
+					refusal: this.ownerTurnRefusal(name, policy, state, now),
+					running: [...this.ownerRuns.values()].some((run) => run.name === name && run.accepted && !run.stopped),
+					deps: this.deps,
+					expectedHolder,
+					holdsJournal: () => this.holdsJournal(name, expectedHolder),
+					ownerPush: this.ownerPush,
+					now,
+					recordAndDeliver,
+				});
+				return deliveryOk;
 			}
 			if (control.kind !== "approve" && control.kind !== "deny") {
-				await reply(this.stopOwnerTurns(name), eventDigest);
-				return;
+				await runStopOwnerControl({
+					name,
+					ownerRuns: this.ownerRuns,
+					targetRefs: current.targetRefs,
+					stopRun: (ref, run) => this.stopOwnerRun(ref, run, "owner"),
+					abortUnregistered: (ref) =>
+						this.abortOwnerRun(ref, name, { reason: "owner channel owner", ordinaryWork: "cancel" }),
+					flushRevocations: (refs) => this.deps.ownerDelivery?.flushRevocations?.(refs) ?? true,
+					recordAndDeliver,
+				});
+				return deliveryOk;
 			}
-			// The approval turn's ref is fixed before the decision: the gate binds the approval to it.
-			const ref = digest(`${name}:approval:${control.draftId}:${eventDigest}`).slice(0, 24);
-			const by: OwnerDecisionBy = { channel: name, senderDigest, ref, eventDigest };
-			let handle: OwnerChannelControl | undefined;
-			try {
-				handle = this.deps.ownerControl?.();
-			} catch {
-				handle = undefined;
-			}
-			const batches = this.journal(name).read().result.batches;
-			const result = decideOwnerDraft(control, {
-				channel: name,
-				control: handle,
-				by,
-				terminalOnlyClasses: policy.ownerTerminalOnlyClasses,
-				openerOf: (ref) => ownerBatchesByRef(batches, ref).get(ref)?.senderDigest,
+			const ownerSession = this.deps.getOwnerSessionManager?.() ?? this.deps.getSessionManager();
+			const isShuttingDown = () => !this.started || this.deps.away?.isShuttingDown?.() === true;
+			const makeApprovalBatch = (
+				ref: string,
+				draftId: string,
+				at: number,
+				run: { readonly ownerSessionId?: string; readonly metered?: boolean },
+				holder: ExpectedChannelHolder,
+			) =>
+				buildApprovalBatchRecord(
+					this.acceptedBatch(name, ref, event, [eventDigest], true, at, run, holder.gen),
+					senderDigest,
+					draftId,
+					!ownerDollarsApply(this.ownerQuota(policy)) && !run.metered,
+					holder.acceptanceId,
+				);
+			({ keepLocked } = await runDraftOwnerControl({
+				...replyBase,
+				control,
+				senderDigest,
+				policy,
+				away: Boolean(this.deps.away),
+				ownerSession,
+				ownerRuns: this.ownerRuns,
+				ownerDelivery: this.deps.ownerDelivery,
+				handle: this.readOwnerControl(),
 				presentedAt: (draftId) => this.ownerPush.presentedAt(name, draftId, event.conversationKey),
-				receivedAt: event.receivedAt,
-				// The approval's reply is English (`decideOwnerDraft`), so is the refusal it names.
-				turnRefusal: () =>
-					this.ownerTurnRefusal(name, policy, this.journal(name).read().result, this.now())?.(englishText()),
-				approvalRunning: (draftId) =>
-					this.journal(name)
-						.read()
-						.result.batches.some((batch) => batch.approval === draftId && batch.state === "accepted"),
-			});
-			// An approval's reply waits for its turn: the delivery is started first and answers whether a turn runs it.
-			if (result.approved)
-				this.deliverOwnerApproval(name, policy, result.approved, by, event, eventDigest, result.reply);
-			else await reply(result.reply, eventDigest);
+				turnRefusal: () => this.ownerTurnRefusal(name, policy, journal.read().result, this.now())?.(englishText()),
+				makeAcceptedBatch: (ref, now, run) => makeApprovalBatch(ref, control.draftId, now, run, expectedHolder),
+				deliverApproval: (view, by, onFinish, attemptHolder) =>
+					deliverOwnerApprovalBatch({
+						name,
+						policy,
+						journal,
+						sessionId: this.sessionId(),
+						expectedHolder: attemptHolder,
+						view,
+						by,
+						live: this.ownerLive(name, by.senderDigest, policy),
+						holdsJournal: () => this.holdsJournal(name, attemptHolder),
+						isShuttingDown,
+						now: () => this.now(),
+						makeBatch: (at, run) => makeApprovalBatch(by.ref, view.id, at, run, attemptHolder),
+						deliverTurn: (origin, text, live, onAccepted, onCommitted) =>
+							this.deliverOwnerTurn(name, origin, text, live, view, onAccepted, onCommitted, attemptHolder),
+						warn: this.deps.warn,
+						onFinish: trackPendingApprovalCallback(
+							this.pendingApprovalDigests,
+							name,
+							eventDigest,
+							onFinish,
+							journal.path,
+							attemptHolder,
+						),
+					}),
+				endOwnerRun: (ref) => this.endOwnerRun(ref),
+				settleDropped: (ref) => {
+					if (!sessionHoldsTurnRef(ownerSession, ref)) this.settleBatch(name, ref, "unanswered", 0, undefined);
+					this.endOwnerRun(ref);
+				},
+				isStillHeld: () =>
+					!this.deps.away?.isShuttingDown?.() &&
+					this.holdsJournal(name, expectedHolder) &&
+					(this.deps.getOwnerSessionManager?.()?.getSessionId?.() ?? this.sessionId()) === currentOwnerSid &&
+					isOwnerAuthorized(),
+				isShuttingDown,
+				recordAndDeliver,
+				onReplyWriteFailed: (reply, error) => {
+					if (error !== undefined)
+						this.deps.warn(`Channel ${name}: deferred control reply could not be saved (${errText(error)}).`);
+					this.parkRecovery(undefined, reply);
+				},
+				onReleaseLock: () => this.runningControls.delete(controlKey),
+			}));
+			return deliveryOk;
 		} catch (error) {
-			this.deps.warn(
-				`Channel ${name}: an owner control word was not carried out (${error instanceof Error ? error.message : String(error)}).`,
-			);
+			this.deps.warn(`Channel ${name}: an owner control word was not carried out (${errText(error)}).`);
+			this.armFaultWake();
+			return false;
+		} finally {
+			if (!keepLocked) this.runningControls.delete(controlKey);
 		}
-	}
-
-	/**
-	 * The approval turn of one draft: its own owner batch, recorded once accepted, and then `approvedReply` to the chat;
-	 * a refusal lapses the approval and the chat is told so instead.
-	 */
-	private deliverOwnerApproval(
-		name: string,
-		policy: ResolvedChannelPolicy,
-		view: OwnerDraftView,
-		by: OwnerDecisionBy,
-		event: InboundChannelEvent,
-		eventDigest: string,
-		approvedReply: string,
-	): void {
-		const sessionId = this.sessionId();
-		const provider = this.registry.getChannel(name);
-		// The approval run re-issues the held call, so it runs under the channel's authority mode as the policy reads now.
-		const origin: OwnerChannelOrigin = {
-			channel: by.channel,
-			senderDigest: by.senderDigest,
-			ref: by.ref,
-			...(policy.ownerFullAuthority ? { full: true } : {}),
-		};
-		const reply = (text: string) => {
-			if (provider) void sendOwnerControlReply(this.deps.warn, name, provider, event, eventDigest, text);
-		};
-		this.deliverOwnerTurn(
-			name,
-			origin,
-			approvalTurnText(name, view),
-			this.ownerLive(name, by.senderDigest, policy),
-			view,
-			(accepted, run) => {
-				if (!accepted) {
-					reply(
-						`No turn started for draft ${view.id}; the approval lapsed. Send approve ${view.id} to try once more while it is held.`,
-					);
-					return false;
-				}
-				const now = this.now();
-				const batch: ChannelBatchRecord = {
-					...this.acceptedBatch(by.ref, sessionId, event, [eventDigest], true, now, run),
-					senderDigest: by.senderDigest,
-					approval: view.id,
-					...(ownerDollarsApply(this.ownerQuota(policy)) || run.metered ? {} : { quota: true as const }),
-				};
-				try {
-					this.journal(name).update(now, (state) => {
-						if (!state.batches.some((existing) => existing.id === batch.id)) state.batches.push(batch);
-					});
-				} catch (error) {
-					this.deps.warn(
-						`Channel ${name}: an approval turn was not recorded (${error instanceof Error ? error.message : String(error)}); its answer is not routed.`,
-					);
-				}
-				reply(approvedReply);
-				return true;
-			},
-		);
-	}
-
-	/** The `status` reply (`ownerStatusReply`), and the held drafts not yet shown to this chat that it presents again. */
-	private ownerStatus(
-		name: string,
-		policy: ResolvedChannelPolicy,
-		event: InboundChannelEvent,
-		senderDigest: string,
-	): { readonly reply: string; readonly present: readonly OwnerDraftView[] } {
-		const now = this.now();
-		const state = this.journal(name).read().result;
-		const quota = this.ownerQuota(policy);
-		const { conversationKey } = event;
-		const details = readOwnerControlStatus(this.deps, name, state, event, senderDigest);
-		const shown = (view: OwnerDraftView) => this.ownerPush.presentedAt(name, view.id, conversationKey) !== undefined;
-		const facts = {
-			...details,
-			room: ownerRoom(name, state, policy, now, !ownerDollarsApply(quota)),
-			refusal: this.ownerTurnRefusal(name, policy, state, now),
-			quota,
-			running: [...this.ownerRuns.values()].some((run) => run.name === name && run.accepted && !run.stopped),
-			waiting: state.pending.filter((entry) => entry.owner === true && entry.conversationKey === conversationKey)
-				.length,
-			drafts: details.drafts.map((view) => ({ id: view.id, classes: view.classes, shown: shown(view) })),
-			suppressed: this.ownerPush.takeSuppressed(name),
-		};
-		return {
-			reply: ownerStatusReply(name, policy, facts, MAX_STATUS_DRAFTS),
-			present: details.drafts.filter((view) => !shown(view)).slice(0, MAX_STATUS_PRESENTATIONS),
-		};
-	}
-
-	/** `stop`: abort the channel's running owner turns. */
-	private stopOwnerTurns(name: string): string {
-		let stopped = 0;
-		for (const [ref, run] of this.ownerRuns)
-			if (run.name === name && run.accepted && !run.stopped) {
-				this.stopOwnerRun(ref, run, "owner");
-				stopped++;
-			}
-		return stopped > 0 ? "Stopped the running turn." : "No turn is running.";
 	}
 
 	/** The pending reply drafts of every channel with an explicit policy. */
 	listDrafts(): ChannelDraftView[] {
-		const views: ChannelDraftView[] = [];
-		for (const [name] of explicitChannels(this.deps.getChannelPolicies())) {
-			for (const draft of this.journal(name).read().result.drafts)
-				if (isDraftOpen(draft))
-					views.push({
-						id: draft.id,
-						channel: name,
-						reason: draft.reason,
-						createdAt: new Date(draft.createdAt).toISOString(),
-						text: draft.text,
-						status: draft.state === "pending" ? "waiting" : sendInFlight(draft) ? "sending" : "unknown",
-					});
-		}
-		return views;
+		return explicitChannels(this.deps.getChannelPolicies()).flatMap(([name]) =>
+			projectChannelDraftViews(name, this.journal(name).read().result, sendInFlight),
+		);
 	}
 
 	/** Verified senders held in the last 24 hours whose id the owner notice could not name, because the sender chose it. */
 	listHeldSenders(): ChannelHeldSenderView[] {
 		const now = this.now();
-		const views: ChannelHeldSenderView[] = [];
-		for (const [name, policy] of explicitChannels(this.deps.getChannelPolicies())) {
-			const normalize = this.registry.getChannel(name)?.senderIds?.normalize ?? ((id: string) => id);
-			const allowed = new Set([...policy.allowedSenders, ...policy.ownerSenders].map(normalize));
-			// A sender the owner has added since is no longer held.
-			for (const entry of this.journal(name).read().result.onboarding)
-				if (entry.id !== undefined && now - entry.at < DAY_MS && !allowed.has(normalize(entry.id)))
-					views.push({ channel: name, id: entry.id, heldAt: new Date(entry.at).toISOString() });
-		}
-		return views;
+		return explicitChannels(this.deps.getChannelPolicies()).flatMap(([name, policy]) =>
+			projectHeldSenderViews(name, policy, this.journal(name).read().result, this.registry.getChannel(name), now),
+		);
 	}
 
-	/**
-	 * What each channel with an explicit policy has used of its daily bounds and holds undelivered, from its journal.
-	 * Reads only, and carries no third party's text.
-	 */
+	/** Daily bound usage and undelivered state across explicit channels (read-only, no third-party text). */
 	readJournalSummaries(): ChannelJournalSummary[] {
-		const now = this.now();
-		const sessionId = this.sessionId();
-		return explicitChannels(this.deps.getChannelPolicies()).map(([name, policy]) => {
-			const state = this.journal(name).read().result;
-			const usage = channelDayUsage(state, now);
-			const quota = policy.ownerSenders.length > 0 ? this.ownerQuota(policy) : undefined;
-			return {
-				name,
-				wakes: { used: usage.wakes, max: policy.maxWakesPerDay },
-				spendUsd: { used: usage.usd, max: policy.maxUsdPerDay },
-				pendingMessages: state.pending.length,
-				pendingDrafts: state.drafts.filter(isDraftOpen).length,
-				heldTotal: state.heldTotal,
-				gaps: state.gaps.length,
-				servedBy: channelServedBy(state.holder, sessionId),
-				awayDrafts: state.drafts.filter((draft) => draft.away === true && isDraftOpen(draft)).length,
-				...(quota
-					? {
-							ownerSpendUsd: {
-								used: ownerRoom(name, state, policy, now, !ownerDollarsApply(quota)).usedUsd,
-								max: policy.ownerMaxUsdPerDay,
-							},
-							...(quota.kind === "room" ? { ownerQuotaUsedPercent: quota.usedPercent } : {}),
-						}
-					: {}),
-				...(policy.ownerSenders.length > 0 && policy.ownerFullAuthority
-					? { ownerFullAuthority: true as const }
-					: {}),
-			};
-		});
+		return collectChannelJournalSummaries(
+			this.deps.getChannelPolicies(),
+			explicitChannels,
+			(name) => this.journal(name).read().result,
+			(policy) => this.ownerQuota(policy),
+			this.sessionId(),
+			this.now(),
+		);
 	}
 
-	/**
-	 * Send a pending draft to the address its conversation came from, or dismiss it. Throws a plain reason.
-	 *
-	 * At most once: the draft is claimed in the journal (`sending`, under the journal's lock, only while it is still open
-	 * and no live send holds it) before anything is sent, and the outcome is recorded after. A second settle finds the
-	 * claim and is refused; a crash between the claim and the record leaves the claim, which reads as an unknown outcome
-	 * (the message may have reached its conversation) and is never sent again unless the owner sends it again after
-	 * seeing that. A send that fails with a transport error gives the claim back, as a failed reply stays a draft.
-	 */
+	/** Claim an open draft (`sending`) and send or dismiss it at-most-once; failed transport releases the claim. */
 	async settleDraft(id: string, action: "send" | "dismiss"): Promise<string> {
-		const found = this.listDrafts().find((draft) => draft.id === id);
-		if (!found) throw new Error(`No pending reply draft ${id}.`);
-		const name = found.channel;
-		let send: { readonly provider: ChannelProvider; readonly parts: readonly string[] } | undefined;
-		if (action === "send") {
-			const provider = this.registry.getChannel(name);
-			if (!provider || this.runtime(name).state === "stopped" || !this.runtime(name).holding)
-				throw new Error(`Channel ${name} is not running in this session; the draft is kept.`);
-			const formatted = formatChannelReply(found.text, provider.capabilities);
-			if (!formatted.ok)
-				throw new Error(`The draft cannot be sent: it is ${formatted.reason.replaceAll("_", " ")}.`);
-			send = { provider, parts: formatted.parts };
-		}
-		if (!send) {
-			const claim = this.claimDraft(name, id, action);
-			harnessLog.info("channels", "a draft was dismissed", {
-				channel: name,
-				draft: id,
-				interrupted: claim.interrupted,
-			});
-			this.scheduleWork();
-			return `Dismissed draft ${id}.`;
-		}
-		const { provider, parts } = send;
-		const run = await claimThenEffect({
-			claim: () => {
-				const claim = this.claimDraft(name, id, "send");
-				harnessLog.info("channels", "a draft send was claimed", {
-					channel: name,
-					draft: id,
-					repeatsInterrupted: claim.interrupted,
-				});
-				return claim;
-			},
-			effect: (claim) =>
-				sendReplyParts(
-					provider,
-					{ conversationKey: claim.draft.conversationKey, address: claim.draft.address, id: claim.draft.batchId },
-					parts,
-					claim.draft.deliveredParts,
-					(digests) =>
-						this.journal(name).update(this.now(), (state) => {
-							const entry = state.drafts.find((candidate) => candidate.id === id);
-							if (entry?.state === "sending" && entry.sendingBy?.at === claim.draft.sendingBy?.at)
-								entry.deliveredParts = [...digests];
-						}),
-				),
-			release: (claim) => {
-				harnessLog.warn("channels", "a draft send failed; the draft is kept", { channel: name, draft: id });
-				this.journal(name).update(this.now(), (state) => {
-					const entry = state.drafts.find((candidate) => candidate.id === id);
-					// Only this settle's own claim is given back.
-					if (entry?.state !== "sending" || entry.sendingBy?.at !== claim.draft.sendingBy?.at) return;
-					if (claim.previous) entry.sendingBy = claim.previous;
-					else {
-						entry.state = "pending";
-						delete entry.sendingBy;
-					}
-				});
-			},
-			onReleaseFailed: (error) => {
-				this.deps.warn(
-					`Channel ${name}: draft ${id} could not be released after a failed send (${error instanceof Error ? error.message : String(error)}); it shows as an unknown outcome.`,
-				);
-			},
-			settle: () => {
-				this.journal(name).update(this.now(), (state) => {
-					const entry = state.drafts.find((candidate) => candidate.id === id);
-					if (entry?.state !== "sending") return;
-					entry.state = "sent";
-					entry.settledAt = this.now();
-					delete entry.sendingBy;
-				});
-			},
+		return settleChannelDraft({
+			id,
+			action,
+			listDrafts: () => this.listDrafts(),
+			getRuntime: (name) => this.runtime(name),
+			getProvider: (name) => this.registry.getChannel(name),
+			journal: (name) => this.journal(name),
+			sessionId: () => this.sessionId(),
+			expectedHolder: (name) => this.expectedHolder(name),
+			holdsJournal: (name, expected) => this.holdsJournal(name, expected),
+			isDisposed: () => this.deps.isDisposed(),
+			isShuttingDown: () => !this.started || this.deps.away?.isShuttingDown?.() === true,
+			now: () => this.now(),
+			warn: this.deps.warn,
+			scheduleWork: () => this.scheduleWork(),
 		});
-		// claimDraft refuses by throwing and the claim above always returns a claim, so no skip can reach this point.
-		if (run.kind === "skipped") throw new Error(`Draft ${id} was not claimed for sending.`);
-		if (run.kind === "settle_unrecorded") {
-			// Sent, but the journal kept the claim: it will read as an unknown outcome until the owner settles it.
-			harnessLog.warn("channels", "a draft was sent but its outcome was not recorded", { channel: name, draft: id });
-			return `Sent draft ${id} to its conversation on ${name}, but the journal could not record it (${run.error instanceof Error ? run.error.message : String(run.error)}); the draft will show as an unknown outcome. Dismiss it after checking the conversation.`;
-		}
-		harnessLog.info("channels", "a draft was sent", { channel: name, draft: id, parts: parts.length });
-		this.scheduleWork();
-		return `Sent draft ${id} to its conversation on ${name}.`;
-	}
-
-	/**
-	 * Claim an open draft for `action` in one journal update: a dismiss settles it, a send marks it `sending` by this
-	 * session and process. Refused when the draft is gone or another live send holds it. `interrupted` is whether an
-	 * earlier send's claim was found whose session ended (its outcome unknown); `previous` is that claim.
-	 */
-	private claimDraft(
-		name: string,
-		id: string,
-		action: "send" | "dismiss",
-	): { draft: ChannelDraftRecord; interrupted: boolean; previous: ChannelDraftRecord["sendingBy"] } {
-		const now = this.now();
-		const claimed = this.journal(name).update(now, (state) => {
-			const entry = state.drafts.find((candidate) => candidate.id === id && isDraftOpen(candidate));
-			if (!entry) return "gone" as const;
-			if (sendInFlight(entry)) return "busy" as const;
-			const previous = entry.sendingBy;
-			const interrupted = entry.state === "sending";
-			if (action === "dismiss") {
-				entry.state = "dismissed";
-				entry.settledAt = now;
-				delete entry.sendingBy;
-			} else {
-				entry.state = "sending";
-				entry.sendingBy = { sessionId: this.sessionId(), pid: process.pid, at: now };
-			}
-			return { draft: { ...entry }, interrupted, previous };
-		}).result;
-		if (claimed === "gone") throw new Error(`No pending reply draft ${id}.`);
-		if (claimed === "busy")
-			throw new Error(`Draft ${id} is being sent right now; its outcome is recorded when that send ends.`);
-		return claimed;
 	}
 }

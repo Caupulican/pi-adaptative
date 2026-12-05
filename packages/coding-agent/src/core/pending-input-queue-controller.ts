@@ -242,6 +242,7 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this.deps = deps;
 		registerSteerParticipant(this);
 		deps.ownerInputs.onDelivered(({ id }) => this._delivered(id));
+		deps.ownerInputs.onUndelivered?.((id, end) => end.state === "refused" && this._delivered(id, true));
 	}
 
 	/** The foreground owner hands this queue's admitted input to runs from here on (`ForegroundRecoveryController.bindInput`). */
@@ -880,14 +881,16 @@ export class PendingInputQueueController implements ForegroundInputPort {
 	 * The delivered event (the ledger's): the user entry of this input is persisted. A run read it, or its own turn sent it;
 	 * either way it leaves the durable record now. What its delivery decides runs in the ledger. No other point delivers.
 	 */
-	private _delivered(inputId: OwnerInputId): void {
+	private _delivered(inputId: OwnerInputId, includeQueued = false): void {
 		this._leavePreparing(inputId, true);
-		for (const entries of [this._awaitingPersistence, this._owned]) {
+		const lists = [this._awaitingPersistence, this._owned];
+		if (includeQueued) lists.push(this._steering, this._followUp);
+		for (const entries of lists) {
 			const index = entries.findIndex((entry) => entry.inputId === inputId);
 			if (index === -1) continue;
-			entries.splice(index, 1);
-			this._changed();
-			return;
+			const [entry] = entries.splice(index, 1);
+			if (includeQueued) entry?.abort.abort(PENDING_INPUT_WITHDRAWN);
+			return void this._changed();
 		}
 	}
 
@@ -1247,14 +1250,12 @@ export class PendingInputQueueController implements ForegroundInputPort {
 	 * Extension commands stay queued: they execute against the session, not as prompt text.
 	 */
 	takeMessages(): { steering: QueuedInput[]; followUp: QueuedInput[] } {
-		const taken = {
-			steering: this._takeEntries("steer", "taken back", true),
-			followUp: this._takeEntries("followUp", "taken back", true),
-		};
+		const steering = this._takeEntries("steer", "taken back", true);
+		const followUp = this._takeEntries("followUp", "taken back", true);
 		this._changed();
 		// A steer taken back while its admission was undecided ends that decision: its waiter wakes now, not at the deadline.
 		this._notifySteerDecision();
-		return taken;
+		return { steering, followUp };
 	}
 
 	/** Take every queued input with its images, and every queued extension command, emptying all queues. */
@@ -1266,15 +1267,13 @@ export class PendingInputQueueController implements ForegroundInputPort {
 
 	/** Clear all three queues (each input's exact message withdrawn from the agent's queue) and return what was cleared. */
 	clear(): PendingQueueSnapshot {
-		const result = {
-			steering: this._takeEntries("steer", "cleared").map((input) => input.text),
-			followUp: this._takeEntries("followUp", "cleared").map((input) => input.text),
-			commands: [...this.getCommands()],
-		};
+		const steering = this._takeEntries("steer", "cleared").map((input) => input.text);
+		const followUp = this._takeEntries("followUp", "cleared").map((input) => input.text);
+		const commands = [...this.getCommands()];
 		this._queuedExtensionCommands = [];
 		this._changed();
 		this._notifySteerDecision();
-		return result;
+		return { steering, followUp, commands };
 	}
 
 	/**

@@ -1,4 +1,23 @@
 import { clampThinkingLevel } from "../model-capabilities.ts";
+import {
+	assertProviderTransportAuthorized,
+	isProviderRequestGuardError,
+	markProviderTransportPreWire,
+	markProviderTransportWireSent,
+	noteRecoveredProviderApiKey,
+	probeProviderTransportAuthorityRefusal,
+	propagateProviderTransportGuard,
+	unwrapProviderRequestGuardError,
+	wasProviderTransportWireSent,
+} from "../provider-request-guard.ts";
+
+export {
+	assertProviderTransportAuthorized,
+	markProviderTransportPreWire,
+	propagateProviderTransportGuard,
+	unwrapProviderRequestGuardError,
+};
+
 import type {
 	Api,
 	AssistantMessage,
@@ -22,6 +41,13 @@ import {
 	type ProviderRetryTelemetry,
 } from "../utils/provider-retry.ts";
 import { buildBaseOptions } from "./simple-options.ts";
+
+export class RequestAuthorityRefusedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "RequestAuthorityRefusedError";
+	}
+}
 
 type ProviderRequestOptions = Pick<StreamOptions | ImagesOptions, "signal" | "timeoutMs">;
 type ProviderRetrySource = Pick<StreamOptions | ImagesOptions, "signal" | "maxRetries" | "maxRetryDelayMs"> & {
@@ -162,6 +188,206 @@ export function completeAssistantStream(
 	stream.end();
 }
 
+export function prepareProviderWireSend(options: StreamOptions | undefined, onWireSend?: () => void): void {
+	options?.signal?.throwIfAborted();
+	assertProviderTransportAuthorized(options);
+	markProviderTransportWireSent(options);
+	onWireSend?.();
+}
+
+export function wrapProviderWireFetch(options: StreamOptions | undefined, baseFetch?: typeof fetch): typeof fetch {
+	const targetFetch = baseFetch ?? globalThis.fetch;
+	return (input, init) => {
+		const requestSignal =
+			init && "signal" in init && init.signal !== undefined
+				? init.signal
+				: typeof Request !== "undefined" && input instanceof Request
+					? input.signal
+					: undefined;
+		requestSignal?.throwIfAborted();
+		prepareProviderWireSend(options);
+		return targetFetch(input, init);
+	};
+}
+
+const HTTP_HEADER_NAME = /^[\^_`a-zA-Z\-0-9!#$%&'*+.|~]+$/;
+const INVALID_HTTP_HEADER_VALUE = /[^\t\x20-\x7e\x80-\xff]/;
+const HTTP2_CONNECTION_HEADERS = new Set([
+	"connection",
+	"upgrade",
+	"keep-alive",
+	"proxy-connection",
+	"transfer-encoding",
+	"http2-settings",
+]);
+const HTTP2_SINGLETON_HEADERS = new Set([
+	"access-control-allow-credentials",
+	"access-control-max-age",
+	"access-control-request-method",
+	"age",
+	"authorization",
+	"content-encoding",
+	"content-language",
+	"content-length",
+	"content-location",
+	"content-md5",
+	"content-range",
+	"content-type",
+	"date",
+	"dnt",
+	"etag",
+	"expires",
+	"from",
+	"host",
+	"if-match",
+	"if-modified-since",
+	"if-none-match",
+	"if-range",
+	"if-unmodified-since",
+	"last-modified",
+	"location",
+	"max-forwards",
+	"proxy-authorization",
+	"range",
+	"referer",
+	"retry-after",
+	"tk",
+	"upgrade-insecure-requests",
+	"user-agent",
+	"x-content-type-options",
+]);
+
+function assertValidHttpHeaders(headers: unknown, isHttp2: boolean): void {
+	if (!headers || typeof headers !== "object") return;
+	const seenSingletons = isHttp2 ? new Set<string>() : undefined;
+	for (const [name, rawValue] of Object.entries(headers as Record<string, unknown>)) {
+		if (!HTTP_HEADER_NAME.test(name)) {
+			throw new TypeError(`Header name must be a valid HTTP token [${name}]`);
+		}
+		const lowerName = isHttp2 ? name.toLowerCase() : undefined;
+		if (lowerName !== undefined && HTTP2_CONNECTION_HEADERS.has(lowerName)) {
+			throw new TypeError(`Connection-specific header [${name}] is forbidden in HTTP/2`);
+		}
+		const values = Array.isArray(rawValue) ? rawValue : [rawValue];
+		const definedTexts: string[] = [];
+		for (const item of values) {
+			if (item === undefined) continue;
+			const text =
+				typeof item === "string"
+					? item
+					: typeof item === "number" || typeof item === "boolean"
+						? String(item)
+						: undefined;
+			if (text === undefined || INVALID_HTTP_HEADER_VALUE.test(text)) {
+				throw new TypeError(`Invalid character in header content ["${name}"]`);
+			}
+			if (lowerName === "te" && text !== "trailers") {
+				throw new TypeError(`Invalid HTTP/2 TE header value ["${text}"]`);
+			}
+			definedTexts.push(text);
+		}
+		if (lowerName !== undefined && HTTP2_SINGLETON_HEADERS.has(lowerName) && definedTexts.length > 0) {
+			if (seenSingletons!.has(lowerName) || definedTexts.length > 1) {
+				throw new TypeError(`Header "${name}" cannot appear more than once in HTTP/2`);
+			}
+			seenSingletons!.add(lowerName);
+		}
+	}
+}
+
+interface SmithyHandlerConfig {
+	httpAgent?: unknown;
+	httpAgentProvider?: () => Promise<unknown>;
+	disableConcurrentStreams?: boolean;
+	maxConcurrentStreams?: number;
+	nodeHttp2ConnectOptions?: unknown;
+}
+
+interface SmithyHandlerTarget {
+	config?: SmithyHandlerConfig | null;
+	configProvider?: Promise<SmithyHandlerConfig> | null;
+	connectionManager?: {
+		setDisableConcurrentStreams?: (value: boolean) => void;
+		setMaxConcurrentStreams?: (value: number) => void;
+		setNodeHttp2ConnectOptions?: (value: unknown) => void;
+	};
+	handle: (request: { protocol?: string }, handlerOptions?: { abortSignal?: AbortSignal }) => Promise<unknown>;
+}
+
+export function wrapSmithyWireSendHandler<THandler extends object>(
+	handler: THandler,
+	options: StreamOptions | undefined,
+): THandler {
+	const raw = handler as Partial<SmithyHandlerTarget>;
+	if (typeof raw.handle !== "function") return handler;
+	return new Proxy(handler, {
+		get(target, prop) {
+			if (prop === "handle") {
+				return async (request: { protocol?: string }, handlerOptions?: { abortSignal?: AbortSignal }) => {
+					handlerOptions?.abortSignal?.throwIfAborted();
+					assertProviderTransportAuthorized(options);
+					const smithy = target as unknown as SmithyHandlerTarget;
+					if (smithy.config == null && smithy.configProvider != null) {
+						const resolved = await smithy.configProvider;
+						if (smithy.connectionManager) {
+							smithy.connectionManager.setDisableConcurrentStreams?.(resolved.disableConcurrentStreams ?? false);
+							if (resolved.maxConcurrentStreams) {
+								smithy.connectionManager.setMaxConcurrentStreams?.(resolved.maxConcurrentStreams);
+							}
+							if (resolved.nodeHttp2ConnectOptions) {
+								smithy.connectionManager.setNodeHttp2ConnectOptions?.(resolved.nodeHttp2ConnectOptions);
+							}
+						}
+						if (
+							request?.protocol !== "https:" &&
+							!resolved.httpAgent &&
+							typeof resolved.httpAgentProvider === "function"
+						) {
+							resolved.httpAgent = await resolved.httpAgentProvider();
+						}
+						smithy.config = resolved;
+					} else if (
+						smithy.config &&
+						request?.protocol !== "https:" &&
+						!smithy.config.httpAgent &&
+						typeof smithy.config.httpAgentProvider === "function"
+					) {
+						smithy.config.httpAgent = await smithy.config.httpAgentProvider();
+					}
+					handlerOptions?.abortSignal?.throwIfAborted();
+					if (request && typeof request === "object" && "headers" in request) {
+						assertValidHttpHeaders((request as { headers?: unknown }).headers, Boolean(smithy.connectionManager));
+					}
+					prepareProviderWireSend(options);
+					return smithy.handle.call(target, request, handlerOptions);
+				};
+			}
+			const value = Reflect.get(target, prop, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
+
+const SDK_HOOK_NAMES = ["prepareOptions", "buildRequest", "prepareRequest"] as const;
+
+export function wrapSdkClientWireFetch<TClient extends object>(
+	client: TClient,
+	options: StreamOptions | undefined,
+): { readonly client: TClient; readonly wrapped: boolean } {
+	const sdk = client as TClient & {
+		fetch?: typeof fetch;
+		withOptions?: (overrides: { fetch: typeof fetch }) => TClient;
+	};
+	if (typeof sdk.withOptions !== "function") return { client, wrapped: false };
+	const baseFetch = typeof sdk.fetch === "function" ? sdk.fetch : undefined;
+	const wrappedClient = sdk.withOptions({ fetch: wrapProviderWireFetch(options, baseFetch) });
+	for (const hook of SDK_HOOK_NAMES) {
+		const descriptor = Object.getOwnPropertyDescriptor(client, hook);
+		if (descriptor) Object.defineProperty(wrappedClient, hook, descriptor);
+	}
+	return { client: wrappedClient, wrapped: true };
+}
+
 export function terminateAssistantStreamWithError(
 	stream: AssistantMessageEventStream,
 	output: AssistantMessage,
@@ -170,6 +396,7 @@ export function terminateAssistantStreamWithError(
 	options: {
 		formatError: (error: unknown) => string;
 		scratchFields?: readonly StreamingScratchField[];
+		requestOptions?: StreamOptions;
 	},
 ): void {
 	if (options.scratchFields) {
@@ -182,9 +409,23 @@ export function terminateAssistantStreamWithError(
 		completeAssistantStream(stream, output);
 		return;
 	}
-	output.stopReason = signal?.aborted ? "aborted" : "error";
+	const wireSent = wasProviderTransportWireSent(options.requestOptions);
+	const refusal = wireSent
+		? undefined
+		: error instanceof RequestAuthorityRefusedError
+			? error
+			: signal?.aborted === true
+				? probeProviderTransportAuthorityRefusal(options.requestOptions)
+				: undefined;
+	const aborted = signal?.aborted === true || error instanceof RequestAuthorityRefusedError || refusal !== undefined;
+	output.stopReason = aborted ? "aborted" : "error";
 	const formattedError = options.formatError(error);
-	output.errorMessage = signal?.aborted ? formattedError : appendProviderRetryDirective(formattedError, error);
+	output.errorMessage = refusal
+		? refusal.message
+		: aborted
+			? formattedError
+			: appendProviderRetryDirective(formattedError, error);
+	if (refusal) appendAssistantMessageDiagnostic(output, { type: "authority_refused", timestamp: Date.now() });
 	stream.push({ type: "error", reason: output.stopReason, error: output });
 	stream.end();
 }
@@ -218,18 +459,32 @@ export async function executeWithAuthRecovery<T>(
 	providerId: string,
 	options: StreamOptions | undefined,
 	operation: (replacementKey?: string) => Promise<T>,
+	behavior?: { readonly preserveTransportWireState?: boolean },
 ): Promise<T> {
 	try {
 		return await operation();
 	} catch (error) {
+		if (isProviderRequestGuardError(error)) throw unwrapProviderRequestGuardError(error) ?? error;
 		const status = normalizeProviderError(error).status;
 		if (status === 401 && options?.onAuthRejection) {
+			if (
+				!behavior?.preserveTransportWireState &&
+				!(
+					error &&
+					typeof error === "object" &&
+					"preInferenceDiscovery" in error &&
+					error.preInferenceDiscovery === true
+				)
+			) {
+				markProviderTransportWireSent(options);
+			}
 			const replacementKey = await options.onAuthRejection({
 				providerId,
 				status: 401,
 				attempt: 1,
 			});
 			if (replacementKey) {
+				noteRecoveredProviderApiKey(options, replacementKey);
 				return await operation(replacementKey);
 			}
 		}

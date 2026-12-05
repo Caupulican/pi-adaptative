@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Message } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { parseWorkerHostEventRecord } from "../../kernel/host-event-stamp.ts";
-import { parseTurnOriginRecord, type TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
+import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
 import {
 	type HostEventDeliveryBinding,
@@ -59,6 +59,7 @@ import {
 	INLINE_WORKER_MESSAGE_CHARS,
 	MAX_WORKER_MESSAGE_CHARS,
 	normalizeWorkerMessageContent,
+	parseThirdPartyTurnAndOwnerDirect,
 } from "./worker-agent-message-options.ts";
 import { type WorkerConversationRoots, WorkerConversationStore } from "./worker-conversation-store.ts";
 import type { WorkerDispositionAdvice, WorkerHostVerdictView } from "./worker-disposition.ts";
@@ -173,6 +174,8 @@ export interface WorkerAgentMessage {
 	 * `receiptOrigin` and excluded from replay intent. The attempt that admits the message carries it from then on.
 	 */
 	turnOrigin?: TurnOriginRecord;
+	/** Canonical host provenance: direct owner chat with a persistent bot. */
+	ownerDirect?: true;
 	/**
 	 * The delegation objective (`delegation-…`) the words belong to: the orchestrator's brief, update or answer to a leader,
 	 * or a turn a leader's own work started. Captured at acceptance like `turnOrigin`; the turn it starts is filed under it.
@@ -744,6 +747,10 @@ function requiredMailboxTimestamp(value: unknown, label: string): string {
 	return value;
 }
 
+function optionalMailboxTimestamp(value: unknown, label: string): string | undefined {
+	return value === undefined ? undefined : requiredMailboxTimestamp(value, label);
+}
+
 function transitionTimestamp(floor: string): string {
 	const current = new Date().toISOString();
 	return Date.parse(current) < Date.parse(floor) ? floor : current;
@@ -914,20 +921,16 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 		}
 		const receiptOrigin =
 			message.receiptOrigin === undefined ? undefined : workerReceiptOriginFromValue(message.receiptOrigin);
-		const turnOrigin = message.turnOrigin === undefined ? undefined : parseTurnOriginRecord(message.turnOrigin);
-		if (message.turnOrigin !== undefined && !turnOrigin?.thirdParty) {
-			throw new Error("Worker agent mailbox message carries an invalid turn origin.");
-		}
+		const { turnOrigin, ownerDirect } = parseThirdPartyTurnAndOwnerDirect(
+			message.turnOrigin,
+			message.ownerDirect,
+			"mailbox",
+		);
 		const delegationObjectiveId = parseDelegationObjectiveId(message.delegationObjectiveId);
 		const createdAt = requiredMailboxTimestamp(message.createdAt, "creation timestamp");
-		const deliveredAt =
-			message.deliveredAt === undefined
-				? undefined
-				: requiredMailboxTimestamp(message.deliveredAt, "delivery timestamp");
-		const repliedAt =
-			message.repliedAt === undefined ? undefined : requiredMailboxTimestamp(message.repliedAt, "reply timestamp");
-		const failedAt =
-			message.failedAt === undefined ? undefined : requiredMailboxTimestamp(message.failedAt, "failure timestamp");
+		const deliveredAt = optionalMailboxTimestamp(message.deliveredAt, "delivery timestamp");
+		const repliedAt = optionalMailboxTimestamp(message.repliedAt, "reply timestamp");
+		const failedAt = optionalMailboxTimestamp(message.failedAt, "failure timestamp");
 		if (deliveredAt !== undefined && Date.parse(deliveredAt) < Date.parse(createdAt)) {
 			throw new Error("Worker agent mailbox message delivery timestamp predates creation.");
 		}
@@ -961,6 +964,7 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 			...(env ? { env } : {}),
 			...(receiptOrigin ? { receiptOrigin } : {}),
 			...(turnOrigin ? { turnOrigin } : {}),
+			...(ownerDirect ? { ownerDirect: true as const } : {}),
 			...(delegationObjectiveId ? { delegationObjectiveId } : {}),
 			createdAt,
 			...(deliveredAt ? { deliveredAt } : {}),
@@ -1076,10 +1080,7 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 			) {
 				throw new Error("Worker agent mailbox contains invalid control replay receipt state.");
 			}
-			const deliveredAt =
-				receipt.deliveredAt === undefined
-					? undefined
-					: requiredMailboxTimestamp(receipt.deliveredAt, "replay delivery timestamp");
+			const deliveredAt = optionalMailboxTimestamp(receipt.deliveredAt, "replay delivery timestamp");
 			return controlReplayReceipt(
 				receipt.messageId,
 				receipt.intentDigest,
@@ -1109,11 +1110,7 @@ function parseState(candidate: unknown, parentSessionId: string, agentId: string
 			throw new Error("Worker agent mailbox contains duplicate reply replay identities.");
 		}
 		replyMessageIds.add(replyReceipt.replyMessageId);
-		return {
-			kind: "reply",
-			messageId: receipt.messageId,
-			...replyReceipt,
-		};
+		return { kind: "reply", messageId: receipt.messageId, ...replyReceipt };
 	});
 	if (replayReceipts.length > MAX_MAILBOX_REPLAY_RECEIPTS) {
 		throw new Error("Worker agent mailbox exceeds its replay receipt bound.");
@@ -1605,6 +1602,7 @@ export class WorkerAgentMailbox {
 		task?: WorkerAgentTaskMetadata;
 		receiptOrigin?: WorkerReceiptOrigin;
 		turnOrigin?: TurnOriginRecord;
+		ownerDirect?: true;
 		delegationObjectiveId?: string;
 		idempotencyKey?: string;
 		onAdmitted?: () => void;
@@ -1660,10 +1658,11 @@ export class WorkerAgentMailbox {
 		) {
 			throw new TypeError("Worker control idempotency key is invalid.");
 		}
-		const turnOrigin = input.turnOrigin === undefined ? undefined : parseTurnOriginRecord(input.turnOrigin);
-		if (input.turnOrigin !== undefined && !turnOrigin?.thirdParty) {
-			throw new TypeError("A worker control message carries only a third-party turn origin.");
-		}
+		const { turnOrigin, ownerDirect } = parseThirdPartyTurnAndOwnerDirect(
+			input.turnOrigin,
+			input.ownerDirect,
+			"enqueue",
+		);
 		const delegationObjectiveId = parseDelegationObjectiveId(input.delegationObjectiveId);
 		const message: WorkerAgentMessage = {
 			messageId:
@@ -1681,6 +1680,7 @@ export class WorkerAgentMailbox {
 			...(task ? { task } : {}),
 			...(input.receiptOrigin ? { receiptOrigin: workerReceiptOriginFromValue(input.receiptOrigin) } : {}),
 			...(turnOrigin ? { turnOrigin } : {}),
+			...(ownerDirect ? { ownerDirect: true as const } : {}),
 			...(delegationObjectiveId ? { delegationObjectiveId } : {}),
 			createdAt: new Date().toISOString(),
 		};

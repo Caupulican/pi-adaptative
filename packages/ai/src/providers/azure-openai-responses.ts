@@ -16,13 +16,17 @@ import {
 } from "./openai-responses-shared.ts";
 import {
 	applyProviderPayloadHook,
+	assertProviderTransportAuthorized,
 	beginAssistantResponseStream,
 	buildClampedSimpleOptions,
 	completeAssistantStream,
 	createAssistantMessage,
 	createProviderRetryOptions,
 	createRetryFreeRequestOptions,
+	markProviderTransportPreWire,
+	propagateProviderTransportGuard,
 	terminateAssistantStreamWithError,
+	wrapProviderWireFetch,
 } from "./provider-runtime.ts";
 
 const AZURE_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode", "azure-openai-responses"]);
@@ -45,6 +49,7 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 	context: Context,
 	options?: AzureOpenAIResponsesOptions,
 ): AssistantMessageEventStream => {
+	markProviderTransportPreWire(options);
 	const stream = new AssistantMessageEventStream();
 
 	// Start async processing
@@ -66,10 +71,10 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 				options?.onPayload,
 			);
 			const requestOptions = createRetryFreeRequestOptions(options);
-			const { data: openaiStream, response } = await retryProviderRequest(
-				() => client.responses.create(params, requestOptions).withResponse(),
-				createProviderRetryOptions(options),
-			);
+			const { data: openaiStream, response } = await retryProviderRequest(() => {
+				assertProviderTransportAuthorized(options);
+				return client.responses.create(params, requestOptions).withResponse();
+			}, createProviderRetryOptions(options));
 			await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);
 
 			await processResponsesStream(openaiStream, output, stream, model, { toolNameMap });
@@ -79,6 +84,7 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 			terminateAssistantStreamWithError(stream, output, options?.signal, error, {
 				formatError: formatAzureOpenAIError,
 				scratchFields: ["index", "partialJson"],
+				requestOptions: options,
 			});
 		}
 	})();
@@ -95,10 +101,14 @@ export const streamSimpleAzureOpenAIResponses: StreamFunction<"azure-openai-resp
 	const reasoningEffort =
 		clampedReasoning === "off" ? undefined : clampedReasoning === "ultra" ? "max" : clampedReasoning;
 
-	return streamAzureOpenAIResponses(model, context, {
-		...base,
-		reasoningEffort,
-	} satisfies AzureOpenAIResponsesOptions);
+	return streamAzureOpenAIResponses(
+		model,
+		context,
+		propagateProviderTransportGuard(options, {
+			...base,
+			reasoningEffort,
+		} satisfies AzureOpenAIResponsesOptions),
+	);
 };
 
 function createClient(model: Model<"azure-openai-responses">, apiKey: string, options?: AzureOpenAIResponsesOptions) {
@@ -116,6 +126,7 @@ function createClient(model: Model<"azure-openai-responses">, apiKey: string, op
 		dangerouslyAllowBrowser: true,
 		defaultHeaders: headers,
 		baseURL: baseUrl,
+		fetch: wrapProviderWireFetch(options),
 	});
 }
 

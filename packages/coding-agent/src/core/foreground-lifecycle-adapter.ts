@@ -88,6 +88,14 @@ export class ForegroundLifecycleAdapter {
 		observeProviderRequest?: (context: ProviderRequestSnapshotContext, deliveredNoteIds: readonly string[]) => void,
 		prewarmToolCalls?: (calls: readonly ToolCallStartContext[], signal?: AbortSignal) => void,
 		observeMessageUncertain?: (message: Message, entryId: string, publication: SessionAppendWriteIdentity) => void,
+		isRequestMetered?: (model: ProviderRequestSnapshotContext["model"]) => boolean,
+		getRequestOwnerChannel?: () =>
+			| { readonly channel: string; readonly ref: string }
+			| "none"
+			| {
+					readonly requestOwnerChannel: { readonly channel: string; readonly ref: string } | "none";
+					readonly requestGoverningOrigin?: "owner-typed" | "none";
+			  },
 	) {
 		this.agent = agent;
 		this.sessionManager = sessionManager;
@@ -104,6 +112,8 @@ export class ForegroundLifecycleAdapter {
 			...(prewarmToolCalls ? { prewarmToolCalls } : {}),
 			...(getMutationScope ? { getMutationScope } : {}),
 			...(getAnnouncer ? { getAnnouncer } : {}),
+			...(isRequestMetered ? { isRequestMetered } : {}),
+			...(getRequestOwnerChannel ? { getRequestOwnerChannel } : {}),
 		});
 	}
 
@@ -140,6 +150,10 @@ export class ForegroundLifecycleAdapter {
 
 	getPersistedMessageEntryId(message: AgentMessage): string | undefined {
 		return this.lifecycle.getPersistedMessageEntryId(message);
+	}
+
+	noteRetryOfAssistantMessage(message: AgentMessage | undefined): void {
+		this.lifecycle.noteRetryOfAssistantMessage(message);
 	}
 
 	getStartedToolKey(callId: string, toolName: string): string {
@@ -208,9 +222,13 @@ export class ForegroundLifecycleAdapter {
 		);
 	}
 
-	async appendMessageBatchAwaitable(batch: readonly SessionMessageBatchEntry[], attempt?: symbol): Promise<string[]> {
+	async appendMessageBatchAwaitable(
+		batch: readonly SessionMessageBatchEntry[],
+		attempt?: symbol,
+		beforeAdmit?: () => void,
+	): Promise<string[]> {
 		return this.publishMessageBatch(batch, attempt, (args, finish) =>
-			this.sessionManager.appendMessageBatchAwaitable(args, finish),
+			this.sessionManager.appendMessageBatchAwaitable(args, finish, beforeAdmit),
 		);
 	}
 

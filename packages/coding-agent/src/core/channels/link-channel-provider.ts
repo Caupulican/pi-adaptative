@@ -21,6 +21,7 @@ import { LinkClient, type LinkState } from "../remote/link-client.ts";
 import { linkContextFor, reportJoinState } from "../remote/link-context.ts";
 import { MAX_MESSAGE_CHARS } from "../remote/protocol.ts";
 import { listJoins, loadIdentity, loadLinkSettings } from "../remote/registry.ts";
+import { assertChannelSendAuthorized } from "./channel-transport.ts";
 
 export const LINK_CHANNEL = "link";
 
@@ -67,14 +68,16 @@ export class LinkChannelProvider implements ChannelProvider {
 						this.publish();
 					},
 					message: (hubId, _hubName, id, text) => {
-						void onInbound({
-							conversationKey: `link:${hubId}`,
-							text,
-							eventId: id,
-							sender: { id: join.hubName, label: join.hubName, verified: true },
-							address: `${join.address}|${id}`,
-							kind: "message",
-						});
+						void Promise.resolve(
+							onInbound({
+								conversationKey: `link:${hubId}`,
+								text,
+								eventId: id,
+								sender: { id: join.hubName, label: join.hubName, verified: true },
+								address: `${join.address}|${id}`,
+								kind: "message",
+							}),
+						).catch(() => {});
 					},
 				},
 			});
@@ -84,6 +87,7 @@ export class LinkChannelProvider implements ChannelProvider {
 	}
 
 	send(message: ChannelMessage): void {
+		assertChannelSendAuthorized("link", message.authorize);
 		const [address, id] = (message.address ?? "").split("|");
 		const client = address === undefined ? undefined : this.clients.get(address);
 		if (!client || !id) throw new Error("the answer has no hub to go to");

@@ -155,6 +155,7 @@ export class RunToolManifests {
 		if (authority !== run.authority) run.authorityChanged = true;
 		run.authority = authority;
 		if (origin) run.origin = origin.k;
+		else delete run.origin;
 	}
 
 	/**

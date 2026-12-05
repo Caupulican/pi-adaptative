@@ -214,6 +214,12 @@ export interface RequestSnapshotEntry extends SessionEntryBase {
 	toolSchemaDisclosureExpansion?: true;
 	/** How many provider messages the request carried. */
 	messageCount?: number;
+	/** Whether the request used metered (API) billing rather than a subscription at admission time. */
+	metered?: boolean;
+	/** Authoritative owner-channel scope governing this request at dispatch (`"none"` for non-channel runs). */
+	requestOwnerChannel?: { readonly channel: string; readonly ref: string } | "none";
+	/** Authoritative non-channel governing origin at dispatch (`"owner-typed"` or `"none"` when `requestOwnerChannel === "none"`). */
+	requestGoverningOrigin?: "owner-typed" | "none";
 }
 
 export type ProviderRequestOutcome = "completed" | "aborted" | "error" | "interrupted";

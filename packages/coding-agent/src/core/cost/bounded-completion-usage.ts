@@ -73,6 +73,10 @@ export class BoundedCompletionUsage implements ProviderResponseObserver {
 		this.responses.assertHealthy();
 	}
 
+	assertDispatchHealthy(): void {
+		this.responses.assertNoFailure();
+	}
+
 	/**
 	 * The loop hooks of a completion that ends in one structured submission:
 	 * - every request is priced and admitted here;
@@ -97,7 +101,7 @@ export class BoundedCompletionUsage implements ProviderResponseObserver {
 			requestPreflight: (request) => this.preflight(request),
 			requestGuard: () => {
 				assertCurrent?.();
-				this.assertHealthy();
+				this.assertDispatchHealthy();
 			},
 			providerResponseObserver: this,
 		};

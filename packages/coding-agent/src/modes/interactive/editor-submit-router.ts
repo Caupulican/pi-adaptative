@@ -66,6 +66,7 @@ export class EditorSubmitRouter {
 		// `pasted` follows `text` through every transform below: the owner evidence records which words were pasted.
 		({ text, pasted } = trimOwnerWords({ text, pasted }));
 		if (!text) {
+			if (!this.host.botTeamChat.isRootChatActive()) return;
 			// Enter on an empty editor while a message waits behind the running turn: the second
 			// Enter means "stop and take it now", the one gesture Escape-then-retype used to be.
 			const workState = this.host.session.getSessionWorkState();

@@ -56,8 +56,12 @@ import {
 	commitSuccessfulAssistantParse,
 	createAssistantMessage,
 	mapStandardThinkingEffort,
+	markProviderTransportPreWire,
+	propagateProviderTransportGuard,
 	resolveCacheRetention,
 	terminateAssistantStreamWithError,
+	unwrapProviderRequestGuardError,
+	wrapSmithyWireSendHandler,
 } from "./provider-runtime.ts";
 import { adjustMaxTokensForThinking, buildBaseOptions, clampReasoning } from "./simple-options.ts";
 import { transformMessages } from "./transform-messages.ts";
@@ -107,6 +111,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 	context: Context,
 	options: BedrockOptions = {},
 ): AssistantMessageEventStream => {
+	markProviderTransportPreWire(options);
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {
@@ -132,9 +137,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 		// Only pin standard AWS Bedrock runtime endpoints when no region/profile is configured.
 		// This preserves custom endpoints (VPC/proxy) from #3402 without forcing built-in
 		// catalog defaults such as us-east-1 to override AWS_REGION/AWS_PROFILE.
-		if (useExplicitEndpoint) {
-			config.endpoint = model.baseUrl;
-		}
+		if (useExplicitEndpoint) config.endpoint = model.baseUrl;
 
 		// Resolve bearer token for Bedrock API key auth.
 		const bearerToken =
@@ -163,15 +166,8 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 			}
 
 			const proxyAgents = createHttpProxyAgentsForTarget(model.baseUrl);
-			if (proxyAgents) {
-				// Bedrock runtime uses NodeHttp2Handler by default since v3.798.0, which is based
-				// on `http2` module and has no support for http agent.
-				// Use NodeHttpHandler to support HTTP(S) proxy agents.
-				config.requestHandler = new NodeHttpHandler(proxyAgents);
-			} else if (process.env.AWS_BEDROCK_FORCE_HTTP1 === "1") {
-				// Some custom endpoints require HTTP/1.1 instead of HTTP/2
-				config.requestHandler = new NodeHttpHandler();
-			}
+			if (proxyAgents) config.requestHandler = new NodeHttpHandler(proxyAgents);
+			else if (process.env.AWS_BEDROCK_FORCE_HTTP1 === "1") config.requestHandler = new NodeHttpHandler();
 		} else {
 			// Non-Node environment (browser): fall back to us-east-1 since
 			// there's no config file resolution available.
@@ -210,26 +206,22 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 				let receivedResponse = false;
 				try {
 					const client = new BedrockRuntimeClient(config);
-					if (options.headers && Object.keys(options.headers).length > 0) {
+					wrapBedrockWireSendHandler(client, options);
+					if (options.headers && Object.keys(options.headers).length > 0)
 						addCustomHeadersMiddleware(client, options.headers);
-					}
 					const command = new ConverseStreamCommand(commandInput);
 					const response = await client.send(command, { abortSignal: options.signal });
 					receivedResponse = true;
 					if (response.$metadata.httpStatusCode !== undefined) {
 						const responseHeaders: Record<string, string> = {};
-						if (response.$metadata.requestId) {
-							responseHeaders["x-amzn-requestid"] = response.$metadata.requestId;
-						}
+						if (response.$metadata.requestId) responseHeaders["x-amzn-requestid"] = response.$metadata.requestId;
 						await options?.onResponse?.(
 							{ status: response.$metadata.httpStatusCode, headers: responseHeaders },
 							model,
 						);
 					}
 
-					if (!response.stream) {
-						throw new Error("Bedrock returned a response without a stream");
-					}
+					if (!response.stream) throw new Error("Bedrock returned a response without a stream");
 					for await (const item of response.stream) {
 						if (item.messageStart) {
 							if (item.messageStart.role !== ConversationRole.ASSISTANT) {
@@ -272,6 +264,8 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 					stream.end();
 					break;
 				} catch (error) {
+					const guardError = unwrapProviderRequestGuardError(error);
+					if (guardError !== undefined) throw guardError;
 					const ssoError = getRecoverableBedrockSsoError(error);
 					if (
 						!ssoRecoveryAttempted &&
@@ -302,6 +296,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 			terminateAssistantStreamWithError(stream, output, options.signal, error, {
 				formatError: formatBedrockError,
 				scratchFields: ["index", "partialJson"],
+				requestOptions: options,
 			});
 		}
 	})();
@@ -368,11 +363,7 @@ function addCustomHeadersMiddleware(client: BedrockRuntimeClient, headers: Recor
 		const request = args.request;
 		if (request && typeof request === "object" && "headers" in request) {
 			const requestHeaders = (request as { headers: Record<string, string> }).headers;
-			for (const [key, value] of Object.entries(headers)) {
-				if (!isReservedHeader(key)) {
-					requestHeaders[key] = value;
-				}
-			}
+			for (const [key, value] of Object.entries(headers)) if (!isReservedHeader(key)) requestHeaders[key] = value;
 		}
 		return next(args);
 	};
@@ -385,19 +376,10 @@ export const streamSimpleBedrock: StreamFunction<"bedrock-converse-stream", Simp
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream => {
 	const base = buildBaseOptions(model, options, undefined);
+	let bedrockOptions: BedrockOptions;
 	if (!options?.reasoning || options.reasoning === "off") {
-		return streamBedrock(model, context, { ...base, reasoning: undefined } satisfies BedrockOptions);
-	}
-
-	if (isAnthropicClaudeModel(model)) {
-		if (supportsAdaptiveThinking(model.id, model.name)) {
-			return streamBedrock(model, context, {
-				...base,
-				reasoning: options.reasoning,
-				thinkingBudgets: options.thinkingBudgets,
-			} satisfies BedrockOptions);
-		}
-
+		bedrockOptions = { ...base, reasoning: undefined };
+	} else if (isAnthropicClaudeModel(model) && !supportsAdaptiveThinking(model.id, model.name)) {
 		// Undefined means the caller did not request an output cap; let the helper use the model cap.
 		// Do not coerce to 0 here, or the thinking budget would become the entire maxTokens value.
 		const adjusted = adjustMaxTokensForThinking(
@@ -406,8 +388,7 @@ export const streamSimpleBedrock: StreamFunction<"bedrock-converse-stream", Simp
 			options.reasoning,
 			options.thinkingBudgets,
 		);
-
-		return streamBedrock(model, context, {
+		bedrockOptions = {
 			...base,
 			maxTokens: adjusted.maxTokens,
 			reasoning: options.reasoning,
@@ -415,14 +396,11 @@ export const streamSimpleBedrock: StreamFunction<"bedrock-converse-stream", Simp
 				...(options.thinkingBudgets || {}),
 				[clampReasoning(options.reasoning)!]: adjusted.thinkingBudget,
 			},
-		} satisfies BedrockOptions);
+		};
+	} else {
+		bedrockOptions = { ...base, reasoning: options.reasoning, thinkingBudgets: options.thinkingBudgets };
 	}
-
-	return streamBedrock(model, context, {
-		...base,
-		reasoning: options.reasoning,
-		thinkingBudgets: options.thinkingBudgets,
-	} satisfies BedrockOptions);
+	return streamBedrock(model, context, propagateProviderTransportGuard(options, bedrockOptions));
 };
 
 function handleContentBlockStart(
@@ -1366,4 +1344,11 @@ function createImageBlock(mimeType: string, data: string) {
 	}
 
 	return { source: { bytes: base64ToBytes(data) }, format };
+}
+
+function wrapBedrockWireSendHandler(client: BedrockRuntimeClient, options: StreamOptions | undefined): void {
+	const config = client.config as { requestHandler?: object };
+	if (config.requestHandler && typeof config.requestHandler === "object") {
+		config.requestHandler = wrapSmithyWireSendHandler(config.requestHandler, options);
+	}
 }

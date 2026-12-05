@@ -412,14 +412,15 @@ export class AgentSession {
 	private readonly _onClosingWarnings: (warnings: readonly string[]) => void;
 	private _extensionsChangedListeners: Array<() => void> = [];
 
-	/** Steering/follow-up/extension-command queues (see pending-input-queue-controller.ts); assigned
-	 * in the constructor body since it depends on `_skillVault` and `_goals` being ready. */
+	/** Steering/follow-up/extension queues (pending-input-queue-controller.ts); depends on `_skillVault` and `_goals`. */
 	private readonly _pendingQueue: PendingInputQueueController;
 	/** Owner-input identities (minted at acceptance) and the one Delivered point: the input's user entry persisted. */
 	private readonly _ownerReturnBrief: ReturnBriefController;
 	private readonly _ownerInputs = new OwnerInputLedger((message) => this._foregroundLifecycle.warn(message));
 	readonly ordinaryWork: OrdinaryWorkController;
-	/** The owner's words from a verified owner channel: their delivery and the held drafts' control (the channels core's). */
+	/** Owner-channel delivery and held-draft control bridge. */
+	readonly hasPendingUsageResetFor = (refusal: AssistantMessage): boolean =>
+		this._usageReset.hasPendingResetFor(refusal);
 	readonly ownerChannel = new OwnerChannelSession(
 		this,
 		() => this._foregroundRecovery,
@@ -429,13 +430,10 @@ export class AgentSession {
 		(maxUsedPercent) => this._subscriptionAllowance.read(maxUsedPercent),
 		() => this._ownerReturnBrief.queue(),
 	);
-	/** The usage the running model's subscription reports, read for the owner channel's dollar bounds (`OwnerChannelDelivery.quotaAllowance`). */
+	/** Subscription allowance for owner-channel dollar bounds. */
 	private _subscriptionAllowance!: SubscriptionAllowancePort;
 	private _pendingNextTurnMessages: CustomMessage[] = [];
-	/**
-	 * The last tool set requested via setActiveToolsByName BEFORE model-capability filtering, so
-	 * switching from a small-window model back to a large one restores the full requested set.
-	 */
+	/** Last tool set from setActiveToolsByName before model filtering (restored on larger models). */
 	private _requestedActiveToolNames: string[] | undefined;
 
 	private _unboundToolGrantWarnings: string[] = [];
@@ -462,9 +460,7 @@ export class AgentSession {
 	private _resourceLoader: ResourceLoader;
 	private _customTools: ToolDefinition[];
 	private _cwd: string;
-	/** Per-agent persistent shell session identity: stable across runtime reloads, disposed with the session. */
 	private readonly _shellSessionKey = `agent:${randomUUID()}`;
-	/** Lock scope of the worktree this session started in; shared with every session working there. */
 	private _mutationScopeKey: string | undefined;
 	private get mutationScope(): string {
 		this._mutationScopeKey ??= mutationScopeForWorktree(this._cwd);
@@ -946,9 +942,7 @@ export class AgentSession {
 			analytics: () => this._analytics,
 		};
 		installSessionRequestHooks(this.agent, agentHookPorts);
-		// `this.settingsManager` is assigned below; the chain closes over the config reference because
-		// it must be installed before that assignment runs. See session-stream-chain.ts for the order
-		// of the wrappers and why admission sits outside the watchdog.
+		// Built before settingsManager assigns; chain closes over config and runs admission outside watchdog.
 		const providerAdmission = openProviderAdmission(agentDir, config.sessionManager.getSessionId(), config.timers);
 		this._providerAdmissionLedger = providerAdmission.ledger;
 		this._providerLimitStore = providerAdmission.limits;
@@ -1072,6 +1066,7 @@ export class AgentSession {
 			probeForAuto: (model) => this._probeToolCallingForModel(model),
 		});
 		this.agent.onTextToolProtocolParse = (event) => this._toolProtocol.handleTextProtocolParse(event);
+		this.agent.requestGuard = () => this.ownerChannel.assertForegroundRequestAuthorized();
 		this._toolProtocol.applyRepairLayerSettings();
 		this._collectWorkspaceSources = config.collectWorkspaceSources ?? collectWorkspaceSources;
 		this._localRuntimeController = new LocalRuntimeController({
@@ -1157,8 +1152,12 @@ export class AgentSession {
 			waitForIdle: () => this._foregroundRecovery.waitForIdle(),
 			isDisposed: () => this._disposed,
 			goals: () => this._goals,
-			continueTurn: (isCurrent) =>
-				this._durableCustomMessageTurns.continueAfterErrors(isCurrent, this._goals.getOwnershipGoalId()),
+			continueTurn: (isCurrent, auth, origin) => {
+				const turns = this._durableCustomMessageTurns;
+				return turns.continueAfterErrors(isCurrent, this._goals.getOwnershipGoalId(), auth, origin);
+			},
+			captureRunScope: () => this.ownerChannel.captureRunScope(),
+			restoredRefusalScope: (refusal) => this.ownerChannel.restoredRefusalScope(refusal),
 			warn: (message) => this._foregroundLifecycle.warn(message),
 		});
 		this.hostTurnReasoning = new HostTurnReasoningController(() => this.settingsManager.getCheapTurnSettings());
@@ -1166,7 +1165,6 @@ export class AgentSession {
 			getSettings: () => this.settingsManager.getCostGuardSettings(),
 			getCompactionReserveTokens: () => this.settingsManager.getCompactionReserveTokens(),
 			getSpawnedMeteredUsd: () => this._analytics.getSpawnedMeteredUsd(this._modelRegistry, this._backgroundLanes),
-			// A subscription costs no marginal dollars while the account has allowance (or reports none); past it, extra usage is money.
 			isUnmeteredSubscription: (model) => !isMeteredSpend(model, this._modelRegistry),
 		});
 		this._humanInput = new HumanInputController({
@@ -1242,9 +1240,7 @@ export class AgentSession {
 			onUndeliveredEchoWithdrawn: (message) => this._emit({ type: "user_message_withdrawn", message }),
 		});
 		// A queued message's goal starts when its user entry persists (with that entry's owner source), never on a mere read.
-		this._ownerInputs.onDelivered((delivery) =>
-			this._goals.activateQueuedOwnerChatGoal(delivery, this.agent.state.messages),
-		);
+		this._ownerInputs.onDelivered((d) => this._goals.activateQueuedOwnerChatGoal(d, this.agent.state.messages));
 		this._ownerInputs.onDelivered((delivery) => this.ordinaryWork.noteOwnerInput(delivery));
 		this._queuedInputPersistence.restoreRecordedQueuedInput();
 		this._harnessNotices = new HarnessNoticeController({
@@ -1765,14 +1761,14 @@ export class AgentSession {
 			getContextWindow: () => this.model?.contextWindow ?? 0,
 			exhaustedStoreDir: join(providerAdmissionDir(this._agentDir), "exhausted"),
 			getInheritedOrigin: () => latestBranchOrigin(this.sessionManager),
+			isLiveOriginAuthorized: (origin) => this.ownerChannel.isOwnerChannelLive(origin),
 			ordinaryWork: {
 				work: this.ordinaryWork,
 				judges: this._unsettledLadder.judges,
 				mayReview: () => this.ordinaryWork.mayReview(),
 			},
 			emit: (event) => {
-				// Retry lifecycle events are persisted before they reach the UI so a retried-and-
-				// recovered provider failure leaves a session record a census can count.
+				// Persist retry lifecycle events so completion census counts retried provider failures.
 				if (event.type === "auto_retry_start" || event.type === "auto_retry_end") {
 					this._foregroundLifecycle.recordRetryEvent(event);
 				}
@@ -1789,7 +1785,6 @@ export class AgentSession {
 				this._emitQueueUpdate();
 			},
 			onSubmissionReleased: (lease) => this._goals.endSubmissionExecution(lease.epoch),
-			// Compaction and the controller's tree navigation each require exclusive access to foreground history.
 			isCompacting: () => this._compaction.isRunning(),
 			isExtendedBusy: () =>
 				(this._semanticPlane.controller?.isEvaluating ?? false) ||
@@ -1865,6 +1860,9 @@ export class AgentSession {
 				}),
 			claimCorrection: (opening) => this._unsettledLadder.claimCorrection(opening),
 			flushOwnerItems: (lease) => this._unsettledLadder.flushOwnerItems(lease),
+			ownerChannel: this.ownerChannel,
+			ownerInputs: this._ownerInputs,
+			noteRetryOfError: (message) => this._foregroundLifecycle.noteRetryOfAssistantMessage(message),
 		});
 		this._terminalHandoffs = new ForegroundTerminalHandoffController({
 			foreground: this._foregroundRecovery,
@@ -1879,11 +1877,10 @@ export class AgentSession {
 							laneId,
 							attemptId,
 						),
-			// Exact attempt only: a record without its attempt has no proof, so it never reads its lane's latest result.
-			getWorkerResult: (_laneId, attemptId) =>
-				attemptId === undefined ? undefined : this._backgroundLanes.getWorkerAttemptResult(attemptId),
 			getWorkerFanoutGroups: () => this._backgroundLanes.getWorkerFanoutGroups(),
 			getWorkerBot: (laneId) => this._backgroundLanes.botOfRuntime(laneId),
+			getWorkerResult: (_laneId, attemptId) =>
+				attemptId === undefined ? undefined : this._backgroundLanes.getWorkerAttemptResult(attemptId),
 			startCustomMessageTurn: (message, lease, goalId) =>
 				this._durableCustomMessageTurns.start(message, lease, goalId),
 			enqueueCustomMessageTurn: (message) => this._durableCustomMessageTurns.enqueue(message),
@@ -1908,15 +1905,22 @@ export class AgentSession {
 			getAgentDir: () => this._agentDir,
 			getReflectionSignal: () => this._reflectionAbort.signal,
 			getBaseSystemPrompt: () => this._baseSystemPrompt,
-			runAgentPrompt: (messages, signal, onDispatched) =>
+			captureRunAuthorization: () => this.ownerChannel.captureRunAuthorization(),
+			runAgentPrompt: (messages, signal, onDispatched, isAuthorized) =>
 				this._foregroundRecovery.runAgentPrompt(
 					messages,
 					this._promptSubmission.foregroundPromptLease,
 					signal,
 					onDispatched,
+					isAuthorized,
 				),
-			runAgentContinuation: (signal) =>
-				this._foregroundRecovery.runAgentContinuation(this._promptSubmission.foregroundPromptLease, signal),
+			runAgentContinuation: (signal, isAuthorized) =>
+				this._foregroundRecovery.runAgentContinuation(
+					this._promptSubmission.foregroundPromptLease,
+					signal,
+					undefined,
+					isAuthorized,
+				),
 			buildSystemPromptForToolNames: (tools) => this._systemPromptBuilder.buildSystemPromptForToolNames(tools),
 			noteRoutedToolOmissions: (withheld) => this._runtimeBuilder.noteRoutedCapabilityOmissions(withheld),
 			refreshCurrentModelFromRegistry: () => this._refreshCurrentModelFromRegistry(),
@@ -1926,7 +1930,6 @@ export class AgentSession {
 			emitAutonomyTelemetry: (event) => this._emitAutonomyTelemetry(event),
 			resolveLaneModel: (pattern) => this._backgroundLanes.resolveLaneModel(pattern),
 			getToolProbeVerdict: (model) => this._toolProtocol.getToolProbeVerdict(model),
-			// Live available favorites, narrowed by any Models configuration, CLI/SDK scope or selector edit.
 			getCandidatePool: () => {
 				const pool = this.getRouterCandidatePool();
 				return { ...pool, models: this._edgeIntent.modelPolicy.allowed(pool.models) };
@@ -1949,7 +1952,6 @@ export class AgentSession {
 			() => this.mutationScope,
 			() => this._shellSessionKey,
 			this._providerLimitStore,
-			// Every persisted message, single or batched (a routed turn's flush included), passes here: the one Delivered point.
 			ownerInputPublications.persisted,
 			() =>
 				this._eventListeners.length > 0 ? (message: string) => this._emit({ type: "warning", message }) : undefined,
@@ -1974,8 +1976,6 @@ export class AgentSession {
 			},
 			(calls, signal) => {
 				if (this.settingsManager.getEdgeSettings().mode === "yolo") return undefined;
-				// The first tool call starts the owner-words classification, which then runs while the call's
-				// arguments finish; the gate is pre-warmed once the grants it reads are known.
 				if (this._edgeIntent.ownerPolicy.size === 0) return this._edgeIntent.prewarmOperations(calls, signal);
 				void this._edgeIntent.ownerPolicy
 					.settle("latest", signal)
@@ -1984,6 +1984,8 @@ export class AgentSession {
 				return undefined;
 			},
 			ownerInputPublications.uncertain,
+			(model) => !this._modelRegistry.isUsingSubscription(model),
+			() => this.ownerChannel.activeRequestSnapshotScope(),
 		);
 		this._foregroundLifecycle.start(true);
 		this._reflection = new ReflectionController({
@@ -2527,6 +2529,8 @@ export class AgentSession {
 			pendingQueue: this._pendingQueue,
 			ownerInputs: this._ownerInputs,
 			compaction: this._compaction,
+			resolvePostflightAuthorization: (opening, fallback) =>
+				this.ownerChannel.resolvePostflightAuthorization(opening, fallback),
 			ownerRules: this._ownerRules,
 			backgroundLanes: this._backgroundLanes,
 			reflectionTurnLifecycle: this._reflectionTurnLifecycle,
@@ -2602,8 +2606,6 @@ export class AgentSession {
 			checkOrphanedObjectiveWatchdog: () => this.checkOrphanedObjectiveWatchdog(),
 		});
 
-		// Always subscribe to agent events for internal handling
-		// (session persistence, extensions, auto-compaction, retry logic)
 		this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent, { publishesMessageEdits: true });
 		this._installAgentToolHooks();
 		this._providerRequestRuntime.install();
@@ -4744,10 +4746,7 @@ export class AgentSession {
 
 	/** Restored run modes call this after extensions, subscriptions and any runtime-update recovery are ready. */
 	restoreOrdinaryWorkAfterResume(): void {
-		resumeRecoveredOrdinaryWork(this.ordinaryWork, this._foregroundRecovery, this._unsettledLadder.judges, {
-			manager: this.sessionManager,
-			warn: (message) => this._emit({ type: "warning", message }),
-		});
+		resumeRecoveredOrdinaryWork(this.ordinaryWork, this._foregroundRecovery, this._unsettledLadder.judges, this);
 	}
 
 	restoreGoalRuntimeAfterResume(): { readonly resumed: boolean; readonly usageWait?: RestoredUsageWait } {

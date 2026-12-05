@@ -23,11 +23,23 @@ export interface KeyHandlersHost {
 	readonly ui: TUI;
 	readonly session: Pick<
 		AgentSession,
-		"isStreaming" | "isPreparingSubmission" | "abort" | "isBashRunning" | "abortBash" | "backgroundRunningToolCalls"
+		| "isCompacting"
+		| "abortCompaction"
+		| "abortBranchSummary"
+		| "isRetrying"
+		| "abortRetry"
+		| "isStreaming"
+		| "isPreparingSubmission"
+		| "abort"
+		| "isBashRunning"
+		| "abortBash"
+		| "backgroundRunningToolCalls"
 	>;
 	readonly settingsManager: Pick<KeyHandlersSettingsSource, "getDoubleEscapeAction">;
 	isBashMode: boolean;
 	lastEscapeTime: number;
+	isRootChatActive(): boolean;
+	interruptActiveChatTarget(): void;
 	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number;
 	updateEditorBorderColor(): void;
 	showTreeSelector(initialSelectedId?: string): void;
@@ -55,10 +67,26 @@ export interface KeyHandlersHost {
 }
 
 export function setupKeyHandlers(host: KeyHandlersHost): void {
+	const clearBashDraft = () => {
+		host.editor.setText("");
+		host.isBashMode = false;
+		host.updateEditorBorderColor();
+	};
 	// Set up handlers on defaultEditor - they use host.editor for text access
 	// so they work correctly regardless of which editor is active
 	host.defaultEditor.onEscape = () => {
-		if (host.session.isStreaming) {
+		if (!host.isRootChatActive()) {
+			host.lastEscapeTime = 0;
+			if (host.isBashMode) clearBashDraft();
+			else host.interruptActiveChatTarget();
+			return;
+		}
+		if (host.session.isCompacting) {
+			host.session.abortCompaction();
+			host.session.abortBranchSummary();
+		} else if (host.session.isRetrying) {
+			host.session.abortRetry();
+		} else if (host.session.isStreaming) {
 			host.restoreQueuedMessagesToEditor({ abort: true });
 		} else if (host.session.isPreparingSubmission) {
 			// Routing or System One is still preparing the turn: the interrupt cancels the submission.
@@ -66,15 +94,13 @@ export function setupKeyHandlers(host: KeyHandlersHost): void {
 		} else if (host.session.isBashRunning) {
 			host.session.abortBash();
 		} else if (host.isBashMode) {
-			host.editor.setText("");
-			host.isBashMode = false;
-			host.updateEditorBorderColor();
+			clearBashDraft();
 		} else if (!host.editor.getText().trim()) {
 			// Double-escape with empty editor triggers /tree, /fork, or nothing based on setting
 			const action = host.settingsManager.getDoubleEscapeAction();
 			if (action !== "none") {
 				const now = Date.now();
-				if (now - host.lastEscapeTime < 500) {
+				if (host.lastEscapeTime !== 0 && now - host.lastEscapeTime < 500) {
 					if (action === "tree") {
 						host.showTreeSelector();
 					} else {
@@ -101,19 +127,23 @@ export function setupKeyHandlers(host: KeyHandlersHost): void {
 	host.defaultEditor.onAction("app.model.select", () => void host.showModelSelector());
 	host.defaultEditor.onAction("app.tools.expand", () => host.toggleToolOutputExpansion());
 	host.defaultEditor.onAction("app.history.load", () => host.loadTuiHistoryOnDemand());
-	host.defaultEditor.onBackgroundTool = () => host.session.backgroundRunningToolCalls() > 0;
+	host.defaultEditor.onBackgroundTool = () => host.isRootChatActive() && host.session.backgroundRunningToolCalls() > 0;
 	host.defaultEditor.onAction("app.transcript.open", () => host.showTranscriptPager());
 	host.defaultEditor.onAction("app.agents.open", () => host.toggleAgentsOverlay());
 	host.defaultEditor.onAction("app.chat.switch", () => host.showBotTeamSelector?.());
 	host.defaultEditor.onAction("app.thinking.toggle", () => void host.toggleThinkingBlockVisibility());
 	host.defaultEditor.onAction("app.editor.external", () => host.openExternalEditor());
-	host.defaultEditor.onAction("app.message.followUp", () => host.handleFollowUp());
-	host.defaultEditor.onAction("app.message.dequeue", () => host.handleDequeue());
+	host.defaultEditor.onAction("app.message.followUp", () => {
+		if (host.isRootChatActive()) void host.handleFollowUp();
+	});
+	host.defaultEditor.onAction("app.message.dequeue", () => {
+		if (host.isRootChatActive()) host.handleDequeue();
+	});
 	host.defaultEditor.onAction("app.message.copy", () => void host.handleCopyCommand());
 	// Plain Up arrow on an empty editor recalls queued messages for editing
 	// before history navigation. Many terminals (e.g. Windows Terminal) swallow
 	// the alt-chord bindings, so the queue must be reachable without them.
-	host.defaultEditor.onRecallQueued = () => host.restoreQueuedMessagesToEditor() > 0;
+	host.defaultEditor.onRecallQueued = () => host.isRootChatActive() && host.restoreQueuedMessagesToEditor() > 0;
 	host.defaultEditor.onAction("app.session.new", () => host.handleClearCommand());
 	host.defaultEditor.onAction("app.session.tree", () => host.showTreeSelector());
 	host.defaultEditor.onAction("app.session.fork", () => host.showUserMessageSelector());

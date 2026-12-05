@@ -1,6 +1,10 @@
 import { type Agent, type AgentMessage, type CustomMessage, createCustomMessage } from "../kernel/index.ts";
+import { ownerInputIdOf } from "../kernel/owner-input-stamp.ts";
+import type { TurnOriginRecord } from "../kernel/turn-origin-stamp.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
 import type { GoalSessionController } from "./goals/goal-session-controller.ts";
+import type { OwnerChannelSession } from "./owner-channel-session.ts";
+import type { OwnerInputLedger } from "./owner-input-ledger.ts";
 import {
 	type ParentInputDelivery,
 	ParentInputDeliveryController,
@@ -10,8 +14,10 @@ import {
 } from "./parent-input-delivery.ts";
 import type { SteeredInputAdmission, SteeredMessage } from "./parent-input-steer.ts";
 import { CLOSING_RUN_SETTLE_MS, runSettlesWithin } from "./session-shutdown.ts";
+import { type RunAuthorizationScope, turnOriginOf } from "./turn-origin.ts";
 import { deepFreeze } from "./util/deep-freeze.ts";
 import { runReleaseSteps } from "./util/resource-release.ts";
+import { isPlainRecord } from "./util/value-guards.ts";
 
 interface DurableCustomMessageTurnControllerDeps {
 	foreground: ForegroundRecoveryController;
@@ -24,6 +30,25 @@ interface DurableCustomMessageTurnControllerDeps {
 	appendMessage(message: CustomMessage<unknown>, lease: ForegroundSubmissionLease): Promise<void>;
 	claimCorrection(turnOpening: CustomMessage<unknown>): Promise<string | undefined>;
 	flushOwnerItems(submissionLease: ForegroundSubmissionLease): Promise<void>;
+	/** Latest deciding channel scope for postflight `claim_delivery` correction on a custom-message turn. */
+	resolvePostflightScope?(opening: CustomMessage<unknown>): RunAuthorizationScope | undefined;
+	/** Channel custody & liveness gate for queued owner-channel admissions and postflight scopes. */
+	ownerChannel?: Pick<OwnerChannelSession, "resolvePostflightScope" | "isOwnerChannelLive"> &
+		Partial<
+			Pick<OwnerChannelSession, "beginOpeningAppend" | "noteUncertainOpeningAppend" | "clearUncertainOpeningAppend">
+		>;
+	/** Owner input ledger retired when a queued owner-channel input loses channel authority before delivery. */
+	ownerInputs?: Pick<OwnerInputLedger, "end">;
+	/** Link a usage-reset continuation's next request snapshot to the failed assistant response it retries. */
+	noteRetryOfError?(message: AgentMessage | undefined): void;
+}
+
+/** Thrown inside `#appendOrder` `beforeAdmit` when an owner-channel opening loses authority before persistence. */
+export class OwnerChannelAppendRefusedError extends Error {
+	constructor() {
+		super("Owner channel opening append refused");
+		this.name = "OwnerChannelAppendRefusedError";
+	}
 }
 
 /**
@@ -34,6 +59,8 @@ interface DurableCustomMessageTurnControllerDeps {
 export class DurableCustomMessageTurnController {
 	private readonly deps: DurableCustomMessageTurnControllerDeps;
 	private readonly parentInputs: ParentInputDeliveryController | undefined;
+	private readonly persistedOwnerChannelUsers = new WeakSet<AgentMessage>();
+	private readonly refusedOwnerChannelUsers = new WeakSet<AgentMessage>();
 	private readonly pending = new Map<
 		CustomMessage<unknown>,
 		{
@@ -97,14 +124,103 @@ export class DurableCustomMessageTurnController {
 	}
 
 	private async finishTurn(opening: CustomMessage<unknown>, lease: ForegroundSubmissionLease): Promise<void> {
-		const correction = await this.deps.claimCorrection(opening);
-		if (lease.signal.aborted) return;
-		if (correction)
-			await this.deps.foreground.runAgentPrompt(
-				createCustomMessage("claim_delivery", correction, true, undefined, new Date().toISOString()),
-				lease,
-			);
+		const manager = this.deps.parentInput?.getSessionManager();
+		const openingEntryId = manager?.getMessageEntryId(opening);
+		const wakeId = manager?.getParentInputWake()?.wakeId;
+		const claimState = this.findClaimDeliveryState(manager, openingEntryId, wakeId);
+		const postflightScope = (): RunAuthorizationScope | undefined =>
+			this.deps.ownerChannel?.resolvePostflightScope(opening) ?? this.deps.resolvePostflightScope?.(opening);
+		if (claimState.status === "unanswered") {
+			const tail = this.deps.foreground.getTranscriptTail();
+			if (tail !== undefined && manager?.getMessageEntryId(tail) === claimState.entryId) {
+				const postflight = postflightScope();
+				if (postflight?.isAuthorized?.() === false) {
+					await this.deps.flushOwnerItems(lease);
+					return;
+				}
+				await this.deps.foreground.runCommittedPrompt(
+					tail,
+					lease,
+					lease.signal,
+					postflight?.isAuthorized,
+					postflight?.origin,
+				);
+				await this.deps.flushOwnerItems(lease);
+				return;
+			}
+		}
+		if (claimState.status !== "answered") {
+			const correction = await this.deps.claimCorrection(opening);
+			if (lease.signal.aborted) return;
+			if (correction) {
+				const postflight = postflightScope();
+				if (postflight?.isAuthorized?.() === false) {
+					await this.deps.flushOwnerItems(lease);
+					return;
+				}
+				const details =
+					openingEntryId !== undefined || wakeId !== undefined
+						? {
+								...(openingEntryId !== undefined ? { openingEntryId } : {}),
+								...(wakeId !== undefined ? { wakeId } : {}),
+							}
+						: undefined;
+				await this.deps.foreground.runAgentPrompt(
+					createCustomMessage("claim_delivery", correction, true, details, new Date().toISOString()),
+					lease,
+					undefined,
+					undefined,
+					postflight?.isAuthorized,
+					postflight?.origin,
+				);
+			}
+		}
 		await this.deps.flushOwnerItems(lease);
+	}
+
+	private findClaimDeliveryState(
+		manager:
+			| ReturnType<NonNullable<DurableCustomMessageTurnControllerDeps["parentInput"]>["getSessionManager"]>
+			| undefined,
+		openingEntryId: string | undefined,
+		wakeId: string | undefined,
+	):
+		| { readonly status: "none" }
+		| { readonly status: "answered" }
+		| { readonly status: "unanswered"; readonly entryId: string } {
+		if (!manager) return { status: "none" };
+		const branch = manager.getBranch();
+		const startIndex = openingEntryId !== undefined ? branch.findIndex((entry) => entry.id === openingEntryId) : -1;
+		let matchIndex = -1;
+		let matchedEntryId: string | undefined;
+		for (let i = startIndex + 1; i < branch.length; i++) {
+			const entry = branch[i];
+			if (entry?.type !== "custom_message" || entry.customType !== "claim_delivery" || !isPlainRecord(entry.details))
+				continue;
+			if (
+				(wakeId !== undefined && entry.details.wakeId === wakeId) ||
+				(openingEntryId !== undefined && entry.details.openingEntryId === openingEntryId)
+			) {
+				matchIndex = i;
+				matchedEntryId = entry.id;
+			}
+		}
+		if (matchIndex === -1 || matchedEntryId === undefined) return { status: "none" };
+		for (let i = matchIndex + 1; i < branch.length; i++) {
+			const entry = branch[i];
+			if (!entry) continue;
+			if (entry.type === "custom_message" || (entry.type === "message" && entry.message.role === "user")) {
+				return { status: "none" };
+			}
+			if (
+				entry.type === "message" &&
+				entry.message.role === "assistant" &&
+				(entry.message.stopReason === "stop" || entry.message.stopReason === "length")
+			) {
+				return { status: "answered" };
+			}
+		}
+		return { status: "unanswered", entryId: matchedEntryId };
 	}
 
 	/** Accept only the exact custom-message object after SessionManager append succeeds. */
@@ -120,11 +236,75 @@ export class DurableCustomMessageTurnController {
 		return message.role === "custom" && this.pending.get(message)?.persisted === true;
 	}
 
-	/** A declined producer settles its own receipt without interrupting the foreground run. */
+	/** Idempotently verify owner-channel liveness for a user message before persistence; records terminal refusal once. */
+	verifyOwnerChannelPersistence(message: AgentMessage): boolean {
+		if (message.role !== "user") return true;
+		if (this.persistedOwnerChannelUsers.has(message)) return true;
+		if (this.refusedOwnerChannelUsers.has(message)) return false;
+		const origin = turnOriginOf(message);
+		if (
+			origin?.k === "owner-channel" &&
+			this.deps.ownerChannel &&
+			!this.deps.ownerChannel.isOwnerChannelLive(origin)
+		) {
+			this.refusedOwnerChannelUsers.add(message);
+			const inputId = ownerInputIdOf(message);
+			if (inputId) {
+				this.deps.ownerInputs?.end(inputId, {
+					state: "refused",
+					reason: "Owner channel authority is no longer active.",
+				});
+			}
+			return false;
+		}
+		return true;
+	}
+
+	/** Record that an owner-channel user message reached durable persistence so later checks never retract it. */
+	noteOwnerChannelUserPersisted(message: AgentMessage): void {
+		if (message.role !== "user") return;
+		this.persistedOwnerChannelUsers.add(message);
+		const origin = turnOriginOf(message);
+		if (origin?.k === "owner-channel" && origin.ref) {
+			this.deps.ownerChannel?.clearUncertainOpeningAppend?.(origin.ref);
+		}
+	}
+
+	/** Retain an expiry barrier when an owner-channel opening append fails with an uncertain disk receipt. */
+	noteOwnerChannelAppendUncertain(message: AgentMessage): void {
+		if (message.role !== "user") return;
+		const origin = turnOriginOf(message);
+		if (origin?.k === "owner-channel" && origin.ref) {
+			this.deps.ownerChannel?.noteUncertainOpeningAppend?.(origin.ref);
+		}
+	}
+
+	/** Live check without persisted-cache short-circuit, for detecting mid-write revocation after disk commit. */
+	isOwnerChannelCurrentlyLive(message: AgentMessage): boolean {
+		if (message.role !== "user") return true;
+		const origin = turnOriginOf(message);
+		return (
+			origin?.k !== "owner-channel" || !this.deps.ownerChannel || this.deps.ownerChannel.isOwnerChannelLive(origin)
+		);
+	}
+
+	/** Atomically verify owner-channel liveness at append admission and hold an in-flight opening barrier until settled. */
+	admitOwnerChannelAppend(message: AgentMessage): (() => void) | undefined {
+		if (!this.verifyOwnerChannelPersistence(message)) throw new OwnerChannelAppendRefusedError();
+		const origin = turnOriginOf(message);
+		if (origin?.k === "owner-channel" && origin.ref) {
+			return this.deps.ownerChannel?.beginOpeningAppend?.(origin.ref);
+		}
+		return undefined;
+	}
+
+	/** A declined producer settles its own receipt without interrupting the foreground run; expired channel inputs refuse. */
 	admitQueuedInput(message: AgentMessage, signal?: AbortSignal): boolean | Promise<boolean> {
+		if (message.role === "user") return this.verifyOwnerChannelPersistence(message);
 		if (message.role !== "custom") return true;
 		const pending = this.pending.get(message);
 		if (!pending?.admit) return true;
+		if (pending.persisted === true) return true;
 		return pending.admit(message, signal).then(
 			(admitted) => {
 				if (admitted) pending.persisted = true;
@@ -211,13 +391,21 @@ export class DurableCustomMessageTurnController {
 		prepare: (() => Promise<void>) | undefined,
 		goalId?: string,
 		beforeContinue?: () => boolean,
+		isAuthorized?: () => boolean,
+		inheritedOrigin?: TurnOriginRecord,
 	): Promise<void> {
 		const submission = await this.deps.foreground.acquireSubmission();
 		let continuationFailure: { readonly error: unknown } | undefined;
 		try {
 			this.deps.goals.beginExecution(goalId);
 			if (prepare) await prepare();
-			await this.deps.foreground.runAgentContinuation(submission, undefined, beforeContinue);
+			await this.deps.foreground.runAgentContinuation(
+				submission,
+				undefined,
+				beforeContinue,
+				isAuthorized,
+				inheritedOrigin,
+			);
 		} catch (error) {
 			continuationFailure = { error };
 			throw error;
@@ -231,8 +419,14 @@ export class DurableCustomMessageTurnController {
 		}
 	}
 
-	async continueAfterErrors(isCurrent: (() => boolean) | undefined, goalId?: string): Promise<boolean> {
+	async continueAfterErrors(
+		isCurrent: (() => boolean) | undefined,
+		goalId?: string,
+		isAuthorized?: () => boolean,
+		inheritedOrigin?: TurnOriginRecord,
+	): Promise<boolean> {
 		let continued = false;
+		let retriedError: AgentMessage | undefined;
 		const prepare = () => {
 			if (isCurrent?.() === false) return false;
 			const agent = this.deps.steering();
@@ -240,21 +434,29 @@ export class DurableCustomMessageTurnController {
 			while (true) {
 				const last = messages.at(-1);
 				if (last?.role !== "assistant" || last.stopReason !== "error") break;
+				retriedError ??= last;
 				messages = messages.slice(0, -1);
 			}
 			if (messages !== agent.state.messages) agent.state.messages = messages;
+			if (retriedError) this.deps.noteRetryOfError?.(retriedError);
 			continued = true;
 			return true;
 		};
-		await this.continue(
-			isCurrent
-				? undefined
-				: async () => {
-						prepare();
-					},
-			goalId,
-			isCurrent ? prepare : undefined,
-		);
+		try {
+			await this.continue(
+				isCurrent
+					? undefined
+					: async () => {
+							prepare();
+						},
+				goalId,
+				isCurrent ? prepare : undefined,
+				isAuthorized,
+				inheritedOrigin,
+			);
+		} finally {
+			if (continued) this.deps.noteRetryOfError?.(undefined);
+		}
 		return continued;
 	}
 

@@ -35,6 +35,7 @@ import {
 } from "./contracts.ts";
 import { assertObjectiveRouteOwner, objectiveRouteOriginFields } from "./dispatch-request-fields.ts";
 import { OrchestrationEventStore } from "./event-store.ts";
+import { OrchestrationConcurrencyError } from "./event-store-errors.ts";
 import { sourceGoalId } from "./goal-objective-id.ts";
 import type { GoalObjectiveSource } from "./goal-objective-reconciliation.ts";
 import { assertModelTransferAllowsNewAgentTurn, type ModelTransferDispatch } from "./model-transfer.ts";
@@ -104,6 +105,7 @@ export interface PrepareDelegationInput {
 	subscriptions?: readonly HostEventSubscriptionInput[];
 	receiptOrigin?: OrchestrationDispatchRequest["receiptOrigin"];
 	turnOrigin?: OrchestrationDispatchRequest["turnOrigin"];
+	ownerDirect?: true;
 	laneId: string;
 	instructions: string;
 	/** The structured task `instructions` was rendered from, when the root used fields. */
@@ -168,6 +170,7 @@ export interface PrepareAgentTurnInput {
 	receiptOrigin?: OrchestrationDispatchRequest["receiptOrigin"];
 	/** A third party's words the turn's message carries (its sender read them); the agent's own taint is kept anyway. */
 	turnOrigin?: OrchestrationDispatchRequest["turnOrigin"];
+	ownerDirect?: true;
 	agentId: string;
 	instructions: string;
 	controlMessageId?: string;
@@ -200,6 +203,52 @@ export interface PrepareAgentTurnInput {
 	taskContext?: Partial<WorkerDelegationTaskContext>;
 }
 
+type NormalizedDelegationInput = {
+	laneId: string;
+	instructions: string;
+	profileId: string;
+	role: WorkerRole;
+	requiredCapabilities: readonly HarnessCapability[];
+	riskBudget: RiskBudget;
+	parentAgentId?: string;
+	goal?: GoalState;
+	goalId?: string;
+	delegationObjectiveId?: string;
+	/** The objective already resolved from a specialist's new-work declaration or continued task. */
+	resolvedTurnObjectiveId?: string;
+	verificationOfTaskId?: string;
+	verificationOfAttemptId?: string;
+	attemptOfTaskId?: string;
+	taskContext?: WorkerDelegationTaskContext;
+	executionContract?: WorkerExecutionContract;
+	dispatchMetadata?: Pick<
+		OrchestrationDispatchRequest,
+		| "objectiveRouteOrigin"
+		| "receiptOrigin"
+		| "turnOrigin"
+		| "executionKind"
+		| "logicalLaneId"
+		| "dispatchSequence"
+		| "controlMessageId"
+		| "controlForkMode"
+		| "brief"
+		| "provider"
+		| "authorizationId"
+		| "worktreeLaneKey"
+		| "worktreeLanePath"
+		| "placement"
+		| "birthContextForkReference"
+		| "modelRouteSource"
+		| "modelPinSource"
+		| "senderAgentId"
+		| "knowledgeReferences"
+		| "subscriptions"
+		| "goalRequirementKeys"
+	>;
+};
+
+type PreparedDelegation = { attempt: AttemptRuntimeState; created: boolean };
+
 /** The objective id prefix of a delegation to a leader; work filed under it is that delegation's. */
 export const LEADER_DELEGATION_OBJECTIVE_PREFIX = "delegation-";
 
@@ -209,6 +258,12 @@ export function isLeaderDelegationObjectiveId(objectiveId: string): boolean {
 
 function activeAttempt(attempt: AttemptRuntimeState): boolean {
 	return attempt.status === "queued" || attempt.status === "leased" || attempt.status === "running";
+}
+
+function attemptForControlMessage(snapshot: TaskRuntimeProjection, controlMessageId: string | undefined) {
+	return controlMessageId?.trim()
+		? Object.values(snapshot.attempts).find((attempt) => attempt.dispatch.controlMessageId === controlMessageId)
+		: undefined;
 }
 
 /**
@@ -250,11 +305,11 @@ function withoutRouteProvenance(
 function dispatchEvidence(
 	input: Pick<
 		PrepareDelegationInput,
-		"knowledgeReferences" | "subscriptions" | "receiptOrigin" | "turnOrigin" | "objectiveRouteOrigin"
+		"knowledgeReferences" | "subscriptions" | "receiptOrigin" | "turnOrigin" | "ownerDirect" | "objectiveRouteOrigin"
 	>,
 ): Pick<
 	OrchestrationDispatchRequest,
-	"knowledgeReferences" | "subscriptions" | "receiptOrigin" | "turnOrigin" | "objectiveRouteOrigin"
+	"knowledgeReferences" | "subscriptions" | "receiptOrigin" | "turnOrigin" | "ownerDirect" | "objectiveRouteOrigin"
 > {
 	const knowledgeReferences = parseKnowledgeGrantReferences(input.knowledgeReferences ?? []);
 	const subscriptions = hostEventArray(
@@ -269,6 +324,7 @@ function dispatchEvidence(
 		...(subscriptions.length ? { subscriptions } : {}),
 		...(input.receiptOrigin ? { receiptOrigin: input.receiptOrigin } : {}),
 		...(input.turnOrigin ? { turnOrigin: input.turnOrigin } : {}),
+		...(input.ownerDirect === true ? { ownerDirect: true as const } : {}),
 	};
 }
 
@@ -345,7 +401,7 @@ export class DelegationOrchestrationLedger {
 				...(input.modelRouteSource ? { modelRouteSource: input.modelRouteSource } : {}),
 				...(input.modelPinSource ? { modelPinSource: input.modelPinSource } : {}),
 			},
-		});
+		}).attempt;
 	}
 
 	private prepareModelTransfer(input: PrepareDelegationInput, binding: ModelTransferDispatch): AttemptRuntimeState {
@@ -365,7 +421,11 @@ export class DelegationOrchestrationLedger {
 		this.assertRoutedObjective(input.objectiveRouteOrigin, objectiveId, snapshot);
 		this.assertObjectiveGoalIdentity(objectiveId, input.goal);
 		const turnOrigin = conversationTurnOrigin(snapshot, source);
-		const evidence = dispatchEvidence({ ...input, ...(turnOrigin?.thirdParty ? { turnOrigin } : {}) });
+		const evidence = dispatchEvidence({
+			...input,
+			...(turnOrigin?.thirdParty ? { turnOrigin } : {}),
+			...(source.dispatch.ownerDirect === true ? { ownerDirect: true as const } : {}),
+		});
 		return this.runtime.modelTransfers.admit(binding.taskId, binding.sourceAttemptId, binding.commandId, {
 			taskId: binding.taskId,
 			profileId: input.executionContract.worker.profile.profileId,
@@ -424,7 +484,7 @@ export class DelegationOrchestrationLedger {
 					receiptOrigin: input.receiptOrigin,
 				}),
 			},
-		});
+		}).attempt;
 	}
 
 	/**
@@ -536,6 +596,7 @@ export class DelegationOrchestrationLedger {
 					attempt.dispatch.logicalLaneId !== agentId ||
 					attempt.dispatch.instructions !== instructions ||
 					attempt.dispatch.controlForkMode !== input.controlForkMode ||
+					attempt.dispatch.ownerDirect !== input.ownerDirect ||
 					!isDeepStrictEqual(attempt.dispatch.objectiveRouteOrigin, input.objectiveRouteOrigin) ||
 					!isDeepStrictEqual(attempt.dispatch.knowledgeReferences ?? [], evidence.knowledgeReferences ?? []) ||
 					!isDeepStrictEqual(attempt.dispatch.subscriptions ?? [], evidence.subscriptions ?? []) ||
@@ -563,89 +624,55 @@ export class DelegationOrchestrationLedger {
 		if (existingTask && !controlMessageId) {
 			throw new DurableTaskRuntimeError(`Logical worker agent '${agentId}' already has turn ${sequence}.`);
 		}
-		return {
-			attempt: this.prepareNormalized({
-				laneId: taskId,
-				instructions,
-				profileId: contract.worker.profile.profileId,
-				role: agent.role,
-				requiredCapabilities: contract.worker.authority.capabilities,
-				riskBudget: contract.worker.profile.budget,
-				...(declaresNewWork && input.goal ? { goal: input.goal } : {}),
-				resolvedTurnObjectiveId: objectiveId,
-				...(goalId ? { goalId } : {}),
-				taskContext: {
-					requirementIds,
-					dependsOnTaskIds: dependencyTaskIds,
-					acceptanceCriterionIds,
-					resourcePointerIds,
-				},
-				executionContract: contract,
-				dispatchMetadata: {
-					...evidence,
-					...(!newWork && basis.dispatch.goalRequirementKeys !== undefined
-						? { goalRequirementKeys: basis.dispatch.goalRequirementKeys }
-						: {}),
-					// The conversation keeps every word an earlier turn read, so a turn after one that carried a third
-					// party's words carries them too.
-					...(evidence.turnOrigin === undefined && priorTurnOrigin ? { turnOrigin: priorTurnOrigin } : {}),
-					logicalLaneId: agentId,
-					dispatchSequence: sequence,
-					...(controlMessageId ? { controlMessageId } : {}),
-					...(input.controlForkMode ? { controlForkMode: input.controlForkMode } : {}),
-					...(input.senderAgentId ? { senderAgentId: input.senderAgentId } : {}),
-					...(basis.dispatch.birthContextForkReference
-						? { birthContextForkReference: basis.dispatch.birthContextForkReference }
-						: {}),
-				},
-			}),
-			created: true,
-		};
+		return this.prepareNormalized({
+			laneId: taskId,
+			instructions,
+			profileId: contract.worker.profile.profileId,
+			role: agent.role,
+			requiredCapabilities: contract.worker.authority.capabilities,
+			riskBudget: contract.worker.profile.budget,
+			...(declaresNewWork && input.goal ? { goal: input.goal } : {}),
+			resolvedTurnObjectiveId: objectiveId,
+			...(goalId ? { goalId } : {}),
+			taskContext: {
+				requirementIds,
+				dependsOnTaskIds: dependencyTaskIds,
+				acceptanceCriterionIds,
+				resourcePointerIds,
+			},
+			executionContract: contract,
+			dispatchMetadata: {
+				...evidence,
+				...(!newWork && basis.dispatch.goalRequirementKeys !== undefined
+					? { goalRequirementKeys: basis.dispatch.goalRequirementKeys }
+					: {}),
+				// The conversation keeps every word an earlier turn read, so a turn after one that carried a third
+				// party's words carries them too.
+				...(evidence.turnOrigin === undefined && priorTurnOrigin ? { turnOrigin: priorTurnOrigin } : {}),
+				logicalLaneId: agentId,
+				dispatchSequence: sequence,
+				...(controlMessageId ? { controlMessageId } : {}),
+				...(input.controlForkMode ? { controlForkMode: input.controlForkMode } : {}),
+				...(input.senderAgentId ? { senderAgentId: input.senderAgentId } : {}),
+				...(basis.dispatch.birthContextForkReference
+					? { birthContextForkReference: basis.dispatch.birthContextForkReference }
+					: {}),
+			},
+		});
 	}
 
-	private prepareNormalized(input: {
-		laneId: string;
-		instructions: string;
-		profileId: string;
-		role: WorkerRole;
-		requiredCapabilities: readonly HarnessCapability[];
-		riskBudget: RiskBudget;
-		parentAgentId?: string;
-		goal?: GoalState;
-		goalId?: string;
-		delegationObjectiveId?: string;
-		/** The objective already resolved from a specialist's new-work declaration or continued task. */
-		resolvedTurnObjectiveId?: string;
-		verificationOfTaskId?: string;
-		verificationOfAttemptId?: string;
-		attemptOfTaskId?: string;
-		taskContext?: WorkerDelegationTaskContext;
-		executionContract?: WorkerExecutionContract;
-		dispatchMetadata?: Pick<
-			OrchestrationDispatchRequest,
-			| "objectiveRouteOrigin"
-			| "receiptOrigin"
-			| "turnOrigin"
-			| "executionKind"
-			| "logicalLaneId"
-			| "dispatchSequence"
-			| "controlMessageId"
-			| "controlForkMode"
-			| "brief"
-			| "provider"
-			| "authorizationId"
-			| "worktreeLaneKey"
-			| "worktreeLanePath"
-			| "placement"
-			| "birthContextForkReference"
-			| "modelRouteSource"
-			| "modelPinSource"
-			| "senderAgentId"
-			| "knowledgeReferences"
-			| "subscriptions"
-			| "goalRequirementKeys"
-		>;
-	}): AttemptRuntimeState {
+	private prepareNormalized(input: NormalizedDelegationInput): PreparedDelegation {
+		try {
+			return this.prepareAtSnapshot(input);
+		} catch (error) {
+			// The append guard refuses a changed projection. Re-read once to return a matching receipt.
+			if (input.dispatchMetadata?.controlMessageId && error instanceof OrchestrationConcurrencyError)
+				return this.prepareAtSnapshot(input);
+			throw error;
+		}
+	}
+
+	private prepareAtSnapshot(input: NormalizedDelegationInput): PreparedDelegation {
 		let birthContextForkReference: WorkerContextForkReference | undefined;
 		try {
 			dispatchEvidence(input.dispatchMetadata ?? {});
@@ -658,6 +685,12 @@ export class DelegationOrchestrationLedger {
 			throw new DurableTaskRuntimeError(error instanceof Error ? error.message : String(error));
 		}
 		let snapshot = this.runtime.getSnapshot();
+		const identitySnapshotOrdinal = snapshot.lastOrdinal;
+		const controlMessageId = input.dispatchMetadata?.controlMessageId;
+		const replayedAttempt = attemptForControlMessage(snapshot, controlMessageId);
+		// Reuse the durable owner even when a retry allocated a different candidate lane. The identity checks below
+		// still reject a different command, and a terminal replay must not queue a new attempt.
+		if (replayedAttempt) input = { ...input, laneId: replayedAttempt.taskId };
 		const existingVerificationSubject = input.verificationOfTaskId
 			? snapshot.tasks[input.verificationOfTaskId]
 			: undefined;
@@ -701,9 +734,11 @@ export class DelegationOrchestrationLedger {
 			throw identityConflict(`Task '${input.laneId}' has conflicting durable dispatch identity.`);
 		}
 		const taskStateBeforeWrites = snapshot.tasks[input.laneId];
-		const activeAttemptBeforeWrites = taskStateBeforeWrites?.attemptIds
-			.map((attemptId) => snapshot.attempts[attemptId])
-			.find((attempt): attempt is AttemptRuntimeState => attempt !== undefined && activeAttempt(attempt));
+		const activeAttemptBeforeWrites =
+			replayedAttempt ??
+			taskStateBeforeWrites?.attemptIds
+				.map((attemptId) => snapshot.attempts[attemptId])
+				.find((attempt): attempt is AttemptRuntimeState => attempt !== undefined && activeAttempt(attempt));
 		for (const attemptId of taskStateBeforeWrites?.attemptIds ?? []) {
 			const durableReference = snapshot.attempts[attemptId]?.dispatch.birthContextForkReference;
 			if (!isDeepStrictEqual(durableReference, birthContextForkReference)) {
@@ -814,18 +849,18 @@ export class DelegationOrchestrationLedger {
 		) {
 			throw identityConflict(`Task '${input.laneId}' has conflicting durable dispatch identity.`);
 		}
-		if (!snapshot.tasks[input.laneId]) {
-			return this.runtime.prepareTaskAttempt(
-				{
-					...taskInput,
-				},
-				dispatch,
-			).attempt;
+		if (activeAttemptBeforeWrites) return { attempt: activeAttemptBeforeWrites, created: false };
+		// Local objective writes refresh the snapshot. Retry identity validation if that refresh picked up a competing start.
+		if (snapshot.lastOrdinal !== identitySnapshotOrdinal && attemptForControlMessage(snapshot, controlMessageId)) {
+			throw new OrchestrationConcurrencyError(identitySnapshotOrdinal, snapshot.lastOrdinal);
 		}
-
+		const expectedLastOrdinal = controlMessageId ? snapshot.lastOrdinal : undefined;
 		const task = snapshot.tasks[input.laneId];
-		if (!task) throw new DurableTaskRuntimeError(`Failed to create task '${input.laneId}'.`);
-		if (activeAttemptBeforeWrites) return activeAttemptBeforeWrites;
+		if (!task)
+			return {
+				attempt: this.runtime.prepareTaskAttempt(taskInput, dispatch, undefined, expectedLastOrdinal).attempt,
+				created: true,
+			};
 		if (rungSource) {
 			// A rung runs only while its source is still failed or blocked, the state its escalation was decided under.
 			if (task.task.status !== "failed" && task.task.status !== "blocked")
@@ -841,7 +876,10 @@ export class DelegationOrchestrationLedger {
 				throw error;
 			}
 		}
-		return this.runtime.queueAttempt(input.laneId, dispatch);
+		return {
+			attempt: this.runtime.queueAttempt(input.laneId, dispatch, undefined, expectedLastOrdinal),
+			created: true,
+		};
 	}
 
 	synchronizeGoalState(goal: GoalState): void {

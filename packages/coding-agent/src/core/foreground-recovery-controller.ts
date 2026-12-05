@@ -1,5 +1,5 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
-import { type Agent, AgentBusyError } from "../kernel/agent.ts";
+import { type Agent, AgentBusyError, RequestAuthorityRefusedError } from "../kernel/agent.ts";
 import {
 	type ClassifiedError,
 	DEFAULT_RETRY_POLICY,
@@ -13,7 +13,7 @@ import type { BillingFailoverControllerDeps } from "./billing-failover-controlle
 import { BillingFailoverController, ExhaustedProviderRegistry } from "./billing-failover-controller.ts";
 import type { FailureCorpusRecorder } from "./failure-corpus.ts";
 import { FOREGROUND_WAIT_OVERDUE_MS, watchForegroundWait } from "./foreground-wait.ts";
-import type { IcmTurnCoordinator, IcmTurnHandle } from "./memory/continuous-chat-turn-coordinator.ts";
+import type { IcmTurnCoordinator } from "./memory/continuous-chat-turn-coordinator.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import type { ModelRouterFailoverStatus } from "./model-router/status.ts";
 import { IndependentObserverSet } from "./observer-dispatch.ts";
@@ -24,18 +24,14 @@ import type {
 	RuntimeWorkLease,
 } from "./runtime-generation-admission.ts";
 import type { AutonomySettings, FailoverSettings } from "./settings/settings-schema.ts";
-import { RunTurnOrigin } from "./turn-origin.ts";
+import { isForegroundOriginAuthorized, RunTurnOrigin, turnOriginOf } from "./turn-origin.ts";
 import { runAsyncReleaseSteps, runReleaseSteps } from "./util/resource-release.ts";
 import { SYSTEM_TIMER_SOURCE, type TimerSource } from "./util/timer-port.ts";
 import { type WaitEndReason, type WaitStatusEvent, waitFor } from "./util/wait.ts";
 
 export { FOREGROUND_WAIT_OVERDUE_MS } from "./foreground-wait.ts";
 
-/**
- * Why the owner steer never ends a retry backoff: the retry continuation is the live consumer that delivers input queued
- * while it waits (the retry window queues every prompt as steering), and ending the backoff early only re-sends into the
- * rate limit or transient failure the delay waits out.
- */
+/** Owner steers never end retry backoff: the retry continuation delivers queued steering; ending early just re-hits the limit. */
 const RETRY_BACKOFF_STEER_EXEMPTION =
 	"the retry continuation delivers the steer; ending the backoff early only re-sends into the limit or failure it waits out";
 
@@ -60,8 +56,7 @@ export interface ForegroundSubmissionLease {
 	readonly [foregroundSubmissionLeaseMarker]: true;
 	/** Cancellation belongs to the submission, including preparation before an Agent run exists. */
 	readonly signal: AbortSignal;
-	/** Monotonic submission epoch assigned when this lease was acquired -- see
-	 * `ForegroundRecoveryController.getCurrentSubmissionEpoch`. */
+	/** Monotonic submission epoch assigned when this lease was acquired (`ForegroundRecoveryController.getCurrentSubmissionEpoch`). */
 	readonly epoch: number;
 }
 
@@ -103,23 +98,17 @@ export interface ForegroundRecoveryControllerDeps
 	extends Pick<BillingFailoverControllerDeps, "applyFailoverModel" | "resolveFallbackModel" | "isModelPinned"> {
 	agent: Agent;
 	runtimeAdmission: RuntimeGenerationAdmission;
-	/**
-	 * The session timers: the `foreground` port runs the overdue watchdog of the foreground waits, the `foreground-retry`
-	 * port the auto-retry backoff, and the `provider-admission` port's clock the model exhaustions' resets. Defaults to the
-	 * system timers.
-	 */
 	timers?: TimerSource;
-	/** The ICM chat's turns, undefined while no chat runs. Every provider run begins one, as its own, and ends it. */
 	chatTurns?(): Pick<IcmTurnCoordinator, "begin" | "end"> | undefined;
 	settingsManager: ForegroundRecoveryControllerSettingsSource;
 	modelRegistry: ModelRegistry;
 	failureCorpus: FailureCorpusRecorder;
 	getContextWindow(): number;
-	/** Directory the exhausted-provider registry shares with sibling processes; omitted keeps it process-local. */
 	exhaustedStoreDir?: string;
 	emit(event: ForegroundRecoveryEvent): void;
 	/** The latest decisive origin on the branch a new run extends. */
 	getInheritedOrigin(): TurnOriginRecord | undefined;
+	isLiveOriginAuthorized?(origin: TurnOriginRecord): boolean;
 	checkCompaction(message: AssistantMessage): Promise<boolean>;
 	/** The provider refused the model for this account: move the turn to a replacement, returning its ref. */
 	replaceUnsupportedModel?(message: AssistantMessage, signal: AbortSignal): Promise<string | undefined>;
@@ -138,10 +127,7 @@ export interface ForegroundRecoveryControllerDeps
 	holdUndeliveredQueue?(): void;
 	/** A saved compaction note will start a new run after this foreground submission releases its context. */
 	hasPendingCompactionHandoff?(): boolean;
-	/**
-	 * The submission holding `lease` is releasing the foreground, whatever its run's outcome (a retry window closed or
-	 * abandoned, an abort, an error, no run at all): what it owned ends here, before the foreground is free for another.
-	 */
+	/** Runs while the releasing submission still holds foreground ownership. */
 	onSubmissionReleased?(lease: ForegroundSubmissionLease): void;
 	isCompacting?: () => boolean;
 	isExtendedBusy?: () => boolean;
@@ -155,34 +141,20 @@ export class ForegroundRecoveryController {
 	private lastAssistantMessage: AssistantMessage | undefined;
 	private pendingCompactionRetryKey: string | undefined;
 	private activeRuns = 0;
-	/**
-	 * Set while a run is inside its delivery rounds: from its first provider round through its stranded-input delivery. Only
-	 * then does input handed to the agent's queue have a consumer; a run's preparation and its cleanup (`afterRun`) deliver
-	 * nothing. Cleared in the same synchronous step as the run's last queue check, so nothing is admitted behind it unseen.
-	 */
+	/** Set while a run consumes queued input from first provider round through stranded-input delivery. */
 	private consumingRun = false;
-	/** The active submission signal while this round can be followed by recovery. */
 	private recoveryRoundSignal: AbortSignal | undefined;
-	/**
-	 * Tree navigations rewriting the history, each from its start until its new branch is installed or it ends. A run
-	 * and a rewrite of the history it executes on exclude each other here: see `beginHistoryRewrite`.
-	 */
+	/** Active history rewrites excluding concurrent execution (`beginHistoryRewrite`). */
 	private readonly historyRewrites = new Set<symbol>();
-	/** Set while a run owns the history: from before its preparation through its last delivery round, not its cleanup. */
 	private runOwnsHistory = false;
-	/**
-	 * The submission preparing a turn for an input it carries: from the moment it takes that turn (`beginTurnPreparation`)
-	 * until a run of it owns the history (`claimRunHistory`) or it releases the foreground. Its input was accepted in the
-	 * history it prepares on, so a navigation is refused meanwhile, exactly as while a run owns the history.
-	 */
+	/** Held across turn preparation until history is claimed or foreground is released, blocking navigation. */
 	private preparingTurn: ForegroundSubmissionLease | undefined;
 	private submissionLease: ForegroundSubmissionLease | undefined;
 	private submissionAbort: AbortController | undefined;
-	/** Next epoch to assign. Starts at 1 so the first successful `tryAcquireSubmission()` yields
-	 * epoch 1; only ever increases, including across releases -- it identifies a submission, not a
-	 * count of currently-held leases. */
+	/** Monotonic submission epoch; starts at 1 and increases across releases. */
 	private nextSubmissionEpoch = 1;
 	private shutdownReason: Error | undefined;
+	private activeRunAuthorized: (() => boolean) | undefined;
 	/** The admitted input this owner hands to runs (`bindInput`). */
 	private input: ForegroundInputPort | undefined;
 	/** Submissions waiting for the foreground (`acquireSubmission`, `acquireSubmissionOrJoinLiveConsumer`): the first run is theirs. */
@@ -206,6 +178,8 @@ export class ForegroundRecoveryController {
 		this.unsubscribeTurnOrigin = deps.agent.subscribe(
 			(event) => {
 				if (event.type !== "message_end") return;
+				const msgOrigin = event.message.role === "user" ? turnOriginOf(event.message) : undefined;
+				if (msgOrigin?.k === "owner-channel" && deps.isLiveOriginAuthorized?.(msgOrigin) === false) return;
 				this.turnOrigin.note(event.message);
 				if (this.turnOrigin.isActive()) this.toolManifests.noteRootOrigin(this.turnOrigin.origin());
 			},
@@ -234,6 +208,14 @@ export class ForegroundRecoveryController {
 			emit: (event) => deps.emit(event),
 			recordFailure: (record) => deps.failureCorpus.record(record),
 		});
+	}
+
+	retractMessageOrigin(message: AgentMessage, onlyIfLiveSurvives = false): void {
+		const check = onlyIfLiveSurvives
+			? (origin: TurnOriginRecord) => this.deps.isLiveOriginAuthorized?.(origin) === true
+			: undefined;
+		if (this.turnOrigin.retract(message, check) && this.turnOrigin.isActive())
+			this.toolManifests.noteRootOrigin(this.turnOrigin.origin());
 	}
 
 	private getRetryPolicy() {
@@ -487,7 +469,7 @@ export class ForegroundRecoveryController {
 				acquisitionFailure = { error };
 				// A finally failure prevents the caller receiving a lease we would otherwise return.
 				// Release that unreturned ownership before surfacing the cleanup failure.
-				if (acquired && this.ownsSubmission(acquired)) {
+				if (acquired && this.ownsSubmission(acquired))
 					try {
 						this.releaseSubmission(acquired);
 					} catch (releaseError) {
@@ -498,7 +480,6 @@ export class ForegroundRecoveryController {
 							),
 						};
 					}
-				}
 			}
 		}
 		if (acquisitionFailure) throw acquisitionFailure.error;
@@ -595,7 +576,6 @@ export class ForegroundRecoveryController {
 				watch.blocked();
 				await this.waitForSubmissionChange(signal, true);
 			}
-			end = { kind: "aborted", reason: signal.reason };
 			return undefined;
 		} catch (error) {
 			end = this.foregroundWaitFailure(error);
@@ -684,16 +664,14 @@ export class ForegroundRecoveryController {
 	 * supersedes the older ones itself.
 	 */
 	beginHistoryRewrite(): (() => void) & Disposable & { release(): void } {
-		if (this.deps.isCompacting?.() === true) {
+		if (this.deps.isCompacting?.() === true)
 			throw new Error(
 				"Cannot rewrite session history while compaction is running. Wait for compaction to finish first.",
 			);
-		}
-		if (this.runOwnsHistory || this.preparingTurn !== undefined) {
+		if (this.runOwnsHistory || this.preparingTurn !== undefined)
 			throw new Error(
 				"Cannot navigate the session tree while a turn is running. Wait for the turn to finish or interrupt it first.",
 			);
-		}
 		const reader = this.deps.runtimeAdmission.tryAdmitWork({ kind: "history", label: "session tree navigation" });
 		if (!reader) throw new AgentBusyError("Cannot navigate during runtime generation replacement.");
 		const rewrite = Symbol("historyRewrite");
@@ -711,11 +689,10 @@ export class ForegroundRecoveryController {
 
 	/** A manual compaction may abort a run, but cannot replace history another operation is already rewriting. */
 	assertCanStartManualCompaction(): void {
-		if (this.historyRewrites.size > 0) {
+		if (this.historyRewrites.size > 0)
 			throw new Error(
 				"Cannot compact while session history is being rewritten. Wait for the rewrite to finish first.",
 			);
-		}
 	}
 
 	/**
@@ -787,25 +764,18 @@ export class ForegroundRecoveryController {
 		this.submissionAbort?.abort(reason);
 	}
 
-	/**
-	 * The submission holding `lease` takes the turn of the input it carries: until a run of it owns the history, or it
-	 * releases the foreground, no navigation rewrites the history that input was accepted in (`beginHistoryRewrite`).
-	 */
+	/** The submission holding `lease` takes the turn so no history navigation rewrites it until released. */
 	beginTurnPreparation(lease: ForegroundSubmissionLease): void {
-		if (!this.ownsSubmission(lease)) {
-			throw new AgentBusyError("Foreground submission authority is no longer active.");
-		}
+		if (!this.ownsSubmission(lease)) throw new AgentBusyError("Foreground submission authority is no longer active.");
 		this.preparingTurn = lease;
 		this.runtimeLeases.get(lease)?.lease.beginTurnPreparation();
 	}
 
 	releaseSubmission(lease: ForegroundSubmissionLease): void {
-		if (!this.ownsSubmission(lease)) {
+		if (!this.ownsSubmission(lease))
 			throw new Error("Cannot release foreground submission authority owned by another caller");
-		}
 		try {
-			// What the submission owned ends with it, while it still holds the foreground: no waiter this release wakes
-			// starts another submission beside it.
+			// Held until released; release wakes waiters after clearing ownership.
 			this.deps.onSubmissionReleased?.(lease);
 		} finally {
 			const runtime = this.runtimeLeases.get(lease);
@@ -815,41 +785,71 @@ export class ForegroundRecoveryController {
 			this.submissionAbort = undefined;
 			runReleaseSteps(
 				[
-					() => {
-						if (runtime?.owned) runtime.lease.release();
-					},
+					() => (runtime?.owned ? runtime.lease.release() : undefined),
 					() => this.notifyActivity(),
-					() => {
-						if (this.activeRuns === 0) this.resolveIdleWaiters();
-					},
+					() => this.resolveIdleWaiters(),
 				],
 				"Foreground submission release effects failed.",
 			);
 		}
 	}
 
-	/**
-	 * @param signal The submission's cancellation signal, if its owner holds one. Level-triggered: it is
-	 * read immediately before every run this execution would start, so an abort that lands while no
-	 * run exists to receive `agent.abort()` still stops the provider call. Returns normally when
-	 * cancelled -- the submission simply never runs.
-	 */
+	/** Run `messages` in the foreground, checking `signal` before every continuation or retry. */
 	async runAgentPrompt(
 		messages: AgentMessage | AgentMessage[],
 		submissionLease?: ForegroundSubmissionLease,
 		signal?: AbortSignal,
 		onDispatched?: () => void,
+		isAuthorized?: () => boolean,
+		inheritedOrigin?: TurnOriginRecord,
 	): Promise<void> {
-		await this.runAgentExecution("prompt", messages, submissionLease, signal, undefined, onDispatched);
+		await this.runAgentExecution(
+			"prompt",
+			messages,
+			submissionLease,
+			signal,
+			undefined,
+			onDispatched,
+			isAuthorized,
+			inheritedOrigin,
+		);
 	}
 
-	/** Continue from the already canonical agent history without replaying the original user message. */
+	/** Continue from canonical history, running `beforeContinue` once before launch and `isAuthorized` across retries. */
 	async runAgentContinuation(
 		submissionLease?: ForegroundSubmissionLease,
 		signal?: AbortSignal,
 		beforeContinue?: () => boolean,
+		isAuthorized?: () => boolean,
+		inheritedOrigin?: TurnOriginRecord,
 	): Promise<void> {
-		await this.runAgentExecution("continue", undefined, submissionLease, signal, beforeContinue);
+		await this.runAgentExecution(
+			"continue",
+			undefined,
+			submissionLease,
+			signal,
+			beforeContinue,
+			undefined,
+			isAuthorized,
+			inheritedOrigin,
+		);
+	}
+
+	/** Returns the active foreground run's scoped authorization predicate, if any. */
+	currentRunAuthorized(): (() => boolean) | undefined {
+		return this.activeRunAuthorized;
+	}
+
+	/** Throws if the active foreground run's scoped caller authorization lapsed before provider dispatch. */
+	assertRunAuthorized(): undefined {
+		if (this.activeRunAuthorized?.() === false)
+			throw new RequestAuthorityRefusedError("Foreground run authority is no longer active.");
+		return undefined;
+	}
+
+	/** Returns the latest transcript message currently held by the agent, if any. */
+	getTranscriptTail(): AgentMessage | undefined {
+		return this.deps.agent.state.messages.at(-1);
 	}
 
 	/** A host input was already committed: start a fresh logical prompt without appending or emitting it again. */
@@ -857,10 +857,21 @@ export class ForegroundRecoveryController {
 		message: AgentMessage,
 		submissionLease: ForegroundSubmissionLease,
 		signal?: AbortSignal,
+		isAuthorized?: () => boolean,
+		inheritedOrigin?: TurnOriginRecord,
 	): Promise<void> {
 		if (this.deps.agent.state.messages.at(-1) !== message)
 			throw new Error("A committed prompt must be the current transcript tail.");
-		await this.runAgentExecution("committed", message, submissionLease, signal);
+		await this.runAgentExecution(
+			"committed",
+			message,
+			submissionLease,
+			signal,
+			undefined,
+			undefined,
+			isAuthorized,
+			inheritedOrigin,
+		);
 	}
 
 	/** A durable manifest selects its original opening while the complete canonical history remains intact. */
@@ -880,14 +891,16 @@ export class ForegroundRecoveryController {
 	): Promise<{ markStart(start: ChatTurnStart): void; end(): void } | undefined> {
 		const turns = this.deps.chatTurns?.();
 		if (turns === undefined) return undefined;
-		let turn: IcmTurnHandle;
 		try {
-			turn = await turns.begin(signal);
+			const turn = await turns.begin(signal);
+			return {
+				markStart: (start) => turn.markStart(start.message, start.alreadyLogged),
+				end: () => turns.end(turn),
+			};
 		} catch (error) {
 			if (signal?.aborted) return undefined;
 			throw error;
 		}
-		return { markStart: (start) => turn.markStart(start.message, start.alreadyLogged), end: () => turns.end(turn) };
 	}
 
 	/** The prompt's first message starts its turn: the message the run sends first, which the chat has not logged yet. */
@@ -924,9 +937,8 @@ export class ForegroundRecoveryController {
 					this.isRetrying ||
 					this.deps.isCompacting?.() === true ||
 					(cleanup && (this.consumingRun || this.runOwnsHistory))
-				) {
+				)
 					throw new AgentBusyError("Runtime mutation requires the owned settled foreground boundary.");
-				}
 				const reader = this.runtimeLeases.get(lease)?.lease;
 				if (!reader) throw new AgentBusyError("Runtime mutation requires active generation ownership.");
 				const handoff = this.deps.runtimeAdmission.beginMutationHandoff(reader);
@@ -959,8 +971,10 @@ export class ForegroundRecoveryController {
 		messages: AgentMessage | AgentMessage[] | undefined,
 		submissionLease?: ForegroundSubmissionLease,
 		signal?: AbortSignal,
-		beforeContinue?: () => boolean,
+		beforeStart?: () => boolean,
 		onDispatched?: () => void,
+		isAuthorized?: () => boolean,
+		inheritedOrigin?: TurnOriginRecord,
 	): Promise<void> {
 		let lease = submissionLease;
 		const releaseLease = !lease;
@@ -978,24 +992,27 @@ export class ForegroundRecoveryController {
 		const detachAbort = this.bindSubmissionSignal(signal);
 
 		this.activeRuns++;
-		// Set once the submission reached its stranded-input delivery, which holds what stays queued; every other exit holds it below.
 		let deliveredStranded = false;
 		let primary: { readonly error: unknown } | undefined;
-		// Ends the chat turn this run began, if it began one; set at the run's first provider call.
 		let endChatTurn: (() => void) | undefined;
 		try {
 			this.runtimeLeases.get(lease)?.lease.beginTurnPreparation();
 			const maxGoalLoopRounds = this.deps.settingsManager.getAutonomySettings().maxStallTurns;
-			// A navigation rewriting the history this run would execute on finishes first; from here no navigation starts.
 			if (!(await this.claimRunHistory(signal))) return;
 			await this.deps.prepareRun();
-			// Before a run installs its abort controller, the submission signal owns cancellation across every await.
 			if (this.isClosing(signal)) return;
-			// The chat turn begins where the run reaches its first provider call; a run closed before that begins none.
 			const chatTurn = await this.beginChatTurn(signal);
 			endChatTurn = chatTurn?.end;
-			// Re-checked after that await: no await separates this read from the run below.
-			if (this.isClosing(signal) || (mode === "continue" && beforeContinue?.() === false)) return;
+			// Re-checked synchronously before launch: `beforeStart` runs once before launch, while `isAuthorized` guards retries too.
+			const unauthorized = () =>
+				this.isClosing(signal) ||
+				!isForegroundOriginAuthorized(this.turnOrigin.live(), isAuthorized, this.deps.isLiveOriginAuthorized);
+			if (unauthorized() || beforeStart?.() === false) return;
+			const cancelUnauthorized = (): boolean => {
+				if (!unauthorized()) return false;
+				this.finishRetry(false, "Submission cancelled");
+				return true;
+			};
 			chatTurn?.markStart(mode === "continue" ? this.continuationStartOf() : this.promptStartOf(messages));
 			const ownerOpening = ordinaryOpening(
 				mode === "continue"
@@ -1003,42 +1020,35 @@ export class ForegroundRecoveryController {
 					: [messages ?? []].flat().at(-1),
 			);
 			const available = () =>
-				!this.isClosing(signal) && !this.deps.agent.hasQueuedMessages() && !this.input?.hasHandableInput();
+				!unauthorized() && !this.deps.agent.hasQueuedMessages() && !this.input?.hasHandableInput();
 			let goalLoopRounds = 1;
 			const atRoundCap = (): boolean => maxGoalLoopRounds !== 0 && goalLoopRounds >= maxGoalLoopRounds;
-			// The runtime-update owner asked this run to end so the runtime can be replaced: no further provider round
-			// starts on its behalf, stranded delivery included (a stop is "no automatic continuation"). Admitted input is
-			// held for its owner by the finally below, never left in the agent's queue for an unrelated next run.
 			let stoppedForRuntimeUpdate = false;
-			// The provider refused the run's model for its usage limit and the work did not move to another model: a
-			// stranded delivery round would go to the same exhausted model. Admitted input is held the same way.
 			let stoppedOnUsageLimit = false;
-			// From here the run delivers what the agent's queue holds, until its last round.
-			this.setConsumingRun(true);
 			this.recoveryRoundSignal = atRoundCap() ? undefined : signal;
-			// The run answers whoever the branch last answered, then its opening messages, until a later message decides again.
-			this.turnOrigin.begin(mode === "continue" ? [] : [messages ?? []].flat(), this.deps.getInheritedOrigin());
+			this.activeRunAuthorized = isAuthorized;
+			const opening = mode === "continue" ? [] : [messages ?? []].flat();
+			const inherited = inheritedOrigin ?? this.deps.getInheritedOrigin();
+			this.turnOrigin.begin(opening, inherited, inheritedOrigin !== undefined);
+			this.setConsumingRun(true);
 			this.toolManifests.beginRoot(lease?.epoch, this.turnOrigin.origin(), Date.now());
-			if (mode !== "continue") {
+			if (mode === "continue") await this.deps.agent.continue();
+			else {
 				if (!messages) throw new Error("Foreground prompt execution requires messages.");
 				onDispatched?.();
-				// prompt([]) creates fresh loop limits and recovery state over the committed transcript.
-				// continue() would inherit the previous prompt's provider-turn and failure budgets.
 				await this.deps.agent.prompt(mode === "committed" ? [] : messages);
-			} else {
-				await this.deps.agent.continue();
 			}
 			while (!this.deps.hasPendingCompactionHandoff?.()) {
 				const failed = this.lastAssistantMessage?.stopReason === "error" && !signal?.aborted;
 				if (failed) {
-					// A transport error is not an agent decision to abandon repair. Keep its existing
-					// retry/compaction owner, then settle a terminal failure through the update owner.
 					if (atRoundCap()) {
-						// The stall cap ends the run before any recovery classifies this failure: its retry window closes here.
-						const capped = this.lastAssistantMessage;
+						this.finishRetry(false, this.lastAssistantMessage?.errorMessage);
 						this.lastAssistantMessage = undefined;
-						this.finishRetry(false, capped?.errorMessage);
 						await this.settleRuntimeUpdate(lease, signal);
+						break;
+					}
+					if (cancelUnauthorized()) {
+						if (this.isClosing(signal)) return;
 						break;
 					}
 					const recovery = await this.handlePostAgentRun();
@@ -1055,6 +1065,10 @@ export class ForegroundRecoveryController {
 						break;
 					}
 					if (update !== "continue") {
+						if (unauthorized()) {
+							if (this.isClosing(signal)) return;
+							break;
+						}
 						const answer = this.lastAssistantMessage;
 						const recovery = atRoundCap() ? "end" : await this.handlePostAgentRun();
 						if (recovery !== "recover") {
@@ -1083,36 +1097,28 @@ export class ForegroundRecoveryController {
 						goalLoopRounds++;
 					}
 				}
-				// Same gate before every further round. Post-run recovery awaits too (compaction, retry
-				// backoff), and an abort landing there has no run to reach either -- without this the
-				// next `continue()` would be a full provider turn on a cancelled submission. A retry the
-				// recovery just prepared is closed here as cancelled, not left counting towards a
-				// continuation that never comes. A shut-down recovery (the session is closing) starts no further round either.
-				if (this.isClosing(signal)) {
-					this.finishRetry(false, "Submission cancelled");
-					return;
+				// Guard every recovery round after backoff/compaction waits before calling continue().
+				if (cancelUnauthorized()) {
+					if (this.isClosing(signal)) return;
+					break;
 				}
 				this.recoveryRoundSignal = atRoundCap() ? undefined : signal;
 				await this.deps.agent.continue();
 			}
-			// Every `break` above is an exit with no further recovery round: a retry window the loop left open
-			// (its last failure had no message to classify, or the session is closing) ends here, before any
-			// stranded delivery round could read as the retry's recovery.
+			// Clear open retry windows before any stranded delivery round runs.
 			this.recoveryRoundSignal = undefined;
 			if (this.retry.attempt > 0) this.finishRetry(false, "The run ended before the retry recovered.");
-			// Input admitted to the agent's queue is the owner's and is never left behind it: delivered by stranded rounds
-			// when another round may run, otherwise held for its owner by the finally below.
 			if (!stoppedForRuntimeUpdate && !stoppedOnUsageLimit) {
-				await this.deliverStrandedInput(signal);
+				await this.deliverStrandedInput(signal, () => !unauthorized());
 				deliveredStranded = true;
 			}
 		} catch (error: unknown) {
 			primary = { error };
 			throw error;
 		} finally {
-			// Release delivery and history authority before afterRun, where an extension may navigate.
 			this.runOwnsHistory = false;
 			this.recoveryRoundSignal = undefined;
+			this.activeRunAuthorized = undefined;
 			this.lastAssistantMessage = undefined;
 			let deliveryReleaseFailure: { readonly error: unknown } | undefined;
 			try {
@@ -1145,9 +1151,7 @@ export class ForegroundRecoveryController {
 								() => this.toolManifests.endRoot(Date.now()),
 								() => this.turnOrigin.end(),
 								detachAbort,
-								() => {
-									this.activeRuns--;
-								},
+								() => --this.activeRuns,
 								() => {
 									if (releaseLease && lease && this.ownsSubmission(lease)) this.releaseSubmission(lease);
 								},
@@ -1169,20 +1173,20 @@ export class ForegroundRecoveryController {
 
 	/** Messages that entered the transcript as input (user or custom), the measure of queue delivery. */
 	private countInputMessages(): number {
-		let count = 0;
-		for (const message of this.deps.agent.state.messages) {
+		let count = this.deps.agent.refusedQueuedInputCount?.() ?? 0;
+		for (const message of this.deps.agent.state.messages)
 			if (message.role === "user" || message.role === "custom") count++;
-		}
 		return count;
 	}
 
 	/** Drain admitted input until delivery stalls, cancellation holds it, or a saved handoff claims the next round. */
-	private async deliverStrandedInput(signal?: AbortSignal): Promise<void> {
+	private async deliverStrandedInput(signal?: AbortSignal, mayContinue?: () => boolean): Promise<void> {
 		try {
 			while (
 				this.deps.agent.hasQueuedMessages() &&
 				!this.isClosing(signal) &&
-				!this.deps.hasPendingCompactionHandoff?.()
+				!this.deps.hasPendingCompactionHandoff?.() &&
+				(mayContinue?.() !== false || this.deps.agent.state.messages.at(-1)?.role === "assistant")
 			) {
 				const before = this.countInputMessages();
 				await this.deps.agent.continue();
@@ -1243,11 +1247,10 @@ export class ForegroundRecoveryController {
 					const finish = (): void => {
 						if (settled) return;
 						settled = true;
-						this.idleWaiters.delete(waiter);
+						this.idleWaiters.delete(finish);
 						resolve();
 					};
-					const waiter = (): void => finish();
-					this.idleWaiters.add(waiter);
+					this.idleWaiters.add(finish);
 					if (this.shutdownReason || !this.isBusy) finish();
 				});
 			}
@@ -1318,8 +1321,7 @@ export class ForegroundRecoveryController {
 		if (!signal || this.isClosing(signal)) return false;
 		for (let index = event.messages.length - 1; index >= 0; index--) {
 			const message = event.messages[index];
-			if (message.role !== "assistant") continue;
-			return this.retry.canRetry(message);
+			if (message.role === "assistant") return this.retry.canRetry(message);
 		}
 		return false;
 	}
@@ -1336,14 +1338,13 @@ export class ForegroundRecoveryController {
 		if (!message || !signal || this.isClosing(signal)) return "end";
 
 		const classified = this.retry.classifyAssistantError(message);
-		if (classified) {
+		if (classified)
 			this.deps.failureCorpus.record({
 				provider: message.provider,
 				modelId: message.model,
 				message: message.errorMessage ?? "",
 				classified,
 			});
-		}
 		const compactionRetryKey =
 			classified?.retryable && classified.shouldCompact
 				? `${message.provider}\u0000${message.model}\u0000${classified.reason}\u0000${message.errorMessage ?? ""}`
@@ -1371,8 +1372,7 @@ export class ForegroundRecoveryController {
 			return "recover";
 		// No retry continues from here: the retry window ends with this failure, a handled billing stop included.
 		if (message.stopReason === "error") this.finishRetry(false, message.errorMessage);
-		// The foreground lane is never refused locally on an exhausted model (the owner's re-send must reach the provider),
-		// so a handled stop the work did not move off is what keeps this run's further rounds off that model.
+		// Foreground lane is never refused locally on an exhausted model; handled stop keeps later rounds off it.
 		if (billing.handled) return billing.continuedOn ? "end" : "usage_limit_stop";
 		if (await this.deps.checkCompaction(message)) return "recover";
 		return this.deps.agent.hasQueuedMessages() ? "recover" : "end";

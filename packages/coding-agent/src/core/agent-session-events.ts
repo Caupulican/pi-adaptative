@@ -8,13 +8,17 @@
 import type { Api, AssistantMessage, Model } from "@caupulican/pi-ai";
 import type { Agent } from "../kernel/agent.ts";
 import { compactToolResultDetailsForRetention } from "../kernel/session/message-retention.ts";
+import { SessionAppendCommittedError, SessionAppendUncertainError } from "../kernel/session/session-append-receipt.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { NATIVE_TOOL_PROTOCOL_RESIDUE_ERROR } from "../kernel/tool-protocol-residue.ts";
 import type { AgentEvent, AgentMessage } from "../kernel/types.ts";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-contracts.ts";
 import type { CompactionController } from "./compaction-controller.ts";
 import type { ContextPipeline } from "./context-pipeline.ts";
-import type { DurableCustomMessageTurnController } from "./durable-custom-message-turn-controller.ts";
+import {
+	type DurableCustomMessageTurnController,
+	OwnerChannelAppendRefusedError,
+} from "./durable-custom-message-turn-controller.ts";
 import type { ExtensionRunner } from "./extensions/index.ts";
 import type { ForegroundLifecycleAdapter } from "./foreground-lifecycle-adapter.ts";
 import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
@@ -139,7 +143,10 @@ export class AgentSessionEvents {
 	}
 
 	async handleAgentEvent(event: AgentEvent): Promise<void> {
-		if (event.type === "agent_end") this.ports.runtimeUpdates().noteRunEnd(this.ports.agent().signal);
+		if (event.type === "agent_end") {
+			this.ports.runtimeUpdates().noteRunEnd(this.ports.agent().signal);
+			this.ports.emitQueueUpdate();
+		}
 		// A run read a queued input: it leaves the visible queue BEFORE listeners see the message (the UI sees the updated
 		// queue), matched by the identity the message carries. It is delivered when its user entry is persisted, not here.
 		if (event.type === "message_start" && event.message.role === "user") {
@@ -210,12 +217,24 @@ export class AgentSessionEvents {
 			) {
 				this.ports.durableCustomMessageTurns().notePersisted(event.message);
 				messagePersisted = true;
+			} else if (
+				event.message.role === "user" &&
+				!this.ports.durableCustomMessageTurns().verifyOwnerChannelPersistence(event.message)
+			) {
+				this.retractRefusedUser(event.message);
 			} else if (this.ports.modelRouter().captureSessionMessage(event.message, event.origin)) {
 				// buffered by the router; persistence is deferred to the routed-turn flush
 			} else if (event.message.role === "custom") {
-				await this.ports
-					.foregroundLifecycle()
-					.appendMessageBatchAwaitable([{ kind: "custom", message: event.message }]);
+				try {
+					await this.ports
+						.foregroundLifecycle()
+						.appendMessageBatchAwaitable([{ kind: "custom", message: event.message }]);
+				} catch (error) {
+					if (error instanceof SessionAppendCommittedError) {
+						this.ports.durableCustomMessageTurns().notePersisted(event.message);
+					}
+					throw error;
+				}
 				this.ports.durableCustomMessageTurns().notePersisted(event.message);
 				messagePersisted = true;
 			} else if (
@@ -224,10 +243,37 @@ export class AgentSessionEvents {
 				event.message.role === "toolResult"
 			) {
 				// The append is the Delivered point of an owner input this message carries (the ledger hears it there).
-				await this.ports
-					.foregroundLifecycle()
-					.appendMessageBatchAwaitable([{ kind: "message", message: event.message, origin: event.origin }]);
-				messagePersisted = true;
+				let releaseInFlight: (() => void) | undefined;
+				try {
+					await this.ports.foregroundLifecycle().appendMessageBatchAwaitable(
+						[{ kind: "message", message: event.message, origin: event.origin }],
+						undefined,
+						event.message.role === "user"
+							? () => {
+									releaseInFlight = this.ports
+										.durableCustomMessageTurns()
+										.admitOwnerChannelAppend(event.message);
+								}
+							: undefined,
+					);
+					this.notePersistedUser(event.message);
+					messagePersisted = true;
+				} catch (error) {
+					if (error instanceof OwnerChannelAppendRefusedError) {
+						this.retractRefusedUser(event.message);
+					} else {
+						if (event.message.role === "user") {
+							if (error instanceof SessionAppendUncertainError) {
+								this.ports.durableCustomMessageTurns().noteOwnerChannelAppendUncertain(event.message);
+							} else if (error instanceof SessionAppendCommittedError) {
+								this.notePersistedUser(event.message);
+							}
+						}
+						throw error;
+					}
+				} finally {
+					releaseInFlight?.();
+				}
 			}
 			// Track the response for ordered retry/failover/compaction handling after agent_end.
 			if (event.message.role === "assistant") {
@@ -378,6 +424,21 @@ export class AgentSessionEvents {
 	/** Background tool calls that reached their terminal: a handed-off call's output is read for the waits it started. */
 	noteToolTerminals(records: readonly { readonly toolCallId: string; readonly output?: string }[]): void {
 		for (const record of records) this.autoWatches.noteTerminal(record.toolCallId, record.output ?? "");
+	}
+
+	private notePersistedUser(message: AgentMessage): void {
+		if (message.role !== "user") return;
+		this.ports.durableCustomMessageTurns().noteOwnerChannelUserPersisted(message);
+		if (!this.ports.durableCustomMessageTurns().isOwnerChannelCurrentlyLive(message)) {
+			this.ports.foregroundRecovery().retractMessageOrigin?.(message, true);
+		}
+	}
+
+	private retractRefusedUser(message: AgentMessage): void {
+		this.ports.agent().removeMessage(message);
+		this.ports.foregroundRecovery().retractMessageOrigin?.(message);
+		this.emit({ type: "user_message_withdrawn", message });
+		this.ports.emitQueueUpdate();
 	}
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {

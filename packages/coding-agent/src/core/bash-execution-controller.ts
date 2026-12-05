@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { Agent, BashExecutionMessage } from "../kernel/index.ts";
 import type { SessionManager } from "../kernel/node.ts";
+import { SessionAppendCommittedError } from "../kernel/session/session-append-receipt.ts";
 import { getShellEnv } from "../utils/shell.ts";
 import type { ManagedToolResolver } from "../utils/tools-manager.ts";
 import { classifyYoloBoundary } from "./autonomy/edge-policy.ts";
@@ -229,7 +230,15 @@ export class BashExecutionController {
 		try {
 			for (const bashMessage of this._pendingBashMessages) {
 				// Canonical publication may refuse an uncertain write. Do not publish that result into agent state first.
-				this.deps.getSessionManager().appendMessage(bashMessage);
+				try {
+					this.deps.getSessionManager().appendMessage(bashMessage);
+				} catch (error) {
+					if (error instanceof SessionAppendCommittedError) {
+						this.deps.getAgent().appendMessage(bashMessage);
+						published++;
+					}
+					throw error;
+				}
 				this.deps.getAgent().appendMessage(bashMessage);
 				published++;
 			}

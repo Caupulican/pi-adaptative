@@ -14,6 +14,7 @@ interface OpenAIClientOptions {
 	callerHeaders?: Record<string, string>;
 	context?: Context;
 	session?: OpenAIClientSession;
+	fetch?: typeof fetch;
 }
 
 export function buildOpenAIClientHeaders<TApi extends Api>(
@@ -63,5 +64,6 @@ export function createOpenAIClient<TApi extends Api>(
 			options.baseUrl ?? (isCloudflareProvider(model.provider) ? resolveCloudflareBaseUrl(model) : model.baseUrl),
 		dangerouslyAllowBrowser: true,
 		defaultHeaders: buildOpenAIClientHeaders(model, apiKey, options),
+		...(options.fetch ? { fetch: options.fetch } : {}),
 	});
 }

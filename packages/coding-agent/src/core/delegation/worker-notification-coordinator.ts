@@ -148,8 +148,6 @@ export class WorkerNotificationCoordinator {
 	 * ownership routes the handoff through the idle delivery path, never the boundary fold.
 	 */
 	private readonly attemptOwnerEpochs = new Map<string, number>();
-	/** Attempts the owner started by talking to a bot directly, consumed with their terminal like `attemptOwnerEpochs`. */
-	private readonly ownerDirectAttempts = new Set<string>();
 	private scheduled = false;
 	private disposed = false;
 	private deliveryTail = Promise.resolve();
@@ -178,16 +176,14 @@ export class WorkerNotificationCoordinator {
 		if (!this.attemptOwnerEpochs.has(attemptId)) this.attemptOwnerEpochs.set(attemptId, ownerEpoch);
 	}
 
-	/** Note that `attemptId` is the owner's own turn with a bot, so its terminal does not wake the root. */
-	noteOwnerDirectAttempt(attemptId: string): void {
-		if (!this.disposed) this.ownerDirectAttempts.add(attemptId);
-	}
-
 	recordTerminal(record: LaneRecord, durableNotificationId?: string): void {
 		if (this.disposed || record.status === "queued" || record.status === "running") return;
-		const key = durableNotificationId ?? `transient:${workerTerminalGenerationIdentity(record)}`;
+		const key = workerTerminalGenerationIdentity(record);
 		const inFlight = this.inFlight.get(key);
 		if (inFlight) {
+			if (durableNotificationId && !inFlight.durableNotificationId) {
+				inFlight.durableNotificationId = durableNotificationId;
+			}
 			// A terminal can be observed again while its handoff is still awaiting the parent. Keep
 			// the existing receipt and consumer: replacing it in `pending` would enqueue a second
 			// wake as soon as the first delivery settles.
@@ -197,20 +193,19 @@ export class WorkerNotificationCoordinator {
 			this.settleOwnerStopped(record, key, durableNotificationId);
 			return;
 		}
-		const identity = workerTerminalGenerationIdentity(record);
+		const identity = key;
 		const observedAt = this.observedTerminals.get(identity);
 		if (observedAt) this.rememberObserved(identity, observedAt);
 		// Consumed exactly once, here, at the same point `goalId` is read off the durable projection --
 		// see `noteAttemptOwnerEpoch`'s doc comment for why an absent entry must never be treated as epoch 0
 		// or any other sentinel; it is simply omitted, same as `goalId` is omitted when absent.
 		const pending = this.pending.get(key);
+		const resolvedDurableId = durableNotificationId ?? pending?.durableNotificationId;
 		const ownerEpoch =
 			pending?.record.ownerEpoch ??
 			(record.attemptId === undefined ? undefined : this.attemptOwnerEpochs.get(record.attemptId));
 		if (record.attemptId !== undefined) this.attemptOwnerEpochs.delete(record.attemptId);
-		const ownerDirect =
-			pending?.record.ownerDirect === true ||
-			(record.attemptId !== undefined && this.ownerDirectAttempts.delete(record.attemptId));
+		const ownerDirect = pending?.record.ownerDirect === true || record.ownerDirect === true;
 		// Re-recording the same generation while it waits for redelivery replaces its payload, not its count.
 		const reportedInStatus = pending?.reportedInStatus === true;
 		this.pending.set(key, {
@@ -227,7 +222,7 @@ export class WorkerNotificationCoordinator {
 				...(ownerEpoch !== undefined ? { ownerEpoch } : {}),
 				...(ownerDirect ? { ownerDirect: true as const } : {}),
 			},
-			...(durableNotificationId ? { durableNotificationId } : {}),
+			...(resolvedDurableId ? { durableNotificationId: resolvedDurableId } : {}),
 			...(reportedInStatus ? { reportedInStatus } : {}),
 		});
 		this.schedule();
@@ -245,7 +240,6 @@ export class WorkerNotificationCoordinator {
 	): void {
 		if (record.attemptId !== undefined) {
 			this.attemptOwnerEpochs.delete(record.attemptId);
-			this.ownerDirectAttempts.delete(record.attemptId);
 		}
 		this.pending.delete(key);
 		this.schedule();
@@ -302,7 +296,6 @@ export class WorkerNotificationCoordinator {
 		this.inFlight.clear();
 		this.observedTerminals.clear();
 		this.attemptOwnerEpochs.clear();
-		this.ownerDirectAttempts.clear();
 		for (const alarm of alarms) this.clearTimerBestEffort(alarm.timer, alarm.purpose);
 	}
 

@@ -31,6 +31,7 @@ import {
 	type SessionAutonomyStatus,
 } from "./autonomy-status/autonomy-status.ts";
 import type { BackgroundLaneControllerDeps, RunningAttemptWaitOutcome } from "./background-lane-deps.ts";
+import { replayUnlandedPendingTerminals } from "./background-tool-task-idempotency.ts";
 import { BotRoster } from "./bots/bot-roster.ts";
 import { attachBotSessions } from "./bots/bot-session-ports.ts";
 import { RootBots } from "./bots/root-bots.ts";
@@ -274,8 +275,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	private readonly _routineAssembly: RoutineRuntimeAssembly;
 	private readonly _terminalReports: WorkerTerminalReport;
 
-	/** Emit a warning without ever throwing — used from disposal-adjacent persistence where a
-	 * listener failure (or a bare test double missing `emit`) must never block or crash cleanup. */
+	/** Emit a warning without ever throwing from disposal persistence or test doubles. */
 	private _safeWarn(message: string, scope?: "root" | "all"): void {
 		try {
 			this.deps.emit({ type: "warning", message, ...(scope ? { scope } : {}) });
@@ -324,8 +324,6 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 				this.sendSessionRootWorkerAgentMessage(agentId, message, options),
 			followUpSessionRootWorkerAgent: (agentId, message, options) =>
 				this.followUpSessionRootWorkerAgent(agentId, message, options),
-			noteOwnerDirectAttempt: (attemptId) =>
-				this._getWorkerNotificationCoordinator().noteOwnerDirectAttempt(attemptId),
 			startWorkerDelegation: (request, signal) => this.startWorkerDelegation(request, signal),
 			leaderDelegationLimits: () => this.leaderDelegationLimits(),
 			getWorkerAttemptResult: (attemptId) => this.getWorkerAttemptResult(attemptId),
@@ -608,40 +606,41 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		// adopts every open delegation the last process left once the replay is done.
 		if (this.deps.standing.directsWorkers) this._composePlanExecutor(lifecycle, store);
 		const leaders = this.deps.standing.managesBots ? this._getLeaders() : undefined;
-		if (leaders)
+		if (leaders) {
 			this._leaderRouteOff ??= this.registerTerminalRoute("leader_controller", (record) =>
 				leaders.claimsTerminal(record),
 			);
+			queueMicrotask(() => {
+				if (!this.deps.isDisposed()) leaders.start();
+			});
+		}
 		// A worker that runs a job a peer placed here reports to that peer through the job runner, never to this session's chat.
 		if (this.deps.standing.ownsProcessSingletons && !this._jobRouteOff)
 			this._jobRouteOff = this.registerTerminalRoute("job_runner", (record) =>
 				this._placedJobAcks.routeOwns(record.attemptId),
 			);
-		if (leaders)
-			queueMicrotask(() => {
-				if (!this.deps.isDisposed()) leaders.start();
-			});
 		this._replayPendingTerminals(lifecycle, () => true);
 		return lifecycle;
 	}
 
-	/** Replay the durable terminal outbox, except attempts whose recorded parent writes have not landed yet. */
+	/** Replay durable terminal outbox entries, auto-acking attempts already landed on the active branch. */
 	private _replayPendingTerminals(
 		lifecycle: WorkerLifecycle,
 		include: (attemptId: string | undefined) => boolean,
 	): void {
-		for (const notification of lifecycle.getPendingTerminalNotifications()) {
-			const attemptId = notification.record.attemptId;
-			if (attemptId !== undefined && this._parentWriteHolds.has(attemptId)) continue;
-			if (!include(attemptId)) continue;
-			this._getWorkerNotificationCoordinator().recordTerminal(notification.record, notification.notificationId);
-		}
+		replayUnlandedPendingTerminals(
+			this.deps.getSessionManager().getBranch(),
+			lifecycle.getPendingTerminalNotifications(),
+			(ids) => lifecycle.markNotificationsDelivered(ids),
+			(id) => (id !== undefined && this._parentWriteHolds.has(id)) || !include(id),
+			(n) => this._getWorkerNotificationCoordinator().recordTerminal(n.record, n.notificationId),
+		);
 	}
 
 	private _getWorkerNotificationCoordinator(): WorkerNotificationCoordinator {
-		// Terminal observation is driven by exact lane IDs in the wait result, never by the presence
-		// of a live waiter at terminal-record time.
-		this._workerNotifications ??= new WorkerNotificationCoordinator({
+		// Terminal observation uses exact lane IDs in the wait result, never live-waiter presence.
+		if (this._workerNotifications) return this._workerNotifications;
+		this._workerNotifications = new WorkerNotificationCoordinator({
 			timers: this.deps.getTimers().port("worker-notification"),
 			isReady: () => this._workerBackgroundReady,
 			getWorkerRecords: () => this._workerLifecycle?.getAllRecords() ?? [],
@@ -654,26 +653,24 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 						terminalSinceFlush: [...status.terminalSinceFlush],
 					});
 				} catch {
-					// A partial integration must not crash the event-driven terminal outbox.
+					// Partial integration must not crash the event-driven terminal outbox.
 				}
 			},
 			deliveryOwner: (record, notificationId) => {
-				const notification = this._getWorkerLifecycle().getTaskRuntimeSnapshot().notifications[notificationId];
+				const snapshot = this._getWorkerLifecycle().getTaskRuntimeSnapshot();
+				const notification = snapshot.notifications[notificationId];
 				if (!notification) throw new Error("Worker notification is absent from the durable outbox.");
 				if (notification.status === "delivered") return "acknowledged";
-				// A plan- or delegation-owned terminal is that owner's input; its outbox entry stays pending until it acknowledges.
+				// Owned plan/delegation terminals stay pending until that owner acknowledges.
 				if (this._terminalRouting.route(record)) return "separate";
-				// An acting-ahead worker's completion is that episode's own input; it never wakes the owner.
-				if (
-					this.deps.standing.answersForCheckout &&
-					this._getActAhead().ownsNotification(record, this._getWorkerLifecycle().getTaskRuntimeSnapshot())
-				)
+				// Acting-ahead completion belongs to that episode, never waking the owner.
+				if (this.deps.standing.answersForCheckout && this._getActAhead().ownsNotification(record, snapshot))
 					return "separate";
 				return this._routines.notificationOwner(record);
 			},
 			notify: (records) => this.deps.notifyWorkerTerminalHandoff(records),
 			warn: (message) => this._safeWarn(message),
-			markDurableDelivered: (notificationIds) => this._workerLifecycle?.markNotificationsDelivered(notificationIds),
+			markDurableDelivered: (ids) => this._workerLifecycle?.markNotificationsDelivered(ids),
 		});
 		return this._workerNotifications;
 	}

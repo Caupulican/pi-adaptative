@@ -74,6 +74,7 @@ import { resolveCloudflareBaseUrl } from "./cloudflare.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import {
 	applyProviderPayloadHook,
+	assertProviderTransportAuthorized,
 	beginAssistantResponseStream,
 	completeAssistantStream,
 	createAssistantMessage,
@@ -81,8 +82,12 @@ import {
 	createRetryFreeRequestOptions,
 	executeWithAuthRecovery,
 	getAnthropicCacheControl,
+	markProviderTransportPreWire,
+	prepareProviderWireSend,
+	propagateProviderTransportGuard,
 	resolveCacheRetention,
 	terminateAssistantStreamWithError,
+	wrapSdkClientWireFetch,
 } from "./provider-runtime.ts";
 import { adjustMaxTokensForThinking, buildBaseOptions } from "./simple-options.ts";
 import { joinTextContent } from "./transform-messages.ts";
@@ -511,6 +516,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 	context: Context,
 	options?: AnthropicOptions,
 ): AssistantMessageEventStream => {
+	markProviderTransportPreWire(options);
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {
@@ -601,10 +607,12 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 			const retryOptions = createProviderRetryOptions(options);
 
 			const executeCreate = (c: Anthropic, p: typeof params) =>
-				retryProviderRequest(
-					() => c.messages.create({ ...p, stream: true }, requestOptions).asResponse(),
-					retryOptions,
-				);
+				retryProviderRequest(() => {
+					const guarded = wrapSdkClientWireFetch(c, options);
+					if (!guarded.wrapped) prepareProviderWireSend(options);
+					else assertProviderTransportAuthorized(options);
+					return guarded.client.messages.create({ ...p, stream: true }, requestOptions).asResponse();
+				}, retryOptions);
 
 			// Identical prefixes wait for the request that writes this cache entry to start.
 			const sharedWorkerPrefix = hasSharedWorkerPrefix(context);
@@ -615,9 +623,8 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 				options?.providerAccountKey,
 				sharedWorkerPrefix,
 			);
-			if (cachePrefixKey !== undefined) {
+			if (cachePrefixKey !== undefined)
 				cacheWriteReservation = await acquirePromptCacheWrite(cachePrefixKey, options?.signal);
-			}
 			response = await executeWithAuthRecovery(model.provider, options, async (replacementKey) => {
 				if (replacementKey) {
 					apiKey = replacementKey;
@@ -828,12 +835,12 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 			}
 			completeAssistantStream(stream, output, options?.signal);
 		} catch (error) {
-			if (typeof error === "object" && error !== null && "headers" in error) {
+			if (typeof error === "object" && error !== null && "headers" in error)
 				appendAnthropicSubscriptionRateLimitDiagnostics(output, (error as { headers?: Headers }).headers);
-			}
 			terminateAssistantStreamWithError(stream, output, options?.signal, error, {
 				formatError: (caught) => (caught instanceof Error ? caught.message : JSON.stringify(caught)),
 				scratchFields: ["index", "partialJson"],
+				requestOptions: options,
 			});
 		} finally {
 			cacheWriteReservation?.release(false);
@@ -851,41 +858,36 @@ export const streamSimpleAnthropic: StreamFunction<"anthropic-messages", SimpleS
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream => {
 	const apiKey = options?.apiKey;
-	if (!apiKey && !hasAnthropicAuthorizationHeader(model.headers, options?.headers)) {
+	if (!apiKey && !hasAnthropicAuthorizationHeader(model.headers, options?.headers))
 		throw new Error(`No API key for provider: ${model.provider}`);
-	}
 
 	const base = buildBaseOptions(model, options, apiKey);
+	let anthropicOptions: AnthropicOptions;
 	if (!options?.reasoning || options.reasoning === "off") {
-		return streamAnthropic(model, context, { ...base, thinkingEnabled: false } satisfies AnthropicOptions);
-	}
-
-	// For models with adaptive thinking: use an effort level.
-	// For older models: use budget-based thinking.
-	if (usesAdaptiveAnthropicThinking(model)) {
-		const effort = mapAnthropicThinkingEffort(model, options.reasoning);
-		return streamAnthropic(model, context, {
+		anthropicOptions = { ...base, thinkingEnabled: false };
+	} else if (usesAdaptiveAnthropicThinking(model)) {
+		anthropicOptions = {
 			...base,
 			thinkingEnabled: true,
-			effort,
-		} satisfies AnthropicOptions);
+			effort: mapAnthropicThinkingEffort(model, options.reasoning),
+		};
+	} else {
+		// Undefined means the caller did not request an output cap; let the helper use the model cap.
+		// Do not coerce to 0 here, or the thinking budget would become the entire max_tokens value.
+		const adjusted = adjustMaxTokensForThinking(
+			base.maxTokens,
+			model.maxTokens,
+			options.reasoning,
+			options.thinkingBudgets,
+		);
+		anthropicOptions = {
+			...base,
+			maxTokens: adjusted.maxTokens,
+			thinkingEnabled: true,
+			thinkingBudgetTokens: adjusted.thinkingBudget,
+		};
 	}
-
-	// Undefined means the caller did not request an output cap; let the helper use the model cap.
-	// Do not coerce to 0 here, or the thinking budget would become the entire max_tokens value.
-	const adjusted = adjustMaxTokensForThinking(
-		base.maxTokens,
-		model.maxTokens,
-		options.reasoning,
-		options.thinkingBudgets,
-	);
-
-	return streamAnthropic(model, context, {
-		...base,
-		maxTokens: adjusted.maxTokens,
-		thinkingEnabled: true,
-		thinkingBudgetTokens: adjusted.thinkingBudget,
-	} satisfies AnthropicOptions);
+	return streamAnthropic(model, context, propagateProviderTransportGuard(options, anthropicOptions));
 };
 
 type AnthropicClientOptions = NonNullable<ConstructorParameters<typeof Anthropic>[0]>;
@@ -910,13 +912,9 @@ async function createClient(
 	// Adaptive thinking models have interleaved thinking built in, so skip the beta header.
 	const needsInterleavedBeta = interleavedThinking && !usesAdaptiveAnthropicThinking(model);
 	const betaFeatures: string[] = [];
-	if (useFineGrainedToolStreamingBeta) {
-		betaFeatures.push(FINE_GRAINED_TOOL_STREAMING_BETA);
-	}
+	if (useFineGrainedToolStreamingBeta) betaFeatures.push(FINE_GRAINED_TOOL_STREAMING_BETA);
 	if (useToolSchemaDisclosure) betaFeatures.push(TOOL_SCHEMA_DISCLOSURE_BETA);
-	if (needsInterleavedBeta) {
-		betaFeatures.push(INTERLEAVED_THINKING_BETA);
-	}
+	if (needsInterleavedBeta) betaFeatures.push(INTERLEAVED_THINKING_BETA);
 
 	if (!apiKey && hasAnthropicAuthorizationHeader(model.headers, optionsHeaders)) {
 		const client = createAnthropicSdkClient({

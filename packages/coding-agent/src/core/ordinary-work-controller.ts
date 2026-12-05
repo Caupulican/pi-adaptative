@@ -17,8 +17,18 @@ import { textContentPrefix } from "./context/message-text.ts";
 import { getOwnerEvidenceSnapshots, isCompleteOwnerSource, type OwnerWords } from "./learning/owner-evidence-ledger.ts";
 import type { TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
 import { ordinaryCompletionReports } from "./ordinary-work-completions.ts";
-import { type OrdinaryLateAnswer, readOrdinaryLateAnswer } from "./ordinary-work-late-answer.ts";
-import { ORDINARY_REPORTING_RESERVATION, type OrdinaryReportingRequirements } from "./ordinary-work-policy.ts";
+import {
+	governingOrdinaryWorkOrigin,
+	type OrdinaryLateAnswer,
+	readOrdinaryLateAnswer,
+} from "./ordinary-work-late-answer.ts";
+import {
+	findUnansweredOrdinaryContinuation,
+	ORDINARY_ANSWER_RESERVATION,
+	ORDINARY_REPORTING_RESERVATION,
+	type OrdinaryReportingRequirements,
+} from "./ordinary-work-policy.ts";
+import { scheduledOrdinaryWorkResume } from "./ordinary-work-resume.ts";
 import {
 	ORDINARY_WORK_LOOKUP_BATCH,
 	type OrdinaryWorkRecord,
@@ -34,6 +44,7 @@ import {
 } from "./ordinary-work-wait.ts";
 import { isCompatibleOwnerSourceEntry, isOwnerSpokenInputId, type OwnerInputDelivery } from "./owner-input-ledger.ts";
 import { ownerRequestForJudge } from "./security/owner-paste-boundary.ts";
+import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
 import { entryTurnOrigin, isDecisiveOrigin } from "./turn-origin.ts";
 import { alarmAt, SYSTEM_TIMER_PORT, type TimerPort, type TimerSource, type WallAlarm } from "./util/timer-port.ts";
 
@@ -145,8 +156,8 @@ export class OrdinaryWorkController {
 				};
 			const record = this.readCurrent(store, true);
 			if (record && matchesOpening) {
-				const opening = this.deps.getSessionManager().getEntry(record.openingEntryId);
-				if (!opening || !matchesOpening(record.sessionId, entryTurnOrigin(opening))) return { state: "none" };
+				const origin = governingOrdinaryWorkOrigin(this.deps.getSessionManager().getBranch(), record);
+				if (!origin || !matchesOpening(record.sessionId, origin)) return { state: "none" };
 			}
 			return ordinaryWorkStatusSnapshot(record);
 		} catch {
@@ -159,10 +170,15 @@ export class OrdinaryWorkController {
 	 * was sent (`ordinary-work-late-answer.ts`). Undefined when this session cannot tell: ordinary work is off or not
 	 * persisted, its store is not loaded, or the batch's opening is not on this session's branch.
 	 */
-	lateAnswer(channel: string, ref: string, afterEntryId: string): OrdinaryLateAnswer | undefined {
+	lateAnswer(
+		channel: string,
+		ref: string,
+		afterEntryId: string,
+		settlePending = false,
+	): OrdinaryLateAnswer | undefined {
 		const manager = this.deps.getSessionManager();
 		if (!this.deps.isEnabled() || !manager.isPersisted()) return undefined;
-		const store = this.cachedStore ?? this.deps.peekStore?.();
+		const store = this.readStore();
 		if (!store) return undefined;
 		const branch = manager.getBranch();
 		const index = branch.findIndex((entry) => {
@@ -170,12 +186,22 @@ export class OrdinaryWorkController {
 			return origin?.k === "owner-channel" && origin.channel === channel && origin.ref === ref;
 		});
 		if (index === -1) return undefined;
+		const matched = branch[index]!;
+		if (
+			matched.type !== "message" ||
+			matched.message.role !== "user" ||
+			(matched.ownerInputId !== undefined && !isOwnerSpokenInputId(matched.ownerInputId))
+		)
+			return { state: "none", spend: [] };
+		const afterIndex = branch.findIndex((entry) => entry.id === afterEntryId);
+		if (afterIndex === -1 || afterIndex < index) return undefined;
 		// Read with payloads, as the stop evidence is (a cold answer's text is not on the plain branch), and only from the
 		// sent answer on, once the request settled.
 		return readOrdinaryLateAnswer(
 			this.requestContaining(store, manager.getSessionId(), branch, index),
 			() => manager.getFullHistoryChainWithPayloads(undefined, afterEntryId),
 			afterEntryId,
+			settlePending,
 		);
 	}
 
@@ -378,6 +404,45 @@ export class OrdinaryWorkController {
 		if (!this.isCurrent(expected) || !this.mayAcquire(expected)) return undefined;
 		if (expected.leaseId === this.lease.id) return expected;
 		return this.requiredStore().claim(expected, this.lease, this.now(), "acquire");
+	}
+
+	/** Acquires ownership for an unanswered committed continuation without advancing generation, revision, or continuation budget. */
+	recoverCommittedContinuation(
+		expected: OrdinaryWorkRecord,
+		details: { readonly responseMode?: "answer_only"; readonly reportingRevision?: boolean },
+	): OrdinaryWorkRecord | undefined {
+		if (!this.isCurrent(expected) || !this.mayAcquire(expected)) return undefined;
+		let snapshot: OrdinaryReportingRequirements | undefined;
+		if (details.reportingRevision) {
+			snapshot = this.reportingRequirements();
+			if (!snapshot?.complete || !snapshot.requirements.length) return undefined;
+		}
+		const expectedReason = details.reportingRevision
+			? ORDINARY_REPORTING_RESERVATION
+			: details.responseMode === "answer_only"
+				? ORDINARY_ANSWER_RESERVATION
+				: null;
+		const setReporting = (record: OrdinaryWorkRecord) => {
+			if (snapshot) {
+				this.reportingReservation = {
+					record,
+					snapshot,
+					text: wrapUntrustedText(
+						JSON.stringify(snapshot.requirements.map((rule) => rule.text)),
+						"confirmed-reporting-requirements",
+					),
+				};
+			}
+		};
+		if (expected.leaseId === this.lease.id && expected.reason === expectedReason) {
+			setReporting(expected);
+			return expected;
+		}
+		const claimed = this.requiredStore().claim(expected, this.lease, this.now(), { recover: expectedReason });
+		if (!claimed) return undefined;
+		this.remember(claimed);
+		setReporting(claimed);
+		return claimed;
 	}
 
 	reportingRequirements(): OrdinaryReportingRequirements | undefined {
@@ -642,13 +707,78 @@ export class OrdinaryWorkController {
 		return ordinaryWorkerWaitDeadline(record, pending, this.now(), orchestration.now());
 	}
 
+	/**
+	 * Non-mutating eligibility check matching `recover()`: returns the current record only when `recover()`
+	 * can immediately resume it or arm a bounded worker wait that will re-trigger recovery.
+	 */
+	recoverableRecord(): OrdinaryWorkRecord | undefined {
+		const resuming = scheduledOrdinaryWorkResume(this);
+		if (resuming) {
+			const current = this.current();
+			if (
+				current &&
+				current.sessionId === resuming.sessionId &&
+				current.openingEntryId === resuming.openingEntryId &&
+				current.status !== "fulfilled" &&
+				current.status !== "cancelled" &&
+				!(current.status === "unverified" && current.reason !== "process_interrupted")
+			) {
+				return current;
+			}
+		}
+		if (!this.mayReview()) return undefined;
+		const current = this.current();
+		if (!current) return undefined;
+		if (current.reason === ORDINARY_REPORTING_RESERVATION) {
+			if (current.status !== "active") return undefined;
+			const evidence = this.evidence(current);
+			const snapshot = this.reportingRequirements();
+			return evidence &&
+				findUnansweredOrdinaryContinuation(evidence.entries, current) &&
+				snapshot?.complete &&
+				snapshot.requirements.length > 0
+				? current
+				: undefined;
+		}
+		if (current.reason === "stop_review_in_progress") return undefined;
+		if (current.status === "active" || (current.status === "unverified" && current.reason === "process_interrupted"))
+			return this.evidence(current) ? current : undefined;
+		if (awaitsLaunchedWork(current)) {
+			const evidence = this.evidence(current);
+			if (!evidence) return undefined;
+			return ordinaryCompletionReports(evidence).fresh ||
+				this.workerWaitExpired(evidence) ||
+				this.workerWaitDeadline(current, evidence.entries) !== undefined
+				? current
+				: undefined;
+		}
+		return undefined;
+	}
+
+	/** The session manager backing this branch's ordinary work. */
+	manager(): SessionManager {
+		return this.deps.getSessionManager();
+	}
+
 	/** Recovery reads an existing DB record. It never enrolls historical owner messages or executes a recorded tool. */
 	recover(): OrdinaryWorkEvidence | undefined {
 		this.anchor = undefined;
 		const current = this.current();
 		if (current?.reason === ORDINARY_REPORTING_RESERVATION) {
-			if (current.status === "active" && !this.reportingRevision(current))
-				this.checkpoint(current, { status: "unverified", reason: "reporting_unverified" });
+			if (current.status === "active") {
+				const evidence = this.evidence(current);
+				const snapshot = this.reportingRequirements();
+				if (
+					evidence &&
+					findUnansweredOrdinaryContinuation(evidence.entries, current) &&
+					snapshot?.complete &&
+					snapshot.requirements.length > 0
+				) {
+					return evidence;
+				}
+				if (!this.reportingRevision(current))
+					this.checkpoint(current, { status: "unverified", reason: "reporting_unverified" });
+			}
 			return undefined;
 		}
 		if (current?.reason === "stop_review_in_progress") {

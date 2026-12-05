@@ -18,6 +18,7 @@ import {
 	streamGoogleGenAi,
 } from "./google-streaming.ts";
 import { ANTIGRAVITY_USAGE_ACCOUNTING } from "./google-usage.ts";
+import { prepareProviderWireSend } from "./provider-runtime.ts";
 
 export const streamAntigravity: StreamFunction<"google-antigravity", GoogleGenAiOptions> = (model, context, options) =>
 	streamGoogleGenAi(
@@ -101,7 +102,12 @@ async function generateAntigravityContent(
 			},
 		},
 		headers,
-		{ signal: config?.abortSignal, maxRetries: options.maxRetries, maxRetryDelayMs: options.maxRetryDelayMs },
+		{
+			signal: config?.abortSignal,
+			maxRetries: options.maxRetries,
+			maxRetryDelayMs: options.maxRetryDelayMs,
+			onBeforeLeg: () => prepareProviderWireSend(options),
+		},
 	).open();
 }
 

@@ -614,11 +614,23 @@ export function parentWakeOf(entry: SessionEntry): ParentInputWake | undefined {
 
 /** SessionManager owns this incremental projection; encoded bodies are verified once per append/load. */
 export class ParentInputIndex {
+	private readonly sessionId: string | undefined;
 	private readonly accepted = new Map<string, PersistedParentInput>();
 	private readonly pending = new Map<string, PersistedParentInput>();
+	private readonly foreignPending = new Set<string>();
 	private readonly skipped = new Set<string>();
 	private readonly wakes = new Map<string, ParentInputWake>();
 	private readonly settled = new Set<string>();
+	private readonly foreignWakes = new Map<string, ParentInputWake>();
+	private readonly foreignRequests = new Set<string>();
+
+	constructor(sessionId?: string) {
+		this.sessionId = sessionId;
+	}
+
+	private isForeignOrigin(sessionId: string): boolean {
+		return this.sessionId !== undefined && sessionId !== this.sessionId;
+	}
 	private currentRequestId: string | undefined;
 	private currentRequestEntryId: string | undefined;
 	private currentWakeId: string | undefined;
@@ -705,6 +717,15 @@ export class ParentInputIndex {
 		}
 		this.awaitingImmediateConsumption = undefined;
 		if (consumption) {
+			if (
+				consumption.inputs.some((item) => {
+					const accepted = this.accepted.get(item.deliveryId);
+					return accepted !== undefined && this.isForeignOrigin(accepted.metadata.origin.sessionId);
+				})
+			) {
+				for (const item of consumption.inputs) this.foreignPending.delete(item.deliveryId);
+				return;
+			}
 			const key = this.consumptionKey(consumption.terminalEntryId, consumption.mode);
 			const expected = this.expectedConsumptions.get(key);
 			const parent = entry.parentId ? lookup(entry.parentId) : undefined;
@@ -724,6 +745,12 @@ export class ParentInputIndex {
 		}
 		const skip = parentInputSkipOf(entry);
 		if (skip) {
+			const accepted = this.accepted.get(skip.deliveryId);
+			if (accepted && this.isForeignOrigin(accepted.metadata.origin.sessionId)) {
+				this.foreignPending.delete(skip.deliveryId);
+				this.skipped.add(skip.deliveryId);
+				return;
+			}
 			const held = this.pending.get(skip.deliveryId);
 			if (
 				held?.metadata.mode !== "next-owner-turn" ||
@@ -741,12 +768,25 @@ export class ParentInputIndex {
 			if (this.accepted.has(input.metadata.deliveryId))
 				throw new Error("Duplicate parent input delivery requires inspection.");
 			this.accepted.set(input.metadata.deliveryId, input);
-			this.pending.set(input.metadata.deliveryId, input);
-			if (this.pending.size > MAX_PENDING_PARENT_INPUTS) throw new Error("Pending parent input capacity exceeded.");
+			if (!this.isForeignOrigin(input.metadata.origin.sessionId)) {
+				this.pending.set(input.metadata.deliveryId, input);
+				if (this.pending.size > MAX_PENDING_PARENT_INPUTS)
+					throw new Error("Pending parent input capacity exceeded.");
+			} else {
+				this.foreignPending.add(input.metadata.deliveryId);
+			}
 			return;
 		}
 		const wake = parentWakeOf(entry);
 		if (wake) {
+			const hasForeignInput = wake.inputs.some((item) => {
+				const accepted = this.accepted.get(item.deliveryId);
+				return accepted !== undefined && this.isForeignOrigin(accepted.metadata.origin.sessionId);
+			});
+			if (hasForeignInput) {
+				this.foreignWakes.set(wake.wakeId, wake);
+				return;
+			}
 			if (this.openWake() || this.wakes.has(wake.wakeId))
 				throw new Error("Overlapping parent wake manifests require inspection.");
 			for (const item of wake.inputs) {
@@ -768,6 +808,15 @@ export class ParentInputIndex {
 		}
 		const requestBinding = parentInputRequestBindingOf(entry);
 		if (requestBinding?.kind === "owner") {
+			if (
+				requestBinding.inputs.some((item) => {
+					const accepted = this.accepted.get(item.deliveryId);
+					return accepted !== undefined && this.isForeignOrigin(accepted.metadata.origin.sessionId);
+				})
+			) {
+				this.foreignRequests.add(requestBinding.requestId);
+				return;
+			}
 			if (requestBinding.requestId !== this.currentRequestId || this.requestNotes.has(requestBinding.requestId))
 				throw new Error("Parent note request binding requires inspection.");
 			const owner = lookup(requestBinding.ownerEntryId);
@@ -799,6 +848,10 @@ export class ParentInputIndex {
 			});
 		}
 		if (requestBinding?.kind === "wake") {
+			if (this.foreignWakes.has(requestBinding.wakeId)) {
+				this.foreignRequests.add(requestBinding.requestId);
+				return;
+			}
 			if (
 				requestBinding.requestId !== this.currentRequestId ||
 				!this.wakes.has(requestBinding.wakeId) ||
@@ -846,12 +899,19 @@ export class ParentInputIndex {
 			}
 		}
 		if (entry.type === "provider_request_terminal") {
+			this.foreignRequests.delete(entry.requestId);
 			this.requestNotes.delete(entry.requestId);
 			this.requestOwnerBindings.delete(entry.requestId);
 			this.requestWakeBindings.delete(entry.requestId);
 		}
 		const settlement = parentWakeSettlementOf(entry);
 		if (settlement) {
+			const foreignWake = this.foreignWakes.get(settlement.wakeId);
+			if (foreignWake) {
+				for (const item of foreignWake.inputs) this.foreignPending.delete(item.deliveryId);
+				this.foreignWakes.delete(settlement.wakeId);
+				return;
+			}
 			const data = settlement;
 			const current = this.wakes.get(data.wakeId);
 			if (
@@ -878,7 +938,8 @@ export class ParentInputIndex {
 		return [...this.requestNotes.values()].some((inputs) => inputs.some((item) => item.deliveryId === deliveryId));
 	}
 	skippedInputs(): ReadonlySet<string> {
-		return this.skipped;
+		if (this.foreignPending.size === 0) return this.skipped;
+		return new Set([...this.skipped, ...this.foreignPending]);
 	}
 	pendingInputs(mode?: ParentInputMode): readonly PersistedParentInput[] {
 		return [...this.pending.values()].filter((input) => mode === undefined || input.metadata.mode === mode);

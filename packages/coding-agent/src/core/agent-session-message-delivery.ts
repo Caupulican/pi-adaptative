@@ -8,6 +8,9 @@
 import type { ImageContent, TextContent } from "@caupulican/pi-ai";
 import type { Agent } from "../kernel/agent.ts";
 import type { CustomMessage } from "../kernel/messages.ts";
+import { SessionAppendCommittedError } from "../kernel/session/session-append-receipt.ts";
+import type { SessionManager } from "../kernel/session/session-manager.ts";
+import type { AgentMessage } from "../kernel/types.ts";
 import type { AgentSessionEvent, PromptOptions } from "./agent-session-contracts.ts";
 import type { BackgroundToolTaskController } from "./background-tool-task-controller.ts";
 import type { SendUserMessageOptions } from "./extensions/index.ts";
@@ -17,6 +20,36 @@ import type { RuntimeWorkLease } from "./runtime-generation-admission.ts";
 import type { SessionRuntimeAdmissionController } from "./session-runtime-admission-controller.ts";
 import { hasRunningBackgroundedToolCall } from "./session-settlement.ts";
 import type { SessionWorkState } from "./session-work-state.ts";
+
+/** Stages queued `nextTurn` messages for a submission and returns a rollback callback for unpersisted messages. */
+export function stageNextTurnMessages(
+	deps: {
+		readonly pendingNextTurnMessages: CustomMessage[];
+		readonly sessionManager: Pick<SessionManager, "getMessageEntryId">;
+		readonly agent: { readonly state: { messages: AgentMessage[] } };
+	},
+	messages: AgentMessage[],
+): { commit(): void; rollbackUnpersisted(): void } {
+	const taken = deps.pendingNextTurnMessages.slice(0);
+	messages.push(...taken);
+	let spliced = false;
+	return {
+		commit() {
+			deps.pendingNextTurnMessages.splice(0, taken.length);
+			spliced = true;
+		},
+		rollbackUnpersisted() {
+			if (!spliced || taken.length === 0) return;
+			const unpersisted = taken.filter((msg) => deps.sessionManager.getMessageEntryId(msg) === undefined);
+			if (unpersisted.length === 0) return;
+			const unpersistedSet = new Set<AgentMessage>(unpersisted);
+			if (deps.agent.state.messages.some((msg) => unpersistedSet.has(msg))) {
+				deps.agent.state.messages = deps.agent.state.messages.filter((msg) => !unpersistedSet.has(msg));
+			}
+			deps.pendingNextTurnMessages.unshift(...unpersisted);
+		},
+	};
+}
 
 export interface AgentSessionMessageDeliveryPorts {
 	runtimeAdmission(): SessionRuntimeAdmissionController;
@@ -119,7 +152,16 @@ export class AgentSessionMessageDelivery {
 						this.queueCustomMessage(appMessage, deliverAs);
 						return;
 					}
-					this.ports.foregroundLifecycle().appendCustomMessage(appMessage);
+					try {
+						this.ports.foregroundLifecycle().appendCustomMessage(appMessage);
+					} catch (error) {
+						if (error instanceof SessionAppendCommittedError) {
+							this.ports.agent().appendMessage(appMessage);
+							this.ports.emit({ type: "message_start", message: appMessage });
+							this.ports.emit({ type: "message_end", message: appMessage });
+						}
+						throw error;
+					}
 					this.ports.agent().appendMessage(appMessage);
 					this.ports.emit({ type: "message_start", message: appMessage });
 					this.ports.emit({ type: "message_end", message: appMessage });
@@ -208,17 +250,21 @@ export class AgentSessionMessageDelivery {
 	 * Steer a displayed custom notice to this session's model (may trigger a turn); a delivery failure is a visible
 	 * warning. An imported notice carries its `parentWriteId` in `details`, its exactly-once marker.
 	 */
-	steerSessionNotice(customType: string, text: string, parentWriteId?: string): void {
-		void this.ports
+	steerSessionNotice(customType: string, text: string, parentWriteId?: string): Promise<boolean> {
+		return this.ports
 			.sendCustomMessage(
 				{ customType, content: text, display: true, ...(parentWriteId ? { details: { parentWriteId } } : {}) },
 				{ triggerTurn: true, deliverAs: "steer" },
 			)
-			.catch((error: unknown) => {
-				this.ports.emit({
-					type: "warning",
-					message: `${customType}: failed to notify session: ${error instanceof Error ? error.message : String(error)}`,
-				});
-			});
+			.then(
+				() => true,
+				(error: unknown) => {
+					this.ports.emit({
+						type: "warning",
+						message: `${customType}: failed to notify session: ${error instanceof Error ? error.message : String(error)}`,
+					});
+					return false;
+				},
+			);
 	}
 }

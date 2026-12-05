@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "../extensions/types.ts";
 import { MAX_REPLY_HOPS, REPLY_CHAIN_WINDOW_MS } from "./constants.ts";
 import { type RuntimeIdentity, resolveIdentity } from "./identity.ts";
@@ -140,9 +140,10 @@ export function registerChatTools(pi: ExtensionAPI, runtime: ChatRuntime): void 
 				"Send a text message to a peer found with list_peers, on this machine's local mesh. pi-chat is a message channel, not shared memory or a transcript; it executes nothing and is not encrypted, so send no secrets. A peer that is not on the mesh gets the message when its session is next on it, within 24 hours (status queued); send again with the same messageId to learn its fate. Busy, offline and timeout are normal delivery outcomes: report them instead of retrying blindly.",
 			promptSnippet: "Message a pi-chat peer",
 			parameters: AgentSendParameters,
-			async execute(_toolCallId, rawParams) {
+			async execute(toolCallId, rawParams) {
 				const input = normalizeAgentSendInput(rawParams);
-				const result = await performAgentSend(runtime, input);
+				const messageId = input.messageId ?? `tool:${createHash("sha256").update(toolCallId).digest("hex")}`;
+				const result = await performAgentSend(runtime, { ...input, messageId });
 				appendChatAudit(runtime.stateRoot, {
 					kind: "agent_send",
 					id: result.id,

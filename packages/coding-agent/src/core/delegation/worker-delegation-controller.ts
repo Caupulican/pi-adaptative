@@ -320,8 +320,10 @@ import {
 	workerSpecializationWorkspaceRoots,
 } from "./worker-specialization-match.ts";
 import {
+	type InFlightWorkerStart,
 	type QueuedWorkerAttemptOutcome,
 	type WorkerStartAdmission,
+	type WorkerStartMaterialized,
 	WorkerStartPhases,
 } from "./worker-start-phases.ts";
 import { findSimilarActiveWorkerLanes } from "./worker-task-similarity.ts";
@@ -380,6 +382,7 @@ interface ProjectSelection {
 }
 
 type PreparedWorkerRun = QueuedWorkerAttemptOutcome & {
+	replayed?: true;
 	completion?: Promise<WorkerDelegationRunOutcome>;
 	/** Settles once the running worker's start credentials resolved or failed, with the moves made on the way. */
 	startSettled?: Promise<readonly WorkerModelMove[]>;
@@ -527,6 +530,7 @@ export class WorkerDelegationController {
 	private readonly fleet: SessionFleetScheduler;
 	/** The worker start in its asynchronous preparation and synchronous materialization, shared with the fleet's admit. */
 	private readonly startPhases: WorkerStartPhases<FreshWorkerAdmission>;
+	private readonly inFlightStartByReplayKey = new Map<string, InFlightWorkerStart>();
 	/** What follows each recorded outcome: host checks, escalation rungs, and the learning that ranks routed models. */
 	private readonly outcomeFollowUp: WorkerOutcomeFollowUp;
 	private readonly yieldedWriteReservations = new Map<string, WorkerWriteReservationWaitYield>();
@@ -2153,6 +2157,7 @@ export class WorkerDelegationController {
 				(admittedAttempt !== undefined &&
 					this.lifecycle.getActiveAttempt(retainedAttempt.taskId)?.attemptId !== retainedAttempt.attemptId) ||
 				retainedAttempt.dispatch.instructions !== request.instructions ||
+				retainedAttempt.dispatch.ownerDirect !== request.ownerDirect ||
 				!isDeepStrictEqual(retainedAttempt.dispatch.turnOrigin, request.turnOrigin) ||
 				!isDeepStrictEqual(retainedAttempt.dispatch.knowledgeReferences ?? [], request.knowledge ?? []))
 		)
@@ -3103,6 +3108,7 @@ export class WorkerDelegationController {
 	): boolean {
 		if (admitted.dispatch.instructions !== request.instructions) return false;
 		if (
+			admitted.dispatch.ownerDirect !== request.ownerDirect ||
 			!isDeepStrictEqual(admitted.dispatch.turnOrigin, request.turnOrigin) ||
 			!isDeepStrictEqual(admitted.dispatch.objectiveRouteOrigin, request.objectiveRouteOrigin)
 		)
@@ -3248,12 +3254,11 @@ export class WorkerDelegationController {
 					objectiveRouteOrigin: request.objectiveRouteOrigin,
 					knowledgeReferences: admission.knowledgeReferences,
 					subscriptions: admission.subscriptions,
-					...(request.delegationObjectiveId !== undefined
-						? { delegationObjectiveId: request.delegationObjectiveId }
-						: {}),
+					...(request.delegationObjectiveId ? { delegationObjectiveId: request.delegationObjectiveId } : {}),
 					...(request.brief ? { brief: request.brief } : {}),
 					...(request.receiptOrigin ? { receiptOrigin: request.receiptOrigin } : {}),
 					...(request.turnOrigin ? { turnOrigin: request.turnOrigin } : {}),
+					...(request.ownerDirect === true ? { ownerDirect: true as const } : {}),
 					...(controlMessageId ? { controlMessageId } : {}),
 					...(request.parentAgentId ? { parentAgentId: request.parentAgentId } : {}),
 					birthContextForkReference,
@@ -4558,7 +4563,12 @@ export class WorkerDelegationController {
 	}
 
 	start(request: WorkerDelegationRequest, signal?: AbortSignal): Promise<QueuedWorkerAttemptOutcome> {
-		return this.startPhases.start(request, signal);
+		return this.startPhases.start(
+			request,
+			signal,
+			this.inFlightStartByReplayKey,
+			this.controlMessageIdFor(request.messageReplayKey),
+		);
 	}
 
 	/**
@@ -4698,14 +4708,7 @@ export class WorkerDelegationController {
 		request: WorkerDelegationRequest,
 		pinnedContract?: WorkerExecutionContract,
 		preparedAdmission?: Extract<WorkerAdmission, { ok: true }>,
-	):
-		| { started: false; skipReason: string }
-		| {
-				started: true;
-				record: LaneRecord;
-				modelPinBypass?: WorkerRole;
-				startSettled?: Promise<readonly WorkerModelMove[]>;
-		  } {
+	): WorkerStartMaterialized {
 		if (this.workerAbort.signal.aborted || this.deps.isDisposed())
 			return { started: false, skipReason: "session_disposed" };
 		const admission = preparedAdmission ?? this.admitNewWorkerRequest(request, pinnedContract);
@@ -4727,9 +4730,7 @@ export class WorkerDelegationController {
 			contendsWithLocalForeground ||
 			this.directStartRoom(admission, request) < 1
 		) {
-			// A mandatory verifier is the continuation of an already admitted implementation, not a
-			// new owner request. Reserve its queue admission so a burst of ordinary work cannot strand
-			// the subject behind `independent_verification_required` with no terminal handoff.
+			// Reserve verifier admission so an ordinary-work burst cannot strand its admitted subject.
 			const priority = request.verificationOfTaskId !== undefined;
 			if (
 				this.workerQueueReservationSkipReason(request, 1, admission.verifierShipment ? 1 : 0) ||
@@ -4739,6 +4740,9 @@ export class WorkerDelegationController {
 			}
 			let prepared: PreparedWorkerAttempt;
 			try {
+				const replay = this.resolveReplayedCommand(request, admission);
+				if (replay.kind === "conflict") return { started: false, skipReason: replay.skipReason };
+				if (replay.kind === "replay") return { started: true, record: replay.record, replayed: true };
 				prepared = this.prepareWorkerAttempt(request, admission);
 			} catch (error) {
 				if (error instanceof ObjectiveExecutionInterruptedError) throw error;
@@ -4747,9 +4751,7 @@ export class WorkerDelegationController {
 				);
 				return { started: false, skipReason: ledgerSkip(error) };
 			}
-			// A contending worker waits for the foreground turn's end, and that end drains the queue (the
-			// activity listener and the end of `prompt()` are the wake). A worker queued with no foreground
-			// turn at all waits for the next one: that queued state is a pinned contract.
+			// Foreground completion drains contention holds; without a foreground turn, the next turn releases them.
 			const drain = dependencyGated || !contendsWithLocalForeground;
 			return this.queuePreparedWorkerAttempt(prepared, request, admission, {
 				drain,
@@ -4761,21 +4763,13 @@ export class WorkerDelegationController {
 		return outcome;
 	}
 
-	/**
-	 * `runOnce` promises an outcome, not an acceptance. A reused turn is admitted by the control
-	 * coordinator and dispatched by the scheduler, which keeps sole ownership of queue admission,
-	 * dependency and capacity gating, directory preflight and cancellation. This waits on that owner's
-	 * own observation of the lane instead of running it here.
-	 */
+	/** Await the scheduler's reused turn; it owns admission, dependencies, directory checks and cancellation. */
 	private async completeReusedSpecialistTask(
 		record: LaneRecord,
 		onStarted?: (record: LaneRecord) => void,
 	): Promise<WorkerDelegationRunOutcome> {
-		// This call runs inside the foreground turn that the local-model contention hold waits for, so
-		// awaiting a lane the scheduler will park on that hold would be a deadlock. The decision is the
-		// hold's own contention predicate, not the lane's wait reason at this instant: a lane first
-		// waiting on a dependency or an unwinding run is parked on the foreground the moment that clears.
-		// A held lane is reported as the queued acceptance; the turn's release starts it.
+		// Awaiting a local-model hold inside its foreground turn deadlocks. Use the hold predicate: a lane
+		// waiting on another dependency may acquire that hold next. Accept it queued until the turn releases.
 		if (this.laneHeldForLocalForeground(record.laneId)) {
 			return { started: true, record: this.getWorkerLifecycle().getRecord(record.laneId) ?? record };
 		}
@@ -4870,8 +4864,8 @@ export class WorkerDelegationController {
 		} finally {
 			releaseAllocation?.();
 		}
-		const { completion, ...settled } = outcome;
-		if (!settled.started && admission) await this.laneIsolation?.discard(admission.executionPlan.cwd);
+		const { completion, replayed, ...settled } = outcome;
+		if ((!settled.started || replayed) && admission) await this.laneIsolation?.discard(admission.executionPlan.cwd);
 		return completion ?? settled;
 	}
 
@@ -4921,8 +4915,7 @@ export class WorkerDelegationController {
 		preparedAdmission?: Extract<WorkerAdmission, { ok: true }>,
 		newWorkerAdmissionChecked = false,
 	): PreparedWorkerRun {
-		// Public ingress or the scheduler still owns a reader here. Transfer physical execution
-		// to its own reader before setup can persist a task, invoke callbacks, or return acceptance.
+		// Transfer execution to its own reader before setup persists a task, invokes callbacks or returns acceptance.
 		const runtimeLease = runtimeGenerationAdmission(this.deps.getAgentDir()).tryAdmitWork({
 			kind: "lane",
 			label: "worker execution",
@@ -5002,6 +4995,11 @@ export class WorkerDelegationController {
 						this.deps.admitWorkerEarlyCompaction!({ agentId, model, contextTokens, messages })
 				: undefined,
 		);
+		if (!existingRecord) {
+			const replay = this.resolveReplayedCommand(request, admission);
+			if (replay.kind === "conflict") return { started: false, skipReason: replay.skipReason };
+			if (replay.kind === "replay") return { started: true, record: replay.record, replayed: true };
+		}
 		const prepared = this.prepareWorkerAttempt(request, admission, existingRecord);
 		onPrepared(prepared.record);
 		const { lifecycle } = prepared;

@@ -25,6 +25,7 @@ import { isRecordObject } from "../util/value-guards.ts";
 import { MAX_RECENT_OUTCOME_KEYS } from "./persistent-bot-team-codecs.ts";
 import {
 	type PersistentBotRecord,
+	type PersistentTeamMemberDelivery,
 	type PersistentTeamMessage,
 	type PersistentTeamRecord,
 	teamIncarnation,
@@ -392,6 +393,50 @@ export function applyTeamMessageMetadata(
 		...(nextSeq === undefined ? {} : { inboxSeq: nextSeq }),
 		updatedAt,
 	};
+}
+
+/** One member owns one delivery result on a group message, including a later retry result. */
+export function withTeamMessageDelivery(
+	message: PersistentTeamMessage,
+	delivery: PersistentTeamMemberDelivery,
+): PersistentTeamMessage {
+	const index = message.deliveries.findIndex((existing) => existing.agentId === delivery.agentId);
+	const existing = message.deliveries[index];
+	// A concurrent failure cannot revoke an acceptance that another host already recorded.
+	const accepted =
+		delivery.outcome === "failed"
+			? message.deliveries.find((entry) => entry.agentId === delivery.agentId && entry.outcome !== "failed")
+			: undefined;
+	const next = accepted ?? delivery;
+	const deliveries = message.deliveries.filter(
+		(existing, position) => existing.agentId !== delivery.agentId || position === index,
+	);
+	if (
+		existing?.outcome === next.outcome &&
+		existing.messageId === next.messageId &&
+		existing.detail === next.detail &&
+		deliveries.length === message.deliveries.length
+	)
+		return message;
+	if (index < 0) deliveries.push(next);
+	else deliveries[index] = next;
+	return { ...message, deliveries };
+}
+
+/** A notice already seen, or older than the current notice, cannot reopen the inbox. */
+export function acceptsBotNotice(bot: PersistentBotRecord, notice: BotNoticeMark): boolean {
+	if (notice.id !== undefined && (notice.id === bot.lastNotice?.id || notice.id === bot.lastReadNoticeId))
+		return false;
+	return bot.lastNotice === undefined || notice.at >= bot.lastNotice.at;
+}
+
+/** Existing group message identity also fixes its author, text and intended recipients. */
+export function assertSameTeamMessage(existing: PersistentTeamMessage, incoming: PersistentTeamMessage): void {
+	if (
+		JSON.stringify([existing.sender, existing.text, existing.targetAgentIds]) !==
+		JSON.stringify([incoming.sender, incoming.text, incoming.targetAgentIds])
+	)
+		throw new Error("Group message identity conflicts with its recorded content.");
 }
 
 /**

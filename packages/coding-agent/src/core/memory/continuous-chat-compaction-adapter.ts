@@ -25,6 +25,7 @@ import {
 } from "../cost/completion-response-usage.ts";
 import { countsAgainstDollars } from "../cost/request-spend-budget.ts";
 import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
+import { markUndispatchedSummarySpend } from "../cost/semantic-usage-journal.ts";
 import type { SemanticUsageLedgerIdentity } from "../cost/session-ledger-port.ts";
 import type { ModelBilling } from "../orchestration/risk-budget.ts";
 import {
@@ -168,6 +169,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 			metered: boolean;
 			measuredCostUsd?: number;
 			observedAtMs?: number;
+			onSettled?: () => void;
 			warned?: boolean;
 		}
 	>();
@@ -201,7 +203,8 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		observedAtMs?: number,
 		physicalAttempted = false,
 		metered = true,
-	): void {
+		onSettled?: () => void,
+	): boolean {
 		this.pendingSettlements.set(token, {
 			key,
 			token,
@@ -210,8 +213,10 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 			metered,
 			...(measuredCostUsd !== undefined ? { measuredCostUsd } : {}),
 			...(observedAtMs !== undefined ? { observedAtMs } : {}),
+			...(onSettled ? { onSettled } : {}),
 		});
 		this.flushSettlements();
+		return !this.pendingSettlements.has(token);
 	}
 
 	private flushSettlements(): void {
@@ -227,6 +232,11 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 					pending.metered,
 				);
 				this.pendingSettlements.delete(token);
+				try {
+					pending.onSettled?.();
+				} catch {
+					/* Deferred cleanup failure must not block remaining settlements. */
+				}
 			} catch (error) {
 				// The persisted claim remains the fence; the next dispatch poll retries the same settlement.
 				if (!pending.warned) {
@@ -499,18 +509,24 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 						const systemPrompt = sharesCache ? head.systemPrompt : CONTINUOUS_CHAT_SYSTEM_PROMPT;
 						const activeTools = sharesCache && !toolFree ? [...head.tools] : [];
 						let guardRejected = false;
+						let admittedInFlight = false;
 						let accountingRejection: ContinuousChatAccountingHold | CompletionUsagePending | undefined;
 						const requestGuard = (
 							requestModel: Model<Api>,
 							requestSignal: AbortSignal | undefined,
 						): undefined => {
 							try {
-								if (
-									this.providerHoldUntil > this.timers.now() ||
-									(reservedToken === undefined && this.accountingHold(accountingKey) > 0)
-								)
-									throw new ContinuousChatAccountingHold();
-								usage.assertAvailable();
+								if (admittedInFlight) {
+									if (this.providerHoldUntil > this.timers.now()) throw new ContinuousChatAccountingHold();
+									usage.assertNoFailure();
+								} else {
+									if (
+										this.providerHoldUntil > this.timers.now() ||
+										(reservedToken === undefined && this.accountingHold(accountingKey) > 0)
+									)
+										throw new ContinuousChatAccountingHold();
+									usage.assertAvailable();
+								}
 								this.assertPinned(pinned, requestSignal);
 								if (!sameCacheModel(pinned.model, requestModel)) {
 									this.refuseSubstitution(pinned, {
@@ -553,7 +569,20 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 												requestModel,
 												requestSignal,
 												(settlement) => {
-													this.settleAccounting(
+													admittedInFlight = false;
+													if (settlement.undispatched === true) {
+														return this.settleAccounting(
+															accountingKey,
+															admittedToken,
+															false,
+															undefined,
+															undefined,
+															false,
+															metered,
+															() => usage.retireDeferredUndispatched(admittedToken),
+														);
+													}
+													return this.settleAccounting(
 														accountingKey,
 														admittedToken,
 														settlement.error === undefined,
@@ -568,18 +597,27 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 													observedAtMs: () => observedAtMs,
 													admitPhysical: () =>
 														this.deps.spend.attempt(accountingKey, admittedToken, metered),
+													markUndispatched: () =>
+														markUndispatchedSummarySpend(accountingIdentity, admittedToken),
 													metered,
 												},
 											);
+											admittedInFlight = true;
 											return {
 												complete: (message) => {
 													// Freeze host observation time before the usage journal performs synchronous I/O.
 													observedAtMs = this.timers.now();
 													ticket.complete(message);
 												},
-												failed: (error) => ticket.failed(error),
+												failed: (error) => {
+													admittedInFlight = false;
+													ticket.failed(error);
+												},
+												markPreWire: () => ticket.markPreWire?.(),
+												markWireSent: () => ticket.markWireSent?.(),
 											};
 										} catch (error) {
+											admittedInFlight = false;
 											if (token) this.settleAccounting(accountingKey, token, false);
 											if (error instanceof CompletionAccountingAdmissionError) {
 												accountingRejection = new ContinuousChatAccountingHold(error);
@@ -593,6 +631,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 								signal,
 							})
 							.catch((error: unknown) => {
+								admittedInFlight = false;
 								this.noteProviderRefusal(error);
 								if (accountingRejection) throw accountingRejection;
 								throw error;

@@ -12,6 +12,7 @@ import { isPlainRecord } from "../util/value-guards.ts";
 import { MAX_MESSAGE_CHARS } from "./protocol.ts";
 
 const MAX_LOGGED = 200;
+const MAX_RECENT_BYTES = 1024 * 1024;
 
 export interface LoggedMachineMessage {
 	readonly at: number;
@@ -51,6 +52,16 @@ function parseMessage(line: string): LoggedMachineMessage | undefined {
 	}
 }
 
+function recentMessages(content: string): LoggedMachineMessage[] {
+	const lines = content.split("\n");
+	const recent: LoggedMachineMessage[] = [];
+	for (let index = lines.length - 1; index >= 0 && recent.length < MAX_LOGGED; index--) {
+		const entry = parseMessage(lines[index]!);
+		if (entry) recent.push(entry);
+	}
+	return recent.reverse();
+}
+
 export class MachineChatLog {
 	private readonly dir: string;
 
@@ -67,13 +78,18 @@ export class MachineChatLog {
 	read(machine: string): LoggedMachineMessage[] {
 		const path = this.path(machine);
 		if (!existsSync(path)) return [];
-		return readFileSync(path, "utf8")
-			.split("\n")
-			.flatMap((line) => {
-				const message = parseMessage(line);
-				return message ? [message] : [];
-			})
-			.slice(-MAX_LOGGED);
+		return recentMessages(readFileSync(path, "utf8"));
+	}
+
+	/** Complete recent records for the hot receive path, bounded by both bytes and row count. */
+	readRecent(machine: string): LoggedMachineMessage[] {
+		const path = this.path(machine);
+		if (!existsSync(path)) return [];
+		const { content, truncated } = readFileTailSync(path, MAX_RECENT_BYTES, "Machine chat log");
+		const start = truncated ? content.indexOf(10) + 1 : 0;
+		const lastNewline = content.lastIndexOf(10);
+		if (lastNewline < start) return [];
+		return recentMessages(content.toString("utf8", start, lastNewline));
 	}
 
 	/** A stable, bounded suffix; an incomplete or invalid newer record cannot project an older answer. */

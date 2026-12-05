@@ -48,17 +48,21 @@ export class AntigravityStreamAdapter {
 	private readonly signal: AbortSignal | undefined;
 	private readonly maxRetryDelayMs: number;
 	private readonly continuation: AntigravityContinuationState;
+	private readonly onBeforeLeg?: () => void;
 
 	constructor(
 		body: AntigravityRequestBody,
 		headers: Headers,
-		options: Pick<ProviderRetryOptions, "signal" | "maxRetries" | "maxRetryDelayMs"> = {},
+		options: Pick<ProviderRetryOptions, "signal" | "maxRetries" | "maxRetryDelayMs"> & {
+			onBeforeLeg?: () => void;
+		} = {},
 	) {
 		this.firstBody = JSON.stringify(body);
 		// Retain exactly the JSON submitted, independent of later caller/payload-hook mutation.
 		this.template = JSON.parse(this.firstBody) as AntigravityRequestBody;
 		this.headers = new Headers(headers);
 		this.signal = options.signal;
+		this.onBeforeLeg = options.onBeforeLeg;
 		const requestedDelay = options.maxRetryDelayMs ?? NATIVE_MAX_RETRY_DELAY_MS;
 		if (!Number.isFinite(requestedDelay)) throw new Error("Invalid Antigravity retry delay limit");
 		this.maxRetryDelayMs =
@@ -76,6 +80,7 @@ export class AntigravityStreamAdapter {
 	}
 
 	private async openLeg(body: string): Promise<Response> {
+		this.onBeforeLeg?.();
 		this.signal?.throwIfAborted();
 		let response: Response;
 		try {

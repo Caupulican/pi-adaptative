@@ -1,3 +1,4 @@
+import { throwIfAbortedOrAuthorityRefused } from "@caupulican/pi-ai/stream";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { StreamFn } from "../../kernel/index.ts";
 import type { TimerPort, TimerSource } from "../util/timer-port.ts";
@@ -632,12 +633,18 @@ export function withProviderAdmission(streamFn: StreamFn, gateDeps: ProviderAdmi
 		const key =
 			options?.providerAccountKey ?? deps.getAccountKey?.(model.provider, options?.apiKey) ?? model.provider;
 		const admitStartedAt = deps.ledger.timers.now();
-		const release = await admitProviderRequest(
-			model.provider,
-			`${model.provider}/${model.id}`,
-			{ ...deps, getAccountKey: () => key },
-			options?.signal,
-		);
+		let release: () => void;
+		try {
+			release = await admitProviderRequest(
+				model.provider,
+				`${model.provider}/${model.id}`,
+				{ ...deps, getAccountKey: () => key },
+				options?.signal,
+			);
+		} catch (error) {
+			throwIfAbortedOrAuthorityRefused(model, options?.signal, options?.requestGuard, options?.apiKey);
+			throw error;
+		}
 		harnessLog.trace("provider", "a provider request was admitted", () => ({
 			provider: model.provider,
 			model: model.id,
@@ -648,7 +655,7 @@ export function withProviderAdmission(streamFn: StreamFn, gateDeps: ProviderAdmi
 		const now = (): number => deps.ledger.timers.now();
 		const requestStartedAt = now();
 		let released = false;
-		let dispatched = false;
+		let dispatchState: "pre_send" | "unknown" | "wire_sent" = "pre_send";
 		const releaseOnce = (): void => {
 			if (released) return;
 			released = true;
@@ -669,7 +676,7 @@ export function withProviderAdmission(streamFn: StreamFn, gateDeps: ProviderAdmi
 			}
 		};
 		const releaseBeforeDispatch = (): void => {
-			if (!dispatched) releaseOnce();
+			if (dispatchState === "pre_send") releaseOnce();
 		};
 		options?.signal?.addEventListener("abort", releaseBeforeDispatch, { once: true });
 		const recordFailureLimit = (error: unknown): void => {
@@ -686,14 +693,14 @@ export function withProviderAdmission(streamFn: StreamFn, gateDeps: ProviderAdmi
 		};
 		let inner: Awaited<ReturnType<StreamFn>>;
 		try {
-			options?.signal?.throwIfAborted();
+			throwIfAbortedOrAuthorityRefused(model, options?.signal, options?.requestGuard, options?.apiKey);
 			inner = await streamFn(model, context, {
 				...options,
 				providerResponseObserver: {
 					begin: (requestModel, signal) => {
 						if (released) throw new Error("Provider admission ended before dispatch.");
 						const parent = options?.providerResponseObserver?.begin(requestModel, signal);
-						dispatched = true;
+						if (dispatchState === "pre_send") dispatchState = "unknown";
 						const settleObserved = observeRequestSafely(deps, key);
 						return {
 							complete: (message) => {
@@ -728,6 +735,15 @@ export function withProviderAdmission(streamFn: StreamFn, gateDeps: ProviderAdmi
 									releaseOnce();
 									recordFailureLimit(error);
 								}
+							},
+							markPreWire: () => {
+								if (dispatchState !== "wire_sent") dispatchState = "pre_send";
+								parent?.markPreWire?.();
+							},
+							markWireSent: () => {
+								if (released) throw new Error("Provider admission ended before dispatch.");
+								dispatchState = "wire_sent";
+								parent?.markWireSent?.();
 							},
 						};
 					},

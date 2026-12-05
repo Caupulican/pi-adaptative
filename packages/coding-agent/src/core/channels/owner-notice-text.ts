@@ -11,18 +11,20 @@ import { type HarnessNotice, type WordedNotice, wordedNotice } from "../harness-
 import { type InterfaceText, interfaceText } from "../language/interface-text.ts";
 import { allowanceCauseText } from "../provider-admission/subscription-allowance.ts";
 import { MAX_RETAINED_DIAGNOSTIC_CHARS } from "../security/secret-text.ts";
-import { type ChannelAwayUntold, heldCount } from "./channel-journal.ts";
+import { type ChannelAwayUntold, type ChannelJournalState, heldCount } from "./channel-journal.ts";
 import type { ResolvedChannelPolicy } from "./channel-policy.ts";
 import {
 	type OwnerRoom,
+	ownerDollarsApply,
 	ownerQuotaWait,
+	ownerRoom,
 	ownerUsageLine,
 	ownerUsageReached,
 	type TurnUsageHold,
 	toldInstant,
 } from "./owner-channel.ts";
 import type { OwnerDraftView, OwnerQuotaAllowance, OwnerWaitingView } from "./owner-channel-types.ts";
-import { classLabels } from "./owner-control.ts";
+import { classLabels, MAX_STATUS_DRAFTS } from "./owner-control.ts";
 import { waitingStatusLine } from "./owner-waiting-notices.ts";
 
 /** The daemon's drafts one summary of what it left names by id and reason; the rest are counted. */
@@ -227,6 +229,36 @@ export function ownerStatusReply(
 		...(waitingLine === undefined ? [] : [waitingLine]),
 		...(facts.suppressed > 0 ? [words.statusSuppressed(facts.suppressed, name)] : []),
 	].join("\n");
+}
+
+/** Composes the `status` text reply and the unseen drafts to re-present to this owner conversation. */
+export function composeOwnerStatus(
+	name: string,
+	policy: ResolvedChannelPolicy,
+	state: ChannelJournalState,
+	conversationKey: string,
+	quota: OwnerQuotaAllowance,
+	refusal: Worded | undefined,
+	running: boolean,
+	details: Pick<OwnerStatusFacts, "calls" | "ordinaryWork" | "hasUnconfirmedReply"> & {
+		readonly drafts: readonly OwnerDraftView[];
+	},
+	suppressed: number,
+	shown: (id: string) => boolean,
+	maxDrafts = MAX_STATUS_DRAFTS,
+	maxPresentations = 3,
+	now = Date.now(),
+): { readonly reply: string; readonly present: readonly OwnerDraftView[] } {
+	const waiting = state.pending.filter((e) => e.owner === true && e.conversationKey === conversationKey).length;
+	const drafts = details.drafts.map((view) => ({ id: view.id, classes: view.classes, shown: shown(view.id) }));
+	const room = ownerRoom(name, state, policy, now, !ownerDollarsApply(quota));
+	const reply = ownerStatusReply(
+		name,
+		policy,
+		{ ...details, room, refusal, quota, running, waiting, drafts, suppressed },
+		maxDrafts,
+	);
+	return { reply, present: details.drafts.filter((view) => !shown(view.id)).slice(0, maxPresentations) };
 }
 
 /**

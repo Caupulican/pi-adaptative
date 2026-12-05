@@ -577,7 +577,7 @@ export class ProactivityController {
 				},
 				requestGuard: () => {
 					assertCurrent();
-					runUsage.assertHealthy();
+					runUsage.assertDispatchHealthy();
 					reviewInvestigation.assertHealthy();
 				},
 				providerResponseObserver: runUsage,

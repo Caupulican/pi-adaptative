@@ -1,6 +1,4 @@
-/**
- * Model registry - manages built-in and custom models, provides API key resolution.
- */
+/** Model registry - manages built-in and custom models and resolves API key/request auth. */
 
 import { registerApiProvider, unregisterApiProviders } from "@caupulican/pi-ai/api-registry";
 import { getEnvApiKey, getEnvAuthHeaders } from "@caupulican/pi-ai/env-api-keys";
@@ -313,6 +311,7 @@ export class ModelRegistry implements ModelRegistryContract {
 	private readonly requestModels = new RequestModelSnapshots();
 	private readonly nonOAuthRequestCatalogs = new Map<string, Model<Api>[]>();
 	private readonly providerCatalogGenerations = new Map<string, number>();
+	private readonly recoveredOAuthGuards = new Map<string, NonNullable<SimpleStreamOptions["requestGuard"]>>();
 	private loadError: string | undefined = undefined;
 	readonly authStorage: AuthStorage;
 	private modelsJsonPath: string | undefined;
@@ -934,23 +933,31 @@ export class ModelRegistry implements ModelRegistryContract {
 				...(!requestHeaders.configInputs.reusable ? { canCacheAccountIdentity: false } : {}),
 				...oauthRequest,
 				providerAccountKey: resolveProviderAccountKey(this.authStorage, model.provider, apiKey),
-				requestGuard: (_model, signal) => {
+				requestGuard: (_model, signal, activeApiKey) => {
 					signal?.throwIfAborted();
+					const staleMsg = `Model or credentials changed before sending ${model.provider}/${model.id}; retry the request`;
 					if (
 						generation !== this.providerCatalogGenerations.get(model.provider) ||
 						!requestHeaders.configInputs.current() ||
-						(!runtimeApiKey && !credential && getEnvApiKey(model.provider) !== apiKeyFromAuthStorage) ||
 						!isDeepStrictEqual(requestHeaders.environment, getEnvAuthHeaders(model.provider)) ||
-						!isDeepStrictEqual(capturedCredential, this.authStorage.get(model.provider)) ||
 						runtimeApiKey !== this.authStorage.getRuntimeApiKey(model.provider) ||
 						!isDeepStrictEqual(capturedProviderConfig, this.providerRequestConfigs.get(model.provider)) ||
-						!isDeepStrictEqual(capturedModelHeaders, headersFor(model.id)) ||
-						(oauthCredential !== undefined && Date.now() >= oauthCredential.expires)
-					) {
-						throw new Error(
-							`Model or credentials changed before sending ${model.provider}/${model.id}; retry the request`,
+						!isDeepStrictEqual(capturedModelHeaders, headersFor(model.id))
+					)
+						throw new Error(staleMsg);
+					if (activeApiKey !== undefined && activeApiKey !== apiKey) {
+						const recovered = this.recoveredOAuthGuards.get(
+							`${model.provider}\0${model.id}\0${apiKey ?? ""}\0${activeApiKey}`,
 						);
+						if (!recovered) throw new Error(staleMsg);
+						return recovered(_model, signal, activeApiKey);
 					}
+					if (
+						(!runtimeApiKey && !credential && getEnvApiKey(model.provider) !== apiKeyFromAuthStorage) ||
+						!isDeepStrictEqual(capturedCredential, this.authStorage.get(model.provider)) ||
+						(oauthCredential !== undefined && Date.now() >= oauthCredential.expires)
+					)
+						throw new Error(staleMsg);
 					return undefined;
 				},
 			};
@@ -980,15 +987,21 @@ export class ModelRegistry implements ModelRegistryContract {
 		if (!recovered) return undefined;
 		const refreshed = await this.getApiKeyAndHeaders(model);
 		// A key-only retry cannot change the admitted endpoint, protocol, capabilities or identity headers.
-		return refreshed.ok && refreshed.apiKey === recovered && isDeepStrictEqual(refreshed.model, model)
-			? recovered
-			: undefined;
+		if (!refreshed.ok || refreshed.apiKey !== recovered || !isDeepStrictEqual(refreshed.model, model))
+			return undefined;
+		if (refreshed.requestGuard) {
+			const key = `${model.provider}\0${model.id}\0${rejectedApiKey}\0${recovered}`;
+			this.recoveredOAuthGuards.delete(key);
+			this.recoveredOAuthGuards.set(key, refreshed.requestGuard);
+			if (this.recoveredOAuthGuards.size > 32) {
+				const oldest = this.recoveredOAuthGuards.keys().next().value;
+				if (oldest !== undefined) this.recoveredOAuthGuards.delete(oldest);
+			}
+		}
+		return recovered;
 	}
 
-	/**
-	 * Return auth status for a provider, including request auth configured in models.json.
-	 * This intentionally does not execute command-backed config values.
-	 */
+	/** Auth status for a provider without executing command-backed config values. */
 	getProviderAuthStatus(provider: string): AuthStatus {
 		const authStatus = this.authStorage.getAuthStatus(provider);
 		if (authStatus.source) {
@@ -1018,9 +1031,7 @@ export class ModelRegistry implements ModelRegistryContract {
 		return { configured: true, source: "models_json_key" };
 	}
 
-	/**
-	 * Get display name for a provider.
-	 */
+	/** Get display name for a provider. */
 	getProviderDisplayName(provider: string): string {
 		const registeredProvider = this.registeredProviders.get(provider);
 		const oauthProvider = this.authStorage.getOAuthProviders().find((p) => p.id === provider);
@@ -1039,9 +1050,7 @@ export class ModelRegistry implements ModelRegistryContract {
 		return configuredUsageAccount(provider, this.providerRequestConfigs.get(provider), prepare);
 	}
 
-	/**
-	 * Get API key for a provider.
-	 */
+	/** Get API key for a provider. */
 	async getApiKeyForProvider(provider: string): Promise<string | undefined> {
 		if (provider === "llama-cpp") {
 			return undefined;
@@ -1066,32 +1075,21 @@ export class ModelRegistry implements ModelRegistryContract {
 		return providerApiKey ? resolveConfigValueUncached(providerApiKey) : undefined;
 	}
 
-	/**
-	 * Check if a model is using OAuth credentials (subscription).
-	 */
+	/** Check if a model is using OAuth credentials (subscription). */
 	isUsingOAuth(model: Model<Api>): boolean {
 		if (this.authStorage.getRuntimeApiKey(model.provider)) return false;
 		const cred = this.authStorage.get(model.provider);
 		return cred?.type === "oauth";
 	}
 
-	/**
-	 * Check if a model is using OAuth credentials backed by an actual provider subscription
-	 * (as opposed to OAuth that merely mints a permanent API key, e.g. OpenRouter).
-	 */
+	/** Check if a model uses OAuth backed by a real subscription rather than an API-key mint. */
 	isUsingSubscription(model: Model<Api>): boolean {
 		if (!this.isUsingOAuth(model)) return false;
 		const oauthProvider = this.authStorage.getOAuthProviders().find((p) => p.id === model.provider);
 		return oauthProvider?.isSubscription === true;
 	}
 
-	/**
-	 * Register a provider dynamically (from extensions).
-	 *
-	 * If provider has models: replaces all existing models for this provider.
-	 * If provider has only baseUrl/headers: overrides existing models' URLs.
-	 * If provider has oauth: registers OAuth provider for /login support.
-	 */
+	/** Dynamically register/override models, endpoints, or OAuth providers. */
 	registerProvider(providerName: string, config: ProviderConfigInput): void {
 		const migratedConfig = migrateLegacyRegisterProviderConfigValues(providerName, config);
 		this.validateProviderConfig(providerName, migratedConfig);

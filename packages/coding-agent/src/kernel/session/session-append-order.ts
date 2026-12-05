@@ -32,9 +32,11 @@ export function* finishSessionAppend<T>(
 	operation: SessionAppendOperation<T>,
 	assertAdmitted: () => void,
 	finish: (failure?: SessionAppendFailure) => T,
+	beforeAdmit?: () => void,
 ): SessionAppendOperation<T> {
 	try {
 		assertAdmitted();
+		beforeAdmit?.();
 		yield* operation;
 	} catch (error) {
 		return finish({ error });
@@ -121,6 +123,22 @@ class SessionAppendWorker {
 			finish({ failed: true, started: false, error });
 		}
 	}
+}
+
+export type SessionAppendStepRunner = (
+	step: SessionAppendDiskStep,
+	finish: (result: SessionAppendDiskResult) => void,
+) => void;
+
+let customRunner: SessionAppendStepRunner | undefined;
+
+/** Install a custom disk-step runner (for deterministic append-order/uncertainty tests); returns a restore function. */
+export function setSessionAppendRunner(runner: SessionAppendStepRunner | undefined): () => void {
+	const previous = customRunner;
+	customRunner = runner;
+	return () => {
+		if (customRunner === runner) customRunner = previous;
+	};
 }
 
 let activeWorker: SessionAppendWorker | undefined;
@@ -239,8 +257,12 @@ export class SessionAppendOrder {
 				this.startNext();
 			};
 			try {
-				activeWorker ??= new SessionAppendWorker();
-				activeWorker.start(step.value, finish);
+				if (customRunner) {
+					customRunner(step.value, finish);
+				} else {
+					activeWorker ??= new SessionAppendWorker();
+					activeWorker.start(step.value, finish);
+				}
 			} catch (error) {
 				finish({ failed: true, started: false, error });
 			}

@@ -49,14 +49,18 @@ import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
 import { detectOpenRouterCacheControlFormat, resolveCachePolicyFormat } from "./openrouter-cache.ts";
 import {
 	applyProviderPayloadHook,
+	assertProviderTransportAuthorized,
 	beginAssistantResponseStream,
 	commitSuccessfulAssistantParse,
 	createAssistantMessage,
 	createProviderRetryOptions,
 	createRetryFreeRequestOptions,
 	getAnthropicCacheControl,
+	markProviderTransportPreWire,
+	propagateProviderTransportGuard,
 	resolveCacheRetention,
 	terminateAssistantStreamWithError,
+	wrapProviderWireFetch,
 } from "./provider-runtime.ts";
 import { buildBaseOptions } from "./simple-options.ts";
 import { joinTextContent, transformMessages } from "./transform-messages.ts";
@@ -68,25 +72,15 @@ import { joinTextContent, transformMessages } from "./transform-messages.ts";
  */
 function hasToolHistory(messages: Message[]): boolean {
 	for (const msg of messages) {
-		if (msg.role === "toolResult") {
-			return true;
-		}
-		if (msg.role === "assistant") {
-			if (msg.content.some((block) => block.type === "toolCall")) {
-				return true;
-			}
-		}
+		if (msg.role === "toolResult") return true;
+		if (msg.role === "assistant" && msg.content.some((block) => block.type === "toolCall")) return true;
 	}
 	return false;
 }
 
 function getOpenAICompletionsApiKey(model: Model<"openai-completions">, apiKey: string | undefined): string {
-	if (apiKey) {
-		return apiKey;
-	}
-	if (model.provider === "llama-cpp") {
-		return "sk-no-key";
-	}
+	if (apiKey) return apiKey;
+	if (model.provider === "llama-cpp") return "sk-no-key";
 	throw new Error(`No API key for provider: ${model.provider}`);
 }
 
@@ -169,6 +163,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 	context: Context,
 	options?: OpenAICompletionsOptions,
 ): AssistantMessageEventStream => {
+	markProviderTransportPreWire(options);
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {
@@ -191,6 +186,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 								includeLegacyAffinity: true,
 							}
 						: undefined,
+				fetch: wrapProviderWireFetch(options),
 			});
 			const params = await applyProviderPayloadHook(
 				buildParams(model, context, options, compat, cacheRetention),
@@ -204,10 +200,10 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 				},
 			);
 			const requestOptions = createRetryFreeRequestOptions(options);
-			const result = await retryProviderRequest(
-				() => client.chat.completions.create(params, requestOptions).withResponse(),
-				createProviderRetryOptions(options),
-			);
+			const result = await retryProviderRequest(() => {
+				assertProviderTransportAuthorized(options);
+				return client.chat.completions.create(params, requestOptions).withResponse();
+			}, createProviderRetryOptions(options));
 			response = result.response;
 			const openaiStream = result.data;
 			await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);
@@ -492,9 +488,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 			if (output.stopReason === "error") {
 				throw new Error(output.errorMessage || "Provider returned an error stop reason");
 			}
-			if (!hasFinishReason) {
-				throw new Error("Stream ended without finish_reason");
-			}
+			if (!hasFinishReason) throw new Error("Stream ended without finish_reason");
 
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
@@ -508,6 +502,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 						: formatted;
 				},
 				scratchFields: ["index", "partialArgs", "streamIndex"],
+				requestOptions: options,
 			});
 		} finally {
 			// A response hook may fail before the SDK iterator ever acquires the response body.
@@ -531,11 +526,15 @@ export const streamSimpleOpenAICompletions: StreamFunction<"openai-completions",
 		clampedReasoning === "off" ? undefined : clampedReasoning === "ultra" ? "max" : clampedReasoning;
 	const toolChoice = (options as OpenAICompletionsOptions | undefined)?.toolChoice;
 
-	return streamOpenAICompletions(model, context, {
-		...base,
-		reasoningEffort,
-		toolChoice,
-	} satisfies OpenAICompletionsOptions);
+	return streamOpenAICompletions(
+		model,
+		context,
+		propagateProviderTransportGuard(options, {
+			...base,
+			reasoningEffort,
+			toolChoice,
+		} satisfies OpenAICompletionsOptions),
+	);
 };
 
 function buildParams(

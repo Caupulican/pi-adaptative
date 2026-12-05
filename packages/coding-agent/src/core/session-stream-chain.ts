@@ -1,6 +1,10 @@
-import type { AssistantMessage } from "@caupulican/pi-ai";
+import { type AssistantMessage, RequestAuthorityRefusedError } from "@caupulican/pi-ai";
 import { createAssistantMessageEventStream } from "@caupulican/pi-ai/event-stream";
-import { dispatchGuardedProviderRequest, streamSimple } from "@caupulican/pi-ai/stream";
+import {
+	dispatchGuardedProviderRequest,
+	streamSimple,
+	throwIfAbortedOrAuthorityRefused,
+} from "@caupulican/pi-ai/stream";
 import { createEmptyUsage } from "@caupulican/pi-ai/usage";
 import type { StreamFn } from "../kernel/index.ts";
 import { type StreamIdleOptions, withStreamIdleWatchdog } from "../kernel/reliability/index.ts";
@@ -70,6 +74,17 @@ export interface SessionStreamChainSettingsSource {
  */
 
 const RAW_STREAM_MARKER = Symbol.for("pi.rawStreamSimple");
+const GUARDED_HANDOFF_MARKER = Symbol.for("pi.guardedProviderHandoff");
+
+/** Marks a harness-owned base stream wrapper that always dispatches through `streamSimple` (physical guard boundary). */
+export function markGuardedProviderHandoffStream(fn: StreamFn): StreamFn {
+	Object.defineProperty(fn, GUARDED_HANDOFF_MARKER, { value: true });
+	return fn;
+}
+
+function isGuardedProviderHandoffStream(fn: StreamFn): boolean {
+	return fn === streamSimple || (fn as { [GUARDED_HANDOFF_MARKER]?: boolean })[GUARDED_HANDOFF_MARKER] === true;
+}
 
 /**
  * True when `fn` is the raw `streamSimple` provider entry, directly or as the base this chain
@@ -181,7 +196,7 @@ export function buildSessionStreamFn(input: SessionStreamChainInput): StreamFn {
 		let redactedOptions = options;
 		try {
 			const hostValues = (await input.getSensitiveValues?.()) ?? [];
-			options?.signal?.throwIfAborted();
+			throwIfAbortedOrAuthorityRefused(model, options?.signal, options?.requestGuard, options?.apiKey);
 			const additionalValues = combineCredentialValues(hostValues, requestCredentialValues(options));
 			const redactKnown =
 				input.createSensitiveTextRedactor?.(additionalValues) ??
@@ -193,7 +208,7 @@ export function buildSessionStreamFn(input: SessionStreamChainInput): StreamFn {
 			redactedContext = projected.context;
 			redactedOptions = projected.onPayload ? { ...options, onPayload: projected.onPayload } : options;
 		} catch (error) {
-			if (options?.signal?.aborted) throw error;
+			if (options?.signal?.aborted || error instanceof RequestAuthorityRefusedError) throw error;
 			const reason =
 				error instanceof CredentialContentProjectionError
 					? error.failure === "signed-content"
@@ -201,6 +216,14 @@ export function buildSessionStreamFn(input: SessionStreamChainInput): StreamFn {
 						: error.failure
 					: "credential source unavailable";
 			return failedRedactionStream(model, new Error(reason, { cause: error }));
+		}
+		if (isGuardedProviderHandoffStream(baseStreamFn)) {
+			return dispatchGuardedProviderRequest(
+				model,
+				redactedOptions ? { ...redactedOptions, providerResponseObserver: undefined } : undefined,
+				() => baseStreamFn(model, redactedContext, redactedOptions),
+				"middleware",
+			);
 		}
 		// Provider failures retain the transport owner's classification and retry behavior.
 		return dispatchGuardedProviderRequest(

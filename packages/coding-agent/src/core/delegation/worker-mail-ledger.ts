@@ -28,7 +28,7 @@ import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
 export const WORKER_MAIL_LEDGER_VERSION = 1;
 /** The ledger's suffix beside a session's transcript; no reader of a session directory lists it. */
 export const WORKER_MAIL_LEDGER_SUFFIX = ".worker-mail.json";
-/** Most ended goal mails a session keeps to show; the latest sent are kept. No decision reads an ended one. */
+/** Most ended goal mails a session keeps for display and replay detection; the latest sent are kept. */
 export const MAX_ENDED_GOAL_MAILS = 32;
 
 /**
@@ -277,12 +277,12 @@ export class WorkerMailLedger implements WorkerMailPort {
 	}
 
 	/**
-	 * Records a goal's mail before it is sent: open until it ends. A mail recorded open already is left as it was; one
-	 * that ended (a replay of a send that failed) is open again, so the goal waits for the send it replays.
+	 * Records a goal's mail before sending. Only a mail that ended as unsent can reopen on replay.
 	 */
 	sent(mail: Omit<GoalMail, "sentAt" | "awaitedAt" | "end">): void {
 		this.change((state) => {
-			if (this.openMail(mail.mailId)) return state;
+			const existing = state.mails.find((entry) => entry.mailId === mail.mailId);
+			if (existing && existing.end?.how !== "unsent") return state;
 			const others = state.mails.filter((entry) => entry.mailId !== mail.mailId);
 			return { ...state, mails: [...others, { ...mail, sentAt: this.deps.now() }] };
 		});

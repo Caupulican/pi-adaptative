@@ -7,7 +7,14 @@ import {
 	resolveDeploymentName,
 	resolveOpenAIResponsesBaseUrl,
 } from "./providers/openai-endpoints.ts";
-import { createAssistantMessage, terminateAssistantStreamWithError } from "./providers/provider-runtime.ts";
+import {
+	createAssistantMessage,
+	RequestAuthorityRefusedError,
+	terminateAssistantStreamWithError,
+} from "./providers/provider-runtime.ts";
+
+export { RequestAuthorityRefusedError };
+
 import type { Api, AssistantMessage, Model, ProviderResponseTicket, StreamOptions } from "./types.ts";
 import { AssistantMessageEventStream } from "./utils/event-stream.ts";
 import { shortHash } from "./utils/hash.ts";
@@ -23,7 +30,113 @@ const responseAccounts: ReceiptStore = new WeakMap();
 const responseRoutes = new WeakMap<ProviderResponseAccount, Pick<Model<Api>, "api" | "baseUrl">>();
 const invocation = Symbol("provider response account scope");
 const invocationReceipts = new WeakMap<ProviderResponseAccountScope, ReceiptStore>();
+interface TransportGuardBox {
+	readonly run: (activeApiKey?: string) => void;
+	activeApiKey?: string;
+}
+
+const transportGuards = new WeakMap<object, TransportGuardBox>();
+const transportWireLifecycle = new WeakMap<
+	object,
+	{ sent: boolean; markPreWire?: () => void; markWireSent?: () => void }
+>();
+const guardErrors = new WeakSet<object>();
 type ScopedOptions = StreamOptions & { [invocation]?: ProviderResponseAccountScope };
+
+export function propagateProviderTransportGuard<T extends object>(source: object | undefined, target: T): T {
+	if (source && target) {
+		const guard = transportGuards.get(source);
+		if (guard) transportGuards.set(target, guard);
+		const lifecycle = transportWireLifecycle.get(source);
+		if (lifecycle) transportWireLifecycle.set(target, lifecycle);
+	}
+	return target;
+}
+
+export function markProviderTransportPreWire(options: StreamOptions | undefined): void {
+	if (options) transportWireLifecycle.get(options)?.markPreWire?.();
+}
+
+export function markProviderTransportWireSent(options: StreamOptions | undefined): void {
+	if (!options) return;
+	const entry = transportWireLifecycle.get(options);
+	if (!entry) return;
+	entry.sent = true;
+	entry.markWireSent?.();
+}
+
+export function wasProviderTransportWireSent(options: StreamOptions | undefined): boolean {
+	return options ? transportWireLifecycle.get(options)?.sent === true : false;
+}
+
+export function composeRequestGuards(
+	first: StreamOptions["requestGuard"],
+	second: StreamOptions["requestGuard"],
+): StreamOptions["requestGuard"] {
+	if (!first) return second;
+	if (!second) return first;
+	return (model, signal, activeApiKey) => {
+		try {
+			first(model, signal, activeApiKey);
+		} catch (firstError) {
+			if (firstError instanceof RequestAuthorityRefusedError) throw firstError;
+			try {
+				second(model, signal, activeApiKey);
+			} catch (secondError) {
+				if (secondError instanceof RequestAuthorityRefusedError) throw secondError;
+			}
+			throw firstError;
+		}
+		second(model, signal, activeApiKey);
+		return undefined;
+	};
+}
+
+export function noteRecoveredProviderApiKey(options: object | undefined, apiKey: string): void {
+	const guard = options ? transportGuards.get(options) : undefined;
+	if (guard) guard.activeApiKey = apiKey;
+}
+
+export function assertProviderTransportAuthorized(options: object | undefined): void {
+	if (!options) return;
+	const guard = transportGuards.get(options);
+	if (!guard) return;
+	try {
+		guard.run(guard.activeApiKey);
+	} catch (error) {
+		if (error && typeof error === "object") guardErrors.add(error);
+		throw error;
+	}
+}
+
+export function probeProviderTransportAuthorityRefusal(
+	options: StreamOptions | undefined,
+): RequestAuthorityRefusedError | undefined {
+	const guard = options ? transportGuards.get(options) : undefined;
+	if (!guard) return undefined;
+	try {
+		guard.run(guard.activeApiKey);
+		return undefined;
+	} catch (error) {
+		return error instanceof RequestAuthorityRefusedError ? error : undefined;
+	}
+}
+
+export function unwrapProviderRequestGuardError(error: unknown): unknown {
+	let current: unknown = error;
+	const seen = new Set<object>();
+	for (let depth = 0; depth <= 6 && current && typeof current === "object"; depth++) {
+		if (guardErrors.has(current)) return current;
+		if (seen.has(current)) break;
+		seen.add(current);
+		current = "cause" in current ? (current as { cause?: unknown }).cause : undefined;
+	}
+	return undefined;
+}
+
+export function isProviderRequestGuardError(error: unknown): boolean {
+	return unwrapProviderRequestGuardError(error) !== undefined;
+}
 
 export function isScopedProviderAccountKey(provider: string, key: string | undefined): key is string {
 	return (
@@ -219,6 +332,33 @@ function watchIdentityHooks(
 	return () => valid;
 }
 
+export function probeRequestAuthorityRefusal(
+	guard: StreamOptions["requestGuard"],
+	model: Model<Api>,
+	apiKey?: string,
+): RequestAuthorityRefusedError | undefined {
+	if (!guard) return undefined;
+	try {
+		const returned: unknown = guard(model, undefined, apiKey);
+		if (returned !== undefined) void Promise.resolve(returned).catch(() => undefined);
+		return undefined;
+	} catch (error) {
+		return error instanceof RequestAuthorityRefusedError ? error : undefined;
+	}
+}
+
+export function throwIfAbortedOrAuthorityRefused(
+	model: Model<Api>,
+	signal: AbortSignal | undefined,
+	guard: StreamOptions["requestGuard"],
+	apiKey?: string,
+): void {
+	if (!signal?.aborted) return;
+	const refusal = probeRequestAuthorityRefusal(guard, model, apiKey);
+	if (refusal) throw refusal;
+	signal.throwIfAborted();
+}
+
 /**
  * Consume a request-local guard at the last harness-owned handoff. The callback never reaches a
  * provider, and there is no await between its decision and dispatch. Middleware may delegate attribution.
@@ -248,10 +388,9 @@ export function dispatchGuardedProviderRequest<
 		if (consumeScope) delete (providerOptions as ScopedOptions)[invocation];
 	}
 	const hooksMatch = trackHooks && account ? watchIdentityHooks(providerOptions, model, account) : undefined;
-	let ticket: ProviderResponseTicket | undefined;
-	try {
-		options?.signal?.throwIfAborted();
-		const returned: unknown = guard?.(model, options?.signal);
+	const runGuard = (activeApiKey?: string): void => {
+		throwIfAbortedOrAuthorityRefused(model, options?.signal, guard, activeApiKey);
+		const returned: unknown = guard?.(model, options?.signal, activeApiKey);
 		if (returned !== undefined) {
 			// A JavaScript caller may bypass the synchronous type contract. Observe its rejection,
 			// but never wait for it or allow the provider request to start.
@@ -259,6 +398,10 @@ export function dispatchGuardedProviderRequest<
 			throw new TypeError("Provider request guards must return undefined synchronously.");
 		}
 		options?.signal?.throwIfAborted();
+	};
+	let ticket: ProviderResponseTicket | undefined;
+	try {
+		runGuard();
 		ticket = observer?.begin(model, options.signal);
 	} catch (error) {
 		const stream = new AssistantMessageEventStream();
@@ -268,6 +411,17 @@ export function dispatchGuardedProviderRequest<
 			formatError: (failure) => (failure instanceof Error ? failure.message : String(failure)),
 		});
 		return stream;
+	}
+	if (handoff === "provider" && providerOptions) {
+		if (guard !== undefined) transportGuards.set(providerOptions, { run: runGuard });
+		if (guard !== undefined || ticket?.markPreWire || ticket?.markWireSent) {
+			const activeTicket = ticket;
+			transportWireLifecycle.set(providerOptions, {
+				sent: false,
+				markPreWire: activeTicket?.markPreWire ? () => activeTicket.markPreWire?.() : undefined,
+				markWireSent: activeTicket?.markWireSent ? () => activeTicket.markWireSent?.() : undefined,
+			});
+		}
 	}
 	try {
 		const result = dispatch(providerOptions);

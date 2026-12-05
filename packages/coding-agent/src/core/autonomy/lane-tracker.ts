@@ -65,6 +65,8 @@ export interface LaneRecord {
 	 * for lanes that never had a logical agent.
 	 */
 	agentStatus?: AgentBindingStatus;
+	/** True when admitted from direct owner chat with a persistent bot. */
+	ownerDirect?: true;
 	/**
 	 * Durable identity of the logical agent that owns this lane's selected attempt. A persistent
 	 * specialist owns one lane per task it has taken, so this is what groups those lanes into one
@@ -150,6 +152,7 @@ export function isLaneRecord(value: unknown): value is LaneRecord {
 	}
 	if (!isOptionalString(record.waitReason)) return false;
 	if (!isOptionalString(record.outcomeText)) return false;
+	if (record.ownerDirect !== undefined && record.ownerDirect !== true) return false;
 	return true;
 }
 

@@ -1,4 +1,4 @@
-import { assistantMessageFromEvent } from "@caupulican/pi-ai";
+import { assistantMessageFromEvent, RequestAuthorityRefusedError } from "@caupulican/pi-ai";
 import { createAssistantMessageEventStream, isFirstTokenEvent } from "@caupulican/pi-ai/event-stream";
 import type {
 	Api,
@@ -336,7 +336,8 @@ function emptyAssistantMessage(model: Model<Api>): AssistantMessage {
 }
 
 function perfStreamFailure(latest: AssistantMessage, aborted: boolean, error?: unknown): AssistantMessageEvent {
-	const stopReason = aborted ? "aborted" : "error";
+	const refused = error instanceof RequestAuthorityRefusedError;
+	const stopReason = aborted || refused ? "aborted" : "error";
 	const detail = error instanceof Error ? `: ${error.message}` : error === undefined ? "" : `: ${String(error)}`;
 	return {
 		type: "error",
@@ -344,9 +345,14 @@ function perfStreamFailure(latest: AssistantMessage, aborted: boolean, error?: u
 		error: {
 			...latest,
 			stopReason,
-			errorMessage: aborted
-				? `stream aborted before terminal event${detail}`
-				: `stream ended without terminal event${detail}`,
+			...(refused
+				? { diagnostics: [...(latest.diagnostics ?? []), { type: "authority_refused", timestamp: Date.now() }] }
+				: {}),
+			errorMessage: refused
+				? error.message
+				: aborted
+					? `stream aborted before terminal event${detail}`
+					: `stream ended without terminal event${detail}`,
 		},
 	};
 }

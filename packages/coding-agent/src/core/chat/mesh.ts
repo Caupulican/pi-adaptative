@@ -30,6 +30,7 @@ import {
 } from "./constants.ts";
 import type { RuntimeIdentity } from "./identity.ts";
 import { openMail, sealMail } from "./mail.ts";
+import { IncomingChatReceipts, type IncomingOutcome } from "./mesh-idempotency.ts";
 import { isPeerRecord, isRecord } from "./peer.ts";
 import { getChatPlatformInfo } from "./platform.ts";
 import {
@@ -54,9 +55,6 @@ export type DeliveryStatus =
 	| "queued"
 	| "not_authorized"
 	| "bad_envelope";
-
-/** What the receiving session did with one incoming message: it took it (with an optional reply) or failed. */
-type IncomingOutcome = { failed: boolean; reply?: string };
 
 export type DeliveryTarget = {
 	target: string;
@@ -398,7 +396,7 @@ export class ChatMesh {
 	/** Client side: a change to this peer's record is waiting for the registration reply before it is sent. */
 	private helloDirty = false;
 	/** Receiver side: messages already delivered, per sender and id, so a retried send is delivered once. */
-	private readonly receivedMessages = new Map<string, Promise<IncomingOutcome>>();
+	private readonly receivedMessages = new IncomingChatReceipts();
 	private readonly onIncoming?: ChatMeshOptions["onIncoming"];
 	private readonly onExpired?: ChatMeshOptions["onExpired"];
 	private server?: Server;
@@ -533,6 +531,8 @@ export class ChatMesh {
 	async stop(): Promise<void> {
 		this.stopping = true;
 		this.generation += 1;
+		this.receivedMessages.clear();
+		this.collectRetryAt.clear();
 		this.started = false;
 		const inFlightStart = this.startPromise;
 		this.startPromise = undefined;
@@ -790,13 +790,15 @@ export class ChatMesh {
 		try {
 			do {
 				this.drainRequested = false;
-				for (const entry of inbox.pending(this.self.id)) {
-					if (this.stopping) return;
-					await this.collect(inbox, entry);
+				const generation = this.generation;
+				const recipient = this.self.id;
+				for (const entry of inbox.pending(recipient)) {
+					if (generation !== this.generation) break;
+					await this.collect(inbox, entry, recipient);
 				}
-				const expired = this.onExpired ? inbox.expiredUnread(this.self.id) : [];
-				if (expired.length && !this.stopping && this.onExpired?.(expired))
-					inbox.acknowledgeExpired(this.self.id, expired);
+				if (this.stopping || generation !== this.generation) continue;
+				const expired = this.onExpired ? inbox.expiredUnread(recipient) : [];
+				if (expired.length && this.onExpired?.(expired)) inbox.acknowledgeExpired(recipient, expired);
 			} while (this.drainRequested && !this.stopping);
 		} catch (error) {
 			this.noteInboxFault(error);
@@ -806,19 +808,20 @@ export class ChatMesh {
 	}
 
 	/** Delivers one held message to the session as an incoming one; a message the session cannot take is tried again later. */
-	private async collect(inbox: MessageInbox, entry: InboxEntry): Promise<void> {
+	private async collect(inbox: MessageInbox, entry: InboxEntry, recipient: string): Promise<void> {
+		const generation = this.generation;
 		const key = `${entry.sender}\0${entry.id}`;
 		if ((this.collectRetryAt.get(key) ?? 0) > Date.now()) return;
-		const mail = openMail(entry, this.self.id, this.sessionSecret);
+		const mail = openMail(entry, recipient, this.sessionSecret);
 		if (!mail) {
-			inbox.recordFailure(this.self.id, entry.sender, entry.id, "The held message is not valid pi-chat mail.");
+			inbox.recordFailure(recipient, entry.sender, entry.id, "The held message is not valid pi-chat mail.");
 			return;
 		}
 		const outcome = await this.receive(
 			{
 				id: entry.id,
 				from: mail.from,
-				to: this.self.id,
+				to: recipient,
 				message: entry.body,
 				expectReply: false,
 				metadata: { ...mail.metadata, hops: mail.hops },
@@ -826,12 +829,13 @@ export class ChatMesh {
 			},
 			true,
 		);
+		if (generation !== this.generation) return;
 		if (!outcome.failed) {
 			this.collectRetryAt.delete(key);
 			return;
 		}
 		inbox.recordFailure(
-			this.self.id,
+			recipient,
 			entry.sender,
 			entry.id,
 			outcome.reply ?? "The session did not accept the message.",
@@ -849,34 +853,20 @@ export class ChatMesh {
 	 * once and every copy gets the same outcome, except that a held message whose last try failed is delivered again.
 	 */
 	private async receive(incoming: IncomingPeerMessage, retryFailed = false): Promise<IncomingOutcome> {
+		const generation = this.generation;
+		const current = () => !this.stopping && this.generation === generation && incoming.to === this.self.id;
 		const key = `${incoming.from.id}\0${incoming.id}`;
-		let delivery = this.receivedMessages.get(key);
-		if (delivery) {
-			this.receivedMessages.delete(key);
-			if (retryFailed && (await delivery).failed) delivery = undefined;
-		}
-		delivery ??= this.deliver(incoming);
-		this.receivedMessages.set(key, delivery);
-		while (this.receivedMessages.size > MAX_REMEMBERED_MESSAGES) {
-			const oldest = this.receivedMessages.keys().next().value;
-			if (oldest === undefined) break;
-			this.receivedMessages.delete(oldest);
-		}
-		const outcome = await delivery;
-		if (!outcome.failed) this.settleHeld(incoming);
+		const outcome = await this.receivedMessages.receive(key, retryFailed, async () =>
+			current() ? this.deliver(incoming) : { failed: true, reply: "The receiving session changed." },
+		);
+		if (!outcome.failed && current()) this.settleHeld(incoming);
 		return outcome;
 	}
 
-	private deliver(incoming: IncomingPeerMessage): Promise<IncomingOutcome> {
+	private async deliver(incoming: IncomingPeerMessage): Promise<IncomingOutcome> {
 		// Mail this session already took before a restart is not delivered again.
-		if (this.heldFate(incoming)?.state === "delivered") return Promise.resolve({ failed: false });
-		return Promise.resolve(this.onIncoming?.(incoming)).then(
-			(reply): IncomingOutcome => ({ failed: false, reply }),
-			(error: unknown): IncomingOutcome => ({
-				failed: true,
-				reply: error instanceof Error ? error.message : String(error),
-			}),
-		);
+		if (this.heldFate(incoming)?.state === "delivered") return { failed: false };
+		return { failed: false, reply: await this.onIncoming?.(incoming) };
 	}
 
 	private heldFate(incoming: IncomingPeerMessage): InboxFate | undefined {
@@ -1398,6 +1388,7 @@ export class ChatMesh {
 			return;
 		}
 		if (message.type === "incoming") {
+			const generation = this.generation;
 			const outcome = await this.receive({
 				id: message.id,
 				from: message.from,
@@ -1406,7 +1397,7 @@ export class ChatMesh {
 				expectReply: message.expectReply,
 				metadata: message.metadata,
 			});
-			if (this.client && !this.client.destroyed) {
+			if (generation === this.generation && this.client && !this.client.destroyed) {
 				writeWire(this.client, {
 					type: "delivery_ack",
 					credential: this.credential,

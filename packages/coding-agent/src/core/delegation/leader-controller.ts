@@ -55,7 +55,6 @@ import {
 	UNPRICED_BUDGET_REMEDY,
 } from "./leader-delegation.ts";
 import {
-	assertMayAsk,
 	type DelegationCloseReason,
 	type DelegationRecord,
 	earliestDeadlineMs,
@@ -224,15 +223,15 @@ export class LeaderController {
 	}
 
 	/** Opens a delegation for the orchestrator; dispatch follows as soon as the leader is free. */
-	delegate(lead: LeadRequest): LeadResult {
-		return this.open(lead, { envelope: rootLeaderEnvelope(this.deps.maxDepth()) });
+	delegate(lead: LeadRequest, idempotencyKey?: string): LeadResult {
+		return this.open(lead, { envelope: rootLeaderEnvelope(this.deps.maxDepth()) }, idempotencyKey);
 	}
 
 	/**
 	 * Opens a nested delegation: a running leader that may delegate hands a part of its goal to a standing leader it names.
 	 * The part's envelope is its parent's narrowed, and its Outcome goes to the parent leader.
 	 */
-	delegateFrom(parentLeader: string, lead: LeadRequest): LeadResult {
+	delegateFrom(parentLeader: string, lead: LeadRequest, idempotencyKey?: string): LeadResult {
 		const parent = this.requireCurrent(parentLeader);
 		if (parent.state !== "running")
 			throw new Error(`${this.displayName(parentLeader)}'s goal is not running, so it cannot hand a part on.`);
@@ -245,10 +244,14 @@ export class LeaderController {
 			this.deps.isMeteredAttempt,
 			this.mailSpent,
 		);
-		return this.open(lead, {
-			envelope: leaderEnvelopeFromRecord(parent, remaining),
-			record: parent,
-		});
+		return this.open(
+			lead,
+			{
+				envelope: leaderEnvelopeFromRecord(parent, remaining),
+				record: parent,
+			},
+			idempotencyKey,
+		);
 	}
 
 	/**
@@ -257,7 +260,30 @@ export class LeaderController {
 	 * cycle, not too deep) and the envelope narrowed. A nested delegation is refused when it names no standing leader or
 	 * its leader already leads a goal; a root delegation queues behind it.
 	 */
-	private open(lead: LeadRequest, parent: { envelope: LeaderEnvelope; record?: DelegationRecord }): LeadResult {
+	private open(
+		lead: LeadRequest,
+		parent: { envelope: LeaderEnvelope; record?: DelegationRecord },
+		idempotencyKey?: string,
+	): LeadResult {
+		const objectiveId = this.ledger.newObjectiveId(
+			idempotencyKey === undefined
+				? undefined
+				: strictCanonicalDigest({
+						parent: parent.record?.objectiveId ?? "root",
+						idempotencyKey,
+					}),
+		);
+		const existing = this.ledger.get(objectiveId);
+		if (existing) {
+			this.trigger();
+			return {
+				delegated: true,
+				leader: existing.charter.leader,
+				goalLeader: existing.charter.lead.agentId === undefined,
+				envelope: existing.charter.envelope,
+				clipped: existing.charter.clipped,
+			};
+		}
 		const bots = this.deps.bots();
 		let leader: LeaderBotView;
 		let appointedBy: "owner" | "root";
@@ -281,7 +307,6 @@ export class LeaderController {
 			appointedBy = "root";
 			goalLeader = true;
 		}
-		const objectiveId = this.ledger.newObjectiveId();
 		const hop = { machineId: LOCAL_MACHINE_ID, objectiveId, leader: leader.agentId };
 		const maxDepth = this.deps.maxDepth();
 		const admission = admitChain(parent.envelope.chain, hop, maxDepth);
@@ -340,13 +365,19 @@ export class LeaderController {
 	 * Sends the leader more words for its goal; the update is recorded on the delegation first. `fromLeader` names the parent
 	 * leader that sent it; without it the words come from the orchestrator.
 	 */
-	async update(leader: string, text: string, fromLeader?: string): Promise<void> {
+	async update(leader: string, text: string, fromLeader?: string, idempotencyKey?: string): Promise<void> {
 		const record = this.requireCurrent(leader);
-		this.ledger.recordUpdate(record.objectiveId, text);
+		this.ledger.recordUpdate(record.objectiveId, text, idempotencyKey);
 		if (record.state === "running") {
 			const source = fromLeader === undefined ? "the orchestrator" : this.displayName(fromLeader);
 			const content = `Update from ${source} for your goal:\n${text}`;
-			await this.sendToLeader(leader, content, record.objectiveId, { fromLeader });
+			await this.sendToLeader(leader, content, record.objectiveId, {
+				fromLeader,
+				idempotencyKey:
+					idempotencyKey === undefined
+						? undefined
+						: `leader-update:${record.objectiveId}:${strictCanonicalDigest(idempotencyKey)}`,
+			});
 		}
 	}
 
@@ -365,18 +396,27 @@ export class LeaderController {
 	/**
 	 * A leader's question in the middle of its goal: delivered now, the goal stays open, and the answer (`bot` action ask from
 	 * the orchestrator, or `bot_message` send from the parent leader of a nested goal) is the leader's next turn. The question
-	 * is recorded once it landed, and the goal is not settled before a leader turn that started after it. A question that
+	 * reserves its keyed identity before delivery; after delivery the goal waits for a later leader turn. A question that
 	 * did not land is refused, so the leader knows to ask again.
 	 */
-	async askRoot(leader: string, question: string): Promise<BotAskRootResult> {
+	async askRoot(leader: string, question: string, idempotencyKey?: string): Promise<BotAskRootResult> {
 		const record = this.currentFor(leader);
 		if (record?.state !== "running")
 			throw new Error(
 				`${leader} has no goal running to ask about; outside a goal, name the bot you need in your answer.`,
 			);
-		assertMayAsk(record);
-		const askId = `${record.objectiveId}:ask:${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+		const askId = `${record.objectiveId}:ask:${idempotencyKey === undefined ? randomUUID().replace(/-/g, "").slice(0, 16) : strictCanonicalDigest(idempotencyKey)}`;
 		const deliveryId = `leader-ask:${askId}`;
+		if (
+			this.deps.hasAcceptedParentNotice(deliveryId) ||
+			this.deps.hasDelivered(deliveryId) ||
+			this.delivered.has(deliveryId)
+		) {
+			this.ledger.markAskDelivered(record.objectiveId, askId);
+			return { askId };
+		}
+		if (idempotencyKey === undefined) this.ledger.assertAskCapacity(record.objectiveId);
+		else this.ledger.recordAsk(record.objectiveId, askId, true);
 		const notice = { title: record.title, leader, leaderName: this.displayName(leader), askId, question };
 		const parent = this.parentOf(record);
 		if (parent) {
@@ -389,7 +429,7 @@ export class LeaderController {
 					});
 				},
 			);
-			this.ledger.recordAsk(record.objectiveId, askId);
+			this.ledger.markAskDelivered(record.objectiveId, askId);
 			return { askId };
 		}
 		const delivered = await this.deliverOnce(deliveryId, {
@@ -399,7 +439,7 @@ export class LeaderController {
 			details: { objectiveId: record.objectiveId, leader, askId },
 		});
 		if (!delivered) throw new Error("The orchestrator did not receive the question yet; ask again.");
-		this.ledger.recordAsk(record.objectiveId, askId);
+		this.ledger.markAskDelivered(record.objectiveId, askId);
 		return { askId };
 	}
 
@@ -412,13 +452,21 @@ export class LeaderController {
 		return this.ledger.get(record.objectiveId) ?? record;
 	}
 
-	async resume(leader: string): Promise<DelegationRecord> {
+	async resume(leader: string, idempotencyKey?: string): Promise<DelegationRecord> {
 		const record = this.requireCurrent(leader);
-		if (record.state !== "paused") throw new Error(`${leader}'s goal is not paused.`);
-		this.ledger.resume(record.objectiveId);
+		const deliveryKey =
+			idempotencyKey === undefined
+				? undefined
+				: `leader-resume:${record.objectiveId}:${strictCanonicalDigest(idempotencyKey)}`;
+		if (deliveryKey !== undefined && this.deps.hasAcceptedParentNotice(deliveryKey)) return record;
+		const replay = idempotencyKey !== undefined && this.ledger.hasResume(record.objectiveId, idempotencyKey);
+		if (record.state !== "paused" && !replay) throw new Error(`${leader}'s goal is not paused.`);
+		if (record.state === "paused") this.ledger.resume(record.objectiveId, idempotencyKey);
 		// The goal's messages held while it was paused start first, in the order they were filed.
 		this.deps.reconcileDelegatedMessages(record.objectiveId);
-		await this.sendToLeader(leader, "Continue your goal from where you stopped.", record.objectiveId);
+		await this.sendToLeader(leader, "Continue your goal from where you stopped.", record.objectiveId, {
+			idempotencyKey: deliveryKey,
+		});
 		return this.ledger.get(record.objectiveId) ?? record;
 	}
 
@@ -519,6 +567,12 @@ export class LeaderController {
 
 	private async reconcile(): Promise<void> {
 		this.mailRecheckAt = undefined;
+		this.ledger.reconcileAskDeliveries(
+			(deliveryId) =>
+				this.deps.hasAcceptedParentNotice(deliveryId) ||
+				this.deps.hasDelivered(deliveryId) ||
+				this.delivered.has(deliveryId),
+		);
 		const snapshot = this.deps.snapshot();
 		const records = readDelegations(snapshot);
 		// The mail kept for goals the store no longer holds open (or at all) is released.
@@ -937,7 +991,12 @@ export class LeaderController {
 		records: readonly DelegationRecord[],
 	): Promise<void> {
 		const deliveryId = `leader-question:${record.objectiveId}:${attempt.attemptId}`;
-		if (this.delivered.has(deliveryId) || this.deps.hasDelivered(deliveryId)) return;
+		if (
+			this.delivered.has(deliveryId) ||
+			this.deps.hasDelivered(deliveryId) ||
+			this.deps.hasAcceptedParentNotice(deliveryId)
+		)
+			return;
 		const notice = {
 			title: record.title,
 			objectiveId: record.objectiveId,

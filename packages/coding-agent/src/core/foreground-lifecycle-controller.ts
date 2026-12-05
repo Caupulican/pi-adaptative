@@ -76,12 +76,22 @@ export type ForegroundLifecycleModelRouterDependency = Pick<
 	"commitSessionBuffer" | "commitSessionBufferPrefix"
 >;
 
+type RequestSnapshotScopeInput =
+	| { readonly channel: string; readonly ref: string }
+	| "none"
+	| {
+			readonly requestOwnerChannel: { readonly channel: string; readonly ref: string } | "none";
+			readonly requestGoverningOrigin?: "owner-typed" | "none";
+	  };
+
 interface ForegroundLifecycleControllerDeps {
 	agent: ForegroundLifecycleAgentDependency;
 	sessionManager: SessionManager;
 	modelRouter: ForegroundLifecycleModelRouterDependency;
 	emitWarning(message: string): void;
 	observeProviderRequest?(context: ProviderRequestSnapshotContext, deliveredNoteIds: readonly string[]): void;
+	/** Whether a provider request ran under metered (API) billing rather than a subscription at admission. */
+	isRequestMetered?(model: ProviderRequestSnapshotContext["model"]): boolean;
 	/** Told of a wave of calls before any of them is reserved. Advisory: a throw is reported and the wave proceeds. */
 	prewarmToolCalls?(calls: readonly ToolCallStartContext[], signal?: AbortSignal): void;
 	/**
@@ -91,6 +101,7 @@ interface ForegroundLifecycleControllerDeps {
 	getMutationScope?(): string;
 	/** The session announcing its calls; emission order is compared only among one announcer's calls. */
 	getAnnouncer?(): string;
+	getRequestOwnerChannel?(): RequestSnapshotScopeInput;
 }
 
 interface StartedToolIdentity {
@@ -219,6 +230,14 @@ export class ForegroundLifecycleController {
 		return this.deps.sessionManager.getMessageEntryId(messageSourceOf(message));
 	}
 
+	/** Link the next provider request snapshot to the failed assistant response being retried (or clear when undefined). */
+	noteRetryOfAssistantMessage(message: AgentMessage | undefined): void {
+		this.retryOfAssistantEntryId =
+			message?.role === "assistant" && message.stopReason === "error"
+				? this.getPersistedMessageEntryId(message)
+				: undefined;
+	}
+
 	/**
 	 * Persists a cheap routed turn's held-back prompt prefix (once per routed turn; later calls find nothing) and notes
 	 * the entries. Every provider request does it before its snapshot; request admission does it earlier, before a
@@ -252,9 +271,22 @@ export class ForegroundLifecycleController {
 			};
 			const retryOfAssistantEntryId = this.retryOfAssistantEntryId;
 			this.retryOfAssistantEntryId = undefined;
+			const metered = this.deps.isRequestMetered?.(context.model);
+			const rawOwnerScope = this.deps.getRequestOwnerChannel?.();
+			const requestOwnerChannel =
+				rawOwnerScope !== undefined && typeof rawOwnerScope === "object" && "requestOwnerChannel" in rawOwnerScope
+					? rawOwnerScope.requestOwnerChannel
+					: rawOwnerScope;
+			const requestGoverningOrigin =
+				rawOwnerScope !== undefined && typeof rawOwnerScope === "object" && "requestOwnerChannel" in rawOwnerScope
+					? rawOwnerScope.requestGoverningOrigin
+					: undefined;
 			this.deps.sessionManager.appendRequestSnapshot({
 				...buildRequestSnapshotInput(context, this.deps.sessionManager),
 				...(retryOfAssistantEntryId ? { retryOfAssistantEntryId } : {}),
+				...(metered !== undefined ? { metered } : {}),
+				...(requestOwnerChannel !== undefined ? { requestOwnerChannel } : {}),
+				...(requestGoverningOrigin !== undefined ? { requestGoverningOrigin } : {}),
 			});
 			this.deps.sessionManager.recordParentInputWakeRequest(requestId, context.context.messages);
 			const deliveredNoteIds = this.deps.sessionManager.recordParentNoteRequest(
@@ -640,9 +672,15 @@ export class ForegroundLifecycleController {
 			);
 		}
 		for (const closer of plan.compactionClosers) {
-			this.deps.sessionManager.appendCompactionEnd(closer.compactionId, "interrupted", {
-				error: "Compaction was interrupted before its terminal outcome was recorded.",
-			});
+			if (closer.outcome === "success" && closer.compactionEntryId !== undefined) {
+				this.deps.sessionManager.appendCompactionEnd(closer.compactionId, "success", {
+					compactionEntryId: closer.compactionEntryId,
+				});
+			} else {
+				this.deps.sessionManager.appendCompactionEnd(closer.compactionId, "interrupted", {
+					error: "Compaction was interrupted before its terminal outcome was recorded.",
+				});
+			}
 		}
 		if (plan.toolClosers.length > 0 || plan.terminalPromotions.length > 0 || plan.compactionClosers.length > 0) {
 			this.deps.agent.state.messages = this.deps.sessionManager.buildSessionContext().messages;

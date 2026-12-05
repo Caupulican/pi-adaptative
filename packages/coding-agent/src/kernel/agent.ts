@@ -1,3 +1,4 @@
+import { RequestAuthorityRefusedError } from "@caupulican/pi-ai";
 import { streamSimple } from "@caupulican/pi-ai/stream";
 import type {
 	ImageContent,
@@ -129,6 +130,8 @@ export interface AgentOptions {
 	 * unwired from the constructor.
 	 */
 	requestPreflight?: AgentLoopConfig["requestPreflight"];
+	/** Host-side synchronous request guard run before provider dispatch on every attempt. */
+	requestGuard?: AgentLoopConfig["requestGuard"];
 	/** The host's projection of the held system prompt into the one a request sends (`AgentLoopConfig.projectSystemPrompt`). */
 	projectSystemPrompt?: AgentLoopConfig["projectSystemPrompt"];
 	streamFn?: StreamFn;
@@ -251,6 +254,8 @@ type ActiveRun = {
 	abortController: AbortController;
 };
 
+export { RequestAuthorityRefusedError };
+
 /** A second foreground operation tried to acquire an Agent that still owns an active run. */
 export class AgentBusyError extends Error {
 	constructor(message: string) {
@@ -270,6 +275,8 @@ export class Agent {
 	private listeners: readonly ((event: AgentEvent, signal: AbortSignal) => Promise<void> | void)[] = [];
 	private readonly steeringQueue: PendingMessageQueue;
 	private readonly followUpQueue: PendingMessageQueue;
+	private refusedQueuedInputs = 0;
+	private readonly startedQueuedInputs = new WeakSet<AgentMessage>();
 
 	public convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 	public transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
@@ -283,6 +290,7 @@ export class Agent {
 	public resolveResponseMode?: AgentLoopConfig["resolveResponseMode"];
 	public onSentPrefixDisturbance?: AgentLoopConfig["onSentPrefixDisturbance"];
 	public requestPreflight?: AgentLoopConfig["requestPreflight"];
+	public requestGuard?: AgentLoopConfig["requestGuard"];
 	public projectSystemPrompt?: AgentLoopConfig["projectSystemPrompt"];
 	public streamFn: StreamFn;
 	public getApiKey?: AgentLoopConfig["getApiKey"];
@@ -378,6 +386,7 @@ export class Agent {
 		this.resolveResponseMode = options.resolveResponseMode;
 		this.onSentPrefixDisturbance = options.onSentPrefixDisturbance;
 		this.requestPreflight = options.requestPreflight;
+		this.requestGuard = options.requestGuard;
 		this.projectSystemPrompt = options.projectSystemPrompt;
 		this.streamFn = options.streamFn ?? streamSimple;
 		this.getApiKey = options.getApiKey;
@@ -497,10 +506,11 @@ export class Agent {
 		this._state.messages.push(message);
 	}
 
-	removeMessage(message: AgentMessage): void {
-		const index = this._state.messages.indexOf(message);
-		if (index < 0) return;
+	removeMessage(message: AgentMessage): boolean {
+		const index = this._state.messages.lastIndexOf(message);
+		if (index === -1) return false;
 		this._state.messages.splice(index, 1);
+		return true;
 	}
 
 	/** Preserve the identity shared by finalized events and persistence. */
@@ -574,6 +584,11 @@ export class Agent {
 	/** Returns true when either queue still contains pending messages. */
 	hasQueuedMessages(): boolean {
 		return this.steeringQueue.hasItems() || this.followUpQueue.hasItems();
+	}
+
+	/** Number of drained queued inputs terminally refused during admission instead of entering the transcript. */
+	refusedQueuedInputCount(): number {
+		return this.refusedQueuedInputs;
 	}
 
 	/**
@@ -861,6 +876,7 @@ export class Agent {
 			resolveResponseMode: this.resolveResponseMode,
 			onSentPrefixDisturbance: this.onSentPrefixDisturbance,
 			requestPreflight: this.requestPreflight,
+			requestGuard: this.requestGuard,
 			getApiKey: this.getApiKey,
 			resolveProviderRequestAuth: this.resolveProviderRequestAuth,
 			prepareProviderRequest: this.prepareProviderRequest,
@@ -868,7 +884,12 @@ export class Agent {
 				this.admitQueuedInput &&
 				(async (message, signal) => {
 					const admitted = await this.admitQueuedInput?.(message, signal);
-					if (admitted === false) this.settleQueuedInput(message);
+					if (admitted === false) {
+						const settled = this.settleQueuedInput(message);
+						const retracted = this.removeMessage(message);
+						const startedQueued = this.startedQueuedInputs.delete(message);
+						if (settled || retracted || startedQueued) this.refusedQueuedInputs++;
+					}
 					return admitted !== false;
 				}),
 			getSteeringMessages: async () => {
@@ -931,8 +952,11 @@ export class Agent {
 			provider: this._state.model.provider,
 			model: this._state.model.id,
 			usage: createEmptyUsage(),
-			stopReason: aborted ? "aborted" : "error",
+			stopReason: aborted || error instanceof RequestAuthorityRefusedError ? "aborted" : "error",
 			errorMessage,
+			...(error instanceof RequestAuthorityRefusedError
+				? { diagnostics: [{ type: "authority_refused", timestamp: Date.now() }] }
+				: {}),
 			timestamp: Date.now(),
 		} satisfies AgentMessage;
 		// The failure lifecycle always completes: a listener that refuses one of these events (a fenced session file refusing the
@@ -976,8 +1000,8 @@ export class Agent {
 		this.followUpQueue.returnUnstarted();
 	}
 
-	private settleQueuedInput(message: AgentMessage): void {
-		if (!this.steeringQueue.noteStarted(message)) this.followUpQueue.noteStarted(message);
+	private settleQueuedInput(message: AgentMessage): boolean {
+		return this.steeringQueue.noteStarted(message) || this.followUpQueue.noteStarted(message);
 	}
 
 	/**
@@ -995,7 +1019,7 @@ export class Agent {
 		switch (event.type) {
 			case "message_start":
 				// A started message may already have effects when a listener fails. Only unstarted occurrences return.
-				this.settleQueuedInput(event.message);
+				if (this.settleQueuedInput(event.message)) this.startedQueuedInputs.add(event.message);
 				this._state.streamingMessage = event.message;
 				break;
 

@@ -57,6 +57,7 @@ export function createSilenceWatchdog(opts: SilenceWatchdogOptions): SilenceWatc
 
 import { assistantMessageFromEvent as partialFromEvent } from "@caupulican/pi-ai";
 import { createAssistantMessageEventStream } from "@caupulican/pi-ai/event-stream";
+import { probeRequestAuthorityRefusal, RequestAuthorityRefusedError } from "@caupulican/pi-ai/stream";
 import type { Api, AssistantMessage, AssistantMessageEvent, Model, ProviderResponse } from "@caupulican/pi-ai/types";
 import { createEmptyUsage } from "@caupulican/pi-ai/usage";
 import { harnessLog } from "../harness-log.ts";
@@ -288,6 +289,7 @@ export function withStreamIdleWatchdog(
 			timestamp: Date.now(),
 		};
 		let streamSetupSettled = false;
+		let dispatchState: "pre_send" | "unknown" | "wire_sent" = "pre_send";
 		let terminalPushed = false;
 		let detachPending: (() => void) | undefined;
 		const untilTerminal = <T>(pending: PromiseLike<T>): Promise<T | undefined> =>
@@ -316,7 +318,8 @@ export function withStreamIdleWatchdog(
 		};
 		const pushFailure = (error?: unknown) => {
 			if (terminalPushed) return;
-			const stopReason = callerAborted ? "aborted" : "error";
+			const refused = error instanceof RequestAuthorityRefusedError;
+			const stopReason = callerAborted || refused ? "aborted" : "error";
 			const detail = error instanceof Error ? `: ${error.message}` : error === undefined ? "" : `: ${String(error)}`;
 			settleTerminal({
 				type: "error",
@@ -324,9 +327,19 @@ export function withStreamIdleWatchdog(
 				error: {
 					...latest,
 					stopReason,
-					errorMessage: callerAborted
-						? `stream aborted before terminal event${detail}`
-						: `stream ended without terminal event${detail}`,
+					...(refused
+						? {
+								diagnostics: [
+									...(latest.diagnostics ?? []),
+									{ type: "authority_refused", timestamp: Date.now() },
+								],
+							}
+						: {}),
+					errorMessage: refused
+						? error.message
+						: callerAborted
+							? `stream aborted before terminal event${detail}`
+							: `stream ended without terminal event${detail}`,
 				},
 			});
 		};
@@ -367,12 +380,14 @@ export function withStreamIdleWatchdog(
 			onSilence: () => stall(currentPhase, currentBoundMs),
 		});
 		const markTransportConfirmed = () => {
+			dispatchState = "wire_sent";
 			if (callerAborted || terminalPushed || currentPhase !== "connect") return;
 			currentPhase = "first-progress";
 			currentBoundMs = opts.firstProgressMs;
 			watchdog.touch(opts.firstProgressMs);
 		};
 		const originalOnResponse = streamOptions?.onResponse;
+		const originalProviderResponseObserver = streamOptions?.providerResponseObserver;
 		const transportObserver = {
 			notify: async (response: ProviderResponse, responseModel: Model<Api>) => {
 				markTransportConfirmed();
@@ -382,15 +397,29 @@ export function withStreamIdleWatchdog(
 		const pushAbortFallback = () => {
 			abortSettlementTimer = undefined;
 			if (!callerAborted || terminalPushed) return;
+			const refusal =
+				dispatchState === "pre_send"
+					? probeRequestAuthorityRefusal(streamOptions?.requestGuard, model, streamOptions?.apiKey)
+					: undefined;
 			settleTerminal({
 				type: "error",
 				reason: "aborted",
 				error: {
 					...latest,
 					stopReason: "aborted",
-					errorMessage: streamSetupSettled
-						? "stream aborted before terminal event"
-						: "stream aborted before terminal event during stream setup",
+					...(refusal
+						? {
+								diagnostics: [
+									...(latest.diagnostics ?? []),
+									{ type: "authority_refused", timestamp: Date.now() },
+								],
+							}
+						: {}),
+					errorMessage: refusal
+						? refusal.message
+						: streamSetupSettled
+							? "stream aborted before terminal event"
+							: "stream aborted before terminal event during stream setup",
 				},
 			});
 		};
@@ -419,6 +448,28 @@ export function withStreamIdleWatchdog(
 							...streamOptions,
 							signal: controller.signal,
 							onResponse: (response, responseModel) => transportObserver.notify?.(response, responseModel),
+							...(originalProviderResponseObserver
+								? {
+										providerResponseObserver: {
+											begin: (requestModel, requestSignal) => {
+												if (dispatchState === "pre_send") dispatchState = "unknown";
+												const ticket = originalProviderResponseObserver.begin(requestModel, requestSignal);
+												return {
+													complete: (message) => ticket.complete(message),
+													failed: (error) => ticket.failed(error),
+													markPreWire: () => {
+														if (dispatchState !== "wire_sent") dispatchState = "pre_send";
+														ticket.markPreWire?.();
+													},
+													markWireSent: () => {
+														dispatchState = "wire_sent";
+														ticket.markWireSent?.();
+													},
+												};
+											},
+										},
+									}
+								: {}),
 						}),
 					),
 				);

@@ -26,6 +26,7 @@ import {
 	type ApiOutcome,
 	type Backoff,
 	backoffDelay,
+	ChannelSendError,
 	ChannelTransport,
 	type ConnectionReport,
 	DEFAULT_RETRY_AFTER_MS,
@@ -159,13 +160,37 @@ function readDirectMessage(payload: unknown): ChannelMessage | undefined {
 	};
 }
 
+function classifySlackRefusal(
+	outcome: RefusedApiOutcome,
+): { readonly certainty: "unsent"; readonly permanent: true } | undefined {
+	if (outcome.status < 200 || outcome.status >= 300 || !isPlainRecord(outcome.payload) || outcome.payload.ok !== false)
+		return undefined;
+	const error = slackError(outcome.payload);
+	if (
+		error === "missing_scope" ||
+		error === "msg_too_long" ||
+		(error !== undefined && (TOKEN_ERRORS.has(error) || CONVERSATION_ERRORS.has(error)))
+	) {
+		return { certainty: "unsent", permanent: true };
+	}
+	return undefined;
+}
+
 function sendRefusal(outcome: RefusedApiOutcome): string {
 	const { status } = outcome;
 	const error = slackError(outcome.payload);
 	if (status === 429) return "Slack kept rate-limiting the reply (HTTP 429); it was not sent.";
 	if (status >= 500) return `Slack answered the reply with HTTP ${status}; it may have been delivered.`;
-	if (status < 300 && !isPlainRecord(outcome.payload))
+	if (status < 300 && (!isPlainRecord(outcome.payload) || outcome.payload.ok !== false))
 		return "Slack answered the reply with an unreadable response; it may have been delivered.";
+	if (
+		outcome.unreadable !== undefined ||
+		status === 408 ||
+		status < 200 ||
+		(status >= 300 && status < 400) ||
+		(status < 300 && !classifySlackRefusal(outcome))
+	)
+		return `Slack answered the reply with HTTP ${status}${error ? ` (${error})` : ""}; it may have been delivered.`;
 	if (status === 401 || status === 403 || (error !== undefined && TOKEN_ERRORS.has(error)))
 		return "Slack rejected the bot token; the reply was not sent.";
 	if (error === "missing_scope")
@@ -229,7 +254,11 @@ export class SlackChannelProvider extends ChannelTransport implements ChannelPro
 		const target = typeof message.address === "string" ? ADDRESS.exec(message.address) : null;
 		const channel = target?.[1];
 		if (!target || !channel)
-			throw new Error("A Slack reply needs the direct-message conversation its message came from.");
+			throw new ChannelSendError(
+				"A Slack reply needs the direct-message conversation its message came from.",
+				"unsent",
+				{ permanent: true },
+			);
 		const thread = target[2];
 		await sendPaced({
 			service: "Slack",
@@ -237,6 +266,7 @@ export class SlackChannelProvider extends ChannelTransport implements ChannelPro
 			signal: this.signal,
 			timers: this.timers,
 			pacer: this.pacer,
+			authorize: message.authorize,
 			call: (signal) =>
 				this.call(
 					"chat.postMessage",
@@ -253,6 +283,7 @@ export class SlackChannelProvider extends ChannelTransport implements ChannelPro
 					SEND_ABORT_MS,
 				),
 			refusal: sendRefusal,
+			classifyRefusal: classifySlackRefusal,
 		});
 	}
 

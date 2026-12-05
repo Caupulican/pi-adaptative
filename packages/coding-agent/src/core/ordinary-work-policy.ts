@@ -1,5 +1,6 @@
 /** Stop decisions for an ordinary owner request. Its original turn is free of the continuation budget. */
 import type { StopReason } from "@caupulican/pi-ai";
+import type { SessionEntry } from "../kernel/session/session-entries.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../kernel/utils/value-guards.ts";
 import type { NoulReading } from "./decision/noul.ts";
@@ -145,6 +146,35 @@ export function ordinaryWorkContinuationRef(details: unknown) {
 	)
 		return;
 	return { sessionId, openingEntryId, generation, revision, responseMode, reportingRevision };
+}
+
+/**
+ * Finds an unanswered `ordinary_work_continuation` entry already committed on the active branch for `expected`
+ * so crash recovery resumes the existing turn rather than burning a second continuation slot.
+ */
+export function findUnansweredOrdinaryContinuation(
+	entries: readonly SessionEntry[],
+	expected: Pick<OrdinaryWorkRecord, "sessionId" | "openingEntryId" | "generation" | "revision">,
+): SessionEntry | undefined {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i]!;
+		if (entry.id === expected.openingEntryId) return undefined;
+		if (entry.type === "message") return undefined;
+		if (entry.type === "custom_message") {
+			if (
+				entry.customType === ORDINARY_WORK_CONTINUATION_TYPE &&
+				isPlainRecord(entry.details) &&
+				entry.details.sessionId === expected.sessionId &&
+				entry.details.openingEntryId === expected.openingEntryId &&
+				entry.details.generation === expected.generation &&
+				entry.details.revision === expected.revision
+			) {
+				return entry;
+			}
+			return undefined;
+		}
+	}
+	return undefined;
 }
 
 export function assertOrdinaryDispatch(

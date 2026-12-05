@@ -21,7 +21,7 @@ const JOURNAL_VERSION = 1;
 const MAX_JOURNAL_BYTES = 4 * 1024 * 1024;
 export const MAX_PENDING_MESSAGES = 128;
 const MAX_SEEN = 1024;
-const SEEN_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const SEEN_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_HELD = 64;
 const MAX_BATCHES = 64;
 const MAX_DRAFTS = 32;
@@ -74,6 +74,8 @@ export interface ChannelPendingMessage {
 	 * whose authority lapsed waits and expires. An earlier build ignores the field and delivers it as a third party's.
 	 */
 	readonly owner?: true;
+	/** The persistent session running an offered owner turn when a separate session serves the channel. */
+	offeredOwnerSessionId?: string;
 }
 
 export interface ChannelBatchRecord {
@@ -83,6 +85,10 @@ export interface ChannelBatchRecord {
 	readonly ownerSessionId?: string;
 	/** The accepting session's process (absent in a journal written before it was recorded). */
 	readonly pid?: number;
+	/** The holder generation token of the accepting session (`state.holder.gen`). */
+	readonly holderGen?: string;
+	/** Per-acceptance attempt identity distinguishing overlapping or retried acceptance turns. */
+	readonly acceptanceId?: string;
 	readonly conversationKey: string;
 	readonly address: string;
 	readonly eventDigests: readonly string[];
@@ -103,16 +109,27 @@ export interface ChannelBatchRecord {
 	 * moves to a metered model (`OwnerMeteredMoves`), so the owner pool charges it from then on. An earlier build reserves
 	 * that bound for a turn away.
 	 */
-	readonly quota?: true;
+	quota?: true;
+	/** Adopted across a process restart while ordinary-work recovery holds custody; re-checked once recovery ends. */
+	recovering?: true;
+	/** Explicitly released by an away host closing cleanly (`markBatchRecovering`), permitting live-PID takeover. */
+	released?: true;
 	/** The owner sender's digest (`ownerSenderDigest`): the answer goes back only while that sender is still listed. */
 	readonly senderDigest?: string;
 	/** The held draft this owner turn performs, approved from the owner's chat: at most one turn per draft. */
 	readonly approval?: string;
 	/**
 	 * The session entry of the answer this replied owner batch was sent while its request still worked: the request's
-	 * final answer after it is owed to the same chat (`owner-late-answers.ts`). Cleared before that answer is sent.
+	 * final answer after it is owed to the same chat (`owner-late-answers.ts`). Cleared before that answer is sent, or
+	 * moved to `lateSpendAfter` once reply delivery expires.
 	 */
 	lateAnswerAfter?: string;
+	/** Preserved financial settlement cursor after 7-day reply expiry so already-incurred spend still charges the pool. */
+	lateSpendAfter?: string;
+	/** Metered spend added when settling the late answer (`owner-late-answers.ts`). */
+	lateUsd?: number;
+	/** When the late answer was settled, protecting the batch row from premature pruning. */
+	lateSettledAt?: number;
 }
 
 /** A private chat an owner message was admitted from: where the owner's updates are pushed. */
@@ -132,6 +149,8 @@ export interface ChannelOwnerPushRecord {
 	readonly k: string;
 	at: number;
 	c?: string;
+	/** Conversation whose presentation send failed ambiguously, suppressing automatic retries without claiming proof of delivery. */
+	u?: string;
 }
 
 /**
@@ -142,6 +161,30 @@ export interface ChannelOwnerNoticeRecord {
 	readonly key: string;
 	readonly text: string;
 	readonly at: number;
+	readonly retryAt?: number;
+	readonly attempts?: number;
+	readonly deliveredTo?: readonly string[];
+	readonly ambiguousTo?: readonly string[];
+	readonly permanentTo?: readonly string[];
+	readonly overflowCounted?: true;
+	readonly retracted?: true;
+	readonly inFlight?: {
+		readonly attemptAt: number;
+		readonly sessionId: string;
+		readonly pid: number;
+		readonly gen?: string;
+		readonly target?: string;
+		readonly phase?: "target";
+		readonly k?: string;
+		readonly kind?: "own" | "overflow";
+		readonly debitAt?: number;
+	};
+	readonly overflowTargets?: {
+		readonly k: string;
+		readonly deliveredTo?: readonly string[];
+		readonly ambiguousTo?: readonly string[];
+		readonly permanentTo?: readonly string[];
+	};
 }
 
 export interface ChannelDraftRecord {
@@ -158,8 +201,8 @@ export interface ChannelDraftRecord {
 	 */
 	state: "pending" | "sending" | "sent" | "dismissed";
 	settledAt?: number;
-	/** The session and process that claimed the send; present only while `state` is `sending`. */
-	sendingBy?: { sessionId: string; pid: number; at: number };
+	/** The session, process, generation, and send attempt that claimed the send; present only while `state` is `sending`. */
+	sendingBy?: { sessionId: string; pid: number; at: number; gen?: string; sendId?: string };
 	/** Written by the daemon while no session was open; the next session that serves the channel is told. */
 	readonly away?: true;
 	/** An open session holding the channel told the owner of this away draft; no session tells it again. */
@@ -185,10 +228,47 @@ export interface ChannelGapRecord {
 /** Messages the daemon's host held, by reason, that no session told the owner of yet. */
 export type ChannelHeldCounts = Partial<Record<ChannelHeldReason, number>>;
 
+/** Owner control deferred while an away host is shutting down, replayed by the next live holder. */
+export interface ChannelPendingOwnerControl {
+	readonly event: {
+		readonly eventId: string;
+		readonly conversationKey: string;
+		readonly address: string;
+		readonly senderId: string;
+		readonly senderLabel: string;
+		readonly verified: boolean;
+		readonly kind: string;
+		readonly text: string;
+		readonly receivedAt: number;
+		readonly privateChat?: boolean;
+		readonly forwarded?: boolean;
+	};
+	readonly eventDigest: string;
+	readonly senderDigest: string;
+	readonly control:
+		| { readonly kind: "approve" | "deny"; readonly draftId: string }
+		| { readonly kind: "status" | "stop" };
+	readonly admittedAt: number;
+	readonly ownerSessionId?: string;
+	readonly targetRefs?: readonly string[];
+	decisionReply?: string;
+	replyState?: "pending" | "sending" | "failed";
+	replyAttempts?: number;
+	replyRetryAt?: number;
+	replySendingAt?: number;
+	replyPendingBy?: {
+		readonly sessionId: string;
+		readonly pid: number;
+		readonly at: number;
+		readonly gen?: string;
+		readonly acceptanceId?: string;
+	};
+}
+
 export interface ChannelJournalState {
 	version: number;
 	/** The session serving the channel; `away` marks the daemon's host, which any open session takes over. */
-	holder?: { sessionId: string; pid: number; away?: true; ownerPolicy?: string };
+	holder?: { sessionId: string; pid: number; away?: true; ownerPolicy?: string; gen?: string };
 	pending: ChannelPendingMessage[];
 	seen: { d: string; at: number; outcome: ChannelSeenOutcome }[];
 	held: { sender: string; kind: string; reason: ChannelHeldReason; at: number }[];
@@ -220,6 +300,8 @@ export interface ChannelJournalState {
 	ownerNotices?: ChannelOwnerNoticeRecord[];
 	/** The persistent session the daemon's host runs the owner's turns in (the phone session); absent until it wrote. */
 	ownerSession?: { sessionId: string; file: string };
+	/** Owner controls admitted during away-host shutdown and deferred for replay on the next live holder. */
+	pendingControls?: ChannelPendingOwnerControl[];
 }
 
 export function digest(value: string): string {
@@ -250,6 +332,7 @@ function emptyState(): ChannelJournalState {
 		ownerPushSuppressed: undefined,
 		ownerNotices: undefined,
 		ownerSession: undefined,
+		pendingControls: undefined,
 	};
 }
 
@@ -277,7 +360,8 @@ function isPending(value: unknown): value is ChannelPendingMessage {
 		(value.offeredBatch === undefined || isString(value.offeredBatch)) &&
 		(value.offeredAway === undefined || value.offeredAway === true) &&
 		(value.offeredUnmetered === undefined || value.offeredUnmetered === true) &&
-		(value.owner === undefined || value.owner === true)
+		(value.owner === undefined || value.owner === true) &&
+		(value.offeredOwnerSessionId === undefined || (value.owner === true && isString(value.offeredOwnerSessionId)))
 	);
 }
 
@@ -288,6 +372,8 @@ function isBatch(value: unknown): value is ChannelBatchRecord {
 		isString(value.sessionId) &&
 		(value.ownerSessionId === undefined || (value.owner === true && isString(value.ownerSessionId))) &&
 		(value.pid === undefined || isCount(value.pid)) &&
+		(value.holderGen === undefined || isString(value.holderGen)) &&
+		(value.acceptanceId === undefined || isString(value.acceptanceId)) &&
 		isString(value.conversationKey) &&
 		isString(value.address) &&
 		Array.isArray(value.eventDigests) &&
@@ -302,9 +388,14 @@ function isBatch(value: unknown): value is ChannelBatchRecord {
 		(value.away === undefined || value.away === true) &&
 		(value.owner === undefined || value.owner === true) &&
 		(value.quota === undefined || value.quota === true) &&
+		(value.recovering === undefined || value.recovering === true) &&
+		(value.released === undefined || value.released === true) &&
 		(value.senderDigest === undefined || isString(value.senderDigest)) &&
 		(value.approval === undefined || isString(value.approval)) &&
-		(value.lateAnswerAfter === undefined || (value.owner === true && isString(value.lateAnswerAfter)))
+		(value.lateAnswerAfter === undefined || (value.owner === true && isString(value.lateAnswerAfter))) &&
+		(value.lateSpendAfter === undefined || (value.owner === true && isString(value.lateSpendAfter))) &&
+		(value.lateUsd === undefined || (value.owner === true && isTime(value.lateUsd))) &&
+		(value.lateSettledAt === undefined || (value.owner === true && isTime(value.lateSettledAt)))
 	);
 }
 
@@ -320,11 +411,50 @@ function isOwnerConversation(value: unknown): value is ChannelOwnerConversation 
 }
 
 function isOwnerPush(value: unknown): value is ChannelOwnerPushRecord {
-	return isPlainRecord(value) && isString(value.k) && isTime(value.at) && (value.c === undefined || isString(value.c));
+	return (
+		isPlainRecord(value) &&
+		isString(value.k) &&
+		isTime(value.at) &&
+		(value.c === undefined || isString(value.c)) &&
+		(value.u === undefined || isString(value.u))
+	);
 }
 
+const isStringList = (value: unknown): value is readonly string[] => Array.isArray(value) && value.every(isString);
+
 function isOwnerNotice(value: unknown): value is ChannelOwnerNoticeRecord {
-	return isPlainRecord(value) && isString(value.key) && isString(value.text) && isTime(value.at);
+	return (
+		isPlainRecord(value) &&
+		isString(value.key) &&
+		isString(value.text) &&
+		isTime(value.at) &&
+		(value.retryAt === undefined || isTime(value.retryAt)) &&
+		(value.attempts === undefined || isCount(value.attempts)) &&
+		(value.deliveredTo === undefined || isStringList(value.deliveredTo)) &&
+		(value.ambiguousTo === undefined || isStringList(value.ambiguousTo)) &&
+		(value.permanentTo === undefined || isStringList(value.permanentTo)) &&
+		(value.overflowCounted === undefined || value.overflowCounted === true) &&
+		(value.retracted === undefined || value.retracted === true) &&
+		(value.inFlight === undefined ||
+			(isPlainRecord(value.inFlight) &&
+				isTime(value.inFlight.attemptAt) &&
+				isString(value.inFlight.sessionId) &&
+				isCount(value.inFlight.pid) &&
+				(value.inFlight.gen === undefined || isString(value.inFlight.gen)) &&
+				(value.inFlight.target === undefined || isString(value.inFlight.target)) &&
+				(value.inFlight.phase === undefined || value.inFlight.phase === "target") &&
+				(value.inFlight.k === undefined || isString(value.inFlight.k)) &&
+				(value.inFlight.kind === undefined ||
+					value.inFlight.kind === "own" ||
+					value.inFlight.kind === "overflow") &&
+				(value.inFlight.debitAt === undefined || isTime(value.inFlight.debitAt)))) &&
+		(value.overflowTargets === undefined ||
+			(isPlainRecord(value.overflowTargets) &&
+				isString(value.overflowTargets.k) &&
+				(value.overflowTargets.deliveredTo === undefined || isStringList(value.overflowTargets.deliveredTo)) &&
+				(value.overflowTargets.ambiguousTo === undefined || isStringList(value.overflowTargets.ambiguousTo)) &&
+				(value.overflowTargets.permanentTo === undefined || isStringList(value.overflowTargets.permanentTo))))
+	);
 }
 
 function isDraft(value: unknown): value is ChannelDraftRecord {
@@ -346,7 +476,9 @@ function isDraft(value: unknown): value is ChannelDraftRecord {
 			(isPlainRecord(value.sendingBy) &&
 				isString(value.sendingBy.sessionId) &&
 				isCount(value.sendingBy.pid) &&
-				isTime(value.sendingBy.at))) &&
+				isTime(value.sendingBy.at) &&
+				(value.sendingBy.gen === undefined || isString(value.sendingBy.gen)) &&
+				(value.sendingBy.sendId === undefined || isString(value.sendingBy.sendId)))) &&
 		(value.deliveredParts === undefined ||
 			(Array.isArray(value.deliveredParts) && value.deliveredParts.every(isString))) &&
 		(value.away === undefined || value.away === true) &&
@@ -375,6 +507,57 @@ function isHeldCounts(value: unknown): value is ChannelHeldCounts {
 	);
 }
 
+function isPendingControlAction(value: unknown): value is ChannelPendingOwnerControl["control"] {
+	if (!isPlainRecord(value)) return false;
+	if (value.kind === "status" || value.kind === "stop") return true;
+	return (value.kind === "approve" || value.kind === "deny") && isString(value.draftId);
+}
+
+function isPendingControlEvent(value: unknown): value is ChannelPendingOwnerControl["event"] {
+	return (
+		isPlainRecord(value) &&
+		isString(value.eventId) &&
+		isString(value.conversationKey) &&
+		isString(value.address) &&
+		isString(value.senderId) &&
+		isString(value.senderLabel) &&
+		typeof value.verified === "boolean" &&
+		isString(value.kind) &&
+		isString(value.text) &&
+		isTime(value.receivedAt) &&
+		(value.privateChat === undefined || typeof value.privateChat === "boolean") &&
+		(value.forwarded === undefined || typeof value.forwarded === "boolean")
+	);
+}
+
+function isPendingOwnerControl(value: unknown): value is ChannelPendingOwnerControl {
+	return (
+		isPlainRecord(value) &&
+		isPendingControlEvent(value.event) &&
+		isString(value.eventDigest) &&
+		isString(value.senderDigest) &&
+		isPendingControlAction(value.control) &&
+		isTime(value.admittedAt) &&
+		(value.ownerSessionId === undefined || isString(value.ownerSessionId)) &&
+		(value.targetRefs === undefined || (Array.isArray(value.targetRefs) && value.targetRefs.every(isString))) &&
+		(value.decisionReply === undefined || isString(value.decisionReply)) &&
+		(value.replyState === undefined ||
+			value.replyState === "pending" ||
+			value.replyState === "sending" ||
+			value.replyState === "failed") &&
+		(value.replyAttempts === undefined || isCount(value.replyAttempts)) &&
+		(value.replyRetryAt === undefined || isTime(value.replyRetryAt)) &&
+		(value.replySendingAt === undefined || isTime(value.replySendingAt)) &&
+		(value.replyPendingBy === undefined ||
+			(isPlainRecord(value.replyPendingBy) &&
+				isString(value.replyPendingBy.sessionId) &&
+				isCount(value.replyPendingBy.pid) &&
+				isTime(value.replyPendingBy.at) &&
+				(value.replyPendingBy.gen === undefined || isString(value.replyPendingBy.gen)) &&
+				(value.replyPendingBy.acceptanceId === undefined || isString(value.replyPendingBy.acceptanceId))))
+	);
+}
+
 /** Strict: any field out of shape makes the whole file unreadable, never a partly trusted journal. */
 function parseState(text: string): ChannelJournalState {
 	const value: unknown = JSON.parse(text);
@@ -387,7 +570,8 @@ function parseState(text: string): ChannelJournalState {
 			isString(holder.sessionId) &&
 			isCount(holder.pid) &&
 			(holder.away === undefined || holder.away === true) &&
-			(holder.ownerPolicy === undefined || isString(holder.ownerPolicy))
+			(holder.ownerPolicy === undefined || isString(holder.ownerPolicy)) &&
+			(holder.gen === undefined || isString(holder.gen))
 		)
 	)
 		throw new Error("malformed holder");
@@ -418,6 +602,7 @@ function parseState(text: string): ChannelJournalState {
 					pid: holder.pid as number,
 					...(typeof holder.ownerPolicy === "string" ? { ownerPolicy: holder.ownerPolicy } : {}),
 					...(holder.away === true ? { away: true as const } : {}),
+					...(typeof holder.gen === "string" ? { gen: holder.gen } : {}),
 				}
 			: undefined,
 		pending: list(value.pending, isPending),
@@ -467,6 +652,8 @@ function parseState(text: string): ChannelJournalState {
 		ownerSession: ownerSession
 			? { sessionId: ownerSession.sessionId as string, file: ownerSession.file as string }
 			: undefined,
+		pendingControls:
+			value.pendingControls === undefined ? undefined : list(value.pendingControls, isPendingOwnerControl),
 	};
 }
 
@@ -479,12 +666,22 @@ export function isDraftOpen(draft: Pick<ChannelDraftRecord, "state">): boolean {
 function prune(state: ChannelJournalState, now: number): void {
 	state.seen = state.seen.filter((entry) => now - entry.at < SEEN_RETENTION_MS).slice(-MAX_SEEN);
 	state.held = state.held.slice(-MAX_HELD);
-	// An answer a request still owes its owner chat keeps its batch for a week, then is given up.
-	for (const batch of state.batches)
-		if (batch.lateAnswerAfter !== undefined && now - batch.acceptedAt >= SEEN_RETENTION_MS)
+	// An answer a request still owes its owner chat moves to spend-only at 7d, then clears past the 24h spend window.
+	for (const batch of state.batches) {
+		if (batch.lateAnswerAfter !== undefined && now - batch.acceptedAt >= SEEN_RETENTION_MS) {
+			batch.lateSpendAfter ??= batch.lateAnswerAfter;
 			delete batch.lateAnswerAfter;
+		}
+		if (batch.lateSpendAfter !== undefined && now - batch.acceptedAt >= SEEN_RETENTION_MS + DAY_MS)
+			delete batch.lateSpendAfter;
+	}
 	const settledBatches = state.batches.filter(
-		(batch) => batch.state !== "accepted" && batch.lateAnswerAfter === undefined && now - batch.acceptedAt >= DAY_MS,
+		(batch) =>
+			batch.state !== "accepted" &&
+			batch.lateAnswerAfter === undefined &&
+			batch.lateSpendAfter === undefined &&
+			now - batch.acceptedAt >= DAY_MS &&
+			(batch.lateSettledAt === undefined || now - batch.lateSettledAt >= DAY_MS),
 	);
 	const dropBatches = new Set(settledBatches.slice(0, Math.max(0, state.batches.length - MAX_BATCHES)));
 	state.batches = state.batches.filter((batch) => !dropBatches.has(batch));
@@ -509,8 +706,18 @@ function prune(state: ChannelJournalState, now: number): void {
 		(entry) => entry.state !== "finished" || now - (entry.settledAt ?? entry.admittedAt) < DAY_MS,
 	);
 	state.ownerTaskCommands = commands?.length ? commands : undefined;
-	const notices = state.ownerNotices?.filter((entry) => now - entry.at < DAY_MS).slice(-MAX_OWNER_NOTICES);
-	state.ownerNotices = notices && notices.length > 0 ? notices : undefined;
+	const allNotices = state.ownerNotices ?? [];
+	const keptUnclaimed = new Set(
+		allNotices
+			.filter((entry) => !entry.inFlight && entry.retracted !== true && now - entry.at < DAY_MS)
+			.slice(-MAX_OWNER_NOTICES),
+	);
+	const notices = allNotices.filter(
+		(entry) => entry.inFlight !== undefined || entry.retracted === true || keptUnclaimed.has(entry),
+	);
+	state.ownerNotices = notices.length > 0 ? notices : undefined;
+	const pendingControls = state.pendingControls?.filter((entry) => now - entry.admittedAt < DAY_MS);
+	state.pendingControls = pendingControls && pendingControls.length > 0 ? pendingControls : undefined;
 }
 
 /**
@@ -574,14 +781,18 @@ export class ChannelJournal {
 	 * inspection), a fresh journal starts with one `reset` gap, and the update reports it. A throw in `change` writes
 	 * nothing, and so does an update that leaves the file's text as it was: every write wakes the watchers of the directory.
 	 */
-	update<T>(now: number, change: (state: ChannelJournalState) => T): ChannelJournalUpdate<T> {
+	update<T>(
+		now: number | (() => number),
+		change: (state: ChannelJournalState, lockedNow: number) => T,
+	): ChannelJournalUpdate<T> {
 		return withFileLockSync(this.path, () => {
+			const lockedNow = typeof now === "function" ? now() : now;
 			const file = readJournalFile(this.path);
 			const reset = file.kind === "unparsable";
 			const state =
-				file.kind === "parsed" ? file.state : file.kind === "unparsable" ? this.setAside(now) : emptyState();
-			const result = change(state);
-			prune(state, now);
+				file.kind === "parsed" ? file.state : file.kind === "unparsable" ? this.setAside(lockedNow) : emptyState();
+			const result = change(state, lockedNow);
+			prune(state, lockedNow);
 			const next = `${JSON.stringify(state)}\n`;
 			if (file.kind !== "parsed" || next !== file.text) writeFileAtomicSync(this.path, next);
 			if (file.kind === "absent")
@@ -733,4 +944,5 @@ export function clearOffer(entry: ChannelPendingMessage): void {
 	entry.offeredBatch = undefined;
 	entry.offeredAway = undefined;
 	entry.offeredUnmetered = undefined;
+	entry.offeredOwnerSessionId = undefined;
 }

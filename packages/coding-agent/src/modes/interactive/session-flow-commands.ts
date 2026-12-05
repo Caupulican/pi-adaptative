@@ -71,7 +71,6 @@ import { readSessionHeaderResult } from "../../kernel/session/session-header.ts"
 import { keyText } from "../../presentation/keybinding-hints.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
 import { theme } from "../../presentation/theme-model.ts";
-import type { CustomEditor } from "./components/custom-editor.ts";
 import type { FooterComponent } from "./components/footer.ts";
 import { ModelSelectorComponent } from "./components/model-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
@@ -111,7 +110,6 @@ export interface SessionFlowHost {
 	readonly chatContainer: Container;
 	readonly statusContainer: Container;
 	readonly editor: EditorComponent;
-	readonly defaultEditor: CustomEditor;
 	readonly footer: FooterComponent;
 	readonly extensionUiHost: ExtensionUiHost;
 	readonly keybindings: KeybindingsManager;
@@ -398,14 +396,9 @@ export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: stri
 					}
 				}
 
-				// Set up escape handler and loader if summarizing
 				let summaryLoader: Loader | undefined;
-				const originalOnEscape = host.defaultEditor.onEscape;
 
 				if (wantsSummary) {
-					host.defaultEditor.onEscape = () => {
-						host.session.abortBranchSummary();
-					};
 					host.chatContainer.addChild(new Spacer(1));
 					summaryLoader = new Loader(
 						host.ui,
@@ -448,7 +441,6 @@ export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: stri
 						summaryLoader.stop();
 						host.statusContainer.clear();
 					}
-					host.defaultEditor.onEscape = originalOnEscape;
 				}
 			},
 			() => {

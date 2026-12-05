@@ -43,7 +43,7 @@ import { jobsDir } from "../remote/job-store.ts";
 import { withRoutineScopeAdmission } from "../remote/routine-job-index.ts";
 import { routineJobScopeFromRef, scheduledBotSourceRef } from "../remote/routine-job-origin.ts";
 import { routineBotOccurrenceRef } from "../routines/routine-bot-reference.ts";
-import { writeFileAtomicSync } from "../util/atomic-file.ts";
+import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import {
 	type BotHomeRecord,
 	homeRecordNames,
@@ -325,15 +325,7 @@ export function botInboxOwnerWordsWaiting(agentDir: string, agentId: string): bo
 	return homeRecordNames(botInboxDir(agentDir, agentId), WAITING).length > 0;
 }
 
-/** The reference a mail record's origin names; undefined for a record that does not read, which is never given. */
-function mailRecordRef(text: string): string | undefined {
-	try {
-		const value: unknown = JSON.parse(text);
-		return isPlainRecord(value) ? parseTurnOriginRecord(value.origin)?.ref : undefined;
-	} catch {
-		return undefined;
-	}
-}
+type HeldMailLookup = { state: "found"; item: BotInboxItem } | { state: "absent" | "moving" };
 
 /**
  * Whether the bot's inbox holds the mail whose origin names `ref`: waiting, or given to a turn that has not ended. Read
@@ -342,31 +334,37 @@ function mailRecordRef(text: string): string | undefined {
  * that does not read as one names no mail: it is never given, and its host sets it aside.
  */
 export function botInboxHoldsMail(agentDir: string, agentId: string, ref: string): boolean {
-	const dir = botInboxDir(agentDir, agentId);
+	return findHeldMail(botInboxDir(agentDir, agentId), agentId, ref).state !== "absent";
+}
+
+function findHeldMail(dir: string, agentId: string, ref: string): HeldMailLookup {
 	for (let pass = 0; pass < 3; pass++) {
 		let moved = false;
 		let names: string[];
 		try {
 			names = readdirSync(dir).filter((name) => MAIL_WAITING.test(name) || MAIL_GIVEN.test(name));
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "absent" };
 			throw error;
 		}
 		for (const name of names) {
-			let text: string;
+			const file = join(dir, name);
+			let value: unknown;
 			try {
-				text = readFileSync(join(dir, name), "utf8");
+				value = JSON.parse(readFileSync(file, "utf8"));
 			} catch (error) {
+				if (error instanceof SyntaxError) continue;
 				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 				moved = true;
 				continue;
 			}
-			if (mailRecordRef(text) === ref) return true;
+			const message = parseMessage(value, agentId, true, false, name.includes(".project.mail."));
+			if (message?.origin?.ref === ref) return { state: "found", item: { file, message } };
 		}
-		if (!moved) return false;
+		if (!moved) return { state: "absent" };
 	}
 	// Still moving after three reads: it is in hand, and a later pass reads it again.
-	return true;
+	return { state: "moving" };
 }
 
 /**
@@ -471,6 +469,13 @@ export function enqueueBotInbox(
 		origin?: TurnOriginRecord;
 	},
 ): BotInboxItem {
+	if (input.origin?.ref === undefined) return writeBotInboxMessage(agentDir, input);
+	const dir = botInboxDir(agentDir, input.agentId);
+	return withFileLockSync(join(dir, "mail-admission"), () => writeBotInboxMessage(agentDir, input));
+}
+
+/** Called under the mail admission lock when the origin carries a replay reference. */
+function writeBotInboxMessage(agentDir: string, input: Parameters<typeof enqueueBotInbox>[1]): BotInboxItem {
 	const dir = botInboxDir(agentDir, input.agentId);
 	if (input.phone && (!validPhoneCommand(input.phone) || input.origin !== undefined))
 		throw new TypeError("An authenticated phone command has its own inbox record.");
@@ -496,6 +501,12 @@ export function enqueueBotInbox(
 	const text = `${JSON.stringify(message)}\n`;
 	if (input.projectBound && !input.origin && input.phone?.action !== "steer")
 		throw new Error("A project-bound command must steer a task or deliver a scheduled prompt.");
+	if (input.origin?.ref !== undefined) {
+		const held = findHeldMail(dir, input.agentId, input.origin.ref);
+		if (held.state === "found") return held.item;
+		if (held.state === "moving")
+			throw new Error("The bot inbox changed while checking for this mail. Retry the same delivery.");
+	}
 	const suffix = `${input.projectBound ? ".project" : ""}${input.phone ? ".phone" : input.origin ? ".mail" : ""}.json`;
 	const file = join(dir, `${messageStem(input.occurrenceCreatedAt ?? input.at, message.id)}${suffix}`);
 	if (input.phone && existsSync(file)) {

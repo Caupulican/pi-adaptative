@@ -74,6 +74,7 @@ import {
 import {
 	compactionAuthStream,
 	type LastSentRequest,
+	resolveCompactionEndFields,
 	sameCacheLane,
 	sessionLaneSummarizerRequest,
 } from "./compaction-support.ts";
@@ -468,7 +469,10 @@ export async function runCompactionWithRetry<T>(options: {
 
 /** Owns compaction detection, execution, retry, persistence, notification, and cancellation. */
 export class CompactionController {
-	private readonly streamWithFrozenAuth = compactionAuthStream(() => this.deps.agent.streamFn);
+	private readonly streamWithFrozenAuth = compactionAuthStream(
+		() => this.deps.agent.streamFn,
+		() => this.deps.agent.requestGuard,
+	);
 	private manualAbortController: AbortController | undefined;
 	private autoAbortController: AbortController | undefined;
 	private autoRunPromise: Promise<boolean> | undefined;
@@ -976,27 +980,14 @@ export class CompactionController {
 		const lifecycle = this.activeCompactionLifecycle;
 		if (!lifecycle || lifecycle.endAttempted) return;
 		lifecycle.endAttempted = true;
-		let terminalOutcome = outcome;
-		let terminalError = error === undefined ? undefined : boundedCompactionLifecycleError(error);
-		let invalidSuccess = false;
-		if ((terminalOutcome === "success" || terminalOutcome === "fallback") && !lifecycle.latestCompactionEntryId) {
-			terminalOutcome = "failure";
-			terminalError = "compaction succeeded without a persisted compaction entry";
-			invalidSuccess = true;
-		}
+		const { terminalOutcome, terminalError, invalidSuccess, extra } = resolveCompactionEndFields(
+			lifecycle,
+			outcome,
+			error,
+			boundedCompactionLifecycleError,
+		);
 		try {
-			if (terminalOutcome === "success" || terminalOutcome === "fallback") {
-				this.deps.sessionManager.appendCompactionEnd(lifecycle.compactionId, terminalOutcome, {
-					compactionEntryId: lifecycle.latestCompactionEntryId,
-					...(terminalOutcome === "fallback" && terminalError ? { error: terminalError } : {}),
-				});
-			} else if (terminalError) {
-				this.deps.sessionManager.appendCompactionEnd(lifecycle.compactionId, terminalOutcome, {
-					error: terminalError,
-				});
-			} else {
-				this.deps.sessionManager.appendCompactionEnd(lifecycle.compactionId, terminalOutcome);
-			}
+			this.deps.sessionManager.appendCompactionEnd(lifecycle.compactionId, terminalOutcome, extra);
 		} finally {
 			if (this.activeCompactionLifecycle === lifecycle) this.activeCompactionLifecycle = undefined;
 			if (!lifecycle.loopEnded) logCompactionEnded(lifecycle, terminalOutcome, terminalError);

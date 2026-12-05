@@ -59,6 +59,8 @@ export interface UnresolvedUsageRequest {
 	readonly startedAt: string;
 	/** Set only when a shared-meter summary receipt must survive until its exact spend token is acknowledged. */
 	readonly summarySpendPending?: true;
+	/** Durable proof that the request failed or aborted before any wire send occurred. */
+	readonly undispatched?: true;
 }
 
 export interface HistoryUsageCall {

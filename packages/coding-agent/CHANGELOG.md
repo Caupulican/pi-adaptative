@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### Fixed
+
+- Delivered direct messages to idle bots immediately instead of leaving them stuck waiting for parent work.
+- Scoped pressing `Esc` while viewing a bot to that bot alone so it no longer interrupts the active root session.
+- Improved channel and remote-session recovery across restarts, temporary directory faults, and session handoffs so messages and control replies complete once without stalling or duplicating work.
+
 ## [0.105.16] - 2026-12-03
 
 ### Fixed

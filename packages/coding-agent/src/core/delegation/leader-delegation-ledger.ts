@@ -13,6 +13,7 @@ import {
 	LEADER_DELEGATION_OBJECTIVE_PREFIX,
 } from "../orchestration/delegation-ledger.ts";
 import type { AttemptRuntimeState, DurableTaskRuntime, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
+import { strictCanonicalDigest } from "../steering/canonical.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import {
@@ -38,19 +39,17 @@ const DELIVERED_TO_PARENT_EVIDENCE = "delegation-outcome-delivered";
 const UPDATE_EVIDENCE_PREFIX = "delegation-update-";
 /** One per question the leader put in the middle of its goal (`ask_root`); a build that predates it ignores the entry. */
 const ASK_EVIDENCE_PREFIX = "delegation-ask-";
+const ASK_DELIVERED_PREFIX = "delegation-question-delivered-";
 /** The most updates one delegation keeps; a leader needing more is better given a new goal. */
 export const MAX_DELEGATION_UPDATES = 32;
 /** The most mid-goal questions one delegation keeps; past it the leader asks in its report. */
 const MAX_DELEGATION_ASKS = 32;
 
-/** Throws when a delegation has no room for another mid-goal question; checked before the question is delivered. */
-export function assertMayAsk(record: Pick<DelegationRecord, "askedAt">): void {
-	if (record.askedAt.length >= MAX_DELEGATION_ASKS)
-		throw new Error(
-			`This goal already asked ${MAX_DELEGATION_ASKS} questions; end your turn with the question in your report instead.`,
-		);
-}
 export const MAX_DELEGATION_UPDATE_CHARS = 2000;
+
+function askDeliveredEvidenceId(askId: string): string {
+	return `${ASK_DELIVERED_PREFIX}${strictCanonicalDigest(askId)}`;
+}
 
 /** Why a delegation closed; the Outcome says how it ended, this says who or what ended it. */
 export const DELEGATION_CLOSE_REASONS = [
@@ -225,7 +224,12 @@ export function readDelegations(snapshot: TaskRuntimeProjection): DelegationReco
 			.map((entry) => (typeof entry.metadata?.text === "string" ? entry.metadata.text : entry.summary));
 		const askedAt = state.evidence
 			.filter((entry) => entry.evidenceId.startsWith(ASK_EVIDENCE_PREFIX))
-			.map((entry) => entry.createdAt)
+			.flatMap((entry) => {
+				if (entry.metadata?.pending !== true) return [entry.createdAt];
+				if (typeof entry.metadata.askId !== "string") return [];
+				const delivered = evidence.get(askDeliveredEvidenceId(entry.metadata.askId));
+				return delivered ? [delivered.createdAt] : [];
+			})
 			.sort();
 		const status = state.objective.status;
 		const closedObjective = status === "completed" || status === "cancelled";
@@ -358,8 +362,12 @@ export class LeaderDelegationLedger {
 	}
 
 	/** A new delegation id; the charter's hop needs it before the record exists. */
-	newObjectiveId(): string {
-		return `${DELEGATION_OBJECTIVE_PREFIX}${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+	newObjectiveId(idempotencyKey?: string): string {
+		const suffix =
+			idempotencyKey === undefined
+				? randomUUID().replace(/-/g, "").slice(0, 16)
+				: strictCanonicalDigest(idempotencyKey);
+		return `${DELEGATION_OBJECTIVE_PREFIX}${suffix}`;
 	}
 
 	open(objectiveId: string, charter: LeaderCharter): DelegationRecord {
@@ -398,13 +406,16 @@ export class LeaderDelegationLedger {
 		return dispatchedAt;
 	}
 
-	recordUpdate(objectiveId: string, text: string): void {
+	recordUpdate(objectiveId: string, text: string, idempotencyKey?: string): void {
+		const evidenceId =
+			idempotencyKey === undefined ? undefined : `${UPDATE_EVIDENCE_PREFIX}${strictCanonicalDigest(idempotencyKey)}`;
+		if (evidenceId && this.hasEvidence(objectiveId, evidenceId)) return;
 		const record = this.require(objectiveId);
 		if (record.updates.length >= MAX_DELEGATION_UPDATES)
 			throw new Error(`This goal already has ${MAX_DELEGATION_UPDATES} updates; cancel it and lead a new one.`);
 		const bounded = boundedText(text.trim(), MAX_DELEGATION_UPDATE_CHARS);
 		this.runtime().recordObjectiveEvidence(objectiveId, {
-			evidenceId: `${UPDATE_EVIDENCE_PREFIX}${record.updates.length + 1}`,
+			evidenceId: evidenceId ?? `${UPDATE_EVIDENCE_PREFIX}${record.updates.length + 1}`,
 			kind: "observation",
 			summary: "The orchestrator updated the goal.",
 			artifactIds: [],
@@ -415,16 +426,78 @@ export class LeaderDelegationLedger {
 	}
 
 	/**
-	 * Records that a question the leader asked in the middle of its goal reached the orchestrator (or the parent leader of a
-	 * nested goal): until a later turn of the leader's starts, the answer's, the goal is not settled.
+	 * Records a question identity; a keyed reservation remains pending until delivery is recorded.
+	 * Only delivered questions keep the goal waiting for a later leader turn.
 	 */
-	recordAsk(objectiveId: string, askId: string): void {
-		const record = this.require(objectiveId);
-		assertMayAsk(record);
+	private hasAsk(objectiveId: string, askId: string): boolean {
+		return (
+			this.runtime()
+				.getSnapshot()
+				.objectives[objectiveId]?.evidence.some(
+					(entry) => entry.evidenceId.startsWith(ASK_EVIDENCE_PREFIX) && entry.metadata?.askId === askId,
+				) ?? false
+		);
+	}
+
+	recordAsk(objectiveId: string, askId: string, pending = false): void {
+		if (this.hasAsk(objectiveId, askId)) return;
+		const askCount = this.assertAskCapacity(objectiveId);
 		this.runtime().recordObjectiveEvidence(objectiveId, {
-			evidenceId: `${ASK_EVIDENCE_PREFIX}${record.askedAt.length + 1}`,
+			evidenceId: `${ASK_EVIDENCE_PREFIX}${askCount + 1}`,
 			kind: "observation",
 			summary: "The leader asked a question in the middle of its goal.",
+			artifactIds: [],
+			trusted: true,
+			createdAt: new Date(this.now()).toISOString(),
+			metadata: { askId, pending },
+		});
+	}
+
+	/** Counts both reserved and delivered questions against the delegation's bound. */
+	assertAskCapacity(objectiveId: string): number {
+		this.require(objectiveId);
+		const count =
+			this.runtime()
+				.getSnapshot()
+				.objectives[objectiveId]?.evidence.filter((entry) => entry.evidenceId.startsWith(ASK_EVIDENCE_PREFIX))
+				.length ?? 0;
+		if (count >= MAX_DELEGATION_ASKS)
+			throw new Error(
+				`This goal already asked ${MAX_DELEGATION_ASKS} questions; end your turn with the question in your report instead.`,
+			);
+		return count;
+	}
+
+	/** Repairs a receipt lost between transport acceptance and recording local delivery. */
+	reconcileAskDeliveries(hasDelivered: (deliveryId: string) => boolean): void {
+		for (const [objectiveId, state] of Object.entries(this.runtime().getSnapshot().objectives)) {
+			if (!isLeaderDelegationObjectiveId(objectiveId)) continue;
+			const evidenceIds = new Set(state.evidence.map((entry) => entry.evidenceId));
+			for (const entry of state.evidence) {
+				const askId = entry.metadata?.askId;
+				if (
+					entry.evidenceId.startsWith(ASK_EVIDENCE_PREFIX) &&
+					entry.metadata?.pending === true &&
+					typeof askId === "string" &&
+					!evidenceIds.has(askDeliveredEvidenceId(askId)) &&
+					hasDelivered(`leader-ask:${askId}`)
+				)
+					this.markAskDelivered(objectiveId, askId);
+			}
+		}
+	}
+
+	markAskDelivered(objectiveId: string, askId: string): void {
+		if (!this.hasAsk(objectiveId, askId)) {
+			this.recordAsk(objectiveId, askId);
+			return;
+		}
+		const evidenceId = askDeliveredEvidenceId(askId);
+		if (this.hasEvidence(objectiveId, evidenceId)) return;
+		this.runtime().recordObjectiveEvidence(objectiveId, {
+			evidenceId,
+			kind: "observation",
+			summary: "The leader's question reached its addressee.",
 			artifactIds: [],
 			trusted: true,
 			createdAt: new Date(this.now()).toISOString(),
@@ -436,8 +509,30 @@ export class LeaderDelegationLedger {
 		this.runtime().pauseObjective(objectiveId, "human");
 	}
 
-	resume(objectiveId: string): void {
+	hasResume(objectiveId: string, idempotencyKey: string): boolean {
+		return this.hasEvidence(objectiveId, `delegation-resume-${strictCanonicalDigest(idempotencyKey)}`);
+	}
+
+	resume(objectiveId: string, idempotencyKey?: string): void {
+		if (idempotencyKey !== undefined && !this.hasResume(objectiveId, idempotencyKey)) {
+			this.runtime().recordObjectiveEvidence(objectiveId, {
+				evidenceId: `delegation-resume-${strictCanonicalDigest(idempotencyKey)}`,
+				kind: "observation",
+				summary: "The orchestrator requested resuming the goal.",
+				artifactIds: [],
+				trusted: true,
+				createdAt: new Date(this.now()).toISOString(),
+			});
+		}
 		this.runtime().resumeObjective(objectiveId);
+	}
+
+	private hasEvidence(objectiveId: string, evidenceId: string): boolean {
+		return (
+			this.runtime()
+				.getSnapshot()
+				.objectives[objectiveId]?.evidence.some((entry) => entry.evidenceId === evidenceId) ?? false
+		);
 	}
 
 	/**

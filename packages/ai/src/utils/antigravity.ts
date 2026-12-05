@@ -293,15 +293,22 @@ export function parseAntigravityModels(raw: unknown): Model<"google-antigravity"
 }
 
 export async function resolveAntigravityProject(token: string, signal?: AbortSignal): Promise<string> {
-	const account = await antigravityRequest(
-		token,
-		"loadCodeAssist",
-		{
-			metadata: ANTIGRAVITY_ACCOUNT_METADATA,
-		},
-		signal,
-	);
-	return antigravityProjectId(account);
+	try {
+		const account = await antigravityRequest(
+			token,
+			"loadCodeAssist",
+			{
+				metadata: ANTIGRAVITY_ACCOUNT_METADATA,
+			},
+			signal,
+		);
+		return antigravityProjectId(account);
+	} catch (error) {
+		if (error && typeof error === "object" && Object.isExtensible(error)) {
+			Object.assign(error, { preInferenceDiscovery: true });
+		}
+		throw error;
+	}
 }
 
 export function antigravityProjectId(account: Record<string, unknown>): string {

@@ -71,6 +71,11 @@ export interface ChannelMessage {
 	 * a shipped transport; such a message is never the owner's words. Absent means not established.
 	 */
 	forwarded?: boolean;
+	/**
+	 * Outbound: optional per-attempt authorization check; called before every physical transport attempt (including
+	 * after pacer and retry waits). Returning `false` aborts the attempt cleanly without sending.
+	 */
+	authorize?: () => boolean;
 }
 
 /** What the transport accepts outbound; replies are split and formatted to it. */
@@ -157,6 +162,8 @@ export interface GatewayRegistryOptions {
 	onDiagnostic?: (message: string) => void;
 	/** Whether a registered channel may start; one it does not admit is never started. Defaults to every channel. */
 	admitChannel?: (name: string) => boolean;
+	/** Called immediately before a channel's start operation actually launches. */
+	onChannelStarting?: (name: string) => void;
 	/** How each channel start ended: a rejected or timed-out start is stopped again. `reason` is a rejection's own text, unredacted. */
 	onChannelStart?: (name: string, outcome: LifecycleOutcome, reason?: string) => void;
 	/** A status the current started provider of `name` reported; reports of a replaced or stopped provider are dropped. */
@@ -185,11 +192,14 @@ interface ProviderStartAttempt {
 	request: DesiredProviderStart;
 	settlement: Promise<LifecycleSettlement>;
 	bounded?: Promise<void>;
+	stopRequested?: Promise<void>;
+	stopSucceeded?: boolean;
 }
 
 interface ProviderStopAttempt {
 	settlement: Promise<LifecycleSettlement>;
 	bounded?: Promise<void>;
+	forStartAttempt?: ProviderStartAttempt;
 }
 
 interface ProviderLifecycleState {
@@ -197,6 +207,7 @@ interface ProviderLifecycleState {
 	lastStartAttemptId?: number;
 	startAttempt?: ProviderStartAttempt;
 	stopAttempt?: ProviderStopAttempt;
+	followupStop?: "on_failure" | "always";
 	/** The text the last rejected channel start threw. */
 	startFailure?: string;
 }
@@ -217,6 +228,7 @@ export class GatewayRegistry {
 	private readonly lifecycleTimeoutMs: number;
 	private readonly onDiagnostic: (message: string) => void;
 	private readonly admitChannel: (name: string) => boolean;
+	private readonly onChannelStarting: (name: string) => void;
 	private readonly onChannelStart: (name: string, outcome: LifecycleOutcome, reason?: string) => void;
 	private readonly onChannelStatus: (name: string, status: ChannelProviderStatus) => void;
 
@@ -227,6 +239,7 @@ export class GatewayRegistry {
 		}
 		this.onDiagnostic = options.onDiagnostic ?? (() => {});
 		this.admitChannel = options.admitChannel ?? (() => true);
+		this.onChannelStarting = options.onChannelStarting ?? (() => {});
 		this.onChannelStart = options.onChannelStart ?? (() => {});
 		this.onChannelStatus = options.onChannelStatus ?? (() => {});
 	}
@@ -237,12 +250,22 @@ export class GatewayRegistry {
 		const state = this.stateFor(channel);
 		return this.requestProviderStart(
 			channel,
-			async () => {
+			(requestId) => async () => {
 				state.startFailure = undefined;
 				try {
+					this.onChannelStarting(channel.name);
+				} catch {}
+				try {
 					await channel.start(
-						(message) => this.inboundHandler(channel.name, message),
-						(status) => this.reportChannelStatus(channel, state, status),
+						(message) => {
+							if (!this.isCurrentChannelAttempt(channel, state, requestId)) {
+								return Promise.reject(
+									new Error(`Channel ${channel.name} is not serving this provider attempt.`),
+								);
+							}
+							return this.inboundHandler(channel.name, message);
+						},
+						(status) => this.reportChannelStatus(channel, state, requestId, status),
 					);
 				} catch (error) {
 					state.startFailure = error instanceof Error ? error.message : String(error);
@@ -261,13 +284,28 @@ export class GatewayRegistry {
 		} catch {}
 	}
 
-	/** Only the registered provider, while its start is still wanted, speaks for its channel. */
+	private isCurrentChannelAttempt(
+		channel: ChannelProvider,
+		state: ProviderLifecycleState,
+		requestId: number,
+	): boolean {
+		return (
+			this.started &&
+			this.channels.get(channel.name) === channel &&
+			state.stopAttempt === undefined &&
+			state.desiredStart?.id === requestId &&
+			(state.startAttempt === undefined || state.startAttempt.request.id === requestId)
+		);
+	}
+
+	/** Only the registered provider, while its active start request is still current, speaks for its channel. */
 	private reportChannelStatus(
 		channel: ChannelProvider,
 		state: ProviderLifecycleState,
+		requestId: number,
 		status: ChannelProviderStatus,
 	): void {
-		if (!this.started || this.channels.get(channel.name) !== channel || state.desiredStart === undefined) return;
+		if (!this.isCurrentChannelAttempt(channel, state, requestId)) return;
 		try {
 			this.onChannelStatus(channel.name, status);
 		} catch {}
@@ -281,10 +319,12 @@ export class GatewayRegistry {
 		if (!this.started) return Promise.resolve();
 		const pending: Promise<void>[] = [];
 		for (const channel of this.channels.values()) {
-			const wanted = this.providerLifecycle.get(channel)?.desiredStart !== undefined;
+			const state = this.providerLifecycle.get(channel);
+			const wanted = state?.desiredStart !== undefined;
+			const activeStart = state?.startAttempt !== undefined;
 			const admitted = this.admitChannel(channel.name);
 			if (admitted && !wanted) pending.push(this.requestChannelStart(channel));
-			else if (!admitted && wanted) pending.push(this.requestProviderStop(channel));
+			else if (!admitted && (wanted || activeStart)) pending.push(this.requestProviderStop(channel));
 		}
 		return Promise.all(pending).then(() => {});
 	}
@@ -347,11 +387,12 @@ export class GatewayRegistry {
 
 	private requestProviderStart(
 		provider: LifecycleProvider,
-		operation: () => void | Promise<void>,
+		createOperation: (requestId: number) => () => void | Promise<void>,
 		isCurrent: () => boolean,
 	): Promise<void> {
 		const state = this.stateFor(provider);
-		state.desiredStart = { id: ++this.nextStartRequestId, operation, isCurrent };
+		const requestId = ++this.nextStartRequestId;
+		state.desiredStart = { id: requestId, operation: createOperation(requestId), isCurrent };
 		return this.startDesiredProvider(provider, state);
 	}
 
@@ -385,6 +426,7 @@ export class GatewayRegistry {
 		const outcome = await boundedOutcome;
 		if (state.desiredStart?.id === attempt.request.id) this.reportChannelStart(provider, outcome);
 		if (outcome === "timed_out") {
+			if (state.desiredStart?.id === attempt.request.id) state.desiredStart = undefined;
 			void attempt.settlement.then((settlement) => {
 				this.trackLifecycle(this.finishProviderStart(provider, state, attempt, settlement, true));
 			});
@@ -403,14 +445,18 @@ export class GatewayRegistry {
 		if (state.startAttempt !== attempt) return;
 		state.startAttempt = undefined;
 		const stillDesired =
+			settlement !== "rejected" &&
+			!timedOut &&
 			this.started &&
 			state.desiredStart?.id === attempt.request.id &&
-			attempt.request.isCurrent() &&
-			!state.stopAttempt;
-		if (!stillDesired || settlement === "rejected" || timedOut) {
+			!state.stopAttempt &&
+			attempt.request.isCurrent();
+		if (!stillDesired) {
 			// A failed start is no longer wanted: the next registration or `refreshChannels` asks again.
 			if (state.desiredStart?.id === attempt.request.id) state.desiredStart = undefined;
-			await this.startProviderStop(provider, state);
+			if (!attempt.stopSucceeded || timedOut || settlement === "fulfilled") {
+				await this.startProviderStop(provider, state, attempt, timedOut || settlement === "fulfilled");
+			}
 		}
 		await this.startDesiredProvider(provider, state);
 	}
@@ -420,19 +466,37 @@ export class GatewayRegistry {
 		state.desiredStart = undefined;
 		const pendingStart = state.startAttempt;
 		if (pendingStart?.bounded) {
+			if (pendingStart.stopRequested) return state.stopAttempt?.bounded ?? pendingStart.stopRequested;
 			const bounded = pendingStart.bounded.then(async () => {
-				if (state.startAttempt === pendingStart) await this.startProviderStop(provider, state);
+				if (state.startAttempt === pendingStart && !pendingStart.stopSucceeded) {
+					await this.startProviderStop(provider, state, pendingStart);
+				}
 			});
+			pendingStart.stopRequested = bounded;
 			this.trackLifecycle(bounded);
 			return bounded;
 		}
 		return this.startProviderStop(provider, state);
 	}
 
-	private startProviderStop(provider: LifecycleProvider, state: ProviderLifecycleState): Promise<void> {
-		if (state.stopAttempt) return state.stopAttempt.bounded ?? Promise.resolve();
+	private startProviderStop(
+		provider: LifecycleProvider,
+		state: ProviderLifecycleState,
+		forStartAttempt?: ProviderStartAttempt,
+		requireAfterCurrentStop = false,
+	): Promise<void> {
+		if (state.stopAttempt) {
+			if (forStartAttempt) {
+				state.stopAttempt.forStartAttempt ??= forStartAttempt;
+				if (requireAfterCurrentStop) state.followupStop = "always";
+				else if (!forStartAttempt.stopSucceeded && state.followupStop !== "always")
+					state.followupStop = "on_failure";
+			}
+			return state.stopAttempt.bounded ?? Promise.resolve();
+		}
+		state.followupStop = undefined;
 		const run = this.beginLifecycle(provider.name, "stop", () => provider.stop());
-		const attempt: ProviderStopAttempt = { settlement: run.settlement };
+		const attempt: ProviderStopAttempt = { settlement: run.settlement, forStartAttempt };
 		state.stopAttempt = attempt;
 		const bounded = this.observeProviderStop(provider, state, attempt, run.bounded);
 		attempt.bounded = bounded;
@@ -448,21 +512,30 @@ export class GatewayRegistry {
 	): Promise<void> {
 		const outcome = await boundedOutcome;
 		if (outcome === "timed_out") {
-			void attempt.settlement.then(() => {
-				this.trackLifecycle(this.finishProviderStop(provider, state, attempt));
+			void attempt.settlement.then((settlement) => {
+				if (attempt.forStartAttempt && settlement === "fulfilled") attempt.forStartAttempt.stopSucceeded = true;
+				this.trackLifecycle(this.finishProviderStop(provider, state, attempt, settlement));
 			});
 			return;
 		}
-		await this.finishProviderStop(provider, state, attempt);
+		if (attempt.forStartAttempt && outcome === "fulfilled") attempt.forStartAttempt.stopSucceeded = true;
+		await this.finishProviderStop(provider, state, attempt, outcome);
 	}
 
 	private async finishProviderStop(
 		provider: LifecycleProvider,
 		state: ProviderLifecycleState,
 		attempt: ProviderStopAttempt,
+		settlement: LifecycleSettlement,
 	): Promise<void> {
 		if (state.stopAttempt !== attempt) return;
 		state.stopAttempt = undefined;
+		const followup = state.followupStop;
+		state.followupStop = undefined;
+		if (followup === "always" || (followup === "on_failure" && settlement !== "fulfilled")) {
+			await this.startProviderStop(provider, state);
+			return;
+		}
 		await this.startDesiredProvider(provider, state);
 	}
 
@@ -497,7 +570,7 @@ export class GatewayRegistry {
 		if (this.started)
 			void this.requestProviderStart(
 				provider,
-				() => provider.start(),
+				() => () => provider.start(),
 				() => this.schedulers.get(provider.name) === provider,
 			);
 	}
@@ -531,7 +604,7 @@ export class GatewayRegistry {
 			...[...this.schedulers.values()].map((scheduler) =>
 				this.requestProviderStart(
 					scheduler,
-					() => scheduler.start(),
+					() => () => scheduler.start(),
 					() => this.schedulers.get(scheduler.name) === scheduler,
 				),
 			),

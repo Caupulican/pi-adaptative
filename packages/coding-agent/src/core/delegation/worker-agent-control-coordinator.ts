@@ -92,7 +92,6 @@ import { formatWorkerDispatchWait, type WorkerDispatchScheduler } from "./worker
 import {
 	deriveClaimOnlyWorkerDisposition,
 	deriveWorkerDispositionFromProjections,
-	type WorkerDispositionAdvice,
 	workerHostVerdictView,
 } from "./worker-disposition.ts";
 import { evaluateReusableWorkerTaskAdmission } from "./worker-fleet-limits.ts";
@@ -1897,8 +1896,10 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			delegationObjectiveId: requestedDelegation,
 			receiptOrigin: hostOrigin,
 			agentWords,
+			ownerDirect: requestedOwnerDirect,
 			...peerOptions
 		} = options;
+		const ownerDirect = !replay && sender === this.sessionRootAddress && requestedOwnerDirect === true;
 		const receiptOrigin = replay
 			? undefined
 			: (admittedOrigin ??
@@ -1923,6 +1924,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 				...(receiptOrigin ? { receiptOrigin } : {}),
 				...(turnOrigin ? { turnOrigin } : {}),
 				...(delegationObjectiveId ? { delegationObjectiveId } : {}),
+				...(ownerDirect ? { ownerDirect: true as const } : {}),
 				...(task ? { task } : {}),
 				...(onAdmitted ? { onAdmitted } : {}),
 			});
@@ -1938,10 +1940,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		resolvedAttempt?: AttemptRuntimeState | null,
 	): WorkerAgentView {
 		const attempt = resolvedAttempt === undefined ? this.latestAgentAttempt(agent) : (resolvedAttempt ?? undefined);
-		// `activity` folds queued into active for control flow. The view still owes the parent the
-		// durable dispatch status and, for a queued attempt, the reason it has not started.
-		// A suspended attempt waiting in the queue to resume (a retry, or a resume held for the foreground)
-		// has a wait state too.
+		// `activity` folds queued into active; keep durable dispatch and wait state on the view.
 		const waitState = attemptAwaitsDispatch(attempt)
 			? this.options.scheduler.getWaitState?.(attempt.taskId)
 			: undefined;
@@ -1975,20 +1974,17 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 							: { status: attempt.result.status, reasonCode: attempt.result.reasonCode },
 					}
 				: {}),
-			// A rejected or inconclusive independent verification settles the generation as needing the
-			// parent exactly as a blocked claim does; only an accepted one releases it.
+			// Rejected/inconclusive verification or unreviewed blocker still awaits parent until reviewed.
 			...(activity === "idle" &&
 			agent.status === "registered" &&
 			attempt !== undefined &&
+			!attempt.dispatch.ownerDirect &&
+			!endedTask?.parentReviewed &&
 			attemptAwaitsParent(this.options.getLifecycle().getTaskRuntimeSnapshot(), attempt)
 				? { awaitingParent: true as const }
 				: {}),
-			...(endedTask
-				? {
-						...(endedTask.hostVerdict ? { hostVerdict: endedTask.hostVerdict } : {}),
-						recommendedDisposition: endedTask.advice,
-					}
-				: {}),
+			...(endedTask?.hostVerdict ? { hostVerdict: endedTask.hostVerdict } : {}),
+			...(endedTask ? { recommendedDisposition: endedTask.advice } : {}),
 			controllable: !callerAgentId || this.agentIsInCallerSubtree(agent, callerAgentId),
 			createdAt: agent.createdAt,
 			updatedAt: agent.updatedAt,
@@ -1996,9 +1992,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 	}
 
 	/** The host verdict and advice for the claim an idle worker's latest task ended with; none without a claim. */
-	private projectEndedTask(
-		attempt: AttemptRuntimeState,
-	): { hostVerdict?: ReturnType<typeof workerHostVerdictView>; advice: WorkerDispositionAdvice } | undefined {
+	private projectEndedTask(attempt: AttemptRuntimeState) {
 		const laneId = attempt.taskId;
 		const claim = this.options.getWorkerClaimSnapshot?.(laneId, attempt.attemptId)?.claim;
 		if (!claim) return undefined;
@@ -2009,7 +2003,11 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			laneId,
 			attemptId: attempt.attemptId,
 		});
-		return { ...(claim.hostVerdict ? { hostVerdict: workerHostVerdictView(claim.hostVerdict) } : {}), advice };
+		return {
+			...(claim.hostVerdict ? { hostVerdict: workerHostVerdictView(claim.hostVerdict) } : {}),
+			advice,
+			...(claim.parentReviewedAt !== undefined ? { parentReviewed: true } : {}),
+		};
 	}
 
 	/** Durable control acceptance is recorded on a fresh attempt or in an existing worker's mailbox. */

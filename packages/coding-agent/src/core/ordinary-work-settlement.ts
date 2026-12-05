@@ -7,12 +7,16 @@ import { containsStatedOwnerQuote } from "./learning/owner-evidence-ledger.ts";
 import { ordinaryCompletionReports } from "./ordinary-work-completions.ts";
 import type { OrdinaryWorkController, OrdinaryWorkRecord } from "./ordinary-work-controller.ts";
 import {
+	findUnansweredOrdinaryContinuation,
 	ORDINARY_REPORTING_RESERVATION,
 	ORDINARY_WORK_CONTINUATION_TYPE,
 	ORDINARY_WORK_EVIDENCE_CHARS,
 	ORDINARY_WORK_MAX_CONTINUATIONS,
 	type OrdinaryWorkStopEvidence,
 } from "./ordinary-work-policy.ts";
+
+export { findUnansweredOrdinaryContinuation };
+
 import { awaitsLaunchedWork, ORDINARY_WORK_WORKER_WAIT_MS } from "./ordinary-work-wait.ts";
 import { ownerRequestForJudge } from "./security/owner-paste-boundary.ts";
 import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
@@ -45,6 +49,7 @@ export async function reviewOrdinaryWork(
 	if (signal.aborted || !mayDispatch()) return;
 	const evidence = work.evidence(expected);
 	if (!evidence) return;
+	if (findUnansweredOrdinaryContinuation(evidence.entries, expected)) return undefined;
 	const awaiting = awaitsLaunchedWork(expected);
 	if (expected.status === "waiting" && !awaiting) return;
 	const { reports, fresh } = ordinaryCompletionReports(evidence);

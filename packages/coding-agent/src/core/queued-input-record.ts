@@ -71,7 +71,16 @@ export function recordableQueuedInput({
 		...(original.images ? { images: original.images } : {}),
 		...(original.preservedImages ? { preservedImages: original.preservedImages } : {}),
 		...(!origin && original.pasted?.length ? { pasted: original.pasted } : {}),
-		...(origin ? { origin: { channel: origin.channel, sender: origin.sender, verified: origin.verified } } : {}),
+		...(origin
+			? {
+					origin: {
+						channel: origin.channel,
+						sender: origin.sender,
+						verified: origin.verified,
+						...(origin.ref ? { ref: origin.ref } : {}),
+					},
+				}
+			: {}),
 	};
 }
 
@@ -143,6 +152,7 @@ export function ownerVisibleQueuedText(text: string, origin: QueuedInputOrigin |
 
 interface QueuedInputPayload {
 	version: 1;
+	sessionId?: string;
 	inputs: RecordedInput[];
 	pinClaim?: string;
 }
@@ -181,7 +191,7 @@ type RecordImageStore = Pick<
  * Every publication owns an independent image pin claim.
  */
 export function appendQueuedInputRecord(
-	sessionManager: Pick<SessionManager, "appendCustomEntry">,
+	sessionManager: Pick<SessionManager, "appendCustomEntry"> & Partial<Pick<SessionManager, "getSessionId">>,
 	imageStore: RecordImageStore | undefined,
 	inputs: readonly RecordableQueuedInput[],
 	previousKey: string | undefined,
@@ -195,6 +205,7 @@ export function appendQueuedInputRecord(
 		(payload) => sessionManager.appendCustomEntry(QUEUED_INPUT_CUSTOM_TYPE, payload),
 		previousOwnership,
 		options,
+		sessionManager.getSessionId?.(),
 	);
 }
 
@@ -242,6 +253,7 @@ function writeRecord(
 	write: (payload: QueuedInputPayload, key: string) => void,
 	previousOwnership: QueuedInputRecordOwnership,
 	options: RecordPublicationOptions,
+	sessionId?: string,
 ): QueuedInputRecordResult | undefined {
 	assertPreservedInputIds(inputs, options.preserveIds, "An unresolved input's recovery record cannot be removed.");
 	const recorded: RecordedInput[] = [];
@@ -297,9 +309,15 @@ function writeRecord(
 			"An unresolved input exceeds the recovery record's bounds.",
 		);
 		const previous = previousKey === undefined ? undefined : recordedPayloadOf(JSON.parse(previousKey));
-		const payload: QueuedInputPayload = { version: 1, inputs: recorded };
+		const payload: QueuedInputPayload = {
+			version: 1,
+			...(sessionId === undefined ? {} : { sessionId }),
+			inputs: recorded,
+		};
 		const unchanged =
-			previous !== undefined && JSON.stringify(payload) === JSON.stringify({ version: 1, inputs: previous.inputs });
+			previous !== undefined &&
+			JSON.stringify({ version: 1, inputs: payload.inputs }) ===
+				JSON.stringify({ version: 1, inputs: previous.inputs });
 		const held = recorded.flatMap((input) => input.images?.map((image) => image.sequence) ?? []);
 		if (
 			// An empty queue over an absent record says nothing new, whoever owns that position.
@@ -394,7 +412,8 @@ function isRecordedInput(value: unknown): value is RecordedInput {
 			isPlainRecord(value.origin) &&
 			typeof value.origin.channel === "string" &&
 			typeof value.origin.sender === "string" &&
-			typeof value.origin.verified === "boolean"
+			typeof value.origin.verified === "boolean" &&
+			(value.origin.ref === undefined || (typeof value.origin.ref === "string" && value.origin.ref.length <= 128))
 		)
 	) {
 		return false;
@@ -452,25 +471,47 @@ export interface RestoredQueuedInputs {
 	key: string;
 }
 
+type QueuedRecordScopeReader = Partial<Pick<SessionManager, "getSessionId" | "getSessionLineageIds" | "getHeader">>;
+
+/** Rejects records stamped for another session and legacy version-1 records inherited into a forked session. */
+function isOwnedQueuedPayload(payload: QueuedInputPayload, sessionManager: QueuedRecordScopeReader): boolean {
+	const sessionId = sessionManager.getSessionId?.();
+	if (payload.sessionId !== undefined) return sessionId === undefined || payload.sessionId === sessionId;
+	if (sessionManager.getHeader?.()?.parentSession !== undefined) return false;
+	return (sessionManager.getSessionLineageIds?.().length ?? 0) <= 1;
+}
+
+/** Whether the active branch's latest owned `queued_input` record already holds an input for `origin.ref`. */
+export function queuedRecordHoldsOriginRef(
+	sessionManager: Pick<SessionManager, "getLatestCustomEntryOnBranch"> & QueuedRecordScopeReader,
+	ref: string,
+): boolean {
+	const payload = recordedPayloadOf(sessionManager.getLatestCustomEntryOnBranch(QUEUED_INPUT_CUSTOM_TYPE)?.data);
+	if (payload === undefined || !isOwnedQueuedPayload(payload, sessionManager)) return false;
+	return payload.inputs.some((input) => input.origin?.ref === ref);
+}
+
 /** The selected branch's raw queue baseline, without reading images or filtering delivered input. */
 export function readQueuedInputRecordKey(
-	sessionManager: Pick<SessionManager, "getLatestCustomEntryOnBranch">,
+	sessionManager: Pick<SessionManager, "getLatestCustomEntryOnBranch"> & QueuedRecordScopeReader,
 ): string | undefined {
 	const payload = recordedPayloadOf(sessionManager.getLatestCustomEntryOnBranch(QUEUED_INPUT_CUSTOM_TYPE)?.data);
-	return payload === undefined ? undefined : JSON.stringify(payload);
+	if (payload === undefined || !isOwnedQueuedPayload(payload, sessionManager)) return undefined;
+	return JSON.stringify(payload);
 }
 
 /**
  * The queued input recorded on the active branch and not yet delivered on it, in submission order; undefined when none
  * is recorded. An input is delivered on the branch when a user entry there names its identity
- * (`SessionMessageEntry.ownerInputId`).
+ * (`SessionMessageEntry.ownerInputId`). Inherited records from a parent session never resurrect in a fork.
  */
 export function readQueuedInputRecord(
-	sessionManager: Pick<SessionManager, "getLatestCustomEntryOnBranch" | "getBranch">,
+	sessionManager: Pick<SessionManager, "getLatestCustomEntryOnBranch" | "getBranch"> & QueuedRecordScopeReader,
 	imageStore: Pick<SessionImageStore, "read" | "pin"> | undefined,
 ): RestoredQueuedInputs | undefined {
 	const payload = recordedPayloadOf(sessionManager.getLatestCustomEntryOnBranch(QUEUED_INPUT_CUSTOM_TYPE)?.data);
-	if (payload === undefined || payload.inputs.length === 0) return undefined;
+	if (payload === undefined || payload.inputs.length === 0 || !isOwnedQueuedPayload(payload, sessionManager))
+		return undefined;
 	return restoreRecordedInputs(payload, payload.inputs, deliveredInputIds(sessionManager.getBranch()), imageStore);
 }
 
@@ -502,9 +543,15 @@ export function readOwnTurnInputRecord(
 /** The inputs of a record's payload; undefined when `data` is no record. */
 function recordedPayloadOf(data: unknown): QueuedInputPayload | undefined {
 	if (!isPlainRecord(data) || data.version !== 1 || !Array.isArray(data.inputs)) return undefined;
+	if (data.sessionId !== undefined && typeof data.sessionId !== "string") return undefined;
 	if (!data.inputs.every(isRecordedInput) || (data.pinClaim !== undefined && !isImagePinClaimId(data.pinClaim)))
 		return undefined;
-	return { version: 1, inputs: data.inputs, ...(data.pinClaim === undefined ? {} : { pinClaim: data.pinClaim }) };
+	return {
+		version: 1,
+		...(typeof data.sessionId === "string" ? { sessionId: data.sessionId } : {}),
+		inputs: data.inputs,
+		...(data.pinClaim === undefined ? {} : { pinClaim: data.pinClaim }),
+	};
 }
 
 /** The input identities the user entries among `entries` deliver (`SessionMessageEntry.ownerInputId`). */

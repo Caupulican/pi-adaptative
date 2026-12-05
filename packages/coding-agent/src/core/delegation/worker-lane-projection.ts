@@ -177,6 +177,7 @@ export function projectWorkerAttemptLaneRecord(
 		...(costUsd !== undefined ? { costUsd } : {}),
 		...(goalId ? { goalId } : {}),
 		...(agentStatus ? { agentStatus } : {}),
+		...(attempt.dispatch.ownerDirect === true ? { ownerDirect: true as const } : {}),
 		...(attempt.dispatch.worktreeLaneKey ? { worktreeLaneKey: attempt.dispatch.worktreeLaneKey } : {}),
 		...(attempt.dispatch.modelRouteSource ? { routeSource: attempt.dispatch.modelRouteSource } : {}),
 		...(attempt.dispatch.modelPinSource ? { routePinSource: attempt.dispatch.modelPinSource } : {}),

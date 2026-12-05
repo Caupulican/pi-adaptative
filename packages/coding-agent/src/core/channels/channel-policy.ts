@@ -231,3 +231,10 @@ export function explicitChannels(
 			channels.push([name, resolution.policy]);
 	return channels;
 }
+
+/** Whether any channel policy in `policies` is explicit. */
+export function hasExplicitChannelPolicy(policies: ReadonlyMap<string, ChannelPolicyResolution>): boolean {
+	for (const resolution of policies.values())
+		if (resolution.kind === "policy" && resolution.policy.mode === "explicit") return true;
+	return false;
+}

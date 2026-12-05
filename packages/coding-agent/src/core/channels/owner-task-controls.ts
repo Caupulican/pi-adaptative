@@ -1,5 +1,6 @@
 /** Admission and replay of model-free phone commands. The channel journal binds each event to one task incarnation. */
 
+import { randomUUID } from "node:crypto";
 import { enqueueBotInbox } from "../bots/bot-inbox.ts";
 import { botSessionOnDisk } from "../bots/bot-remote-view.ts";
 import { stopRoutineBotJobs } from "../remote/routine-job-results.ts";
@@ -7,12 +8,14 @@ import { routineBotOccurrenceRef } from "../routines/routine-bot-reference.ts";
 import type { ChannelJournal, ChannelJournalState, ChannelOwnerConversation } from "./channel-journal.ts";
 import { DAY_MS, digest, MAX_OWNER_CONVERSATIONS } from "./channel-journal.ts";
 import type { ResolvedChannelPolicy } from "./channel-policy.ts";
+import { type ExpectedChannelHolder, matchesHolder, schedulePendingFenceClear } from "./control-fence-store.ts";
 import { policyFingerprint } from "./owner-channel.ts";
 import {
 	MAX_PHONE_TASK_COMMANDS,
 	OWNER_TASK_GONE,
 	OWNER_TASK_HELP,
 	type OwnerTaskAction,
+	type OwnerTaskCommand,
 	type OwnerTaskPort,
 	ownerTaskOccurrences,
 	parseTaskAction,
@@ -142,6 +145,51 @@ function admitTaskControl(
 	return { conversation, pending: true };
 }
 
+const pendingTaskClaimCleanups = new Map<string, () => boolean>();
+
+function registerPendingTaskClaimCleanup(key: string, cleanup: () => boolean): void {
+	pendingTaskClaimCleanups.set(key, cleanup);
+	schedulePendingFenceClear(`task-claim:${key}`, () => {
+		const fn = pendingTaskClaimCleanups.get(key);
+		if (!fn) return true;
+		try {
+			if (fn()) {
+				pendingTaskClaimCleanups.delete(key);
+				return true;
+			}
+		} catch {
+			/* Keep registered for bounded backoff retry or next drainTaskControls flush. */
+		}
+		return false;
+	});
+}
+
+function flushPendingTaskClaimCleanups(journalPath: string): void {
+	const prefix = `${journalPath}\0`;
+	for (const [key, cleanup] of [...pendingTaskClaimCleanups.entries()]) {
+		if (!key.startsWith(prefix)) continue;
+		try {
+			if (cleanup()) pendingTaskClaimCleanups.delete(key);
+		} catch {
+			/* Keep registered until journal recovers. */
+		}
+	}
+}
+
+function matchesTaskClaim(
+	claim: OwnerTaskCommand["claimedBy"] | undefined,
+	holder: ExpectedChannelHolder,
+	claimId?: string,
+): boolean {
+	return (
+		claim !== undefined &&
+		claim.sessionId === holder.sessionId &&
+		(holder.pid === undefined || claim.pid === holder.pid) &&
+		(holder.gen === undefined || claim.gen === holder.gen) &&
+		(claimId === undefined || claim.claimId === claimId)
+	);
+}
+
 /** Replay commands through their target's owner; identity and revision were fixed at admission. */
 export async function drainTaskControls(
 	port: OwnerTaskPort,
@@ -151,131 +199,300 @@ export async function drainTaskControls(
 	channel: string,
 	now: number,
 	live: (sender: string, policyHash: string) => boolean,
-	reply: (chat: { conversationKey: string; address: string }, key: string, text: string) => Promise<void>,
+	reply: (
+		chat: { conversationKey: string; address: string },
+		key: string,
+		text: string,
+		authorize: () => boolean,
+	) => Promise<void>,
+	shouldStop?: () => boolean,
+	custody?: {
+		readonly expectedHolder?: ExpectedChannelHolder;
+		readonly holdsJournal?: () => boolean;
+		readonly isClaimLive?: (claim: NonNullable<OwnerTaskCommand["claimedBy"]>) => boolean;
+		readonly onClaimReleased?: () => void;
+	},
 ) {
+	flushPendingTaskClaimCleanups(journal.path);
+	const lostCustody = (): boolean => custody?.holdsJournal !== undefined && !custody.holdsJournal();
+	const expectedHolder = custody?.expectedHolder;
+	const holderMatches = (state: ChannelJournalState): boolean =>
+		!expectedHolder || matchesHolder(state.holder, expectedHolder);
 	for (const command of commands) {
+		if (shouldStop?.() || lostCustody()) break;
 		if (command.state === "finished") continue;
 		if (now - command.admittedAt >= DAY_MS) {
+			let expiredOk = true;
 			journal.update(now, (state) => {
+				if (!holderMatches(state)) {
+					expiredOk = false;
+					return;
+				}
 				const item = state.ownerTaskCommands?.find((entry) => entry.id === command.id);
 				if (item && item.state !== "finished") {
 					item.state = "finished";
 					item.settledAt = now;
 					item.reply = "The phone command expired.";
+					delete item.claimedBy;
 				}
 			});
+			if (!expiredOk) break;
 			continue;
 		}
-		const resignal = command.resignal === true && command.state !== "pending";
-		if (command.state !== "pending" && !resignal) continue;
+		const initialResignal = command.resignal === true && command.state !== "pending";
+		if (command.state !== "pending" && !initialResignal) continue;
+		const claimId = randomUUID();
+		const claimAttempt = journal.update(
+			now,
+			(
+				state,
+			):
+				| { readonly kind: "lost_custody" | "skip" | "fenced" }
+				| { readonly kind: "claimed"; readonly command: OwnerTaskCommand } => {
+				if (!holderMatches(state)) return { kind: "lost_custody" };
+				const current = state.ownerTaskCommands?.find((entry) => entry.id === command.id);
+				if (!current || current.state === "finished" || (current.state !== "pending" && current.resignal !== true))
+					return { kind: "skip" };
+				const sameClaimant = expectedHolder !== undefined && matchesTaskClaim(current.claimedBy, expectedHolder);
+				if (current.claimedBy && !sameClaimant && custody?.isClaimLive?.(current.claimedBy) === true) {
+					return { kind: "fenced" };
+				}
+				current.claimedBy = expectedHolder
+					? {
+							sessionId: expectedHolder.sessionId,
+							pid: expectedHolder.pid ?? process.pid,
+							at: now,
+							...(expectedHolder.gen ? { gen: expectedHolder.gen } : {}),
+							claimId,
+						}
+					: undefined;
+				return { kind: "claimed", command: structuredClone(current) };
+			},
+		).result;
+		if (claimAttempt.kind === "lost_custody") break;
+		if (claimAttempt.kind !== "claimed") continue;
+		const liveCommand = claimAttempt.command;
+		const claimMatches = (item: OwnerTaskCommand): boolean =>
+			!expectedHolder || matchesTaskClaim(item.claimedBy, expectedHolder, claimId);
+		const resignal = liveCommand.resignal === true && liveCommand.state !== "pending";
+		const cleanupKey = `${journal.path}\0${liveCommand.id}\0${claimId}`;
+		let mutatedExternally = false;
+		let pendingStopIds: readonly string[] | undefined;
+		const runReleaseOwnClaim = (): boolean => {
+			let released = false;
+			journal.update(now, (state) => {
+				const item = state.ownerTaskCommands?.find((entry) => entry.id === liveCommand.id);
+				if (!item || item.claimedBy?.claimId !== claimId) return;
+				delete item.claimedBy;
+				released = true;
+			});
+			if (released) custody?.onClaimReleased?.();
+			return true;
+		};
+		const releaseOwnClaim = (): void => {
+			if (mutatedExternally || !expectedHolder) return;
+			try {
+				runReleaseOwnClaim();
+			} catch {
+				registerPendingTaskClaimCleanup(cleanupKey, runReleaseOwnClaim);
+			}
+		};
 		let text: string | undefined;
 		let queued = false;
-		const admitted = live(command.sender, command.policyHash);
-		const task = command.selection;
-		if (!admitted) text = "The channel no longer has authority for this command.";
-		else if (
-			command.action !== "stop" &&
-			!readOwnerTask(port.getBotTeamStore(), task.bot, task.routine, task.incarnation)
-		)
-			text = OWNER_TASK_GONE;
-		else {
-			const store = port.getBotTeamStore();
-			const key = digest(
-				JSON.stringify([
-					channel,
-					command.id,
-					command.sender,
-					command.conversation,
-					task.bot,
-					task.routine,
-					task.incarnation,
-					command.revision,
-				]),
-			);
-			const paused =
-				command.action === "stop" && !resignal
-					? command.stopCaptured
-						? { kind: "paused" as const, ids: command.occurrenceIds }
-						: store.stopBotTask({
-								key,
-								...task,
-								revision: command.revision,
-								now,
-								expiresAt: command.admittedAt + DAY_MS,
-							})
-					: undefined;
-			if (paused?.kind === "gone") text = OWNER_TASK_GONE;
-			else if (paused?.kind === "changed")
-				text = "The schedule changed before the stop. Check status and send stop task again.";
-			else {
-				if (paused?.kind === "paused") {
-					const seen = command.stopCaptured
-						? command
-						: journal.update(now, (state) => {
-								const current = state.ownerTaskCommands?.find((item) => item.id === command.id);
-								if (!current || current.stopCaptured) return current;
-								current.occurrenceIds = [...new Set([...current.occurrenceIds, ...paused.ids])];
-								current.refs = [
-									...new Set([...(current.refs ?? []), ...paused.ids.map(routineBotOccurrenceRef)]),
-								];
-								current.stopCaptured = true;
-								return current;
-							}).result;
-					if (!seen) continue;
-					store.consumeTaskStop(key);
-					stopRoutineBotJobs(agentDir, task.bot, seen.occurrenceIds);
-					const refs = new Set(seen.refs);
-					journal.update(now, (state) => {
-						for (const item of state.ownerTaskCommands ?? []) {
-							if (item.state === "finished" || item.action !== "steer" || !refs.has(phoneCommandRef(item.id)))
-								continue;
-							item.stopRequested = true;
-							if (item.state !== "running") {
-								item.state = "finished";
-								item.settledAt = now;
-								item.reply = "Stopped before delivery.";
+		let yieldedCleanly = false;
+		let admitted = false;
+		const runTerminalCleanup = (inline: boolean, failed = false): boolean => {
+			let committed = false;
+			let wakeSuccessor = false;
+			journal.update(now, (state) => {
+				const item = state.ownerTaskCommands?.find((entry) => entry.id === liveCommand.id);
+				if (!item || !claimMatches(item)) return;
+				const stillHolder = holderMatches(state);
+				if (pendingStopIds !== undefined && !item.stopCaptured) {
+					item.occurrenceIds = [...new Set([...item.occurrenceIds, ...pendingStopIds])];
+					item.refs = [...new Set([...(item.refs ?? []), ...pendingStopIds.map(routineBotOccurrenceRef)])];
+					item.stopCaptured = true;
+				}
+				delete item.claimedBy;
+				if (resignal) {
+					if (!failed && (stillHolder || queued)) delete item.resignal;
+					if (!failed && !queued && stillHolder && text !== undefined && item.state !== "finished") {
+						item.state = "finished";
+						item.settledAt = now;
+						item.reply = text;
+					}
+				} else if (item.state === "pending") {
+					if (queued) {
+						item.state = "queued";
+						item.reply = text;
+					} else if (!failed && stillHolder && text !== undefined) {
+						item.state = "finished";
+						item.settledAt = now;
+						item.reply = text;
+					}
+				}
+				const stillPending = item.state === "pending" || item.resignal === true;
+				committed = stillHolder;
+				wakeSuccessor = stillPending || (!stillHolder && item.state !== "finished");
+			});
+			if (wakeSuccessor || (!inline && !committed)) custody?.onClaimReleased?.();
+			return inline ? committed : true;
+		};
+		try {
+			admitted = live(liveCommand.sender, liveCommand.policyHash);
+			const task = liveCommand.selection;
+			if (!admitted) text = "The channel no longer has authority for this command.";
+			else if (
+				liveCommand.action !== "stop" &&
+				!readOwnerTask(port.getBotTeamStore(), task.bot, task.routine, task.incarnation)
+			)
+				text = OWNER_TASK_GONE;
+			else if (lostCustody()) {
+				yieldedCleanly = true;
+			} else {
+				const store = port.getBotTeamStore();
+				const key = digest(
+					JSON.stringify([
+						channel,
+						liveCommand.id,
+						liveCommand.sender,
+						liveCommand.conversation,
+						task.bot,
+						task.routine,
+						task.incarnation,
+						liveCommand.revision,
+					]),
+				);
+				const paused =
+					liveCommand.action === "stop" && !resignal
+						? liveCommand.stopCaptured
+							? { kind: "paused" as const, ids: liveCommand.occurrenceIds }
+							: store.stopBotTask({
+									key,
+									...task,
+									revision: liveCommand.revision,
+									now,
+									expiresAt: liveCommand.admittedAt + DAY_MS,
+								})
+						: undefined;
+				if (paused?.kind === "gone") text = OWNER_TASK_GONE;
+				else if (paused?.kind === "changed")
+					text = "The schedule changed before the stop. Check status and send stop task again.";
+				else {
+					let proceedToEnqueue = true;
+					if (paused?.kind === "paused") {
+						mutatedExternally = true;
+						let seen: OwnerTaskCommand | undefined;
+						if (liveCommand.stopCaptured) {
+							seen = liveCommand;
+						} else {
+							try {
+								seen = journal.update(now, (state) => {
+									if (!holderMatches(state)) return undefined;
+									const current = state.ownerTaskCommands?.find((item) => item.id === liveCommand.id);
+									if (!current || !claimMatches(current)) return undefined;
+									if (current.stopCaptured) return current;
+									current.occurrenceIds = [...new Set([...current.occurrenceIds, ...paused.ids])];
+									current.refs = [
+										...new Set([...(current.refs ?? []), ...paused.ids.map(routineBotOccurrenceRef)]),
+									];
+									current.stopCaptured = true;
+									return current;
+								}).result;
+							} catch {
+								pendingStopIds = paused.ids;
+								seen = undefined;
 							}
 						}
-					});
+						if (!seen || lostCustody()) {
+							proceedToEnqueue = false;
+						} else {
+							store.consumeTaskStop(key);
+							stopRoutineBotJobs(agentDir, task.bot, seen.occurrenceIds);
+							const refs = new Set(seen.refs);
+							try {
+								journal.update(now, (state) => {
+									if (!holderMatches(state)) return;
+									const claimItem = state.ownerTaskCommands?.find((item) => item.id === liveCommand.id);
+									if (!claimItem || !claimMatches(claimItem)) return;
+									for (const item of state.ownerTaskCommands ?? []) {
+										if (
+											item.state === "finished" ||
+											item.action !== "steer" ||
+											!refs.has(phoneCommandRef(item.id))
+										)
+											continue;
+										item.stopRequested = true;
+										if (item.state !== "running") {
+											item.state = "finished";
+											item.settledAt = now;
+											item.reply = "Stopped before delivery.";
+											delete item.claimedBy;
+										}
+									}
+								});
+							} catch {
+								proceedToEnqueue = false;
+							}
+						}
+					}
+					if (proceedToEnqueue && lostCustody()) {
+						if (!mutatedExternally) yieldedCleanly = true;
+						proceedToEnqueue = false;
+					}
+					if (proceedToEnqueue) {
+						enqueueBotInbox(agentDir, {
+							agentId: task.bot,
+							text: `Phone ${liveCommand.action} for task ${task.routine}`,
+							at: liveCommand.admittedAt,
+							from: {
+								pid: process.pid,
+								cwd: liveCommand.projectBound
+									? liveCommand.cwd
+									: (botSessionOnDisk(agentDir, task.bot)?.cwd ?? liveCommand.cwd),
+							},
+							...(liveCommand.projectBound ? { projectBound: true } : {}),
+							phone: { channel, command: liveCommand.id, action: liveCommand.action },
+							wakeExisting: resignal,
+						});
+						mutatedExternally = true;
+						queued = true;
+						text =
+							paused?.kind === "paused"
+								? store.getRoutine(task.routine)?.enabled
+									? `Stopped the captured dispatches for task ${task.routine}. Its current schedule is enabled.`
+									: pausedTaskReply(task)
+								: `Steering queued for bot ${task.bot}, task ${task.routine}.`;
+					}
 				}
-				enqueueBotInbox(agentDir, {
-					agentId: task.bot,
-					text: `Phone ${command.action} for task ${task.routine}`,
-					at: command.admittedAt,
-					from: {
-						pid: process.pid,
-						cwd: command.projectBound ? command.cwd : (botSessionOnDisk(agentDir, task.bot)?.cwd ?? command.cwd),
-					},
-					...(command.projectBound ? { projectBound: true } : {}),
-					phone: { channel, command: command.id, action: command.action },
-					wakeExisting: resignal,
-				});
-				queued = true;
-				text =
-					paused?.kind === "paused"
-						? store.getRoutine(task.routine)?.enabled
-							? `Stopped the captured dispatches for task ${task.routine}. Its current schedule is enabled.`
-							: pausedTaskReply(task)
-						: `Steering queued for bot ${task.bot}, task ${task.routine}.`;
 			}
+		} catch (error) {
+			try {
+				runTerminalCleanup(true, true);
+			} catch {
+				registerPendingTaskClaimCleanup(cleanupKey, () => runTerminalCleanup(false, true));
+			}
+			throw error;
 		}
-		journal.update(now, (state) => {
-			const item = state.ownerTaskCommands?.find((entry) => entry.id === command.id);
-			if (item && resignal) {
-				delete item.resignal;
-				if (!queued && item.state !== "finished") {
-					item.state = "finished";
-					item.settledAt = now;
-					item.reply = text;
-				}
-			} else if (item?.state === "pending") {
-				item.state = queued ? "queued" : "finished";
-				if (!queued) item.settledAt = now;
-				item.reply = text;
-			}
-		});
+		if (yieldedCleanly) {
+			releaseOwnClaim();
+			break;
+		}
+		let committed = false;
+		try {
+			committed = runTerminalCleanup(true);
+		} catch {
+			registerPendingTaskClaimCleanup(cleanupKey, () => runTerminalCleanup(false));
+			break;
+		}
+		if (!committed) break;
 		if (!resignal && admitted && text)
-			await reply({ conversationKey: command.conversation, address: command.address }, command.id, text);
+			await reply(
+				{ conversationKey: liveCommand.conversation, address: liveCommand.address },
+				liveCommand.id,
+				text,
+				() => !shouldStop?.() && !lostCustody() && live(liveCommand.sender, liveCommand.policyHash),
+			);
 	}
 }
 
@@ -324,6 +541,7 @@ export function takeTaskChannel(
 	state.holder = {
 		sessionId,
 		pid: process.pid,
+		gen: randomUUID(),
 		...(away ? { away: true as const } : {}),
 		...(policy ? { ownerPolicy: digest(policyFingerprint(policy)) } : {}),
 	};

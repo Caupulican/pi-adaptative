@@ -5,8 +5,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
 import { createBuiltInChannelProvider } from "../src/core/channels/built-in-providers.ts";
 import type { ChannelJournal } from "../src/core/channels/channel-journal.ts";
-import type { InboundChannelEvent } from "../src/core/channels/channel-message.ts";
-import { type ResolvedChannelPolicy, resolveChannelPolicies } from "../src/core/channels/channel-policy.ts";
+import { resolveChannelPolicies } from "../src/core/channels/channel-policy.ts";
 import { ownerSenderDigest } from "../src/core/channels/owner-channel.ts";
 import type { OwnerChannelControl, OwnerDraftView } from "../src/core/channels/owner-channel-types.ts";
 import { SessionChannels } from "../src/core/channels/session-channels.ts";
@@ -18,14 +17,8 @@ interface ControlBoundary {
 	started: boolean;
 	registry: GatewayRegistry;
 	runtimes: Map<string, { state: "armed"; holding: boolean; offering: boolean }>;
+	ownerRuns: Map<string, { name: string; live: () => boolean; accepted: boolean; stopped: false | unknown }>;
 	receive(name: string, event: ChannelMessage): Promise<void>;
-	ownerStatus(
-		name: string,
-		policy: ResolvedChannelPolicy,
-		event: InboundChannelEvent,
-		sender: string,
-	): { reply: string; present: OwnerDraftView[] };
-	stopOwnerTurns(name: string): string;
 	journal(name: string): ChannelJournal;
 }
 const cleanups: Array<() => void> = [];
@@ -51,13 +44,20 @@ function fixture() {
 		state: "pending",
 		preparedAt: "2026-11-21T00:00:00.000Z",
 	};
+	const waiting = vi.fn(() => ({
+		sessionId: manager.getSessionId(),
+		cwd: dir,
+		calls: [],
+		work: { busy: false, phase: "idle" as const },
+	}));
 	const control: OwnerChannelControl = {
 		drafts: () => [draft],
 		approve: vi.fn(() => "approved" as const),
 		deny: vi.fn(() => "denied" as const),
 		onDraftHeld: () => () => {},
-		waiting: () => ({ sessionId: manager.getSessionId(), cwd: dir, calls: [], work: { busy: false, phase: "idle" } }),
+		waiting,
 	};
+	const abortRun = vi.fn();
 	const channels = new SessionChannels({
 		getAgentDir: () => dir,
 		getSessionManager: () => manager,
@@ -80,7 +80,7 @@ function fixture() {
 			holdsForeground: () => false,
 			isAnsweringBatch: () => false,
 			holdMeteredMoves: () => () => {},
-			abortRun: vi.fn(),
+			abortRun,
 		},
 		ownerControl: () => control,
 		isEmergencyStopEngaged: () => emergency,
@@ -105,9 +105,9 @@ function fixture() {
 	core.registry.registerChannel(provider);
 	core.started = true;
 	core.runtimes.set("telegram", { state: "armed", holding: true, offering: false });
-	const status = vi.spyOn(core, "ownerStatus").mockReturnValue({ reply: "Synthetic status", present: [] });
-	const stop = vi.spyOn(core, "stopOwnerTurns").mockReturnValue("Synthetic stop");
+	core.ownerRuns.set("original", { name: "telegram", live: () => true, accepted: true, stopped: false });
 	core.journal("telegram").update(100000, (state) => {
+		state.holder = { sessionId: manager.getSessionId(), pid: process.pid };
 		state.batches.push({
 			id: "original",
 			sessionId: manager.getSessionId(),
@@ -131,8 +131,8 @@ function fixture() {
 		core,
 		provider,
 		send,
-		status,
-		stop,
+		waiting,
+		abortRun,
 		control,
 		shipped,
 		emergency: () => {
@@ -171,8 +171,8 @@ it.each(["status", "stop", "deny draft-0123456789abcdef"])(
 		await f.enqueue(command);
 		f.owners([]);
 		await f.drain();
-		expect(f.status).not.toHaveBeenCalled();
-		expect(f.stop).not.toHaveBeenCalled();
+		expect(f.waiting).not.toHaveBeenCalled();
+		expect(f.abortRun).not.toHaveBeenCalled();
 		expect(f.control.deny).not.toHaveBeenCalled();
 		expect(f.send).not.toHaveBeenCalled();
 	},
@@ -182,8 +182,8 @@ it.each(["status", "stop"])("does not transfer queued %s to a replacement listed
 	await f.enqueue(command);
 	f.owners([43]);
 	await f.drain();
-	expect(f.status).not.toHaveBeenCalled();
-	expect(f.stop).not.toHaveBeenCalled();
+	expect(f.waiting).not.toHaveBeenCalled();
+	expect(f.abortRun).not.toHaveBeenCalled();
 	expect(f.send).not.toHaveBeenCalled();
 });
 it.each(["status", "stop"])("binds queued %s to its admitting shipped provider instance", async (command) => {
@@ -193,8 +193,8 @@ it.each(["status", "stop"])("binds queued %s to its admitting shipped provider i
 	const sent = vi.spyOn(replacement, "send").mockImplementation(() => {});
 	f.replace(replacement);
 	await f.drain();
-	expect(f.status).not.toHaveBeenCalled();
-	expect(f.stop).not.toHaveBeenCalled();
+	expect(f.waiting).not.toHaveBeenCalled();
+	expect(f.abortRun).not.toHaveBeenCalled();
 	expect(f.send).not.toHaveBeenCalled();
 	expect(sent).not.toHaveBeenCalled();
 });
@@ -206,7 +206,7 @@ it("rejects a rebound sender digest even when the same adapter now normalizes bo
 		configurable: true,
 	});
 	await f.drain();
-	expect(f.status).not.toHaveBeenCalled();
+	expect(f.waiting).not.toHaveBeenCalled();
 	expect(f.send).not.toHaveBeenCalled();
 });
 it.each(["status", "stop", "deny draft-0123456789abcdef"])(
@@ -217,8 +217,13 @@ it.each(["status", "stop", "deny draft-0123456789abcdef"])(
 		f.emergency();
 		await f.drain();
 		expect(f.send).toHaveBeenCalledOnce();
-		if (command === "status") expect(f.status).toHaveBeenCalledOnce();
-		else if (command === "stop") expect(f.stop).toHaveBeenCalledWith("telegram");
+		if (command === "status") expect(f.waiting).toHaveBeenCalledOnce();
+		else if (command === "stop")
+			expect(f.abortRun).toHaveBeenCalledWith(
+				"original",
+				expect.objectContaining({ ordinaryWork: "cancel" }),
+				"telegram",
+			);
 		else
 			expect(f.control.deny).toHaveBeenCalledWith(
 				"draft-0123456789abcdef",

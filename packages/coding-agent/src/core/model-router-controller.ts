@@ -200,11 +200,17 @@ export interface ModelRouterControllerDeps extends RoutedSessionAppendPort {
 	getReflectionSignal(): AbortSignal;
 	/** Base (extension-free) system prompt — the tier swap only sheds tools when the turn is on it. */
 	getBaseSystemPrompt(): string;
-	/** The session-owned foreground drive loop; the routed path delegates every turn here. The
-	 * submission's cancellation signal rides along so the drive loop can read it before the run. */
-	runAgentPrompt(msgs: AgentMessage | AgentMessage[], signal?: AbortSignal, onDispatched?: () => void): Promise<void>;
+	/** Captures live deciding run authorization right before an escalation abort clears foreground origin. */
+	captureRunAuthorization?(): (() => boolean) | undefined;
+	/** Session-owned foreground drive loop; delegates turns with cancellation signal and authorization guard. */
+	runAgentPrompt(
+		msgs: AgentMessage | AgentMessage[],
+		signal?: AbortSignal,
+		onDispatched?: () => void,
+		isAuthorized?: () => boolean,
+	): Promise<void>;
 	/** Continue from canonical history after a committed cheap-route escalation. */
-	runAgentContinuation(signal?: AbortSignal): Promise<void>;
+	runAgentContinuation(signal?: AbortSignal, isAuthorized?: () => boolean): Promise<void>;
 	/** Rebuilds the system prompt for a filtered tool surface (routed-model capability shedding). */
 	buildSystemPromptForToolNames(toolNames: string[]): string;
 	/** The tools the routed model's capability class left out of this turn; an empty list when the turn ends. */
@@ -225,17 +231,11 @@ export interface ModelRouterControllerDeps extends RoutedSessionAppendPort {
 	emitAutonomyTelemetry(event: AutonomyTelemetryEvent): void;
 	/** Resolves the judge model pattern via {@link BackgroundLaneController}. */
 	resolveLaneModel(pattern: string): Model<Api> | undefined;
-	/** Persisted `/toolprobe` verdict for this model (native / text-protocol / none), or undefined
-	 * when never probed. Tier-resolution's consultation reads this ONLY for local/managed models
-	 * ({@link hasKnownNoToolPath}); cloud models never call it. */
+	/** Persisted `/toolprobe` verdict (`native` / `text-protocol` / `none`) for local/managed models only. */
 	getToolProbeVerdict(model: Model<Api>): ModelToolProbeVerdict | undefined;
 	/** Available favorites, narrowed by the operator's explicit Models configuration or scope. */
 	getCandidatePool(): RouterCandidatePool;
-	/**
-	 * The owner's live model policy (model-router/owner-model-policy.ts). A model it disallows is never
-	 * allocated: a pin to one reallocates that tier from the pool, and a disallowed foreground model
-	 * is routed away from even while the router is off.
-	 */
+	/** Owner's live model policy excluding disallowed models from pool allocation and routing. */
 	isModelAllowed?(model: Model<Api>): boolean;
 	/** System One, when bound: it judges the kind of model and thinking a routed turn needs. */
 	getRouteJudge?(): RouteChoiceJudge | undefined;
@@ -282,6 +282,8 @@ export class ModelRouterController {
 	private _activeModelRouterRoute?: RouteDecision;
 	private _modelRouterSessionBuffer?: ModelRouterSessionBuffer;
 	private _modelRouterEscalationRequested = false;
+	private _modelRouterEscalationAuthorized?: () => boolean;
+	private _modelRouterEscalationAuthCaptured = false;
 	private _isModelRouterRetry = false;
 	private _lastModelRouterDecision?: ModelRouterDecisionStatus;
 	private _lastModelRouterSkipReason?: string;
@@ -298,11 +300,7 @@ export class ModelRouterController {
 		rootModel: Model<Api> | undefined;
 		routedModel: Model<Api>;
 		decision: RouteDecision;
-		/**
-		 * The owner message that opened this turn's exchange, the side trip's brief keeps from it; undefined for a
-		 * continuation, which opens with no message of its own. Carried by identity, never by a history index: a
-		 * compaction rebuilds the history, and under ICM the planner reads only the running turn's messages.
-		 */
+		/** Opening message identity of this turn's exchange (carried by object identity, never index). */
 		exchangeOpening: AgentMessage | undefined;
 	};
 
@@ -438,8 +436,7 @@ export class ModelRouterController {
 		const route = this._activeModelRouterRoute;
 		const readOnly = this.deps.getAgent().state.tools.find((tool) => tool.name === toolName)?.readOnly;
 		if (route && shouldEscalateModelRouterTool({ tier: route.tier, toolName, args, readOnly })) {
-			this._modelRouterEscalationRequested = true;
-			this.deps.getAgent().abort("model router escalation");
+			this.requestEscalation("model router escalation");
 			return {
 				block: true,
 				reason:
@@ -449,24 +446,19 @@ export class ModelRouterController {
 		return undefined;
 	}
 
-	/**
-	 * Tool-name-agnostic validation-failure escalation gate, called from
-	 * AgentSession's onToolValidationEscalation handler for a CLOUD model only — see the
-	 * capability-gate-spine doctrine (local/managed models never reach this method; they trigger
-	 * the evidence-gated native→phone auto-probe instead). Unlike {@link maybeEscalateToolCall} (the
-	 * beforeToolCall MUTATION gate, still governed by `shouldEscalateModelRouterTool`/
-	 * READ_ONLY_TOOL_NAMES — a legitimate, unrelated mutation-blast-radius policy), "the model
-	 * repeatedly cannot construct valid arguments for this tool" is evidence about the MODEL's
-	 * capability, not about the tool's mutation status, so a read-only tool's repeated validation
-	 * failure now escalates a cheap routed turn exactly like a mutating tool's would — takes no
-	 * tool-name/args input at all (unlike maybeEscalateToolCall), because every repeated validation
-	 * failure escalates regardless of which tool or model triggered it. No-op outside an active
-	 * cheap-tier routed turn, same scoping as maybeEscalateToolCall.
-	 */
+	/** Validation-failure escalation gate for cloud cheap routed turns (capability-gate-spine doctrine). */
 	requestValidationFailureEscalation(): void {
 		if (this._activeModelRouterRoute?.tier !== "cheap") return;
+		this.requestEscalation("model router validation escalation");
+	}
+
+	private requestEscalation(reason: string): void {
 		this._modelRouterEscalationRequested = true;
-		this.deps.getAgent().abort("model router validation escalation");
+		if (this.deps.captureRunAuthorization) {
+			this._modelRouterEscalationAuthorized = this.deps.captureRunAuthorization();
+			this._modelRouterEscalationAuthCaptured = true;
+		}
+		this.deps.getAgent().abort(reason);
 	}
 
 	/**
@@ -1451,10 +1443,11 @@ export class ModelRouterController {
 		continueFromCanonicalHistory = false,
 		signal?: AbortSignal,
 		onDispatched?: () => void,
+		isAuthorized?: () => boolean,
 	): Promise<void> {
 		if (!routedModel) {
-			if (continueFromCanonicalHistory) await this.deps.runAgentContinuation(signal);
-			else await this.deps.runAgentPrompt(messages, signal, onDispatched);
+			if (continueFromCanonicalHistory) await this.deps.runAgentContinuation(signal, isAuthorized);
+			else await this.deps.runAgentPrompt(messages, signal, onDispatched, isAuthorized);
 			return;
 		}
 		if (!isModelInRouterPool(this.deps.getCandidatePool(), routedModel)) {
@@ -1475,6 +1468,7 @@ export class ModelRouterController {
 				continueFromCanonicalHistory,
 				signal,
 				onDispatched,
+				isAuthorized,
 			);
 		}
 
@@ -1501,6 +1495,8 @@ export class ModelRouterController {
 		const previousActiveModelRouterRoute = this._activeModelRouterRoute;
 		const previousModelRouterSessionBuffer = this._modelRouterSessionBuffer;
 		const previousModelRouterEscalationRequested = this._modelRouterEscalationRequested;
+		const previousModelRouterEscalationAuthorized = this._modelRouterEscalationAuthorized;
+		const previousModelRouterEscalationAuthCaptured = this._modelRouterEscalationAuthCaptured;
 		const previousActiveRoutedTurn = this._activeRoutedTurn;
 		const bufferRoutedTurn = routeDecision?.tier === "cheap";
 		const exchangeOpening = continueFromCanonicalHistory
@@ -1509,6 +1505,7 @@ export class ModelRouterController {
 				? messages[0]
 				: messages;
 		let retryModel: Model<Api> | undefined;
+		let escalationAuthorized = isAuthorized;
 		let retryFromCanonicalHistory = false;
 		let completedDecision: ModelRouterDecisionStatus | undefined = routeDecision
 			? {
@@ -1519,10 +1516,7 @@ export class ModelRouterController {
 				}
 			: undefined;
 		let failure: { error: unknown } | undefined;
-		// Every statement that installs swap state runs INSIDE the try whose finally restores it.
-		// A throw during setup — a settings read, thinking clamp, capability derivation, tool
-		// filtering, the system-prompt build — would otherwise leave the session on the routed
-		// model, the POV snapshot stuck at switched, and a cheap turn's buffer swallowing messages.
+		// All swap state lives inside this try so finally restores cleanly on setup throws.
 		try {
 			// The POV snapshot reads this: the root is what the finally below restores, never a guess.
 			if (routeDecision) {
@@ -1543,6 +1537,8 @@ export class ModelRouterController {
 			if (bufferRoutedTurn) {
 				this._modelRouterSessionBuffer = createModelRouterSessionBuffer();
 				this._modelRouterEscalationRequested = false;
+				this._modelRouterEscalationAuthorized = undefined;
+				this._modelRouterEscalationAuthCaptured = false;
 			}
 			const routerThinkingSettings = this.deps.getSettingsManager().getModelRouterSettings();
 			const configuredThinking = !routeDecision
@@ -1604,9 +1600,7 @@ export class ModelRouterController {
 					];
 					swappedTools = agent.state.tools;
 				}
-				// The routed prompt follows the routed tool surface and keeps provider-neutral delegation
-				// guidance whenever delegate remains active, including same-model thinking overrides.
-				// Per-turn only; a live extension override is preserved rather than silently replaced.
+				// Routed turns match the active tool surface per turn unless an extension overrode the base prompt.
 				if (agent.state.systemPrompt === this.deps.getBaseSystemPrompt()) {
 					swappedSystemPrompt = this.deps.buildSystemPromptForToolNames(
 						agent.state.tools.map((tool) => tool.name),
@@ -1614,13 +1608,14 @@ export class ModelRouterController {
 					agent.state.systemPrompt = swappedSystemPrompt;
 				}
 			}
-			if (continueFromCanonicalHistory) await this.deps.runAgentContinuation(signal);
-			else await this.deps.runAgentPrompt(messages, signal, onDispatched);
+			if (continueFromCanonicalHistory) await this.deps.runAgentContinuation(signal, isAuthorized);
+			else await this.deps.runAgentPrompt(messages, signal, onDispatched, isAuthorized);
 			// A provider hook can report a persistence failure as a turn result. It still cannot
 			// authorize escalation or replay of messages whose write outcome remains unresolved.
 			if (bufferRoutedTurn && this._modelRouterSessionBuffer?.uncertain)
 				throw this._modelRouterSessionBuffer.uncertain;
 			if (bufferRoutedTurn && this._modelRouterEscalationRequested) {
+				if (this._modelRouterEscalationAuthCaptured) escalationAuthorized = this._modelRouterEscalationAuthorized;
 				const bufferCommitted = this._modelRouterSessionBuffer?.committed === true;
 				const prefixCommitted = this._modelRouterSessionBuffer?.prefixCommitted === true;
 				retryFromCanonicalHistory = bufferCommitted || prefixCommitted;
@@ -1678,28 +1673,19 @@ export class ModelRouterController {
 			}
 		} finally {
 			if (routedOmissionsNoted) this.deps.noteRoutedToolOmissions([]);
-			// Restore the pre-route model ONLY if the routed model is still in place: a command
-			// handler may have legitimately changed the session model mid-turn (setModel or a
-			// provider re-registration), and clobbering that would silently undo the change.
-			// A refusal mid-turn may have moved this turn to another model (replaceRefusedRoutedModel).
+			// Restore pre-route model/tools/prompt only if unchanged by mid-turn overrides.
 			const installedModel =
 				routeDecision && this._activeRoutedTurn ? this._activeRoutedTurn.routedModel : routedModel;
 			if (modelsAreEqual(agent.state.model, installedModel)) {
 				agent.state.model = previousModel;
 				agent.state.thinkingLevel = previousThinkingLevel;
-				// Symmetric restore: undo tools/systemPrompt only if each is STILL the exact
-				// reference/string installed by the swap (absent when no restriction applied). An extension calling
-				// setActiveToolsByName mid-turn reassigns both to its own values without touching the
-				// model — the model guard above still passes, but that live change is legitimate and must
-				// survive rather than being silently reverted to the stale pre-turn snapshot.
 				if (swappedTools !== undefined && agent.state.tools === swappedTools) {
 					agent.state.tools = previousTurnTools;
 				}
 				if (swappedSystemPrompt !== undefined && agent.state.systemPrompt === swappedSystemPrompt) {
 					agent.state.systemPrompt = previousSystemPrompt;
 				}
-				// The registry may have changed mid-turn (command-time registerProvider): re-resolve
-				// the restored model so a provider override is not dropped with the routed model.
+				// Re-resolve restored model in case a command re-registered the provider mid-turn.
 				try {
 					this.deps.refreshCurrentModelFromRegistry();
 				} catch (error) {
@@ -1714,11 +1700,13 @@ export class ModelRouterController {
 			this._activeModelRouterRoute = previousActiveModelRouterRoute;
 			this._modelRouterSessionBuffer = previousModelRouterSessionBuffer;
 			this._modelRouterEscalationRequested = previousModelRouterEscalationRequested;
+			this._modelRouterEscalationAuthorized = previousModelRouterEscalationAuthorized;
+			this._modelRouterEscalationAuthCaptured = previousModelRouterEscalationAuthCaptured;
 			this._activeRoutedTurn = previousActiveRoutedTurn;
 		}
 
-		// The escalation retry is more provider work, which a cancelled submission does not get.
-		if (retryModel && !failure && !signal?.aborted) {
+		// The escalation retry is more provider work, which a cancelled or unauthorized submission does not get.
+		if (retryModel && !failure && !signal?.aborted && escalationAuthorized?.() !== false) {
 			const previousIsModelRouterRetry = this._isModelRouterRetry;
 			try {
 				this._isModelRouterRetry = true;
@@ -1731,7 +1719,16 @@ export class ModelRouterController {
 					fallbackFrom: "cheap",
 					model: formatModelRouterModel(retryModel),
 				};
-				await this.runRoutedTurn(messages, retryModel, retryDecision, false, retryFromCanonicalHistory, signal);
+				await this.runRoutedTurn(
+					messages,
+					retryModel,
+					retryDecision,
+					false,
+					retryFromCanonicalHistory,
+					signal,
+					undefined,
+					escalationAuthorized,
+				);
 				this._lastModelRouterDecision = completedDecision;
 			} catch (error) {
 				failure = { error };

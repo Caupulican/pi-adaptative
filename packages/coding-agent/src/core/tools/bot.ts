@@ -102,7 +102,7 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 		name: BOT_TOOL_NAME,
 		label: "Bots",
 		description:
-			"Create a persistent bot on the fly for a purpose (action create: agentId, soul, optional model; read-only unless canWrite; forLeader makes it a leader's own bot), list the bots (action list), message a bot (action ask: agentId, message; its answer arrives as an event), retire a bot (action retire: agentId; as the owner's /bot retire does, its workers and session end and it stays retired; a bot that leads an open goal or still works is refused), or hand a whole goal to a leader (action lead: goal, optional requirements, constraints, files, budgetUsd, minutes, context, and agentId of a leader; without agentId a goal leader is appointed for this goal). A leader splits the goal among the bots it owns and you hear back once, with one outcome, when the goal ends, or earlier only when it needs your answer (answer with ask). Only the owner makes a standing leader. Only you create bots: a leader asks you for a bot of its own with a question (create it with forLeader naming that leader, then tell the leader its id with ask), and every other bot asks its leader or you.",
+			"Create an idle persistent bot on the fly for a purpose (action create: agentId, soul, optional model; read-only unless canWrite; forLeader makes it a leader's own bot; follow with ask to send its first task), list the bots (action list), message a bot (action ask: agentId, message; its answer arrives as an event), retire a bot (action retire: agentId; as the owner's /bot retire does, its workers and session end and it stays retired; a bot that leads an open goal or still works is refused), or hand a whole goal to a leader (action lead: goal, optional requirements, constraints, files, budgetUsd, minutes, context, and agentId of a leader; without agentId a goal leader is appointed for this goal). A leader splits the goal among the bots it owns and you hear back once, with one outcome, when the goal ends, or earlier only when it needs your answer (answer with ask). Only the owner makes a standing leader. Only you create bots: a leader asks you for a bot of its own with a question (create it with forLeader naming that leader, then tell the leader its id with ask), and every other bot asks its leader or you.",
 		promptSnippet: "Create, list, message or retire bots, or hand a goal to a leader",
 		parameters: schema,
 		async execute(_toolCallId, input, signal) {
@@ -151,6 +151,10 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 				const bots = port.list();
 				return { content: [{ type: "text", text: JSON.stringify({ bots }) }], details: { bots } };
 			}
+			if (input.message !== undefined)
+				throw new Error(
+					"Create only creates an idle bot and does not accept message; call bot ask after create to send its first task (or bot lead for a goal).",
+				);
 			const created = port.create(botCreationRequestFrom(input), input.forLeader);
 			return { content: [{ type: "text", text: JSON.stringify(created) }], details: created };
 		},

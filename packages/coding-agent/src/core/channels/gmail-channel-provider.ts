@@ -33,8 +33,10 @@ import { digest } from "./channel-journal.ts";
 import { plainLine } from "./channel-message.ts";
 import {
 	type ApiOutcome,
+	assertChannelSendAuthorized,
 	type Backoff,
 	backoffDelay,
+	ChannelSendError,
 	ChannelTransport,
 	type ConnectionReport,
 	DEFAULT_RETRY_AFTER_MS,
@@ -144,7 +146,7 @@ type TokenFailure =
 	| { readonly kind: "credentials_rejected" }
 	| { readonly kind: "sign_in_refused"; readonly status: number }
 	| { readonly kind: "sign_in_unreachable" }
-	| { readonly kind: "stopped" };
+	| { readonly kind: "sign_in_stopped" };
 
 type TokenOutcome = { readonly kind: "ok"; readonly token: string } | TokenFailure;
 
@@ -551,7 +553,10 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 
 	async send(message: ChannelMessage): Promise<void> {
 		const target = readReplyTarget(message.address);
-		if (!target) throw new Error("A Gmail reply needs the mail its conversation came from.");
+		if (!target)
+			throw new ChannelSendError("A Gmail reply needs the mail its conversation came from.", "unsent", {
+				permanent: true,
+			});
 		const raw = rawReply(target, message.text);
 		await sendPaced({
 			service: "Gmail",
@@ -559,6 +564,7 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 			signal: this.signal,
 			timers: this.timers,
 			pacer: this.pacer,
+			authorize: message.authorize,
 			call: async (callSignal) => {
 				const outcome = await this.authorized(
 					(access) =>
@@ -573,16 +579,25 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 							callSignal,
 						),
 					callSignal,
+					message.authorize,
 				);
 				// No access token came (at first, or after Gmail refused the old one with 401): no send was made.
 				if (outcome.kind === "credentials_rejected")
-					throw new Error("Google rejected the Gmail credentials; the reply was not sent.");
+					throw new ChannelSendError("Google rejected the Gmail credentials; the reply was not sent.", "unsent", {
+						permanent: true,
+					});
 				if (outcome.kind === "sign_in_refused")
-					throw new Error(
+					throw new ChannelSendError(
 						`Google's sign-in service answered with HTTP ${outcome.status} and gave no Gmail access; the reply was not sent.`,
+						"unsent",
 					);
 				if (outcome.kind === "sign_in_unreachable")
-					throw new Error("Google's sign-in service cannot be reached; the reply was not sent.");
+					throw new ChannelSendError(
+						"Google's sign-in service cannot be reached; the reply was not sent.",
+						"unsent",
+					);
+				if (outcome.kind === "sign_in_stopped")
+					throw new ChannelSendError("The Gmail channel stopped before the reply was sent.", "unsent");
 				return outcome;
 			},
 			refusal: sendRefusal,
@@ -637,7 +652,7 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 
 	private async requestToken(signal: AbortSignal): Promise<TokenOutcome> {
 		const credentials = this.credentials;
-		if (!credentials || signal.aborted) return { kind: "stopped" };
+		if (!credentials || signal.aborted) return { kind: "sign_in_stopped" };
 		const outcome = await postJsonApi({
 			fetch: this.fetch,
 			timers: SYSTEM_TIMER_PORT,
@@ -658,7 +673,7 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 			return { kind: "credentials_rejected" };
 		if (outcome.kind === "refused") return { kind: "sign_in_refused", status: outcome.status };
 		if (outcome.kind === "unreachable") return { kind: "sign_in_unreachable" };
-		if (outcome.kind !== "ok") return outcome;
+		if (outcome.kind !== "ok") return { kind: "sign_in_stopped" };
 		const token = String(outcome.payload.access_token);
 		const seconds = outcome.payload.expires_in;
 		const lifetimeMs =
@@ -671,10 +686,15 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 	}
 
 	/** One Gmail call with a usable access token; a 401 drops the token and the call is made once more with a new one. */
-	private async authorized(call: (token: string) => Promise<ApiOutcome>, signal: AbortSignal): Promise<GmailOutcome> {
+	private async authorized(
+		call: (token: string) => Promise<ApiOutcome>,
+		signal: AbortSignal,
+		authorize?: () => boolean,
+	): Promise<GmailOutcome> {
 		for (let attempt = 1; ; attempt++) {
 			const token = await this.accessToken(signal);
 			if (token.kind !== "ok") return token;
+			assertChannelSendAuthorized("Gmail", authorize);
 			const outcome = await call(token.token);
 			if (outcome.kind !== "refused" || outcome.status !== 401 || attempt > 1) return outcome;
 			if (this.access?.token === token.token) this.access = undefined;
@@ -760,7 +780,7 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 
 	/** Why a Gmail call that did not succeed ends the pass. */
 	private failed(outcome: Exclude<GmailOutcome, { kind: "ok" }>, call: string): PassEnd {
-		if (outcome.kind === "stopped") return { kind: "stopped" };
+		if (outcome.kind === "stopped" || outcome.kind === "sign_in_stopped") return { kind: "stopped" };
 		if (outcome.kind === "credentials_rejected") return { kind: "credentials" };
 		if (outcome.kind === "unreachable" || outcome.kind === "sign_in_unreachable")
 			return { kind: "transient", reason: UNREACHABLE_REASON };

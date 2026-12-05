@@ -89,6 +89,7 @@ import { acquireOpeningSessionLease, observeSessionCleanupRelease } from "./sess
 import { isWorkerSession } from "./session-role.ts";
 import { watchSessionActivation } from "./session-shutdown.ts";
 import { resolveSessionStanding, type SessionStanding, sessionCapabilities } from "./session-standing.ts";
+import { markGuardedProviderHandoffStream } from "./session-stream-chain.ts";
 import type {
 	ProfileDefinitionInput,
 	ResourceProfileFilterSettings,
@@ -553,8 +554,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (!auth.ok) throw new Error(auth.error);
 				return materializeRequestAuth(auth);
 			},
-			streamFn: async (model, context, streamOptions) => {
-				// The conversation identity is the host's own: it keys the prefix monitor and never reaches the provider.
+			streamFn: markGuardedProviderHandoffStream(async (model, context, streamOptions) => {
+				// Stripped before transport: keys only the prefix monitor.
 				const { conversationId, ...options }: AgentStreamOptions = streamOptions ?? {};
 				const bedrockScope =
 					model.provider === BEDROCK_PROVIDER_ID ? getActiveBedrockScope(settingsManager) : undefined;
@@ -566,7 +567,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const requestApiKey = options?.apiKey;
 				const providerRetrySettings = settingsManager.getProviderRetrySettings();
 				const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
-				// SDKs read timeout=0 as an immediate timeout, not "no timeout": max int32 disables it.
+				// SDKs treat timeout=0 as immediate, so clamp disabled idle timeouts to max int32.
 				const effectiveTimeoutMs = httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs;
 				const timeoutMs = options?.timeoutMs ?? providerRetrySettings.timeoutMs ?? effectiveTimeoutMs;
 				const websocketConnectTimeoutMs =
@@ -577,8 +578,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					if (options?.signal?.aborted) throw new Error("Request was aborted");
 				}
 				const serviceTiers = accountModels.serviceTiers(model);
-				// Fast mode buys latency, which only the owner's live turn waits on: a session without live owner turns
-				// (a worker, a bot, a vehicle) or a background request runs at standard processing whatever the saved tier.
+				// Fast mode applies only to live foreground owner turns; workers, bots, and background runs use standard.
 				const requestLane = currentProviderLane();
 				const foregroundRequest =
 					capabilities.liveOwnerTurns &&
@@ -644,7 +644,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				});
 				if (prefixChange) sessionRef.current?.emitHostWarning(prefixChange);
 				return streamSimple(requestModel, context, providerOptions);
-			},
+			}),
 			onPayload: conditionalPayloadHook(
 				() => !!extensionRunnerRef.current?.hasHandlers("before_provider_request"),
 				async (payload, _model) => {

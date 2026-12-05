@@ -375,6 +375,8 @@ export interface WorkerDelegationRequest {
 	 * describe different work, which is refused rather than silently started somewhere else.
 	 */
 	reuseAgentId?: string;
+	/** Canonical host provenance: direct owner chat with a persistent bot. */
+	ownerDirect?: true;
 }
 
 /**

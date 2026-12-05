@@ -98,11 +98,23 @@ export class OwnerMeteredMoves implements MeteredMoveGate {
 			(batch) =>
 				batch.owner === true &&
 				batch.quota === true &&
-				batch.state === "accepted" &&
+				(batch.state === "accepted" || batch.lateAnswerAfter !== undefined) &&
 				batch.sessionId === sessionId &&
 				refs.has(batch.id),
 		);
 		return new Set(ids.map((batch) => batch.id));
+	}
+
+	private reserveBatches(state: ChannelJournalState, ids: ReadonlySet<string>): ChannelJournalState {
+		if (ids.size === 0) return state;
+		return {
+			...state,
+			batches: state.batches.map((batch) => {
+				if (!ids.has(batch.id)) return batch;
+				const { quota: _reserved, ...metered } = batch;
+				return metered;
+			}),
+		};
 	}
 
 	/**
@@ -122,7 +134,13 @@ export class OwnerMeteredMoves implements MeteredMoveGate {
 				charge ||
 				(unreserved.size === 0 && turns.preparing.size === 0) ||
 				(policy !== undefined &&
-					ownerMoveFits(name, state, policy, now, unreserved.size + this.unoffered(state, turns.preparing)));
+					ownerMoveFits(
+						name,
+						this.reserveBatches(state, unreserved),
+						policy,
+						now,
+						this.unoffered(state, turns.preparing),
+					));
 			const journal = this.ports.journal(name);
 			const read = this.readState(name, journal, charge);
 			const unreserved = read === undefined ? undefined : this.unreserved(read, turns.accepted);
@@ -166,11 +184,7 @@ export class OwnerMeteredMoves implements MeteredMoveGate {
 			const written = journal.update(now, (state) => {
 				const ids = this.unreserved(state, turns.accepted);
 				if (!fits(state, ids)) return false;
-				state.batches = state.batches.map((batch) => {
-					if (!ids.has(batch.id)) return batch;
-					const { quota: _reserved, ...metered } = batch;
-					return metered;
-				});
+				state.batches = this.reserveBatches(state, ids).batches;
 				return true;
 			});
 			// A journal that stopped parsing since it was read was moved aside: the turns it held are not reserved.

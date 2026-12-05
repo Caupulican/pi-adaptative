@@ -126,7 +126,7 @@ export async function runBoundedSubmissionCompletion<Parameters extends TSchema,
 			},
 			requestGuard: () => {
 				assertMayRequest();
-				usage.assertHealthy();
+				usage.assertDispatchHealthy();
 			},
 			providerResponseObserver: usage,
 		});

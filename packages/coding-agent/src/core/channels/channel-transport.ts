@@ -6,6 +6,7 @@
 
 import { statSync } from "node:fs";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import type { EffectFailureDisposition } from "../../kernel/outbox-machine.ts";
 import type { ChannelInboundHandler, ChannelStatusReporter } from "../gateways/channel-provider.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
@@ -143,7 +144,7 @@ export type ApiOutcome =
 			readonly unreadable?: Unreadable;
 	  }
 	| { readonly kind: "unreachable" }
-	| { readonly kind: "stopped" };
+	| { readonly kind: "stopped"; readonly unsent?: true };
 
 export type RefusedApiOutcome = Extract<ApiOutcome, { kind: "refused" }>;
 
@@ -169,7 +170,7 @@ export interface JsonApiCall {
 /** One call, bounded by `timeoutMs` and ended by `signal`. A refusal carries the HTTP status and any `Retry-After`. */
 export async function postJsonApi(call: JsonApiCall): Promise<ApiOutcome> {
 	const { signal, form, body } = call;
-	if (signal.aborted) return { kind: "stopped" };
+	if (signal.aborted) return { kind: "stopped", unsent: true };
 	const timeout = new AbortController();
 	const handle = call.timers.setTimeout(() => timeout.abort(), call.timeoutMs);
 	try {
@@ -259,6 +260,71 @@ export interface PacedSend {
 	readonly call: (signal: AbortSignal) => Promise<ApiOutcome>;
 	/** Why a final refusal sent nothing (or may have), in the provider's own words. */
 	readonly refusal: (outcome: RefusedApiOutcome) => string;
+	/** Optional provider-specific classification of refused outcomes before generic HTTP status fallback. */
+	readonly classifyRefusal?: (
+		outcome: RefusedApiOutcome,
+	) => { readonly certainty: EffectFailureDisposition; readonly permanent?: boolean } | undefined;
+	/** Optional per-attempt authorization check evaluated at entry and after every pacer/retry wait. */
+	readonly authorize?: () => boolean;
+}
+
+/**
+ * Error thrown by a channel send transport carrying whether delivery definitely did not happen (`"unsent"`)
+ * or may have reached the remote endpoint (`"unknown"`).
+ */
+export class ChannelSendError extends Error {
+	readonly certainty: EffectFailureDisposition;
+	readonly permanent?: boolean;
+
+	constructor(
+		message: string,
+		certainty: EffectFailureDisposition,
+		options?: ErrorOptions & { readonly permanent?: boolean },
+	) {
+		super(message, options);
+		this.name = "ChannelSendError";
+		this.certainty = certainty;
+		if (options?.permanent !== undefined) this.permanent = options.permanent;
+	}
+}
+
+/** Error thrown when `PacedSend.authorize` returns `false` or throws before a physical send attempt. */
+export class ChannelAuthorizationError extends ChannelSendError {
+	constructor(service: string, options?: ErrorOptions) {
+		const detail =
+			options?.cause !== undefined
+				? ` (${options.cause instanceof Error ? options.cause.message : String(options.cause)})`
+				: "";
+		super(`The ${service} channel send is no longer authorized${detail}; nothing was sent.`, "unsent", options);
+		this.name = "ChannelAuthorizationError";
+	}
+}
+
+/** Asserts that `authorize` permits sending on `service`, turning `false` or throws into proved-unsent `ChannelAuthorizationError`. */
+export function assertChannelSendAuthorized(service: string, authorize?: () => boolean): void {
+	if (!authorize) return;
+	let ok: boolean;
+	try {
+		ok = authorize();
+	} catch (cause) {
+		throw new ChannelAuthorizationError(service, { cause });
+	}
+	if (!ok) throw new ChannelAuthorizationError(service);
+}
+
+/** True only when a failed channel send is proved not to have left the host (`certainty === "unsent"`). */
+export function isChannelSendUnsent(error: unknown): boolean {
+	return error instanceof ChannelSendError && error.certainty === "unsent";
+}
+
+/** True only when a failed channel send is a permanent `"unsent"` refusal that retrying cannot cure. */
+export function isChannelSendPermanentUnsent(error: unknown): boolean {
+	return error instanceof ChannelSendError && error.certainty === "unsent" && error.permanent === true;
+}
+
+/** Classifies a failed channel send into `"unsent"` vs `"unknown"`, defaulting unknown errors to `"unknown"`. */
+export function channelSendDisposition(error: unknown): EffectFailureDisposition {
+	return isChannelSendUnsent(error) ? "unsent" : "unknown";
 }
 
 /**
@@ -267,18 +333,30 @@ export interface PacedSend {
  */
 export async function sendPaced(send: PacedSend): Promise<void> {
 	const { signal, service } = send;
-	if (!signal || signal.aborted) throw new Error(`The ${service} channel is not running; nothing was sent.`);
+	assertChannelSendAuthorized(service, send.authorize);
+	if (!signal || signal.aborted)
+		throw new ChannelSendError(`The ${service} channel is not running; nothing was sent.`, "unsent");
 	await send.pacer.wait(send.destination, signal);
+	if (signal.aborted)
+		throw new ChannelSendError(`The ${service} channel stopped before the reply was sent.`, "unsent");
+	assertChannelSendAuthorized(service, send.authorize);
 	for (let attempt = 1; ; attempt++) {
 		const outcome = await send.call(signal);
 		if (outcome.kind === "ok") {
 			send.pacer.sent(send.destination);
 			return;
 		}
-		if (outcome.kind === "stopped") throw new Error(`The ${service} channel stopped before the reply was sent.`);
+		if (outcome.kind === "stopped")
+			throw new ChannelSendError(
+				outcome.unsent
+					? `The ${service} channel stopped before the reply was sent.`
+					: `The ${service} channel stopped while sending; the reply may have been delivered.`,
+				outcome.unsent ? "unsent" : "unknown",
+			);
 		if (outcome.kind === "unreachable")
-			throw new Error(
+			throw new ChannelSendError(
 				`${service} did not confirm the reply (network error or timeout); it may have been delivered.`,
+				"unknown",
 			);
 		if (outcome.status === 429 && attempt < MAX_SEND_ATTEMPTS) {
 			harnessLog.warn("channels", "a channel send was rate limited; it is retried", {
@@ -287,10 +365,26 @@ export async function sendPaced(send: PacedSend): Promise<void> {
 				retryAfterMs: outcome.retryAfterMs ?? DEFAULT_RETRY_AFTER_MS,
 			});
 			await pause(send.timers, outcome.retryAfterMs ?? DEFAULT_RETRY_AFTER_MS, signal);
-			if (signal.aborted) throw new Error(`The ${service} channel stopped before the reply was sent.`);
+			if (signal.aborted)
+				throw new ChannelSendError(`The ${service} channel stopped before the reply was sent.`, "unsent");
+			assertChannelSendAuthorized(service, send.authorize);
 			continue;
 		}
-		throw new Error(send.refusal(outcome));
+		const classified =
+			send.classifyRefusal?.(outcome) ??
+			(outcome.status === 429
+				? { certainty: "unsent" as const, permanent: false }
+				: outcome.unreadable === undefined &&
+						outcome.status >= 400 &&
+						outcome.status < 500 &&
+						outcome.status !== 408
+					? { certainty: "unsent" as const, permanent: true }
+					: { certainty: "unknown" as const });
+		throw new ChannelSendError(
+			send.refusal(outcome),
+			classified.certainty,
+			classified.permanent !== undefined ? { permanent: classified.permanent } : undefined,
+		);
 	}
 }
 

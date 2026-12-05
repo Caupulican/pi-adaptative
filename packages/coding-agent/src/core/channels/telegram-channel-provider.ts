@@ -26,6 +26,7 @@ import {
 	type Backoff,
 	backoffDelay,
 	boundedRetryAfterMs,
+	ChannelSendError,
 	ChannelTransport,
 	type ConnectionReport,
 	DEFAULT_RETRY_AFTER_MS,
@@ -205,13 +206,16 @@ export class TelegramChannelProvider extends ChannelTransport implements Channel
 	async send(message: ChannelMessage): Promise<void> {
 		const chatId = message.address;
 		if (typeof chatId !== "string" || !/^-?\d{1,20}$/.test(chatId))
-			throw new Error("A Telegram reply needs the chat id its conversation came from.");
+			throw new ChannelSendError("A Telegram reply needs the chat id its conversation came from.", "unsent", {
+				permanent: true,
+			});
 		await sendPaced({
 			service: "Telegram",
 			destination: chatId,
 			signal: this.signal,
 			timers: this.timers,
 			pacer: this.pacer,
+			authorize: message.authorize,
 			call: (signal) => {
 				const keyboard = inlineKeyboard(message.choices);
 				const body = { chat_id: chatId, text: message.text, ...(keyboard ? { reply_markup: keyboard } : {}) };

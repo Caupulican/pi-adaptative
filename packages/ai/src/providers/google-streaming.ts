@@ -37,10 +37,14 @@ import {
 } from "./google-usage.ts";
 import {
 	applyProviderPayloadHook,
+	assertProviderTransportAuthorized,
 	completeAssistantStream,
 	createAssistantMessage,
 	executeWithAuthRecovery,
 	finishTextOrThinkingBlock,
+	markProviderTransportPreWire,
+	prepareProviderWireSend,
+	propagateProviderTransportGuard,
 	terminateAssistantStreamWithError,
 } from "./provider-runtime.ts";
 import { buildBaseOptions } from "./simple-options.ts";
@@ -68,6 +72,35 @@ export interface GoogleGenAiOptions extends StreamOptions {
 	};
 }
 
+function wrapGoogleGenAiWireSend<TClient extends GoogleGenAiClient>(
+	client: TClient,
+	options: GoogleGenAiOptions | undefined,
+): TClient {
+	const apiClient = (
+		client as unknown as {
+			apiClient?: {
+				apiCall?: (
+					url: string,
+					requestInit: RequestInit,
+					retryOptions?: Record<string, unknown>,
+					timeout?: number,
+					abortSignal?: AbortSignal,
+				) => Promise<Response>;
+			};
+		}
+	).apiClient;
+	const baseApiCall = apiClient?.apiCall;
+	if (!apiClient || typeof baseApiCall !== "function") return client;
+	apiClient.apiCall = (url, requestInit, retryOptions, timeout, abortSignal) => {
+		abortSignal?.throwIfAborted();
+		requestInit.signal?.throwIfAborted();
+		prepareProviderWireSend(options);
+		const singleAttemptRetry = retryOptions ? { ...retryOptions, attempts: 1 } : retryOptions;
+		return baseApiCall.call(apiClient, url, requestInit, singleAttemptRetry, timeout, abortSignal);
+	};
+	return client;
+}
+
 export function streamGoogleGenAi<TApi extends GoogleApiType>(
 	model: Model<TApi>,
 	context: Context,
@@ -75,27 +108,38 @@ export function streamGoogleGenAi<TApi extends GoogleApiType>(
 	createClient: () => GoogleGenAiClient,
 	usageAccounting: GoogleUsageAccounting = GEMINI_API_USAGE_ACCOUNTING,
 ): AssistantMessageEventStream {
+	markProviderTransportPreWire(options);
 	const stream = new AssistantMessageEventStream();
+	const createGuardedClient = (): GoogleGenAiClient => {
+		const created = createClient();
+		return model.api === "google-antigravity" ? created : wrapGoogleGenAiWireSend(created, options);
+	};
 
 	(async () => {
 		const output = createAssistantMessage(model);
 
 		try {
-			let client = createClient();
+			let client = createGuardedClient();
 			const params = await applyProviderPayloadHook(
 				buildGoogleGenerateContentParameters(model, context, options),
 				model,
 				options?.onPayload,
 			);
-			const googleStream = await executeWithAuthRecovery(model.provider, options, async (replacementKey) => {
-				if (replacementKey) {
-					if (options) {
-						options.apiKey = replacementKey;
+			const googleStream = await executeWithAuthRecovery(
+				model.provider,
+				options,
+				async (replacementKey) => {
+					if (replacementKey) {
+						if (options) {
+							options.apiKey = replacementKey;
+						}
+						client = createGuardedClient();
 					}
-					client = createClient();
-				}
-				return client.models.generateContentStream(params);
-			});
+					if (model.api !== "google-antigravity") assertProviderTransportAuthorized(options);
+					return client.models.generateContentStream(params);
+				},
+				{ preserveTransportWireState: true },
+			);
 			const toolNameMap = createToolNameMap(context.tools ?? []);
 
 			stream.push({ type: "start", partial: output });
@@ -218,6 +262,7 @@ export function streamGoogleGenAi<TApi extends GoogleApiType>(
 			terminateAssistantStreamWithError(stream, output, options?.signal, error, {
 				formatError: (caught) => formatProviderError(normalizeProviderError(caught)),
 				scratchFields: ["index"],
+				requestOptions: options,
 			});
 		}
 	})();
@@ -314,22 +359,22 @@ export function buildGoogleSimpleOptions<TApi extends GoogleApiType>(
 ): GoogleGenAiOptions {
 	const base = buildBaseOptions(model, options, apiKey);
 	if (options?.reasoning === "off" || (!options?.reasoning && !model.defaultThinkingLevel)) {
-		return { ...base, thinking: { enabled: false } };
+		return propagateProviderTransportGuard(options, { ...base, thinking: { enabled: false } });
 	}
 
 	const clampedReasoning = resolveModelThinkingLevel(model, options?.reasoning);
 	if (clampedReasoning === "off") {
-		return { ...base, thinking: { enabled: false } };
+		return propagateProviderTransportGuard(options, { ...base, thinking: { enabled: false } });
 	}
 	const effort = clampedReasoning as GoogleThinkingEffort;
 	const thinkingConfig = resolveGoogleThinkingConfig(model.id, effort, options?.thinkingBudgets);
 
-	return {
+	return propagateProviderTransportGuard(options, {
 		...base,
 		thinking: {
 			enabled: true,
 			...(thinkingConfig.thinkingLevel !== undefined ? { level: thinkingConfig.thinkingLevel } : {}),
 			...(thinkingConfig.thinkingBudget !== undefined ? { budgetTokens: thinkingConfig.thinkingBudget } : {}),
 		},
-	};
+	});
 }

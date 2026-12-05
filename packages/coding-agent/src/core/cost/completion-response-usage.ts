@@ -35,6 +35,7 @@ export class CompletionUsagePending extends RequestSpendRefusal {
 export interface CompletionAccountingSettlement {
 	readonly error?: CompletionAccountingError;
 	readonly measuredCostUsd?: number;
+	readonly undispatched?: boolean;
 }
 
 /** Physical response ownership, independent of whether the caller has a monetary budget. */
@@ -47,6 +48,7 @@ export class CompletionResponseUsage implements ProviderResponseObserver {
 	private readonly maxResponses: number;
 	private responses = 0;
 	private readonly pending = new Set<string>();
+	private readonly deferredCancellations = new Set<string>();
 	private released = false;
 	private admitting = false;
 	private failure: unknown;
@@ -78,14 +80,32 @@ export class CompletionResponseUsage implements ProviderResponseObserver {
 		if (this.admitting) throw new RequestSpendRefusal("Completion request admission is already in progress.");
 	}
 
+	private releaseLeaseIfIdle(): void {
+		if (this.released && this.pending.size === 0 && !this.admitting && this.deferredCancellations.size === 0) {
+			this.lease.release();
+		}
+	}
+
+	retireDeferredUndispatched(receiptId: string): void {
+		if (!this.deferredCancellations.delete(receiptId)) return;
+		try {
+			this.lease.cancelUndispatchedRequest(receiptId);
+		} catch (cancelError) {
+			this.failure ??= new CompletionAccountingError(cancelError);
+		} finally {
+			this.releaseLeaseIfIdle();
+		}
+	}
+
 	begin(
 		model: Model<Api>,
 		signal?: AbortSignal,
-		onSettlement?: (settlement: CompletionAccountingSettlement) => void,
+		onSettlement?: (settlement: CompletionAccountingSettlement) => boolean | undefined,
 		summaryAccounting?: {
 			receiptId: string;
 			observedAtMs(): number | undefined;
 			admitPhysical(): void;
+			markUndispatched?(): void;
 			/**
 			 * Whether the summary's spend is metered (API): only then is its daily dollar limit, and so a declared price, needed.
 			 * Absent: it is.
@@ -144,9 +164,11 @@ export class CompletionResponseUsage implements ProviderResponseObserver {
 			throw error;
 		} finally {
 			this.admitting = false;
-			if (this.released && this.pending.size === 0) this.lease.release();
+			this.releaseLeaseIfIdle();
 		}
 		const attempt = ++this.responses;
+		let preWireSeen = false;
+		let wireSent = false;
 		const failed = (error: unknown, measuredCostUsd?: number): void => {
 			const accountingError = new CompletionAccountingError(error);
 			this.spending?.fail("Completion usage could not be measured and retained; further spending is suspended.");
@@ -161,7 +183,48 @@ export class CompletionResponseUsage implements ProviderResponseObserver {
 		const finish = (): void => {
 			this.pending.delete(receiptId);
 			this.spending?.endRequest(receiptId);
-			if (this.released && this.pending.size === 0) this.lease.release();
+			this.releaseLeaseIfIdle();
+		};
+		const retireUndispatched = (): boolean => {
+			if (!preWireSeen || wireSent) return false;
+			if (summaryAccounting !== undefined) {
+				let committed = false;
+				try {
+					committed = onSettlement?.({ undispatched: true }) !== false;
+				} catch {
+					committed = false;
+				}
+				if (!committed) {
+					try {
+						summaryAccounting.markUndispatched?.();
+					} catch {
+						/* Keep the reservation for dead-owner reconciliation if marking the sidecar fails. */
+					}
+					this.deferredCancellations.add(receiptId);
+					this.failure ??= new CompletionAccountingError(
+						"Summary accounting settlement is pending storage retry.",
+					);
+					return true;
+				}
+				try {
+					this.lease.cancelUndispatchedRequest(receiptId);
+				} catch (cancelError) {
+					this.failure ??= new CompletionAccountingError(cancelError);
+				}
+				return true;
+			}
+			try {
+				this.lease.cancelUndispatchedRequest(receiptId);
+			} catch (cancelError) {
+				failed(cancelError);
+				return true;
+			}
+			try {
+				onSettlement?.({ undispatched: true });
+			} catch {
+				/* Accounting observation cannot interrupt settlement. */
+			}
+			return true;
 		};
 		return {
 			complete: (message) => {
@@ -169,6 +232,14 @@ export class CompletionResponseUsage implements ProviderResponseObserver {
 				let measuredCostUsd: number | undefined;
 				try {
 					const usage = validateProviderUsage(message.usage);
+					if (
+						usage.totalTokens === 0 &&
+						usage.cost.total === 0 &&
+						(message.stopReason === "aborted" || message.stopReason === "error") &&
+						retireUndispatched()
+					) {
+						return;
+					}
 					this.spending?.record(receiptId, usage.cost.total, usage.totalTokens);
 					if (usage.totalTokens === 0 && usage.cost.total === 0)
 						throw new Error("The provider ended without reporting measured usage.");
@@ -209,10 +280,26 @@ export class CompletionResponseUsage implements ProviderResponseObserver {
 			},
 			failed: (error) => {
 				if (!this.pending.has(receiptId)) return;
+				if (retireUndispatched()) {
+					finish();
+					return;
+				}
 				failed(error);
 				finish();
 			},
+			markPreWire: () => {
+				preWireSeen = true;
+			},
+			markWireSent: () => {
+				wireSent = true;
+			},
 		};
+	}
+
+	assertNoFailure(): void {
+		if (this.failure !== undefined) throw this.failure;
+		this.spending?.assertNoFailure();
+		if (this.released) throw new RequestSpendRefusal("Completion response allowance is closed or exhausted.");
 	}
 
 	assertHealthy(): void {
@@ -225,7 +312,7 @@ export class CompletionResponseUsage implements ProviderResponseObserver {
 	release(): void {
 		if (this.released) return;
 		this.released = true;
-		if (this.pending.size === 0 && !this.admitting) this.lease.release();
+		if (this.pending.size === 0 && !this.admitting && this.deferredCancellations.size === 0) this.lease.release();
 		else for (const id of this.pending) this.owner.reportUnresolvedRequest(id);
 	}
 }

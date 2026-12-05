@@ -62,6 +62,7 @@ import {
 import { assertObjectiveRouteOwner } from "./dispatch-request-fields.ts";
 import { dispatchForStorage } from "./dispatch-storage.ts";
 import type { OrchestrationEventStore } from "./event-store.ts";
+import { OrchestrationConcurrencyError } from "./event-store-errors.ts";
 import { type GoalObjectiveSource, goalObjectiveReconciliationEvent } from "./goal-objective-reconciliation.ts";
 import { ModelTransferRuntime } from "./model-transfer-runtime.ts";
 import { assertNotificationCapacity } from "./notification-eviction.ts";
@@ -211,11 +212,7 @@ export class DurableTaskRuntime {
 		});
 	}
 
-	/**
-	 * The current projection as one immutable value shared by every reader. A later event yields a
-	 * new object, so holding a snapshot across appends is safe and its identity is a valid memo key
-	 * for derived indexes. Cloning it per read cost a third of a delegation-heavy session's host CPU.
-	 */
+	/** The shared immutable projection. Its object identity is a valid memo key across appends. */
 	getSnapshot(lockOptions?: Readonly<AtomicFileLockOptions>): TaskRuntimeProjection {
 		this.refresh(lockOptions);
 		return this.state;
@@ -453,8 +450,9 @@ export class DurableTaskRuntime {
 		input: CreateTaskInput,
 		dispatch: OrchestrationDispatchRequest,
 		grantId?: string,
+		expectedLastOrdinal?: number,
 	): PreparedTaskAttempt {
-		this.refresh();
+		this.refresh(undefined, expectedLastOrdinal);
 		const { task, objectiveState } = this.buildTask(input);
 		const taskState: TaskRuntimeState = { task, attemptIds: [] };
 		const normalizedDispatch = this.storedDispatchForTask(taskState, dispatch);
@@ -483,14 +481,16 @@ export class DurableTaskRuntime {
 			undefined,
 			() => assertWorkerReceiptAdmission(dispatch.receiptOrigin),
 		);
-		return {
-			task: structuredClone(this.state.tasks[task.taskId]!.task),
-			attempt: structuredClone(this.state.attempts[attemptId]!),
-		};
+		return structuredClone({ task: this.state.tasks[task.taskId]!.task, attempt: this.state.attempts[attemptId]! });
 	}
 
-	queueAttempt(taskId: string, dispatch: OrchestrationDispatchRequest, grantId?: string): AttemptRuntimeState {
-		this.refresh();
+	queueAttempt(
+		taskId: string,
+		dispatch: OrchestrationDispatchRequest,
+		grantId?: string,
+		expectedLastOrdinal?: number,
+	): AttemptRuntimeState {
+		this.refresh(undefined, expectedLastOrdinal);
 		const task = this.requireDispatchableTask(taskId);
 		const pendingApproval = pendingApprovalForTask(this.state, taskId);
 		if (pendingApproval) {
@@ -1477,10 +1477,12 @@ export class DurableTaskRuntime {
 		this.compactCurrentProjection(undefined, true);
 	}
 
-	private refresh(lockOptions?: Readonly<AtomicFileLockOptions>): void {
+	private refresh(lockOptions?: Readonly<AtomicFileLockOptions>, expectedLastOrdinal?: number): void {
 		if (this.hostTransactionActive)
 			throw new DurableTaskRuntimeError("Cannot refresh or re-enter a borrowed host event transaction.");
 		this.state = deepFreeze(readTaskRuntimeProjection(this.store, this.state));
+		if (expectedLastOrdinal !== undefined && expectedLastOrdinal !== this.state.lastOrdinal)
+			throw new OrchestrationConcurrencyError(expectedLastOrdinal, this.state.lastOrdinal);
 		this.compactCurrentProjection(lockOptions);
 	}
 
@@ -1505,9 +1507,7 @@ export class DurableTaskRuntime {
 			this.state = deepFreeze(admittedProjection);
 			return;
 		}
-		// Exact idempotent replay can return an older event after another writer committed a
-		// contiguous suffix. Adopt through readAfter so no intervening ordinal is skipped. Test stores
-		// that do not execute append admission still fall back to reducing their returned next event.
+		// Adopt the stored suffix before reducing a returned event, so a replay cannot skip ordinals.
 		if (event.ordinal > this.state.lastOrdinal) this.refresh(lockOptions);
 		if (event.ordinal > this.state.lastOrdinal) this.state = deepFreeze(reduceOrchestrationEvent(this.state, event));
 	}

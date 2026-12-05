@@ -85,6 +85,7 @@ async function givePhoneCommand(
 				item.state = "finished";
 				item.settledAt = now();
 				item.reply = reply;
+				delete item.claimedBy;
 			}
 		});
 	if (command.projectBound && realPathIdentity(command.cwd) !== realPathIdentity(entry.cwd)) {
@@ -233,6 +234,7 @@ async function givePhoneCommand(
 				return false;
 			item.state = "running";
 			item.anchor = anchor;
+			delete item.claimedBy;
 			item.spend ??= { reserved: ownerDollarsApply(allowance) ? policy.ownerMaxUsdPerTurn : 0, usd: 0 };
 			return true;
 		}).result;

@@ -15,13 +15,21 @@ type DynamicImport = (specifier: string) => Promise<unknown>;
 const dynamicImport: DynamicImport = (specifier) => import(specifier);
 const NODE_OS_SPECIFIER = "node:" + "os";
 
-if (typeof process !== "undefined" && (process.versions?.node || process.versions?.bun)) {
+if (typeof process !== "undefined" && (process.versions?.node || process.versions?.bun))
 	dynamicImport(NODE_OS_SPECIFIER).then((m) => {
 		_os = m as typeof NodeOs;
 	});
-}
 
 import { isModelServiceTierAdvertised } from "../model-capabilities.ts";
+import {
+	assertProviderTransportAuthorized,
+	isProviderRequestGuardError,
+	markProviderTransportPreWire,
+	noteRecoveredProviderApiKey,
+	probeProviderTransportAuthorityRefusal,
+	propagateProviderTransportGuard,
+	RequestAuthorityRefusedError,
+} from "../provider-request-guard.ts";
 import { registerSessionResourceCleanup } from "../session-resources.ts";
 import {
 	measureToolSchemaDisclosureRequest,
@@ -67,7 +75,7 @@ import {
 	type OpenAIResponsesStreamOptions,
 	processResponsesStream,
 } from "./openai-responses-shared.ts";
-import { buildClampedSimpleOptions } from "./provider-runtime.ts";
+import { buildClampedSimpleOptions, prepareProviderWireSend } from "./provider-runtime.ts";
 
 // ============================================================================
 // Configuration
@@ -367,14 +375,7 @@ async function* withCodexRateLimitEvents(
 	}
 }
 
-/**
- * Observability only — records which transport actually carried this request and whether the
- * WebSocket `previous_response_id` delta continuation engaged, never what was merely configured
- * (`transport: "auto"` resolves silently and tells a caller nothing about what happened). This
- * never influences transport selection; it only reports the decision already made above. Read
- * from `AssistantMessage.diagnostics` — the same channel `provider_transport_failure` already
- * uses for the failure side of this same decision — never a parallel logging path.
- */
+/** Records transport and WebSocket delta decisions on `AssistantMessage.diagnostics` without influencing routing. */
 function appendProviderTransportDiagnostic(
 	output: AssistantMessage,
 	details: {
@@ -397,6 +398,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 	context: Context,
 	options?: OpenAICodexResponsesOptions,
 ): AssistantMessageEventStream => {
+	markProviderTransportPreWire(options);
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {
@@ -418,6 +420,10 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			timestamp: Date.now(),
 		};
 
+		let wireSent = false;
+		const markWireSent = () => {
+			wireSent = true;
+		};
 		try {
 			// A tool reload during the request must not change the definitions returned by its search.
 			context = {
@@ -430,9 +436,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				})),
 			};
 			const apiKey = options?.apiKey;
-			if (!apiKey) {
-				throw new Error(`No API key for provider: ${model.provider}`);
-			}
+			if (!apiKey) throw new Error(`No API key for provider: ${model.provider}`);
 			const requestStartedAt = Date.now();
 
 			const accountId = requireOpenAICodexAccountId(apiKey);
@@ -445,16 +449,17 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				const nextBody = await options.onPayload(body, model);
 				if (nextBody !== undefined) body = nextBody as RequestBody;
 			}
-			// Host payload hooks remain usable; entitlement, handshake routing and pricing follow
-			// the final control fields rather than the pre-hook options.
+			assertProviderTransportAuthorized(options);
+			// Entitlement, handshake routing, and pricing follow the post-hook framing.
 			const framing = body ?? { model: model.id, service_tier: options?.serviceTier };
 			if (
 				framing.service_tier === "ultrafast" &&
 				(framing.model !== model.id || !isModelServiceTierAdvertised(model, "ultrafast"))
-			) {
+			)
 				throw new Error(`The model catalog does not advertise ultrafast for ${framing.model}.`);
-			}
-			const effectiveOptions = body ? { ...options, serviceTier: body.service_tier } : options;
+			const effectiveOptions = body
+				? propagateProviderTransportGuard(options, { ...options, serviceTier: body.service_tier })
+				: options;
 			const routingHint = `model=${framing.model}${
 				framing.service_tier && framing.service_tier !== "default" ? `;tier=${framing.service_tier}` : ""
 			}`;
@@ -483,10 +488,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				routingHint,
 			);
 			let bodyJson: string | undefined;
-			const serializeBody = (): string => {
-				bodyJson ??= JSON.stringify(getBody());
-				return bodyJson;
-			};
+			const serializeBody = (): string => (bodyJson ??= JSON.stringify(getBody()));
 			const idleTimeoutMs = normalizeTimeoutMs(options?.timeoutMs);
 			const websocketConnectTimeoutMs = normalizeTimeoutMs(options?.websocketConnectTimeoutMs);
 			const transport = options?.transport || "auto";
@@ -498,6 +500,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				return options.onAuthRejection({ providerId: model.provider, status: 401, attempt: authRecoveryAttempt });
 			};
 			const adoptRecoveredCredential = (replacementKey: string): void => {
+				noteRecoveredProviderApiKey(options, replacementKey);
 				const replacementAccountId = requireOpenAICodexAccountId(replacementKey);
 				const replacementCredentialHeaders = options?.credentialHeadersFor?.(replacementKey);
 				websocketHeaders = buildWebSocketHeaders(
@@ -521,9 +524,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				);
 			};
 			const websocketDisabledForSession = transport !== "sse" && isWebSocketSseFallbackActive(cacheSessionId);
-			if (websocketDisabledForSession) {
-				recordWebSocketSseFallback(cacheSessionId);
-			}
+			if (websocketDisabledForSession) recordWebSocketSseFallback(cacheSessionId);
 
 			if (transport !== "sse" && !websocketDisabledForSession) {
 				let websocketStarted = false;
@@ -532,6 +533,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				let transientRejectionRetries = 0;
 				try {
 					while (true) {
+						assertProviderTransportAuthorized(options);
 						websocketStarted = false;
 						try {
 							await processWebSocketStream(
@@ -553,6 +555,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 								websocketConnectTimeoutMs,
 								cacheSessionId,
 								effectiveOptions,
+								markWireSent,
 							);
 							break;
 						} catch (error) {
@@ -582,11 +585,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 								websocketConnectionLimitRetries++;
 								continue;
 							}
-							// A transient rejection before any output is retried here, inside the same host
-							// retry budget the SSE path honors, with the same backoff: the socket and the
-							// continuation are kept across it, so the retry is one delta. Surfacing it as a failed
-							// turn cost the model a round trip and the host its slower turn-level recovery for a
-							// momentary overload; that recovery still owns whatever survives this budget.
+							// Retry transient rejections before output on the active socket before falling back.
 							if (
 								!options?.signal?.aborted &&
 								transientRejectionRetries < (options?.maxRetries ?? DEFAULT_MAX_RETRIES) &&
@@ -618,10 +617,8 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					stream.end();
 					return;
 				} catch (error) {
-					const aborted = options?.signal?.aborted;
-					if (aborted || isCodexResponseRejection(error)) {
+					if (options?.signal?.aborted || isCodexResponseRejection(error) || isProviderRequestGuardError(error))
 						throw error;
-					}
 					appendAssistantMessageDiagnostic(
 						output,
 						createAssistantMessageDiagnostic("provider_transport_failure", error, {
@@ -634,9 +631,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					);
 					recordWebSocketFailure(cacheSessionId, error);
 					markCodexRouteRetrySse(cacheSessionId);
-					if (websocketStarted) {
-						throw error;
-					}
+					if (websocketStarted) throw error;
 					recordWebSocketSseFallback(cacheSessionId);
 				}
 			}
@@ -647,15 +642,15 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			const maxRetries = options?.maxRetries ?? DEFAULT_MAX_RETRIES;
 
 			for (let attempt = 0; attempt <= maxRetries; ) {
-				if (options?.signal?.aborted) {
-					throw new Error("Request was aborted");
-				}
+				if (options?.signal?.aborted) throw new Error("Request was aborted");
+				const serializedBody = serializeBody();
+				prepareProviderWireSend(options, markWireSent);
 
 				try {
 					response = await fetch(resolveCodexUrl(model.baseUrl), {
 						method: "POST",
 						headers: sseHeaders,
-						body: serializeBody(),
+						body: serializedBody,
 						signal: options?.signal,
 					});
 					await options?.onResponse?.(
@@ -663,10 +658,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 						model,
 					);
 
-					if (response.ok) {
-						break;
-					}
-
+					if (response.ok) break;
 					if (response.status === 401) {
 						const replacementKey = await recoverRejectedCredential();
 						if (replacementKey) {
@@ -674,16 +666,15 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 							continue;
 						}
 					}
-
 					const errorText = await response.text();
 					if (attempt < maxRetries && isRetryableError(response.status, errorText)) {
 						const retryAfterDelayMs = getRetryAfterDelayMs(response.headers);
-						const delayMs =
+						await abortableSleep(
 							retryAfterDelayMs === undefined
 								? BASE_DELAY_MS * 2 ** attempt
-								: validateRetryDelayMs(retryAfterDelayMs, options);
-
-						await abortableSleep(delayMs, options?.signal);
+								: validateRetryDelayMs(retryAfterDelayMs, options),
+							options?.signal,
+						);
 						attempt++;
 						continue;
 					}
@@ -697,11 +688,8 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					throw new CodexFinalHttpError(info.friendlyMessage || info.message);
 				} catch (error) {
 					if (error instanceof CodexFinalHttpError) throw error;
-					if (error instanceof Error) {
-						if (error.name === "AbortError" || error.message === "Request was aborted") {
-							throw new Error("Request was aborted");
-						}
-					}
+					if (error instanceof Error && (error.name === "AbortError" || error.message === "Request was aborted"))
+						throw new Error("Request was aborted");
 					lastError = error instanceof Error ? error : new Error(String(error));
 					// Network errors are retryable unless the thrown message is a terminal quota/usage limit.
 					if (
@@ -709,8 +697,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 						!(lastError instanceof RetryDelayExceededError) &&
 						!isTerminalRateLimitError(lastError.message)
 					) {
-						const delayMs = BASE_DELAY_MS * 2 ** attempt;
-						await abortableSleep(delayMs, options?.signal);
+						await abortableSleep(BASE_DELAY_MS * 2 ** attempt, options?.signal);
 						attempt++;
 						continue;
 					}
@@ -718,13 +705,8 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				}
 			}
 
-			if (!response?.ok) {
-				throw lastError ?? new Error("Failed after retries");
-			}
-
-			if (!response.body) {
-				throw new Error("No response body");
-			}
+			if (!response?.ok) throw lastError ?? new Error("Failed after retries");
+			if (!response.body) throw new Error("No response body");
 
 			appendCodexSubscriptionRateLimitDiagnostics(output, response.headers);
 			appendProviderTransportDiagnostic(output, {
@@ -744,12 +726,24 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			stream.push({ type: "done", reason: output.stopReason as "stop" | "length" | "toolUse", message: output });
 			stream.end();
 		} catch (error) {
-			for (const block of output.content) {
-				// partialJson is only a streaming scratch buffer; never persist it.
-				delete (block as { partialJson?: string }).partialJson;
-			}
-			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = formatProviderError(normalizeProviderError(error));
+			for (const block of output.content) delete (block as { partialJson?: string }).partialJson;
+			const refused = error instanceof RequestAuthorityRefusedError;
+			const authRefusal = wireSent
+				? undefined
+				: refused
+					? error
+					: options?.signal?.aborted
+						? probeProviderTransportAuthorityRefusal(options)
+						: undefined;
+			output.stopReason = options?.signal?.aborted || refused || authRefusal !== undefined ? "aborted" : "error";
+			output.errorMessage =
+				authRefusal !== undefined
+					? authRefusal.message
+					: refused
+						? error.message
+						: formatProviderError(normalizeProviderError(error));
+			if (authRefusal !== undefined)
+				appendAssistantMessageDiagnostic(output, { type: "authority_refused", timestamp: Date.now() });
 			if (error instanceof CodexApiError && error.misalignment) {
 				// The host offers to continue with the steer, and only once the user has read the explanation.
 				output.diagnostics = [
@@ -773,10 +767,11 @@ export const streamSimpleOpenAICodexResponses: StreamFunction<"openai-codex-resp
 	const { base, clampedReasoning } = buildClampedSimpleOptions(model, options);
 	const reasoningEffort = clampedReasoning === "off" ? "none" : clampedReasoning;
 
-	return streamOpenAICodexResponses(model, context, {
-		...base,
-		reasoningEffort,
-	} satisfies OpenAICodexResponsesOptions);
+	return streamOpenAICodexResponses(
+		model,
+		context,
+		propagateProviderTransportGuard(options, { ...base, reasoningEffort } satisfies OpenAICodexResponsesOptions),
+	);
 };
 
 // ============================================================================
@@ -2297,6 +2292,7 @@ async function processWebSocketStream(
 	websocketConnectTimeoutMs: number | undefined,
 	cacheSessionId: string | undefined,
 	options?: OpenAICodexResponsesOptions,
+	onWireSend?: () => void,
 ): Promise<void> {
 	const toolNameMap = createOpenAIResponsesToolNameMap(context.tools ?? []);
 	const { socket, entry, reused, release } = await acquireWebSocket(
@@ -2354,7 +2350,9 @@ async function processWebSocketStream(
 		}
 	}
 	try {
-		socket.send(JSON.stringify({ type: "response.create", ...wireRequestBody }));
+		const frame = JSON.stringify({ type: "response.create", ...wireRequestBody });
+		prepareProviderWireSend(options, onWireSend);
+		socket.send(frame);
 		await processResponsesStream(
 			startWebSocketOutputOnFirstEvent(
 				mapCodexEvents(withCodexRateLimitEvents(parseWebSocket(socket, options?.signal, idleTimeoutMs), output)),
@@ -2384,13 +2382,11 @@ async function processWebSocketStream(
 			};
 		}
 	} catch (error) {
-		// A response-level rejection -- the server overloaded, a rate limit, a failed response -- on a
-		// socket that is still open created no response and invalidated nothing: the last successful
-		// response remains the continuation anchor, so the retry sends only the delta again. Dropping
-		// the continuation here made every retry after such a rejection re-send the whole conversation
-		// and re-prefill the provider's cache from zero (a live 24k-token prompt, cacheRead 0). A
-		// transport failure, an unusable socket, or a continuation the server no longer has still
-		// resets both; the missing-continuation replay below handles the last case.
+		if (isProviderRequestGuardError(error)) {
+			keepConnection = isWebSocketReusable(socket);
+			throw error;
+		}
+		// Keep open socket continuations intact on server rejections so retries send only deltas.
 		const rejectedOnLiveSocket =
 			isCodexResponseRejection(error) &&
 			!isPreviousResponseNotFoundError(error) &&

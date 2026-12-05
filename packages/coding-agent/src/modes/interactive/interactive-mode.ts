@@ -85,6 +85,7 @@ import { AuthDialogsController } from "./auth-dialogs-controller.ts";
 import { AutoLearnController, type AutoLearnState } from "./auto-learn-controller.ts";
 import * as autocompleteProvider from "./autocomplete-provider.ts";
 import * as autonomyCommands from "./autonomy-commands.ts";
+import { bindBotChatEscape } from "./bot-chat-escape.ts";
 import { BotTeamChatController } from "./bot-team-chat-controller.ts";
 import type * as compactionQueue from "./compaction-queue.ts";
 import { ActionTranscriptComponent } from "./components/action-transcript.ts";
@@ -582,6 +583,7 @@ export class InteractiveMode {
 				this.extensionUiHost.showExtensionEditor(title, prefill, { exactText: true }),
 			openSelectorModal: () => this.showBotTeamSelector(),
 			onActiveTargetChanged: () => {
+				this.lastEscapeTime = 0;
 				this.activityLane?.setRootChatActive(this.botTeamChat.isRootChatActive());
 				this.historyPager?.cancel();
 				this.defaultEditor.setPlaceholder(this.editorPlaceholder());
@@ -594,7 +596,6 @@ export class InteractiveMode {
 			ui: this.ui,
 			footer: this.footer,
 			footerDataProvider: this.footerDataProvider,
-			defaultEditor: this.defaultEditor,
 			statusContainer: this.statusContainer,
 			chatContainer: this.chatContainer,
 			activityLane: this.activityLane,
@@ -799,7 +800,7 @@ export class InteractiveMode {
 	private startInteractiveSurface(): void {
 		this.layout.mount();
 		this.ui.setFocus(this.editor);
-		this.setupKeyHandlers();
+		keyHandlers.setupKeyHandlers(this.keyHandlersHost());
 		this.setupEditorSubmitHandler();
 		this.ui.start();
 		this.isInitialized = true;
@@ -1540,14 +1541,11 @@ export class InteractiveMode {
 	// Key Handlers
 	// =========================================================================
 
-	private setupKeyHandlers(): void {
-		keyHandlers.setupKeyHandlers(this.keyHandlersHost());
-	}
-
 	private keyHandlersHost(): keyHandlers.KeyHandlersHost {
 		const self = this;
 		return {
 			defaultEditor: this.defaultEditor,
+			...bindBotChatEscape(() => this.session, this.botTeamChat, this.presentationHost()),
 			ui: this.ui,
 			get editor() {
 				return self.editor;
@@ -2575,7 +2573,6 @@ export class InteractiveMode {
 			chatContainer: this.chatContainer,
 			statusContainer: this.statusContainer,
 			editor: this.editor,
-			defaultEditor: this.defaultEditor,
 			footer: this.footer,
 			extensionUiHost: this.extensionUiHost,
 			keybindings: this.keybindings,

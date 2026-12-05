@@ -39,6 +39,7 @@ function withSessionState(view: PersistentBotView, state: BotSessionState | unde
 	if (state === undefined || view.state === "retired") return view;
 	if (state === "running" && view.state !== "running") return { ...view, state };
 	if (state === "queued" && view.state !== "running" && view.state !== "queued") return { ...view, state };
+	if (state === "idle" && view.state === "awaiting_parent") return { ...view, state: "idle" };
 	return view;
 }
 

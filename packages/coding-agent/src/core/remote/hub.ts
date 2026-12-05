@@ -45,6 +45,11 @@ const PING_EVERY_MS = 20_000;
 const SILENCE_MS = 60_000;
 const MAX_QUEUED_BYTES = 1024 * 1024;
 
+/** The hub rejected the frame before calling the socket write. */
+export class RemotePreWriteError extends Error {
+	override name = "RemotePreWriteError";
+}
+
 export interface RemoteHubEvents {
 	/**
 	 * A machine's answer to a message this hub sent; `machine` is its name, `id` the message's id. `final` is false for an
@@ -170,13 +175,16 @@ export class RemoteHub {
 	 */
 	send(name: string, text: string, id: string = randomUUID()): string {
 		const entry = this.byName(name);
-		if (!entry) throw new Error(`${name} is not connected.`);
+		if (!entry || entry.socket.destroyed || !entry.socket.writable)
+			throw new RemotePreWriteError(`${name} is not connected.`);
 		if (text.length === 0 || text.length > MAX_MESSAGE_CHARS)
-			throw new Error(`A message to ${name} is 1 to ${MAX_MESSAGE_CHARS} characters.`);
+			throw new RemotePreWriteError(`A message to ${name} is 1 to ${MAX_MESSAGE_CHARS} characters.`);
 		if (entry.socket.writableLength > MAX_QUEUED_BYTES)
-			throw new Error(`${name} is not keeping up; try again later.`);
+			throw new RemotePreWriteError(`${name} is not keeping up; try again later.`);
 		if (!this.write(entry, { t: "msg", id, text }))
-			throw new Error(`The message to ${name} is too long for the link once encoded; send it in parts.`);
+			throw new RemotePreWriteError(
+				`The message to ${name} is too long for the link once encoded; send it in parts.`,
+			);
 		return id;
 	}
 

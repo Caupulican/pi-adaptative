@@ -13,6 +13,7 @@ import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readi
 import { resourceDir } from "./agent-paths.ts";
 import type { AgentSessionEvent, PromptOptions } from "./agent-session-contracts.ts";
 import { executeSystemOnePostflight, executeSystemOnePreflight } from "./agent-session-guards.ts";
+import { stageNextTurnMessages } from "./agent-session-message-delivery.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import type { RouteDecision } from "./autonomy/contracts.ts";
 import type { BackgroundLaneController } from "./background-lane-controller.ts";
@@ -111,6 +112,7 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 		"accept" | "move" | "end" | "stateOf" | "whenDelivered" | "whenUndelivered"
 	>;
 	readonly compaction: Pick<CompactionController, "cancelIdlePreparation">;
+	resolvePostflightAuthorization?(opening: AgentMessage, fallback?: () => boolean): (() => boolean) | undefined;
 	readonly ownerRules: Pick<DurableOwnerRuleStore, "record">;
 	readonly backgroundLanes: Pick<BackgroundLaneController, "clearGoalAutoContinueTimer">;
 	readonly reflectionTurnLifecycle: Pick<ReflectionTurnLifecycle, "preemptFor" | "startDueTurn">;
@@ -729,7 +731,7 @@ export class PromptSubmissionController {
 		let userMessage: AgentMessage | undefined;
 		let promptMessage: AgentMessage | undefined;
 		let routingStarted = false;
-		let pendingNextTurnCount = 0;
+		let stagedNextTurn: ReturnType<typeof stageNextTurnMessages> | undefined;
 		// Effectiveness feedback: remember the extension recall page + the query so we can score, after the
 		// response, whether the agent actually used the recalled context. Past-session history is scored
 		// from what the prompt memory block admitted (see `takeAdmittedRecall`), not from this page.
@@ -1158,10 +1160,7 @@ export class PromptSubmissionController {
 			messages.push(promptMessage);
 
 			// Inject any pending "nextTurn" messages as context alongside the user message
-			pendingNextTurnCount = this.deps.pendingNextTurnMessages.length;
-			for (const msg of this.deps.pendingNextTurnMessages.slice(0, pendingNextTurnCount)) {
-				messages.push(msg);
-			}
+			stagedNextTurn = stageNextTurnMessages(this.deps, messages);
 
 			// Cheap task-step state must also reach internal continuations (turn-economics B6).
 			const taskStepsState = this.deps.getTaskStepsStateSnapshot();
@@ -1285,7 +1284,7 @@ export class PromptSubmissionController {
 			});
 			this.deps.goals.setStartAuthority(goalToolStartAuthority);
 			// Messages added while hooks ran remain past this captured count for the following turn.
-			this.deps.pendingNextTurnMessages.splice(0, pendingNextTurnCount);
+			stagedNextTurn.commit();
 			preflightResult?.(true);
 			this.deps.toolProtocol.resetTurnState();
 			let taskDirectoryUnavailableNoted = false;
@@ -1351,9 +1350,8 @@ export class PromptSubmissionController {
 				// Parent notes ride the owner's typed words only (`isParentNoteOwnerId`), never an owner channel's.
 				if (lifecycle.input?.acceptedOrder !== undefined && !channelWords && submission.lease)
 					this.deps.sessionManager.authorizeParentNoteOwner(lifecycle.input.inputId, submission.lease.epoch);
-				// The run sends `messages[0]` first (it holds at least the prompt message); the claim check finds the turn
-				// by it, since a compaction inside the turn can rebuild the history so no length read here marks its start.
 				const turnOpening = messages[0];
+				const isAuthorized = options?.ownerChannel?.isLive;
 				await this.deps.modelRouter.runRoutedTurn(
 					messages,
 					routedTurnModel,
@@ -1362,6 +1360,7 @@ export class PromptSubmissionController {
 					false,
 					submissionSignal,
 					options?.onDispatched,
+					isAuthorized,
 				);
 				const presentation = this.deps.goals.getCompletionPresentationSignal();
 				const postflightSignal =
@@ -1369,8 +1368,7 @@ export class PromptSubmissionController {
 						? AbortSignal.any([submissionSignal, presentation])
 						: (submissionSignal ?? presentation);
 				if (postflightSignal?.aborted) return;
-				// The answer's claims and the objective's postflight read different facts and write nothing
-				// the other reads, so they wait on System One together, not one after the other.
+				// Claim check and objective postflight read disjoint state, so await them together.
 				const claimCheck = this.deps.claimCorrection(turnOpening);
 				// Observe immediately and join before releasing the submission even if postflight is interrupted.
 				const claimSettlement = Promise.allSettled([claimCheck]);
@@ -1426,7 +1424,10 @@ export class PromptSubmissionController {
 				// Claims against deliveries: a contradicted claim buys one correction turn, never a loop.
 				if (claimCheck && claimResult.status === "fulfilled" && !postflightSignal?.aborted && !presentation) {
 					const correction = claimResult.value;
-					if (correction && !postflightSignal?.aborted) {
+					const claimAuthorized = this.deps.resolvePostflightAuthorization
+						? this.deps.resolvePostflightAuthorization(turnOpening, isAuthorized)
+						: isAuthorized;
+					if (correction && !postflightSignal?.aborted && claimAuthorized?.() !== false) {
 						await this.deps.modelRouter.runRoutedTurn(
 							[createCustomMessage("claim_delivery", correction, true, undefined, new Date().toISOString())],
 							routedTurnModel,
@@ -1434,14 +1435,14 @@ export class PromptSubmissionController {
 							false,
 							false,
 							postflightSignal,
+							undefined,
+							claimAuthorized,
 						);
 					}
 					if (!postflightSignal?.aborted) await this.deps.flushOwnerItems(submission.lease);
 				}
 			}
-			// A cancelled submission records no outcome. Cancelled before the run, the last assistant
-			// message is the PREVIOUS turn's and scoring it here would count that turn twice; cancelled
-			// mid-run, the response is a fragment that is nobody's verdict on the protocol.
+			// Do not score cancelled submissions (previous or partial assistant fragments).
 			if (!submissionSignal?.aborted) this.deps.toolProtocol.recordParseOutcomeFromLastAssistant();
 		} catch (error) {
 			submissionFailure = { error };
@@ -1451,8 +1452,6 @@ export class PromptSubmissionController {
 			runReleaseSteps(
 				[
 					() => releaseSubmissionSignal?.(),
-					// Normally consumed by the authoritative message_start. If execution failed before that
-					// event, do not retain the early-painted message identity indefinitely.
 					() => {
 						if (userMessage) this.deps.earlyDisplayedUserMessages.delete(userMessage);
 					},
@@ -1460,6 +1459,7 @@ export class PromptSubmissionController {
 						if ((lifecycle.queued || options?.withdrawUndispatchedEcho) && userMessage)
 							this.retractUnpersistedOwnedEcho(userMessage);
 					},
+					() => stagedNextTurn?.rollbackUnpersisted(),
 				],
 				"Prompt submission release failed.",
 				submissionFailure,

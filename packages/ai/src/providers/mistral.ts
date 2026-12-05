@@ -30,11 +30,16 @@ import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { createToolNameMap, type ToolNameMap } from "../utils/tool-names.ts";
 import {
 	applyProviderPayloadHook,
+	assertProviderTransportAuthorized,
 	buildClampedSimpleOptions,
 	completeAssistantStream,
 	createAssistantMessage,
 	finishTextOrThinkingBlock,
+	markProviderTransportPreWire,
+	propagateProviderTransportGuard,
 	terminateAssistantStreamWithError,
+	unwrapProviderRequestGuardError,
+	wrapProviderWireFetch,
 } from "./provider-runtime.ts";
 import { joinTextContent, transformMessages } from "./transform-messages.ts";
 
@@ -60,6 +65,7 @@ export const streamMistral: StreamFunction<"mistral-conversations", MistralOptio
 	context: Context,
 	options?: MistralOptions,
 ): AssistantMessageEventStream => {
+	markProviderTransportPreWire(options);
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {
@@ -76,7 +82,9 @@ export const streamMistral: StreamFunction<"mistral-conversations", MistralOptio
 			const mistral = new Mistral({
 				apiKey,
 				serverURL: model.baseUrl,
-				httpClient: new HTTPClient({ fetcher: boundedResponseFetch(MISTRAL_RESPONSE_BOUNDS) }),
+				httpClient: new HTTPClient({
+					fetcher: wrapProviderWireFetch(options, boundedResponseFetch(MISTRAL_RESPONSE_BOUNDS)),
+				}),
 			});
 
 			const transformedMessages = transformMessages(context.messages, model, mistralHistoryIds);
@@ -86,16 +94,24 @@ export const streamMistral: StreamFunction<"mistral-conversations", MistralOptio
 				model,
 				options?.onPayload,
 			);
+			assertProviderTransportAuthorized(options);
 			const mistralStream = await mistral.chat.stream(payload, buildRequestOptions(model, options));
 			stream.push({ type: "start", partial: output });
 			await consumeChatStream(model, output, stream, mistralStream, toolNameMap);
 
 			completeAssistantStream(stream, output, options?.signal);
 		} catch (error) {
-			terminateAssistantStreamWithError(stream, output, options?.signal, error, {
-				formatError: formatMistralError,
-				scratchFields: ["partialArgs"],
-			});
+			terminateAssistantStreamWithError(
+				stream,
+				output,
+				options?.signal,
+				unwrapProviderRequestGuardError(error) ?? error,
+				{
+					formatError: formatMistralError,
+					scratchFields: ["partialArgs"],
+					requestOptions: options,
+				},
+			);
 		}
 	})();
 
@@ -114,12 +130,16 @@ export const streamSimpleMistral: StreamFunction<"mistral-conversations", Simple
 	const reasoning = clampedReasoning === "off" ? undefined : clampedReasoning;
 	const shouldUseReasoning = model.reasoning && reasoning !== undefined;
 
-	return streamMistral(model, context, {
-		...base,
-		promptMode: shouldUseReasoning && usesPromptModeReasoning(model) ? "reasoning" : undefined,
-		reasoningEffort:
-			shouldUseReasoning && usesReasoningEffort(model) ? mapReasoningEffort(model, reasoning) : undefined,
-	} satisfies MistralOptions);
+	return streamMistral(
+		model,
+		context,
+		propagateProviderTransportGuard(options, {
+			...base,
+			promptMode: shouldUseReasoning && usesPromptModeReasoning(model) ? "reasoning" : undefined,
+			reasoningEffort:
+				shouldUseReasoning && usesReasoningEffort(model) ? mapReasoningEffort(model, reasoning) : undefined,
+		} satisfies MistralOptions),
+	);
 };
 
 function createOutput(model: Model<"mistral-conversations">): AssistantMessage {

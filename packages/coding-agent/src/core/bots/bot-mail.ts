@@ -173,8 +173,15 @@ export function botMailChain(branch: readonly SessionEntry[]): { readonly hop: n
  * chain, and a third party's when a third party's words decide the asking run. The words are framed as `botMailPrompt`
  * frames a mail; the answer comes back as a reply for the asking session (`root-bot-replies.ts`).
  */
-export function rootAskMail(sessionId: string, branch: readonly SessionEntry[], text: string): ReturnedMail {
-	return returnedMail({ kind: "root", sessionId }, text, botMailChain(branch).thirdParty, randomUUID());
+export function rootAskMail(
+	sessionId: string,
+	branch: readonly SessionEntry[],
+	text: string,
+	idempotencyKey?: string,
+): ReturnedMail {
+	const mailId =
+		idempotencyKey === undefined ? randomUUID() : replayedMailId(JSON.stringify(["root", sessionId, idempotencyKey]));
+	return returnedMail({ kind: "root", sessionId }, text, botMailChain(branch).thirdParty, mailId);
 }
 
 /** Mail whose answer is written back for the session that sent it, framed for the receiver, and the origin it runs under. */
@@ -251,7 +258,7 @@ export interface BotMailSent {
 /** What the tool reaches of the host that runs the sending bot's session. */
 export interface BotMailPort {
 	peers(): readonly BotMailPeer[];
-	send(to: string, text: string): Promise<BotMailSent>;
+	send(to: string, text: string, invocationIdentity: string): Promise<BotMailSent>;
 }
 
 /** What the host running the bots' sessions lends their mail. */
@@ -310,7 +317,10 @@ export class BotMail {
 
 	/** The `bot_mail` port of the bot `agentId`'s session. */
 	port(agentId: string): BotMailPort {
-		return { peers: () => this.peers(agentId), send: (to, text) => this.send(agentId, to, text) };
+		return {
+			peers: () => this.peers(agentId),
+			send: (to, text, invocation) => this.send(agentId, to, text, invocation),
+		};
 	}
 
 	private sending(agentId: string): { readonly branch: readonly SessionEntry[]; readonly sender: BotSender } {
@@ -328,7 +338,7 @@ export class BotMail {
 	 * The bot `fromId` mails `to`: the words reach `to`'s own session as mail. Refused, in words for the bot's model, when
 	 * the chain would grow past its bound, the receiver takes no mail, or its inbox is full.
 	 */
-	private async send(fromId: string, to: string, text: string): Promise<BotMailSent> {
+	private async send(fromId: string, to: string, text: string, invocationIdentity: string): Promise<BotMailSent> {
 		const { branch, sender } = this.sending(fromId);
 		const { hop, thirdParty } = botMailChain(branch);
 		if (hop > MAX_BOT_MAIL_HOPS)
@@ -340,10 +350,11 @@ export class BotMail {
 		);
 		if (refusal) throw new Error(refusal);
 		const address: BotMailAddress = { kind: "bot", agentId: fromId };
+		const mailId = replayedMailId(JSON.stringify(["bot", fromId, to, invocationIdentity]));
 		const origin = agentMailTurnOrigin({
 			from: botMailAddressText(address),
 			hop,
-			ref: botMailRef(randomUUID()),
+			ref: botMailRef(mailId),
 			shown: text,
 			thirdParty,
 		});

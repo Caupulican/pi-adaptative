@@ -1,10 +1,12 @@
 import { join } from "node:path";
 import { getBundledResourcesDir } from "../../config.ts";
-import type { SessionEntry } from "../../kernel/session/session-entries.ts";
+import type { ReadonlySessionManager } from "../../kernel/session/session-manager.ts";
 import type { ExtensionAPI, ExtensionUIContext } from "../extensions/types.ts";
 import type { InboxExpiredUnread } from "../messaging/inbox.ts";
+import { queuedRecordHoldsOriginRef } from "../queued-input-record.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { isWorkerSession } from "../session-role.ts";
+import { branchHoldsTurnRef } from "../turn-origin.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { registerChatCommand } from "./commands.ts";
 import {
@@ -17,6 +19,7 @@ import {
 import { bindSessionIdentity, createRuntimeIdentity, resolveIdentity } from "./identity.ts";
 import { incomingPeerRecord, incomingPrompt, incomingSummary, lineCount } from "./incoming.ts";
 import { ChatMesh, type IncomingPeerMessage } from "./mesh.ts";
+import { incomingChatTurnRef } from "./mesh-idempotency.ts";
 import { getChatPlatformInfo } from "./platform.ts";
 import { appendChatAudit, type ChatIdentity, readChatIdentity } from "./state.ts";
 import { type ChatRuntime, currentChatIdentity, registerChatTools } from "./tools.ts";
@@ -28,6 +31,7 @@ export type ChatExtensionOptions = {
 
 /** Peers whose reply chain is remembered at once; the oldest is forgotten first. */
 const MAX_TRACKED_REPLY_CHAINS = 64;
+const ACCEPTED_REPLY = "ACK: delivered; queued for immediate Pi turn.";
 
 type VisibleCard = { customType: string; content: string; display: boolean; details: Record<string, unknown> };
 
@@ -49,7 +53,9 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 	const platform = getChatPlatformInfo(stateRoot);
 	const identity = resolveIdentity(createRuntimeIdentity(), readStoredIdentity(stateRoot));
 	const pendingCards: VisibleCard[] = [];
+	const inFlightByManager = new WeakMap<ReadonlySessionManager, Map<string, Promise<boolean>>>();
 	let activeUi: ExtensionUIContext | undefined;
+	let sessionManager: ReadonlySessionManager | undefined;
 	let agentActive = false;
 
 	const flushPendingCards = () => {
@@ -66,6 +72,46 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 	};
 
 	const handleIncoming = async (message: IncomingPeerMessage): Promise<string> => {
+		const manager = sessionManager;
+		if (!manager) throw new Error("NOT DELIVERED: the session is not active.");
+		const ref = incomingChatTurnRef(message.from.id, message.id);
+		if (branchHoldsTurnRef(manager, ref) || queuedRecordHoldsOriginRef(manager, ref)) return ACCEPTED_REPLY;
+		let inFlight = inFlightByManager.get(manager);
+		if (!inFlight) {
+			inFlight = new Map();
+			inFlightByManager.set(manager, inFlight);
+		}
+		const pendingAdmission = inFlight.get(ref);
+		if (pendingAdmission !== undefined) {
+			if (await pendingAdmission) return ACCEPTED_REPLY;
+			throw new Error("NOT DELIVERED: the session did not accept the message.");
+		}
+		const sentHops = message.metadata?.hops;
+		const hops = typeof sentHops === "number" && Number.isInteger(sentHops) && sentHops > 0 ? sentHops : 1;
+		// A peer receives an ACK only when the session has taken the turn or its queued input.
+		const admission = new Promise<boolean>((resolve) => {
+			pi.sendUserMessage(incomingPrompt(message, hops, MAX_REPLY_HOPS), {
+				deliverAs: "steer",
+				processSlashCommands: false,
+				origin: {
+					channel: CHAT_EXTENSION_NAME,
+					sender: message.from.name,
+					verified: message.from.verified === true,
+					text: message.message,
+					ref,
+				},
+				onAccepted: resolve,
+			});
+		});
+		inFlight.set(ref, admission);
+		let accepted: boolean;
+		try {
+			accepted = await admission;
+		} finally {
+			inFlight.delete(ref);
+		}
+		if (!accepted) throw new Error("NOT DELIVERED: the session did not accept the message.");
+
 		appendChatAudit(stateRoot, {
 			kind: "agent_receive",
 			id: message.id,
@@ -74,8 +120,7 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 			expectReply: message.expectReply,
 			queued: message.queuedAt !== undefined,
 		});
-		const sentHops = message.metadata?.hops;
-		const hops = typeof sentHops === "number" && Number.isInteger(sentHops) && sentHops > 0 ? sentHops : 1;
+		if (sessionManager !== manager) return ACCEPTED_REPLY;
 		runtime.inboundHops.delete(message.from.id);
 		runtime.inboundHops.set(message.from.id, { hops, at: Date.now() });
 		while (runtime.inboundHops.size > MAX_TRACKED_REPLY_CHAINS) {
@@ -86,57 +131,42 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 		const bytes = Buffer.byteLength(message.message, "utf8");
 		const lines = lineCount(message.message);
 		const summary = incomingSummary(message, bytes, lines);
-		activeUi?.notify(`pi-chat: ${summary}; Ctrl+O expands it`, "info");
-		sendVisibleCard({
-			customType: CHAT_CUSTOM_MESSAGE_TYPE,
-			content: `[pi-chat] ${summary}`,
-			display: true,
-			details: {
-				kind: "incoming",
-				id: message.id,
-				from: message.from,
-				to: message.to,
-				expectReply: message.expectReply,
-				replyAllowed: incomingPeerRecord(message, hops, MAX_REPLY_HOPS).replyAllowed,
-				hops,
-				maxHops: MAX_REPLY_HOPS,
-				metadata: message.metadata,
-				queuedAt: message.queuedAt,
-				message: message.message,
-				messageBytes: bytes,
-				messageLines: lines,
-				receivedAt: new Date().toISOString(),
-				summary,
-			},
-		});
-		// The sender is acknowledged only once the session holds the message: queued behind the running turn
-		// in its recoverable pending queue, or starting as its own turn. A message the session refused or
-		// that was taken back before that is reported as undelivered, never acknowledged.
-		const accepted = await new Promise<boolean>((resolve) => {
-			pi.sendUserMessage(incomingPrompt(message, hops, MAX_REPLY_HOPS), {
-				deliverAs: "steer",
-				processSlashCommands: false,
-				// The queue, the durable record and the editor show the peer's words under their sender, not the frame.
-				origin: {
-					channel: CHAT_EXTENSION_NAME,
-					sender: message.from.name,
-					verified: message.from.verified === true,
-					text: message.message,
+		try {
+			sendVisibleCard({
+				customType: CHAT_CUSTOM_MESSAGE_TYPE,
+				content: `[pi-chat] ${summary}`,
+				display: true,
+				details: {
+					kind: "incoming",
+					id: message.id,
+					from: message.from,
+					to: message.to,
+					expectReply: message.expectReply,
+					replyAllowed: incomingPeerRecord(message, hops, MAX_REPLY_HOPS).replyAllowed,
+					hops,
+					maxHops: MAX_REPLY_HOPS,
+					metadata: message.metadata,
+					queuedAt: message.queuedAt,
+					message: message.message,
+					messageBytes: bytes,
+					messageLines: lines,
+					receivedAt: new Date().toISOString(),
+					summary,
 				},
-				onAccepted: resolve,
 			});
-		});
-		if (!accepted) throw new Error("NOT DELIVERED: the session did not accept the message.");
-		return "ACK: delivered; queued for immediate Pi turn.";
+			activeUi?.notify(`pi-chat: ${summary}; Ctrl+O expands it`, "info");
+		} catch {
+			// A display failure cannot turn accepted input into a retry.
+		}
+		return ACCEPTED_REPLY;
 	};
 
 	// Expired mail is acknowledged in the inbox only once this session's branch holds the card that names it.
-	let sessionBranch: (() => readonly SessionEntry[]) | undefined;
 	const toldExpired = new Set<string>();
 	const expiredKey = (item: InboxExpiredUnread) => `${item.sender}\0${item.id}`;
 	const handleExpired = (expired: readonly InboxExpiredUnread[]): boolean => {
 		const recorded = new Set(
-			(sessionBranch?.() ?? []).flatMap((entry) =>
+			(sessionManager?.getBranch() ?? []).flatMap((entry) =>
 				entry.type === "custom_message" &&
 				entry.customType === CHAT_CUSTOM_MESSAGE_TYPE &&
 				isPlainRecord(entry.details) &&
@@ -148,7 +178,7 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 		);
 		if (expired.every((item) => recorded.has(expiredKey(item)))) return true;
 		const untold = expired.filter((item) => !toldExpired.has(expiredKey(item)));
-		if (!sessionBranch || untold.length === 0) return false;
+		if (!sessionManager || untold.length === 0) return false;
 		for (const item of untold) toldExpired.add(expiredKey(item));
 		const senders = [...new Set(untold.map((item) => item.sender))];
 		sendVisibleCard({
@@ -176,13 +206,16 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 	}));
 
 	pi.on("session_start", async (_event, ctx) => {
-		activeUi = ctx.ui;
-		sessionBranch = () => ctx.sessionManager.getBranch();
-		toldExpired.clear();
 		// The mesh id is the session's: it names this peer again after a resume or a restart.
 		const bound = bindSessionIdentity(runtime.identity, ctx.sessionManager.getSessionId());
 		// Another session taking over this process leaves the mesh under its old id first.
-		if (bound.id !== runtime.identity.id) await runtime.mesh.stop();
+		if (bound.id !== runtime.identity.id) {
+			sessionManager = undefined;
+			await runtime.mesh.stop();
+		}
+		activeUi = ctx.ui;
+		sessionManager = ctx.sessionManager;
+		toldExpired.clear();
 		runtime.identity = bound;
 		runtime.mesh.updateSelf(currentChatIdentity(runtime));
 		await runtime.mesh.start();
@@ -199,7 +232,7 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 	});
 	pi.on("session_shutdown", async (event, ctx) => {
 		activeUi = undefined;
-		sessionBranch = undefined;
+		sessionManager = undefined;
 		agentActive = false;
 		pendingCards.length = 0;
 		await runtime.mesh.stop();

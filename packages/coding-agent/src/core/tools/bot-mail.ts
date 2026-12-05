@@ -20,7 +20,10 @@ const schema = Type.Object(
 
 type BotMailInput = Static<typeof schema>;
 
-export function createBotMailToolDefinition(port: BotMailPort): ToolDefinition<TSchema> {
+export function createBotMailToolDefinition(
+	port: BotMailPort,
+	resolveInvocation: (toolCallId: string, toolName: string) => string | undefined,
+): ToolDefinition<TSchema> {
 	return {
 		name: BOT_MAIL_TOOL_NAME,
 		label: "Bot Mail",
@@ -30,7 +33,7 @@ export function createBotMailToolDefinition(port: BotMailPort): ToolDefinition<T
 		// A mail's framing names it to the receiving bot on its first request, so a discovery round would be wasted.
 		neverDefer: true,
 		parameters: schema,
-		async execute(_toolCallId, input: BotMailInput, signal) {
+		async execute(toolCallId, input: BotMailInput, signal) {
 			if (signal?.aborted) throw signal.reason;
 			let result: unknown;
 			if (input.action === "list") {
@@ -39,7 +42,9 @@ export function createBotMailToolDefinition(port: BotMailPort): ToolDefinition<T
 			} else {
 				const message = input.message?.trim();
 				if (!input.to || !message) throw new Error("Send requires to and a nonempty message.");
-				result = await port.send(input.to.trim(), message);
+				const invocation = resolveInvocation(toolCallId, BOT_MAIL_TOOL_NAME);
+				if (invocation === undefined) throw new Error("Not sent: the sending bot has no active session.");
+				result = await port.send(input.to.trim(), message, invocation);
 			}
 			return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
 		},

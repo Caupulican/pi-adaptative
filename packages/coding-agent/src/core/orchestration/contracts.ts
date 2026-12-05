@@ -416,6 +416,8 @@ export interface OrchestrationDispatchRequest {
 	 * comment) limit the worker's edge to the owner's standing grants. Absent for the owner's own work.
 	 */
 	turnOrigin?: TurnOriginRecord;
+	/** Canonical host provenance: direct owner chat with a persistent bot (never routines, groups, root, or leaders). */
+	ownerDirect?: true;
 	profileId: string;
 	instructions: string;
 	/**

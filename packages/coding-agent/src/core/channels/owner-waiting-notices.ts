@@ -33,7 +33,12 @@ const MAX_STATUS_CALLS = 5;
 
 export interface OwnerWaitingNoticesDeps {
 	/** The owner's chats: whether any channel carries owner authority now, and the notices told and taken back. */
-	readonly push: Pick<OwnerPush, "hasOwnerChannel" | "tell" | "retract">;
+	readonly push: Pick<OwnerPush, "hasOwnerChannel"> & {
+		readonly tell:
+			| ((key: string, text: string, retractable?: boolean) => boolean)
+			| ((key: string, text: string, retractable?: boolean) => void);
+		readonly retract: ((key: string) => boolean) | ((key: string) => void);
+	};
 	/** The calls waiting on the owner in the session that hosts the owner's work; undefined when no session does. */
 	waiting(): OwnerWaitingView | undefined;
 	/** The clock the ages are measured on and the alarm waits on. */
@@ -92,6 +97,10 @@ export class OwnerWaitingNotices {
 	private readonly firstRead = new Map<string, number>();
 	/** The push key each waiting call was told under, by the call's key. */
 	private readonly told = new Map<string, string>();
+	/** All push keys attempted via `tell` (including failed admissions) so resolved calls always retract cleanly. */
+	private readonly attempted = new Map<string, string>();
+	/** Retracted push keys not yet durably removed from channel journals, retried until `retract` succeeds. */
+	private readonly pendingRetractions = new Set<string>();
 	/** The stretch of work in progress: when the session was first read working, and first read at rest after it. */
 	private stretch: { readonly since: number; readonly restAt?: number } | undefined;
 	private lastReadAt: number | undefined;
@@ -135,6 +144,8 @@ export class OwnerWaitingNotices {
 		this.listening = false;
 		this.firstRead.clear();
 		this.told.clear();
+		this.attempted.clear();
+		this.pendingRetractions.clear();
 		this.stretch = undefined;
 		this.lastReadAt = undefined;
 	}
@@ -160,14 +171,26 @@ export class OwnerWaitingNotices {
 		for (const [key, pushKey] of this.told) {
 			if (waiting.has(key)) continue;
 			this.told.delete(key);
-			this.deps.push.retract(pushKey);
+			this.pendingRetractions.add(pushKey);
+		}
+		for (const [key, pushKey] of this.attempted) {
+			if (waiting.has(key)) continue;
+			this.attempted.delete(key);
+			this.pendingRetractions.add(pushKey);
+		}
+		let nextAt: number | undefined;
+		for (const pushKey of [...this.pendingRetractions]) {
+			if (this.deps.push.retract(pushKey) !== false) this.pendingRetractions.delete(pushKey);
+			else nextAt = nextAt === undefined ? now + READ_SPACING_MS : Math.min(nextAt, now + READ_SPACING_MS);
 		}
 		for (const key of this.firstRead.keys()) if (!waiting.has(key)) this.firstRead.delete(key);
 		if (view === undefined) {
 			this.stretch = undefined;
+			if (nextAt !== undefined) this.arm(nextAt, now);
 			return;
 		}
-		let nextAt = this.readWork(view, now);
+		const workAt = this.readWork(view, now);
+		if (workAt !== undefined) nextAt = nextAt === undefined ? workAt : Math.min(nextAt, workAt);
 		for (const call of view.calls) {
 			if (this.told.has(call.key)) continue;
 			const since = call.since ?? this.firstRead.get(call.key) ?? now;
@@ -178,8 +201,12 @@ export class OwnerWaitingNotices {
 				continue;
 			}
 			const pushKey = noticeKey(view.sessionId, call);
-			this.told.set(call.key, pushKey);
-			this.deps.push.tell(pushKey, waitingNoticeText(view.cwd, call));
+			this.attempted.set(call.key, pushKey);
+			if (this.deps.push.tell(pushKey, waitingNoticeText(view.cwd, call), true) !== false) {
+				this.told.set(call.key, pushKey);
+			} else {
+				nextAt = nextAt === undefined ? now + READ_SPACING_MS : Math.min(nextAt, now + READ_SPACING_MS);
+			}
 		}
 		if (nextAt !== undefined) this.arm(nextAt, now);
 	}
@@ -203,7 +230,12 @@ export class OwnerWaitingNotices {
 			this.stretch = { since: stretch.since, restAt };
 			return restAt + OWNER_WAITING_NOTICE_AFTER_MS;
 		}
-		this.deps.push.tell(restKey(view.sessionId, restAt), restNoticeText(view, restAt - stretch.since));
+		if (
+			this.deps.push.tell(restKey(view.sessionId, restAt), restNoticeText(view, restAt - stretch.since)) === false
+		) {
+			this.stretch = { since: stretch.since, restAt };
+			return now + READ_SPACING_MS;
+		}
 		return undefined;
 	}
 

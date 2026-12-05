@@ -72,7 +72,9 @@ import {
 	unreservedSubscriptionTurns,
 } from "./away-channels.ts";
 import { ChannelJournal } from "./channel-journal.ts";
+import { settleLostOwnerSessionLateBatches } from "./channel-outbox-helpers.ts";
 import { isOwnerChannelName, type ResolvedChannelPolicy } from "./channel-policy.ts";
+import { controlRecoveryDir, controlRecoverySignature } from "./control-recovery-store.ts";
 import { JournalDirWatch } from "./journal-dir-watch.ts";
 import type { Worded } from "./owner-notice-text.ts";
 import { SessionChannels } from "./session-channels.ts";
@@ -147,9 +149,15 @@ interface AwayChannelHost {
 	readonly channels: SessionChannels;
 	/** Whether the channel's transport is registered with the session. */
 	registered: boolean;
+	markClosing(): void;
+	markDisposed(): void;
 	readonly unsubscribe: () => void;
 	/** Who held the channel when last read: a change is what starts or stops its provider. */
 	holder: string;
+	/** Pending owner-control reply signature when last read: a change wakes pending control delivery. */
+	controlReplies: string;
+	/** Pending owner-notice signature when last read: a change triggers notice drain and wake recomputation. */
+	notices?: string;
 	/** Whether the channel carried the owner's words when the host opened; a change reopens it. */
 	readonly ownerWanted: boolean;
 	/** The phone session the owner's turns run in, while the channel carries them. */
@@ -195,10 +203,17 @@ export class AwayChannelHosts {
 			mkdirSync(dir, { recursive: true });
 			return dir;
 		},
+		extraDirs: () => [controlRecoveryDir(this.input.agentDir)],
 		onChange: () => {
 			for (const host of this.hosts.values()) {
-				this.refreshHolder(host);
-				void host.channels.ownerPush.drain(host.name);
+				try {
+					this.refreshHolder(host, true);
+				} catch (error) {
+					harnessLog.warn("channels", "a channel host could not process a journal change", () => ({
+						channel: host.name,
+						reason: errorText(error),
+					}));
+				}
 			}
 		},
 		onFailure: (reason) =>
@@ -322,9 +337,9 @@ export class AwayChannelHosts {
 
 	private ownerHoldersKey(channel: AwayChannel): string {
 		if (!ownerWanted(channel)) return "";
-		const recorded = new ChannelJournal(this.input.agentDir, channel.name).read().result.ownerSession;
-		if (!recorded) return "";
 		try {
+			const recorded = new ChannelJournal(this.input.agentDir, channel.name).read().result.ownerSession;
+			if (!recorded) return "";
 			return readSessionLeaseHolders(ownerOrchestrationHome(this.input.agentDir), recorded.sessionId)
 				.filter((holder) => holder.standing !== "dead")
 				.map((holder) => holder.token)
@@ -364,33 +379,86 @@ export class AwayChannelHosts {
 		for (const name of this.refused.keys()) if (!wanted.has(name)) this.refused.delete(name);
 		const now = this.now();
 		for (const [name, channel] of wanted) {
-			const host = this.hosts.get(name);
-			if (host) {
-				this.registerProvider(host, channel);
-				this.refreshHolder(host);
-				continue;
+			try {
+				const host = this.hosts.get(name);
+				if (host) {
+					this.registerProvider(host, channel);
+					this.refreshHolder(host);
+					continue;
+				}
+				if (this.opening.has(name)) continue;
+				const refusal = this.refused.get(name);
+				if (refusal && now < refusal.retryAt && refusal.stamp === this.refusalStamp(channel)) continue;
+				this.opening.set(
+					name,
+					this.openHost(channel, refusal).finally(() => this.opening.delete(name)),
+				);
+			} catch (error) {
+				harnessLog.warn("channels", "a channel host could not be synced", () => ({
+					channel: name,
+					reason: errorText(error),
+				}));
 			}
-			if (this.opening.has(name)) continue;
-			const refusal = this.refused.get(name);
-			if (refusal && now < refusal.retryAt && refusal.stamp === this.refusalStamp(channel)) continue;
-			this.opening.set(
-				name,
-				this.openHost(channel, refusal).finally(() => this.opening.delete(name)),
-			);
 		}
 	}
 
-	/** Who holds the host's channel now; a holder's process ending counts as a change. */
-	private holderKey(host: AwayChannelHost): string {
-		const holder = new ChannelJournal(this.input.agentDir, host.name).read().result.holder;
-		return holder ? `${holder.sessionId}:${holder.pid}:${isProcessAlive(holder.pid)}` : "";
+	/** Who holds the host's channel, its pending control reply signature, and its owner notice signature now. */
+	private journalKeys(host: AwayChannelHost): {
+		readonly holder: string;
+		readonly controlReplies: string;
+		readonly notices: string;
+	} {
+		const state = new ChannelJournal(this.input.agentDir, host.name).read().result;
+		const holder = state.holder
+			? `${state.holder.sessionId}:${state.holder.pid}:${isProcessAlive(state.holder.pid)}`
+			: "";
+		const entries = (state.pendingControls ?? [])
+			.map(
+				(entry) =>
+					`${entry.eventDigest}:${entry.decisionReply !== undefined ? 1 : 0}:${entry.replyState ?? ""}:${entry.replyRetryAt ?? ""}:${entry.replySendingAt ?? ""}:${entry.replyAttempts ?? 0}`,
+			)
+			.join(",");
+		const recoverySig = controlRecoverySignature(this.input.agentDir, host.name);
+		const controlReplies = recoverySig ? `${entries}|rec:${recoverySig}` : entries;
+		const notices = (state.ownerNotices ?? [])
+			.map((n) => `${n.key}:${n.at}:${n.retracted ? 1 : 0}:${n.retryAt ?? ""}:${n.inFlight?.attemptAt ?? ""}`)
+			.join(",");
+		return { holder, controlReplies, notices };
 	}
 
-	private refreshHolder(host: AwayChannelHost): void {
-		const key = this.holderKey(host);
-		if (key === host.holder) return;
-		host.holder = key;
-		host.channels.refresh();
+	private refreshHolder(host: AwayChannelHost, forceExternalWake = false): void {
+		const wakeChannel = () => {
+			if (typeof host.channels.handleExternalJournalChange === "function") {
+				host.channels.handleExternalJournalChange([host.name]);
+			} else {
+				void host.channels.ownerPush.drain(host.name);
+				host.channels.wakePendingControls();
+			}
+		};
+		let keys: { readonly holder: string; readonly controlReplies: string; readonly notices: string };
+		try {
+			keys = this.journalKeys(host);
+		} catch (error) {
+			harnessLog.warn("channels", "a channel journal could not be read for holder status", () => ({
+				channel: host.name,
+				reason: errorText(error),
+			}));
+			if (forceExternalWake) wakeChannel();
+			return;
+		}
+		if (keys.holder !== host.holder) {
+			host.holder = keys.holder;
+			host.channels.refresh();
+		}
+		const noticesChanged = keys.notices !== host.notices;
+		if (noticesChanged) host.notices = keys.notices;
+		if (forceExternalWake || noticesChanged) {
+			host.controlReplies = keys.controlReplies;
+			wakeChannel();
+		} else if (keys.controlReplies !== host.controlReplies) {
+			host.controlReplies = keys.controlReplies;
+			host.channels.wakePendingControls();
+		}
 	}
 
 	private ensureWatch(): void {
@@ -473,7 +541,13 @@ export class AwayChannelHosts {
 		if (this.closed) return;
 		const refuse = (reason: string, message: string) => {
 			const delayMs = previous ? Math.min(previous.delayMs * 2, REFUSAL_RETRY_MAX_MS) : REFUSAL_RETRY_MIN_MS;
-			this.refused.set(name, { stamp: this.refusalStamp(channel), retryAt: this.now() + delayMs, delayMs });
+			let stamp = "";
+			try {
+				stamp = this.refusalStamp(channel);
+			} catch (error) {
+				stamp = `unreadable:${errorText(error)}`;
+			}
+			this.refused.set(name, { stamp, retryAt: this.now() + delayMs, delayMs });
 			harnessLog.warn("channels", "a channel host refused to open; its messages wait", {
 				channel: name,
 				reason,
@@ -576,10 +650,14 @@ export class AwayChannelHosts {
 					lost = `it cannot be opened (${errorText(error)})`;
 				}
 			}
-			if (!sessionManager)
+			if (!sessionManager) {
+				settleLostOwnerSessionLateBatches(journal, recorded.sessionId, channel.policy.ownerMaxUsdPerTurn, () =>
+					this.now(),
+				);
 				this.input.report(
 					`Channel ${name}: the phone session ${recorded.sessionId} is lost (${recorded.file}: ${lost}); a new phone session is started.`,
 				);
+			}
 		}
 		const fresh = !sessionManager;
 		sessionManager ??= SessionManager.create(cwd, ownerSessionStorageRoots(agentDir));
@@ -691,6 +769,8 @@ export class AwayChannelHosts {
 		const unsubscribeOwner = owner?.session.subscribeForegroundActivity(notifyActivity);
 		// The reason each notice was last reported in; a cleared notice is reported again when it returns.
 		const notices = new Map<string, string>();
+		let hostClosing = false;
+		let hostDisposed = false;
 		const channelsHost = new SessionChannels({
 			getAgentDir: () => agentDir,
 			getSessionManager: () => sessionManager,
@@ -746,7 +826,7 @@ export class AwayChannelHosts {
 				return false;
 			},
 			warn: (message) => this.input.report(message),
-			isDisposed: () => this.closed,
+			isDisposed: () => hostDisposed,
 			servesChannels: () => true,
 			// The same ports the open session's channels run on: a polling transport's waits and the expiry wake.
 			timers: this.input.timers.port("channel-poll"),
@@ -757,6 +837,7 @@ export class AwayChannelHosts {
 				capReason: (nowMs) =>
 					isMeteredSpend(session.model, session.modelRegistry) ? this.capReason(nowMs) : undefined,
 				spendsMetered: () => isMeteredSpend(session.model, session.modelRegistry),
+				isShuttingDown: () => this.closed || hostClosing,
 			},
 		});
 		const host: AwayChannelHost = {
@@ -765,18 +846,28 @@ export class AwayChannelHosts {
 			session,
 			channels: channelsHost,
 			registered: false,
+			markClosing: () => {
+				hostClosing = true;
+			},
+			markDisposed: () => {
+				hostDisposed = true;
+			},
 			unsubscribe: () => {
 				unsubscribe();
 				unsubscribeOwner?.();
 				unsubscribeOwnerWarnings?.();
 			},
 			holder: "",
+			controlReplies: "",
 			ownerWanted: ownerWanted(channel),
 			owner,
 		};
 		this.registerProvider(host, channel);
 		channelsHost.start();
-		host.holder = this.holderKey(host);
+		const initial = this.journalKeys(host);
+		host.holder = initial.holder;
+		host.controlReplies = initial.controlReplies;
+		host.notices = initial.notices;
 		return host;
 	}
 
@@ -786,11 +877,13 @@ export class AwayChannelHosts {
 	 * releases its channel-host hold).
 	 */
 	private async closeHost(host: AwayChannelHost): Promise<void> {
+		host.markClosing();
 		try {
 			await host.session.abort("channel host closing", { ordinaryWork: "preserve" });
 			await host.owner?.session.abort("channel host closing", { ordinaryWork: "preserve" });
 			await host.channels.stop();
 		} finally {
+			host.markDisposed();
 			host.unsubscribe();
 			try {
 				await host.session.disposeAndWait();

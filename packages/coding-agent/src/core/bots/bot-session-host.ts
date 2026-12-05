@@ -107,7 +107,6 @@ export const BOT_SESSION_IDLE_BOUND_MS = 10 * 60 * 1000;
 export const BOT_SESSION_CLOSE_WAIT_MS = 30 * 1000;
 
 export type { BotSessionState };
-
 /** What a root session's message dispatch asks of the host: its deliveries carry that root as their sender. */
 export interface BotSessionDelivery extends Pick<BotSessionHost, "noteHistoryRun" | "runsAsSession"> {
 	deliver(
@@ -150,7 +149,6 @@ export class BotSessionHost {
 		() => this.idleTimers(),
 		(agentIds) => this.changedMany(agentIds),
 	);
-
 	/** The stop of the host this one replaced in its process, which no session is built before. */
 	private readonly previousStop: Promise<void>;
 	/** Takes the inboxes of the bots this host runs: the owner's messages sent from other processes, and mail. */
@@ -175,7 +173,6 @@ export class BotSessionHost {
 	});
 	/** Builds the bots' sessions this host loads. */
 	private readonly loader: BotSessionLoader;
-
 	/**
 	 * `keeps` is what its process keeps for the agent directory across its hosts (`bot-session-registry.ts`): the owner's
 	 * stops it could not record, what the owner was told of the work a stop or release left behind a symbolic link, and
@@ -325,7 +322,10 @@ export class BotSessionHost {
 				toldNotMoved: keeps.notMoved,
 				notify: (agentId, text, mark, deliveryId) => this.notify(agentId, text, mark, deliveryId),
 				recordOutcome: (agentId, summary, replyId) => this.recordOutcome(agentId, summary, replyId),
-				mailTool: (agentId) => createBotMailToolDefinition(this.mail.port(agentId)),
+				mailTool: (agentId) =>
+					createBotMailToolDefinition(this.mail.port(agentId), (callId, toolName) =>
+						this.entries.get(agentId)?.sessionManager.activeProviderToolInvocationIdentity(callId, toolName),
+					),
 				// A host stopped first sends nothing: the next host answers the mail its transcript took (`giveRecord`).
 				turnEnded: (entry, since) => {
 					if (!this.stopped) this.answers.turnEnded(entry, since);

@@ -117,7 +117,19 @@ export function createForegroundTranscriptWrites(deps: ForegroundTranscriptWrite
 		if (body.kind === "notice") {
 			if (offeredNotices.has(write.writeId)) return;
 			offeredNotices.add(write.writeId);
-			deps.notifyParentSession?.(body.customType, body.text, { parentWriteId: write.writeId });
+			const delivery: unknown = deps.notifyParentSession?.(body.customType, body.text, {
+				parentWriteId: write.writeId,
+			});
+			if (delivery && typeof (delivery as PromiseLike<unknown>).then === "function") {
+				void Promise.resolve(delivery).then(
+					(accepted) => {
+						if (accepted === false) offeredNotices.delete(write.writeId);
+					},
+					() => {
+						offeredNotices.delete(write.writeId);
+					},
+				);
+			}
 			return;
 		}
 		if (handoff) reportTerminal?.(handoff);

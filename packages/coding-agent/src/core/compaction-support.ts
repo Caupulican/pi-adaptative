@@ -22,6 +22,45 @@ import { messageContentRevision, sameMessageContents } from "../kernel/message-r
 import { convertToLlm } from "../kernel/messages.ts";
 import { toolActivationHistory } from "../kernel/provider-tool-projection.ts";
 import type { AgentMessage, ThinkingLevel } from "../kernel/types.ts";
+
+/** Resolves final compaction lifecycle outcome, preferring an already-committed compaction entry on failure/cancel. */
+export function resolveCompactionEndFields(
+	lifecycle: {
+		readonly latestCompactionEntryId?: string;
+		readonly committedOutcome?: "success" | "fallback";
+		readonly committedCause?: unknown;
+	},
+	outcome: "success" | "fallback" | "failure" | "cancelled",
+	error: unknown,
+	boundError: (err: unknown) => string,
+): {
+	readonly terminalOutcome: "success" | "fallback" | "failure" | "cancelled";
+	readonly terminalError: string | undefined;
+	readonly invalidSuccess: boolean;
+	readonly extra: { readonly compactionEntryId?: string; readonly error?: string } | undefined;
+} {
+	const committed = outcome !== "success" && outcome !== "fallback" && lifecycle.latestCompactionEntryId !== undefined;
+	let terminalOutcome = committed ? (lifecycle.committedOutcome ?? "success") : outcome;
+	const rawError = committed ? lifecycle.committedCause : error;
+	let terminalError = rawError === undefined ? undefined : boundError(rawError);
+	let invalidSuccess = false;
+	if ((terminalOutcome === "success" || terminalOutcome === "fallback") && !lifecycle.latestCompactionEntryId) {
+		terminalOutcome = "failure";
+		terminalError = "compaction succeeded without a persisted compaction entry";
+		invalidSuccess = true;
+	}
+	const entryId = lifecycle.latestCompactionEntryId;
+	const extra =
+		terminalOutcome === "success"
+			? { compactionEntryId: entryId }
+			: terminalOutcome === "fallback"
+				? { compactionEntryId: entryId, ...(terminalError ? { error: terminalError } : {}) }
+				: terminalError
+					? { error: terminalError }
+					: undefined;
+	return { terminalOutcome, terminalError, invalidSuccess, extra };
+}
+
 import type {
 	HmoeIndependence,
 	HmoePreference,
@@ -515,18 +554,33 @@ export class CompactionSupport {
 	}
 }
 
-export function compactionAuthStream(readStream: () => StreamFn) {
+export function compactionAuthStream(
+	readStream: () => StreamFn,
+	readRequestGuard?: () => SimpleStreamOptions["requestGuard"],
+) {
 	return (auth: ResolvedProviderRequestAuth): StreamFn => {
 		const streamFn = readStream();
-		return (model, context, options) =>
-			streamFn(model, context, {
+		return (model, context, options) => {
+			const sessionGuard = readRequestGuard?.();
+			const guards = [auth.requestGuard, options?.requestGuard, sessionGuard].filter(
+				(guard): guard is NonNullable<SimpleStreamOptions["requestGuard"]> => guard !== undefined,
+			);
+			const requestGuard: SimpleStreamOptions["requestGuard"] =
+				guards.length > 0
+					? (requestModel, requestSignal, activeApiKey) => {
+							for (const guard of guards) guard(requestModel, requestSignal, activeApiKey);
+							return undefined;
+						}
+					: undefined;
+			return streamFn(model, context, {
 				...options,
-				...(auth.requestGuard ? { requestGuard: auth.requestGuard } : {}),
+				...(requestGuard ? { requestGuard } : {}),
 				...(auth.credentialHeaders !== undefined ? { credentialHeaders: auth.credentialHeaders } : {}),
 				...(auth.providerRequestContext !== undefined
 					? { providerRequestContext: auth.providerRequestContext }
 					: {}),
 				...(auth.providerAccountKey !== undefined ? { providerAccountKey: auth.providerAccountKey } : {}),
 			});
+		};
 	};
 }

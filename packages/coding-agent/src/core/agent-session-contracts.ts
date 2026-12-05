@@ -360,6 +360,8 @@ export interface OwnerChannelSubmission {
 	 * again at delivery. While it answers true the words are also owner policy and owner rules, as typed words are.
 	 */
 	readonly full?: () => boolean;
+	/** Channel liveness for the delivery owning this submission (checked across postflight and retry turns). */
+	readonly isLive?: () => boolean;
 }
 
 export interface PromptOptions {

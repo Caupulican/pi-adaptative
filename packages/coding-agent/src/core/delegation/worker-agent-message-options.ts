@@ -4,7 +4,7 @@
  * words are sent on its behalf) and the host-only tags a model-facing tool never sets. `worker-agent-control.ts` re-exports
  * these types, so callers keep importing them from there.
  */
-import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
+import { parseTurnOriginRecord, type TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../orchestration/worker-brief-attachment.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 
@@ -42,6 +42,8 @@ export interface WorkerAgentMessageOptions {
 	receiptOrigin?: WorkerReceiptOrigin;
 	/** Host-only, from the session-root path (`SessionRootWorkerAgentMessageOptions.agentWords`). */
 	agentWords?: AgentWords;
+	/** Canonical host provenance: direct owner chat with a persistent bot. */
+	ownerDirect?: true;
 }
 
 export interface WorkerAgentBroadcastOptions {
@@ -69,6 +71,8 @@ export interface SessionRootWorkerAgentMessageOptions {
 	fromLeader?: string;
 	/** Host-only: the words are another agent's, which the session hands on (`AgentWords`). */
 	agentWords?: AgentWords;
+	/** Canonical host provenance: direct owner chat with a persistent bot. */
+	ownerDirect?: true;
 }
 
 /** A send may not carry a reply reference: replies go through the dedicated inferred-destination reply control. */
@@ -76,4 +80,24 @@ export function rejectGenericReplyOptions(options: WorkerAgentMessageOptions): v
 	if ("replyToMessageId" in options) {
 		throw new Error("Worker replies must use the dedicated inferred-destination reply control.");
 	}
+}
+
+/** Validates optional third-party `turnOrigin` and host-only `ownerDirect` provenance for mailbox or enqueue admission. */
+export function parseThirdPartyTurnAndOwnerDirect(
+	turnOriginRaw: unknown,
+	ownerDirectRaw: unknown,
+	context: "mailbox" | "enqueue",
+): { readonly turnOrigin?: TurnOriginRecord; readonly ownerDirect?: true } {
+	const turnOrigin = turnOriginRaw === undefined ? undefined : parseTurnOriginRecord(turnOriginRaw);
+	if (turnOriginRaw !== undefined && !turnOrigin?.thirdParty) {
+		throw context === "enqueue"
+			? new TypeError("A worker control message carries only a third-party turn origin.")
+			: new Error("Worker agent mailbox message carries an invalid turn origin.");
+	}
+	if (ownerDirectRaw !== undefined && ownerDirectRaw !== true) {
+		throw context === "enqueue"
+			? new TypeError("Worker control owner-direct flag must be true.")
+			: new Error("Worker agent mailbox message carries an invalid owner-direct flag.");
+	}
+	return { ...(turnOrigin ? { turnOrigin } : {}), ...(ownerDirectRaw === true ? { ownerDirect: true as const } : {}) };
 }

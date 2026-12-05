@@ -49,7 +49,7 @@ import {
 	BACKGROUND_TOOL_TASK_CUSTOM_TYPE,
 	BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
 } from "./background-tool-task-controller.ts";
-import type { OwnerChannelOrigin } from "./channels/owner-channel-types.ts";
+import { OWNER_CHANNEL_REVOCATION_TYPE, type OwnerChannelOrigin } from "./channels/owner-channel-types.ts";
 import { CHAT_EXTENSION_NAME } from "./chat/constants.ts";
 import { RETENTION_AUDIT_CUSTOM_TYPE } from "./compaction/evidence-retention-projection.ts";
 import {
@@ -493,6 +493,7 @@ function hostReservedCustomTypes(): ReadonlySet<string> {
 		PATH_ALIAS_LEGEND_CUSTOM_TYPE,
 		CONTEXT_VISIBILITY_PROJECTION_CUSTOM_TYPE,
 		OWNER_RETURN_BRIEF_CUSTOM_TYPE,
+		OWNER_CHANNEL_REVOCATION_TYPE,
 	]);
 	return hostReservedTypes;
 }
@@ -702,6 +703,8 @@ export function latestDecisiveEntry(
 export interface LiveRunOrigin {
 	readonly origin: TurnOriginRecord;
 	readonly decidedInRun: boolean;
+	/** Whether `origin` was explicitly passed to `begin()` (e.g. a restored wake), not read as an ambient branch fallback. */
+	readonly explicitlyInherited?: boolean;
 }
 
 /**
@@ -713,6 +716,23 @@ export interface LiveRunOrigin {
  * run stays third-party until the owner types. Outside a run, and on a branch nobody decisive wrote, the authority is
  * the owner's.
  */
+interface RunTurnOriginState {
+	latest: TurnOriginRecord | undefined;
+	addressedRef: string | undefined;
+	decidedInRun: boolean;
+	explicitlyInherited: boolean;
+}
+
+function applyNoteToState(state: RunTurnOriginState, message: AgentMessage): void {
+	const origin = turnOriginOf(message);
+	if (isAddressedInput(message.role, origin)) state.addressedRef = origin?.ref;
+	if (origin && isDecisiveOrigin(origin)) {
+		state.latest = origin;
+		state.decidedInRun = true;
+		state.explicitlyInherited = false;
+	}
+}
+
 export class RunTurnOrigin {
 	private active = false;
 	private latest: TurnOriginRecord | undefined;
@@ -720,21 +740,46 @@ export class RunTurnOrigin {
 	private addressedRef: string | undefined;
 	/** Whether `latest` was set by a message this run took in, not read from the branch at `begin`. */
 	private decidedInRun = false;
+	/** Whether `latest` was explicitly inherited by `begin()` rather than read as an ambient branch fallback. */
+	private explicitlyInherited = false;
 	/** The messages the run opened with, until its first message ends (`opening`). */
 	private openedWith: readonly AgentMessage[] = [];
+	private beginSnapshot: Readonly<RunTurnOriginState> | undefined;
+	private noteHistory: AgentMessage[] = [];
 
 	/**
 	 * A run starts from the session branch it extends (every entry mode alike: a prompt, a committed turn, a
 	 * continuation), read back to its latest decisive entry. Entries keep their identities through compaction, so a
 	 * summarized history still names who it last answered. The messages that open the run are then noted in order.
 	 */
-	begin(opening: readonly AgentMessage[], inherited: TurnOriginRecord | undefined): void {
+	begin(opening: readonly AgentMessage[], inherited: TurnOriginRecord | undefined, explicitlyInherited = false): void {
 		this.active = true;
 		this.addressedRef = undefined;
 		this.latest = inherited;
 		this.decidedInRun = false;
+		this.explicitlyInherited = inherited !== undefined && explicitlyInherited;
+		this.beginSnapshot = {
+			latest: this.latest,
+			addressedRef: this.addressedRef,
+			decidedInRun: this.decidedInRun,
+			explicitlyInherited: this.explicitlyInherited,
+		};
+		this.noteHistory = [];
 		for (const message of opening) this.note(message);
 		this.openedWith = [...opening];
+	}
+
+	private assignState(state: Readonly<RunTurnOriginState>): void {
+		this.latest = state.latest;
+		this.addressedRef = state.addressedRef;
+		this.decidedInRun = state.decidedInRun;
+		this.explicitlyInherited = state.explicitlyInherited;
+	}
+
+	private replayNotes(notes: readonly AgentMessage[]): RunTurnOriginState {
+		const state: RunTurnOriginState = { ...this.beginSnapshot! };
+		for (const entry of notes) applyNoteToState(state, entry);
+		return state;
 	}
 
 	/**
@@ -744,12 +789,51 @@ export class RunTurnOrigin {
 	note(message: AgentMessage): void {
 		this.openedWith = [];
 		if (!this.active) return;
-		const origin = turnOriginOf(message);
-		if (isAddressedInput(message.role, origin)) this.addressedRef = origin?.ref;
-		if (origin && isDecisiveOrigin(origin)) {
-			this.latest = origin;
-			this.decidedInRun = true;
+		this.noteHistory.push(message);
+		const state: RunTurnOriginState = {
+			latest: this.latest,
+			addressedRef: this.addressedRef,
+			decidedInRun: this.decidedInRun,
+			explicitlyInherited: this.explicitlyInherited,
+		};
+		applyNoteToState(state, message);
+		this.assignState(state);
+	}
+
+	/**
+	 * Retracts a previously noted message (e.g. a refused owner-channel message withdrawn during `message_end`) and
+	 * replays surviving notes from the initial `begin` state so earlier live origins are preserved cleanly. When
+	 * `requireSurvivingLive` is given, peels any trailing revoked `owner-channel` notes and refuses retraction without
+	 * mutating state if no live decisive run origin remains.
+	 */
+	retract(message: AgentMessage, requireSurvivingLive?: (origin: TurnOriginRecord) => boolean): boolean {
+		if (!this.active || !this.beginSnapshot) return false;
+		let remaining = this.noteHistory.filter((entry) => entry !== message);
+		if (remaining.length === this.noteHistory.length) return false;
+		let state = this.replayNotes(remaining);
+		if (requireSurvivingLive) {
+			while (state.decidedInRun && state.latest?.k === "owner-channel" && !requireSurvivingLive(state.latest)) {
+				const revokedIndex = remaining.findLastIndex((entry) => {
+					const origin = turnOriginOf(entry);
+					return origin !== undefined && isDecisiveOrigin(origin);
+				});
+				if (revokedIndex === -1) break;
+				remaining = remaining.filter((_, idx) => idx !== revokedIndex);
+				state = this.replayNotes(remaining);
+			}
+			if (
+				!state.decidedInRun ||
+				state.latest === undefined ||
+				(state.latest.k === "owner-channel" && !requireSurvivingLive(state.latest))
+			) {
+				return false;
+			}
 		}
+		this.noteHistory = remaining;
+		const remainingSet = new Set(remaining);
+		this.openedWith = this.openedWith.filter((entry) => remainingSet.has(entry));
+		this.assignState(state);
+		return true;
 	}
 
 	end(): void {
@@ -757,7 +841,10 @@ export class RunTurnOrigin {
 		this.addressedRef = undefined;
 		this.latest = undefined;
 		this.decidedInRun = false;
+		this.explicitlyInherited = false;
 		this.openedWith = [];
+		this.beginSnapshot = undefined;
+		this.noteHistory = [];
 	}
 
 	/**
@@ -772,12 +859,51 @@ export class RunTurnOrigin {
 
 	/** The run in progress with its decisive origin and whether the run decided it; undefined when there is none. */
 	live(): LiveRunOrigin | undefined {
-		return this.latest === undefined ? undefined : { origin: this.latest, decidedInRun: this.decidedInRun };
+		return this.latest === undefined
+			? undefined
+			: {
+					origin: this.latest,
+					decidedInRun: this.decidedInRun,
+					...(this.explicitlyInherited ? { explicitlyInherited: true } : {}),
+				};
 	}
 
 	/** True while a run is in progress (between `begin` and `end`). */
 	isActive(): boolean {
 		return this.active;
+	}
+
+	/** True when an active run has already noted an owner-channel message matching `channel` and `ref`. */
+	hasActiveNoteFor(channel: string, ref: string): boolean {
+		if (!this.active) return false;
+		return this.noteHistory.some((entry) => {
+			const origin = turnOriginOf(entry);
+			return origin?.k === "owner-channel" && origin.channel === channel && origin.ref === ref;
+		});
+	}
+
+	/** True when an active run has already noted a message whose origin matches `predicate`. */
+	hasActiveNoteMatching(predicate: (origin: TurnOriginRecord) => boolean): boolean {
+		if (!this.active) return false;
+		return this.noteHistory.some((entry) => {
+			const origin = turnOriginOf(entry);
+			return origin !== undefined && predicate(origin);
+		});
+	}
+
+	/** True when filtering out dead owner-channel notes leaves a live decisive origin governing the active run. */
+	hasSurvivingLiveOwner(isOwnerChannelLive: (origin: TurnOriginRecord) => boolean): boolean {
+		if (!this.active || !this.beginSnapshot) return false;
+		const surviving = this.noteHistory.filter((entry) => {
+			const origin = turnOriginOf(entry);
+			return origin?.k !== "owner-channel" || isOwnerChannelLive(origin);
+		});
+		const state = this.replayNotes(surviving);
+		return (
+			state.decidedInRun &&
+			state.latest !== undefined &&
+			(state.latest.k !== "owner-channel" || isOwnerChannelLive(state.latest))
+		);
 	}
 
 	/** A bot-task stop matches this delivery across tool calls and loses it when another user's input takes over. */
@@ -793,4 +919,24 @@ export class RunTurnOrigin {
 	authority(): TurnAuthority {
 		return turnAuthorityOf(this.latest);
 	}
+}
+
+/** Paired optional repeatable authorization predicate and governing turn origin for resumed/postflight runs. */
+export interface RunAuthorizationScope {
+	readonly isAuthorized?: () => boolean;
+	readonly origin?: TurnOriginRecord;
+}
+
+/** Whether the foreground run's current governing origin or nondecisive caller scope authorizes dispatch/retry. */
+export function isForegroundOriginAuthorized(
+	live: LiveRunOrigin | undefined,
+	callerAuthorized: (() => boolean) | undefined,
+	isOwnerChannelLive: ((origin: TurnOriginRecord) => boolean) | undefined,
+): boolean {
+	if (live?.decidedInRun === true) {
+		if (live.origin.k === "owner-channel")
+			return isOwnerChannelLive ? isOwnerChannelLive(live.origin) : callerAuthorized?.() !== false;
+		return true;
+	}
+	return callerAuthorized?.() !== false;
 }

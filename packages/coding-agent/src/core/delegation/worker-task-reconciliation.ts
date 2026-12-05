@@ -221,6 +221,7 @@ export class WorkerTaskReconciler {
 							controlMessageId: message.messageId,
 							...(message.receiptOrigin ? { receiptOrigin: message.receiptOrigin } : {}),
 							...(senderOrigin?.thirdParty ? { turnOrigin: senderOrigin } : {}),
+							...(message.ownerDirect === true ? { ownerDirect: true as const } : {}),
 							// Who started the turn, and the delegation its words belong to: both are read back from the mailbox.
 							...(message.senderAgentId && message.senderAgentId !== this.sessionRootAddress
 								? { senderAgentId: message.senderAgentId }

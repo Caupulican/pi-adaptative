@@ -104,13 +104,13 @@ export function createBotMessageToolDefinition(broker: BotMessageBroker): ToolDe
 					throw new Error(
 						"Lead accepts goal, requirements, constraints, files, budgetUsd, minutes, context and agentId.",
 					);
-				result = broker.lead(leadRequestFrom(input));
+				result = broker.lead(leadRequestFrom(input), toolCallId);
 			} else if (input.action === "ask_root") {
 				if (!broker.askRoot) throw new Error("Only a leader asks the orchestrator in the middle of its goal.");
 				const question = input.message?.trim();
 				if (!question || input.agentId || input.replyToMessageId || input.expectReply !== undefined || input.teamId)
 					throw new Error("Ask_root requires message, and accepts nothing else.");
-				result = await broker.askRoot(question);
+				result = await broker.askRoot(question, toolCallId);
 			} else if (input.action === "list") {
 				if (input.agentId || input.message || input.replyToMessageId || input.expectReply !== undefined)
 					throw new Error("List accepts only action.");
@@ -121,14 +121,14 @@ export function createBotMessageToolDefinition(broker: BotMessageBroker): ToolDe
 				if (input.action === "reply") {
 					if (!input.replyToMessageId || input.agentId || input.expectReply !== undefined)
 						throw new Error("Reply requires replyToMessageId; its destination is inferred.");
-					result = broker.reply(input.replyToMessageId, message, input.teamId);
+					result = broker.reply(input.replyToMessageId, message, input.teamId, toolCallId);
 				} else {
 					if (!input.agentId || input.replyToMessageId)
 						throw new Error("Send requires agentId, without replyToMessageId.");
 					// A leader's message to a leader it handed a goal to is an update to that goal.
 					const update =
 						broker.sendToSubLeader && !input.teamId
-							? await broker.sendToSubLeader(input.agentId, message)
+							? await broker.sendToSubLeader(input.agentId, message, toolCallId)
 							: false;
 					// A leader's message to one of its own bots that is not running starts that bot as the leader's child.
 					const owned =

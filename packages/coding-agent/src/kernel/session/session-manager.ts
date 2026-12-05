@@ -1482,12 +1482,8 @@ export class SessionManager {
 		this.sessionContextCache = undefined;
 	}
 
-	/** Append a message as child of current leaf, then advance leaf. Returns entry id.
-	 * Does not allow writing CompactionSummaryMessage and BranchSummaryMessage directly.
-	 * Reason: we want these to be top-level entries in the session, not message session entries,
-	 * so it is easier to find them.
-	 * These need to be appended via appendCompaction() and appendBranchSummary() methods.
-	 */
+	/** Append a message as child of current leaf and advance leaf (returns entry id).
+	 * CompactionSummaryMessage and BranchSummaryMessage must use appendCompaction()/appendBranchSummary() as top-level entries. */
 	appendMessage(message: Message | CustomMessage | BashExecutionMessage, origin?: AgentMessageOrigin): string {
 		const entry: SessionMessageEntry = {
 			type: "message",
@@ -1535,8 +1531,10 @@ export class SessionManager {
 	async appendMessageBatchAwaitable(
 		args: SessionMessageBatchCommitArgs,
 		finish: (failure?: SessionAppendFailure) => string[],
+		beforeAdmit?: () => void,
 	): Promise<string[]> {
-		const append = finishSessionAppend(this.#messageBatchOperation(...args), this.captureBranchContext(), finish);
+		const op = this.#messageBatchOperation(...args);
+		const append = finishSessionAppend(op, this.captureBranchContext(), finish, beforeAdmit);
 		if (
 			this.#backgroundAppends &&
 			this.sessionFile &&
@@ -2026,7 +2024,7 @@ export class SessionManager {
 	private _parentInputIndex(): ParentInputIndex {
 		if (this.parentInputCache?.byId === this.byId && this.parentInputCache.leafId === this.leafId)
 			return this.parentInputCache.index;
-		const index = new ParentInputIndex();
+		const index = new ParentInputIndex(this.sessionId);
 		for (const entry of this.getBranch()) index.apply(entry, (id) => this.byId.get(id));
 		this.parentInputCache = { byId: this.byId, leafId: this.leafId, index };
 		return index;

@@ -75,13 +75,13 @@ export interface BotMessageDirectory {
 	authorizeReply(threadId: string | undefined, sender: string | undefined, teamId?: string): void;
 	recordSent(messageId: string, target: string, message: string): void;
 	/** Present only for a leader: asks the orchestrator a question in the middle of its goal; the goal stays open. */
-	askRoot?(question: string): Promise<BotAskRootResult>;
+	askRoot?(question: string, idempotencyKey?: string): Promise<BotAskRootResult>;
 	/** Present only for a leader: starts one of its own bots with no live runtime as the leader's child. */
 	startOwnedBot?(agentId: string, message: string, invocationId: string): Promise<BotOwnedStartOutcome>;
 	/** Present only for a leader whose goal may hand a part on: the leader handed a nested goal to a leader of its own. */
-	lead?(request: LeadRequest): LeadResult;
+	lead?(request: LeadRequest, idempotencyKey?: string): LeadResult;
 	/** Present only for a leader: sends to a leader it handed a goal to, as an update to that goal. False when that leader is not one of its goals. */
-	sendToSubLeader?(agentId: string, message: string): Promise<boolean>;
+	sendToSubLeader?(agentId: string, message: string, idempotencyKey?: string): Promise<boolean>;
 	/** The live leader that created the sender, when one did: the one it asks first. */
 	ownLeader(): string | undefined;
 }
@@ -98,14 +98,14 @@ export interface BotMessageBroker {
 		invocationId: string,
 		teamId?: string,
 	): Promise<ReturnType<WorkerAgentControlPort["followUpWorkerAgent"]> | BotSessionMailSent>;
-	reply(messageId: string, message: string, teamId?: string): WorkerAgentReplyResult;
+	reply(messageId: string, message: string, teamId?: string, invocationId?: string): WorkerAgentReplyResult;
 	/** Present only for a leader: the orchestrator is asked now; its answer arrives as the leader's next turn. */
-	askRoot?(question: string): Promise<BotAskRootResult>;
+	askRoot?(question: string, invocationId?: string): Promise<BotAskRootResult>;
 	/** Present only for a leader: starts one of its own bots with no live runtime as the leader's child. */
 	startOwnedBot?(agentId: string, message: string, invocationId: string): Promise<BotOwnedStartOutcome>;
 	/** Present only for a leader whose goal may hand a part on: the leader handed a nested goal to a leader of its own. */
-	lead?(request: LeadRequest): LeadResult;
+	lead?(request: LeadRequest, invocationId?: string): LeadResult;
 	/** Present only for a leader: sends to a leader it handed a goal to, as an update to that goal. False when that leader is not one of its goals. */
-	sendToSubLeader?(agentId: string, message: string): Promise<boolean>;
+	sendToSubLeader?(agentId: string, message: string, invocationId?: string): Promise<boolean>;
 	ownLeader(): string | undefined;
 }

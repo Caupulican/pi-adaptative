@@ -27,7 +27,7 @@ export interface WorkerTerminalHandoff {
  * most 11,513 code units, so the durable attempt cap bounds the outbox to about 5.7 MiB of string data.
  */
 const LANE_RECORD_FIELD_MAX_CHARS: Readonly<
-	Record<Exclude<keyof LaneRecord, "waitReason" | "costUsd" | "outcomeText">, number>
+	Record<Exclude<keyof LaneRecord, "waitReason" | "costUsd" | "outcomeText" | "ownerDirect">, number>
 > = Object.freeze({
 	laneId: MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
 	type: MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
@@ -115,7 +115,7 @@ export function snapshotHandoff(handoff: WorkerTerminalHandoff): WorkerTerminalH
 	}
 	const source = handoff.record;
 	// Only the declared lane-record fields are retained, each within its durable bound.
-	const record: Partial<Record<keyof LaneRecord, string | number>> = {};
+	const record: Partial<Record<keyof LaneRecord, string | number | true>> = {};
 	for (const field of LANE_RECORD_STRING_FIELDS) {
 		const value = source[field];
 		if (value === undefined) continue;
@@ -127,6 +127,7 @@ export function snapshotHandoff(handoff: WorkerTerminalHandoff): WorkerTerminalH
 		record[field] = value;
 	}
 	if (source.costUsd !== undefined) record.costUsd = source.costUsd;
+	if (source.ownerDirect === true) record.ownerDirect = true;
 	return {
 		terminalAttemptId: handoff.terminalAttemptId,
 		parentAgentId: handoff.parentAgentId,

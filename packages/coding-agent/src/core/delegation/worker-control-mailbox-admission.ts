@@ -21,6 +21,7 @@ export function sessionRootWorkerMessageOptions(
 		...(options.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
 		...(options.delegationObjectiveId !== undefined ? { delegationObjectiveId: options.delegationObjectiveId } : {}),
 		...(options.agentWords !== undefined ? { agentWords: options.agentWords } : {}),
+		...(options.ownerDirect === true ? { ownerDirect: true as const } : {}),
 	};
 }
 

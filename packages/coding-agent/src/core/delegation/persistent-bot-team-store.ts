@@ -60,8 +60,10 @@ import { type BotMemoryRuntime, botMemoryClosingWords } from "./bot-memory-closi
 import { appendBoundedFile, createMemoryHeader, oneLineBotMemoryText } from "./bot-memory-files.ts";
 import { assertBotId, isBotId } from "./bot-runtime-bindings.ts";
 import {
+	acceptsBotNotice,
 	applyBotTurnOutcome,
 	applyTeamMessageMetadata,
+	assertSameTeamMessage,
 	type BotChatAckSnapshot,
 	type BotDaemonEnd,
 	type BotDaemonReport,
@@ -95,6 +97,7 @@ import {
 	resolveTeamInboxAck,
 	syntheticBotReplyId,
 	type TeamChatAckSnapshot,
+	withTeamMessageDelivery,
 } from "./bot-team-routine-helpers.ts";
 import { type BotStoreRead, readBotTeamStore } from "./bot-team-store-file.ts";
 import { assertBotReachable } from "./bot-unreachable.ts";
@@ -1876,57 +1879,53 @@ export class PersistentBotTeamStore {
 		});
 	}
 
-	appendScopedTeamMessage(message: PersistentTeamMessage, incarnationId: string): void {
-		this.mutate(() => {
+	appendScopedTeamMessage(message: PersistentTeamMessage, incarnationId: string): PersistentTeamMessage {
+		return this.mutate(() => {
 			const team = this.teams.get(message.teamId);
 			if (!team || teamIncarnation(team) !== incarnationId)
 				throw new Error("Group was deleted or replaced before message publication.");
-			this.recordTeamMessage(message);
+			return structuredClone(this.recordTeamMessage(message));
 		});
 	}
 
-	/**
-	 * Records one member's delivery outcome on a group message the log already holds. The message keeps the identity it
-	 * was appended with, and its deliveries grow in the order the dispatches settled, so a message landed before its
-	 * deliveries still reads as what happened to each member.
-	 */
-	recordTeamMessageDelivery(teamId: string, messageId: string, delivery: PersistentTeamMemberDelivery): void {
-		this.mutate(() => {
+	/** Records a member outcome and returns the authoritative group message from the same mutation. */
+	recordTeamMessageDelivery(teamId: string, messageId: string, delivery: PersistentTeamMemberDelivery) {
+		return this.mutate(() => {
 			const messages = this.teamMessages.get(normalizeBotOrTeamId(teamId, "teamId")) ?? [];
 			const index = messages.findIndex((entry) => entry.messageId === messageId);
 			if (index < 0) throw new Error("Group message is not in the log; its delivery outcome was not stored.");
 			const message = messages[index]!;
-			messages[index] = { ...message, deliveries: [...message.deliveries, delivery] };
-			this.save();
+			const updated = withTeamMessageDelivery(message, delivery);
+			if (updated !== message) {
+				messages[index] = updated;
+				this.save();
+			}
+			return structuredClone(updated);
 		});
 	}
 
 	/** Adds a message to the loaded state and saves. The caller has re-read the file: re-reading here would reset what it is iterating. */
-	private recordTeamMessage(message: PersistentTeamMessage): void {
+	private recordTeamMessage(message: PersistentTeamMessage): PersistentTeamMessage {
 		const teamId = normalizeBotOrTeamId(message.teamId, "teamId");
 		const messages = this.teamMessages.get(teamId) ?? [];
 		const existing = messages.find((entry) => entry.messageId === message.messageId);
 		if (existing) {
-			if (
-				JSON.stringify([existing.sender, existing.text, existing.targetAgentIds]) !==
-				JSON.stringify([message.sender, message.text, message.targetAgentIds])
-			)
-				throw new Error("Group message identity conflicts with its recorded content.");
-			return;
+			assertSameTeamMessage(existing, message);
+			return existing;
 		}
 		const team = this.teams.get(teamId);
 		const nextSeq = team ? maxTeamInboxSeq(team, messages) + 1 : undefined;
-		messages.push(
-			structuredClone({
-				...message,
-				...(team ? { teamIncarnationId: teamIncarnation(team), inboxSeq: nextSeq } : {}),
-			}),
-		);
+		const recorded = structuredClone({
+			...message,
+			...(team ? { teamIncarnationId: teamIncarnation(team), inboxSeq: nextSeq } : {}),
+		});
+		messages.push(recorded);
 		this.teamMessages.set(teamId, messages.slice(-MAX_TEAM_MESSAGES_PER_TEAM));
 		if (team) {
 			this.teams.set(teamId, applyTeamMessageMetadata(team, message.timestamp, nextSeq));
 		}
 		this.save();
+		return recorded;
 	}
 
 	getBotMemoryFilePath(agentId: string): string {
@@ -1974,7 +1973,7 @@ export class PersistentBotTeamStore {
 	recordBotNotice(agentId: string, notice: BotNoticeMark): void {
 		this.mutate(() => {
 			const bot = this.bots.get(normalizeBotOrTeamId(agentId, "agentId"));
-			if (!bot) return;
+			if (!bot || !acceptsBotNotice(bot, notice)) return;
 			this.bots.set(bot.agentId, {
 				...bot,
 				lastNotice: { id: notice.id ?? randomUUID(), at: notice.at, text: notice.text },

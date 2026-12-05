@@ -14,6 +14,40 @@ import type { OrdinaryLateAnswer } from "../ordinary-work-late-answer.ts";
 import type { SubscriptionAllowance } from "../provider-admission/subscription-allowance.ts";
 import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
 
+/** Custom session entry recording terminal revocation of an owner-channel batch delivery. */
+export const OWNER_CHANNEL_REVOCATION_TYPE = "owner_channel_revocation";
+
+export interface OwnerChannelRevocationData {
+	readonly source: "host";
+	readonly channel: string;
+	readonly ref: string;
+	readonly reason: string;
+}
+
+/** Whether `entry` records a host-provenanced terminal revocation matching `channel` and `ref`. */
+export function isOwnerChannelRevocationEntry(
+	entry: { readonly type: string; readonly customType?: string; readonly data?: unknown },
+	channel: string,
+	ref: string,
+): boolean {
+	if (entry.type !== "custom" || entry.customType !== OWNER_CHANNEL_REVOCATION_TYPE) return false;
+	if (entry.data === null || typeof entry.data !== "object") return false;
+	const data = entry.data as {
+		readonly source?: unknown;
+		readonly channel?: unknown;
+		readonly ref?: unknown;
+		readonly reason?: unknown;
+	};
+	return (
+		data.source === "host" &&
+		typeof data.channel === "string" &&
+		data.channel.length > 0 &&
+		data.channel === channel &&
+		data.ref === ref &&
+		typeof data.reason === "string"
+	);
+}
+
 /** The longest rendering of a held call a phone message carries; a call that does not fit is released at the terminal. */
 export const OWNER_DRAFT_RENDERING_MAX_CHARS = 2000;
 
@@ -63,6 +97,7 @@ export interface OwnerChannelDelivery {
 		live: () => boolean,
 		onAccepted: (accepted: boolean) => void,
 		requestEntryId: string | undefined,
+		onCommitted?: (committed: boolean) => void,
 	): void;
 	/**
 	 * Reports the metered (API) cost of the run that `ref` opened at each of its responses, and `onStarted` once that run
@@ -75,6 +110,21 @@ export interface OwnerChannelDelivery {
 	 */
 	holdsForeground(ref: string): boolean;
 	isAnsweringBatch?(channel: string, ref: string): boolean;
+	/** Whether `channel:ref` has been explicitly revoked or its live callback now returns false. */
+	isBatchRevoked?(channel: string, ref: string): boolean;
+	/** Whether `channel:ref` has an active note on the current foreground run and remains live. */
+	isBatchInActiveRun?(channel: string, ref: string): boolean;
+	/** Whether durable ordinary work on this session can still resume the opening of `ref` after a restart. */
+	hasRecoverableBatch?(channel: string, ref: string): boolean;
+	/** Whether durable ordinary work on `ref` still needs stop/reporting review before its candidate answer is final. */
+	hasPendingReplyReview?(channel: string, ref: string): boolean;
+	/** Whether an armed/settling usage-reset continuation is pending for `entryId` with live authorization. */
+	hasPendingUsageResetForEntry?(entryId: string): boolean;
+	/**
+	 * Resume a recoverable ordinary-work turn for `origin` under live owner-channel supervision
+	 * (registering `origin` for remote-owner tool gates and invoking `restoreOrdinaryWorkAfterResume`).
+	 */
+	resumeRecoverableBatch?(origin: OwnerChannelOrigin, live: () => boolean): boolean;
 	/**
 	 * Whether the subscription the session's model runs on has allowance: room while every usage window the account reports
 	 * is below `maxUsedPercent`. Unknown with `subscription: false` (also when this member is absent or throws) is a metered
@@ -87,7 +137,15 @@ export interface OwnerChannelDelivery {
 	 */
 	holdMeteredMoves(gate: MeteredMoveGate): () => void;
 	/** Aborts the run that `ref` opened. */
-	abortRun(ref: string, stop: OwnerChannelStop): void;
+	abortRun(ref: string, stop: OwnerChannelStop, channel?: string): void;
+	/** Waits for any queued durable revocation entries to settle on the session branch, returning whether all persisted. */
+	flushRevocations?(refs?: readonly string[]): Promise<boolean>;
+	/** Releases a non-running run entry kept for `ref` when channel custody hands off or settles. */
+	releaseRun?(ref: string): void;
+	/** True from an accepted approval delivery until its entry lands on the branch or it ends undelivered. */
+	isApprovalDeliveryPending?(ref: string): boolean;
+	/** Whether an owner-channel opening user message for `ref` has passed append admission and is committing to disk. */
+	hasInFlightOpeningAppend?(ref: string): boolean;
 }
 
 /**
@@ -134,15 +192,14 @@ export interface OwnerApprovalPolicy {
 	readonly terminalOnlyClasses: readonly EdgeClass[];
 }
 
+/** Result codes returned by draft approval/denial decisions. */
+export type OwnerDraftDecisionResult = OwnerDraftView["state"] | "absent" | "terminal-only";
+
 /** The owner's decisions over the drafts of the hosting session. Each decision names exactly one draft. */
 export interface OwnerDraftDecisions {
 	drafts(): readonly OwnerDraftView[];
 	/** Records the approval of one draft; the held call is admitted once, when it is re-issued with an identical digest. */
-	approve(
-		draftId: string,
-		by: OwnerDecisionBy,
-		policy: OwnerApprovalPolicy,
-	): OwnerDraftView["state"] | "absent" | "terminal-only";
+	approve(draftId: string, by: OwnerDecisionBy, policy: OwnerApprovalPolicy): OwnerDraftDecisionResult;
 	deny(draftId: string, by: OwnerDecisionBy): OwnerDraftView["state"] | "absent";
 }
 
@@ -178,11 +235,31 @@ export interface OwnerWaitingView {
  */
 export interface OwnerChannelControl extends OwnerDraftDecisions {
 	ordinaryWork?(channel: string, ownsBatch: (sessionId: string, ref: string) => boolean): OrdinaryWorkStatusSnapshot;
+	flushDecision?(draftId: string, state: "approved" | "denied"): Promise<boolean>;
+	commitDecision?(
+		kind: "approve" | "deny",
+		draftId: string,
+		by: OwnerDecisionBy,
+		policy?: OwnerApprovalPolicy,
+		canCommit?: () => boolean,
+	): Promise<{
+		readonly result: OwnerDraftDecisionResult;
+		readonly decided: boolean;
+		readonly persisted: boolean;
+		readonly aborted?: boolean;
+	}>;
+	releaseApprovalCommit?(ref: string): void;
 	/**
 	 * The final answer the request opened by owner batch `ref` of `channel` owes that chat after the answer at
-	 * `afterEntryId` was sent; undefined when the hosting session cannot tell.
+	 * `afterEntryId` was sent; undefined when the hosting session cannot tell. Set `settlePending` after reply expiry to
+	 * collect incurred spend without sending a reply.
 	 */
-	lateAnswer?(channel: string, ref: string, afterEntryId: string): OrdinaryLateAnswer | undefined;
+	lateAnswer?(
+		channel: string,
+		ref: string,
+		afterEntryId: string,
+		settlePending?: boolean,
+	): OrdinaryLateAnswer | undefined;
 	/** Hears each draft the hosting session holds on a remote-owner run (to show it to the phone); returns the unsubscribe. */
 	onDraftHeld(listener: (view: OwnerDraftView) => void): () => void;
 	/**

@@ -8,10 +8,10 @@
  * silently.
  */
 
-import { randomUUID } from "node:crypto";
 import type { JsonObject } from "../autonomy/contracts.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import type { AttemptParentWriteBody } from "../orchestration/task-runtime-state.ts";
+import { strictCanonicalDigest } from "../steering/canonical.ts";
 import { appendUnsettledWorkerFollowUps, ownerFollowUpPath } from "../system-one/owner-question-routing.ts";
 import type { ParentWriteOrigin, ParentWritePort } from "./parent-execution-context.ts";
 import { snapshotHandoff } from "./worker-terminal-handoff-coordinator.ts";
@@ -50,8 +50,8 @@ export function createAwayParentWrites(deps: AwayParentWriteDeps): AwayParentWri
 			reportOnce(`A ${what} for the parent was not recorded: it names no worker attempt.`);
 			return undefined;
 		}
-		const writeId = randomUUID();
 		try {
+			const writeId = strictCanonicalDigest([attemptId, body]);
 			deps.getRuntime().recordParentWrite(attemptId, writeId, body);
 			return writeId;
 		} catch (error) {

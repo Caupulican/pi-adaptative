@@ -19,6 +19,7 @@ import {
 	DAY_MS,
 	digest,
 	pendingOfferTimes,
+	SEEN_RETENTION_MS,
 } from "./channel-journal.ts";
 import type { InboundChannelEvent } from "./channel-message.ts";
 import {
@@ -154,18 +155,43 @@ export interface OwnerChannelCharge extends RoutineAwayCharge {
  * stopped costs what it spent, not a whole per-turn bound). A request that still owes the chat a later answer adds its
  * later turns' spend when that answer is settled (`owner-late-answers.ts`).
  */
-function ownerBatchCharge(
+function appendOwnerBatchCharges(
+	charges: OwnerChannelCharge[],
 	channel: string,
 	batch: ChannelBatchRecord,
 	maxUsdPerTurn: number,
 	now: number,
-): OwnerChannelCharge | undefined {
-	if (batch.owner !== true || batch.quota === true) return undefined;
-	const until = batch.acceptedAt + DAY_MS;
-	if (until <= now) return undefined;
-	const usd = batch.usd ?? 0;
-	const charged = batch.state === "accepted" ? Math.max(maxUsdPerTurn, usd) : usd;
-	return { pool: `owner:${channel}`, micros: awaySpendMicros(charged), until };
+): void {
+	if (batch.owner !== true || batch.quota === true) return;
+	const pool = `owner:${channel}` as const;
+	const totalUsd = batch.usd ?? 0;
+	const lateSettledUsd = Math.min(totalUsd, batch.lateUsd ?? 0);
+	const baseUsd = Math.max(0, totalUsd - lateSettledUsd);
+	const baseUntil = batch.acceptedAt + DAY_MS;
+	const pendingLate = batch.lateAnswerAfter !== undefined || batch.lateSpendAfter !== undefined;
+	const active = batch.state === "accepted" || pendingLate;
+	if (baseUntil > now) {
+		charges.push({
+			pool,
+			micros: awaySpendMicros(active ? Math.max(maxUsdPerTurn, totalUsd) : baseUsd),
+			until: baseUntil,
+		});
+	} else if (pendingLate) {
+		const reserveUntil =
+			batch.lateAnswerAfter !== undefined && batch.acceptedAt + SEEN_RETENTION_MS > now
+				? batch.acceptedAt + SEEN_RETENTION_MS
+				: batch.acceptedAt + SEEN_RETENTION_MS + DAY_MS;
+		if (reserveUntil > now) {
+			charges.push({
+				pool,
+				micros: awaySpendMicros(Math.max(0, maxUsdPerTurn - totalUsd)),
+				until: reserveUntil,
+			});
+		}
+	}
+	if (!active && lateSettledUsd > 0 && batch.lateSettledAt !== undefined && batch.lateSettledAt + DAY_MS > now) {
+		charges.push({ pool, micros: awaySpendMicros(lateSettledUsd), until: batch.lateSettledAt + DAY_MS });
+	}
 }
 
 /** Each owner offer not yet accepted reserves the per-turn bound from the offer on. */
@@ -196,8 +222,7 @@ export function ownerChannelCharges(
 ): OwnerChannelCharge[] {
 	const charges: OwnerChannelCharge[] = [];
 	for (const batch of state.batches) {
-		const charge = ownerBatchCharge(channel, batch, policy.ownerMaxUsdPerTurn, now);
-		if (charge) charges.push(charge);
+		appendOwnerBatchCharges(charges, channel, batch, policy.ownerMaxUsdPerTurn, now);
 	}
 	for (const command of state.ownerTaskCommands ?? []) {
 		if (!command.spend || command.admittedAt + DAY_MS <= now) continue;
@@ -244,9 +269,21 @@ export function ownerRoom(
 	return { usedUsd: usedMicros / 1_000_000, fits, ...(oldestUntil !== undefined ? { oldestUntil } : {}) };
 }
 
+export function ownerPoolFits(
+	channel: string,
+	state: Pick<ChannelJournalState, "batches" | "pending" | "ownerTaskCommands">,
+	policy: ResolvedChannelPolicy,
+	now: number,
+): boolean {
+	return (
+		policy.ownerMaxUsdPerDay > 0 &&
+		heldMicros(ownerChannelCharges(channel, state, policy, now)) <= awaySpendMicros(policy.ownerMaxUsdPerDay)
+	);
+}
+
 /**
  * Whether the owner pool has room to reserve `turns` owner turns accepted on a subscription (`quota`) that move to a
- * metered model: each is then charged its per-turn bound (`ownerBatchCharge`) beside what the pool holds.
+ * metered model: each is then charged its per-turn bound (`appendOwnerBatchCharges`) beside what the pool holds.
  */
 export function ownerMoveFits(
 	channel: string,

@@ -32,6 +32,7 @@ import {
 } from "../../core/output-guard.ts";
 import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
 import { describeCause, neutralizeControls, type TerminalWarnings } from "../../core/terminal-warnings.ts";
+import { strictCanonicalJson } from "../../kernel/utils/strict-canonical-json.ts";
 import { type Theme, theme } from "../../presentation/theme-model.ts";
 import { projectSessionEventForJson } from "../json-event-projection.ts";
 import { registerTerminationSignalHandlers, type TerminationSignalHandler } from "../termination-signals.ts";
@@ -57,6 +58,12 @@ export type {
 
 /** How long a SIGTERM shutdown waits for the output flush before it exits regardless (a client that stopped reading). */
 const SIGTERM_FLUSH_MS = 1_000;
+
+type RpcInputCommand = Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" }>;
+
+function isRpcInputCommand(command: RpcCommand): command is RpcInputCommand {
+	return command.type === "prompt" || command.type === "steer" || command.type === "follow_up";
+}
 
 /** The process effects the RPC host reaches. The defaults are the process itself; a harness supplies its own. */
 export interface RpcModeIo {
@@ -162,6 +169,43 @@ export async function runRpcMode(
 		{ resolve: (value: RpcExtensionUIResponse) => void; reject: (error: Error) => void }
 	>();
 	const activePromptRuns = new Set<Promise<void>>();
+	let sessionGeneration = 0;
+	const commandReceipts = new Map<string, { response: Promise<RpcResponse | undefined>; settled: boolean }>();
+	const waitingInputs = new Map<RpcInputCommand, (response: RpcResponse) => void>();
+	const cancelWaitingInputs = (cleared?: { steering: string[]; followUp: string[] }): void => {
+		for (const [command, respond] of waitingInputs) {
+			// An undispatched root prompt is not yet a steering or follow-up message.
+			if (cleared && command.type === "prompt") continue;
+			waitingInputs.delete(command);
+			if (cleared) (command.type === "steer" ? cleared.steering : cleared.followUp).push(command.message);
+			respond(
+				inputEnded(command.id, command.type, {
+					state: cleared ? "withdrawn" : "cancelled",
+					reason: cleared ? "cleared" : "rpc abort",
+				}),
+			);
+		}
+	};
+	let mutationTail: Promise<void> = Promise.resolve();
+	let pendingReplacementBatch = 0;
+	const sessionReplacementCommands = new Set<RpcCommand["type"]>(["new_session", "switch_session", "fork", "clone"]);
+	const concurrentCommands = new Set<RpcCommand["type"]>([
+		"abort",
+		"abort_bash",
+		"abort_retry",
+		"clear_queue",
+		"get_state",
+		"get_available_models",
+		"get_available_thinking_levels",
+		"get_commands",
+		"get_messages",
+		"get_session_stats",
+		"get_last_assistant_text",
+		"get_fork_messages",
+		"get_self_compaction",
+		"get_autonomy_status",
+		"get_tool_repair_health",
+	]);
 
 	// Shutdown request flag
 	let shutdownRequested = false;
@@ -430,6 +474,8 @@ export async function runRpcMode(
 	});
 
 	const rebindSession = async (): Promise<void> => {
+		sessionGeneration++;
+		commandReceipts.clear();
 		session = runtimeHost.session;
 		await session.bindExtensions({
 			uiContext: createExtensionUIContext(),
@@ -518,15 +564,9 @@ export async function runRpcMode(
 			// =================================================================
 
 			case "prompt": {
-				// Start prompt handling immediately, and emit the one authoritative response at the session's verdict:
-				// success once the prompt is accepted (queued, handled, or its own turn about to run), or the typed error
-				// saying how its input ended without delivery (withdrawn, held, cancelled or refused).
-				let responded = false;
-				const respond = (response: RpcResponse): void => {
-					if (responded) return;
-					responded = true;
-					output(response);
-				};
+				// The receipt settles at admission, while the prompt run remains tracked through completion.
+				const receipt = Promise.withResolvers<RpcResponse>();
+				const respond = receipt.resolve;
 				const promptRun = session.prompt(command.message, {
 					images: command.images,
 					streamingBehavior: command.streamingBehavior,
@@ -542,11 +582,14 @@ export async function runRpcMode(
 				});
 				activePromptRuns.add(promptRun);
 				void promptRun
-					.catch((e: unknown) => respond(error(id, "prompt", e instanceof Error ? e.message : String(e))))
+					.then(
+						() => respond(error(id, "prompt", "The prompt was not accepted.")),
+						(e: unknown) => respond(error(id, "prompt", e instanceof Error ? e.message : String(e))),
+					)
 					.finally(() => {
 						activePromptRuns.delete(promptRun);
 					});
-				return undefined;
+				return receipt.promise;
 			}
 
 			case "steer": {
@@ -560,11 +603,13 @@ export async function runRpcMode(
 			}
 
 			case "clear_queue": {
-				const { steering, followUp, commands } = session.clearQueue();
-				return success(id, "clear_queue", { steering, followUp, commands });
+				const cleared = session.clearQueue();
+				cancelWaitingInputs(cleared);
+				return success(id, "clear_queue", cleared);
 			}
 
 			case "abort": {
+				cancelWaitingInputs();
 				await session.abort("rpc abort");
 				return success(id, "abort");
 			}
@@ -856,6 +901,99 @@ export async function runRpcMode(
 		}
 	};
 
+	const executeCommand = async (command: RpcCommand): Promise<RpcResponse | undefined> => {
+		if (shuttingDown || shutdownRequested) return error(command.id, command.type, "RPC host is shutting down.");
+		try {
+			return await handleCommand(command);
+		} catch (commandError: unknown) {
+			return error(
+				command.id,
+				command.type,
+				commandError instanceof Error ? commandError.message : String(commandError),
+			);
+		}
+	};
+
+	const withCommandReceipt = (
+		command: RpcCommand,
+		dispatch: () => Promise<RpcResponse | undefined>,
+	): Promise<RpcResponse | undefined> => {
+		const { id, ...payload } = command;
+		if (id === undefined) return dispatch();
+		const key = crypto
+			.createHash("sha256")
+			.update(strictCanonicalJson([sessionGeneration, id, payload]))
+			.digest("hex");
+		const existing = commandReceipts.get(key);
+		if (existing) {
+			commandReceipts.delete(key);
+			commandReceipts.set(key, existing);
+			return existing.response;
+		}
+		if (commandReceipts.size >= 1024) {
+			let evictable: string | undefined;
+			for (const [key, receipt] of commandReceipts) {
+				if (!receipt.settled) continue;
+				evictable = key;
+				break;
+			}
+			if (evictable === undefined) {
+				return Promise.resolve(
+					error(id, command.type, "Too many pending RPC command receipts; retry after a command settles."),
+				);
+			}
+			commandReceipts.delete(evictable);
+		}
+		const response = dispatch();
+		const receipt = { response, settled: false };
+		commandReceipts.set(key, receipt);
+		const forget = () => {
+			if (commandReceipts.get(key) === receipt) commandReceipts.delete(key);
+		};
+		void response.then((result) => {
+			if (result?.success) receipt.settled = true;
+			else forget();
+		}, forget);
+		return response;
+	};
+
+	const dispatchCommand = (command: RpcCommand): Promise<RpcResponse | undefined> => {
+		// Reads and repeatable controls use their IDs only to correlate responses.
+		if (concurrentCommands.has(command.type)) return executeCommand(command);
+		const replacing = sessionReplacementCommands.has(command.type);
+		// Pipelined commands behind a replacement belong to whichever session that operation leaves active.
+		const afterReplacement = pendingReplacementBatch > 0;
+		const deferReceipt = replacing || afterReplacement;
+		const generation = sessionGeneration;
+		const enqueue = (): Promise<RpcResponse | undefined> => {
+			const pending = Promise.withResolvers<RpcResponse | undefined>();
+			const cancellable = isRpcInputCommand(command);
+			if (cancellable) waitingInputs.set(command, pending.resolve);
+			if (deferReceipt) pendingReplacementBatch++;
+			mutationTail = mutationTail.then(async () => {
+				try {
+					// A control can resolve an input's receipt early without advancing the mutation tail.
+					if (cancellable && !waitingInputs.delete(command)) return;
+					if (afterReplacement && !replacing) {
+						pending.resolve(await withCommandReceipt(command, () => executeCommand(command)));
+					} else if (!replacing && generation !== sessionGeneration) {
+						pending.resolve(
+							error(command.id, command.type, "The session changed before dispatch; retry the command."),
+						);
+					} else {
+						pending.resolve(await executeCommand(command));
+					}
+				} catch (commandError: unknown) {
+					pending.reject(commandError);
+				} finally {
+					if (deferReceipt) pendingReplacementBatch--;
+				}
+			});
+			return pending.promise;
+		};
+		return deferReceipt ? enqueue() : withCommandReceipt(command, enqueue);
+	};
+
 	/**
 	 * Check if shutdown was requested and perform shutdown if so.
 	 * Called after handling each command when waiting for the next command.
@@ -1008,7 +1146,7 @@ export async function runRpcMode(
 		const commandId = command.id;
 		const commandType = command.type;
 		try {
-			const response = await handleCommand(command);
+			const response = await dispatchCommand(command);
 			if (response) {
 				output(response);
 				await io.waitForStdoutBackpressure();

@@ -4,8 +4,10 @@
  * draft it leaves when a part fails. A later send skips the leading parts of its split that match the kept digests.
  */
 
+import { assertOutboxClaim, type OutboxClaim } from "../../kernel/outbox.ts";
 import type { ChannelProvider } from "../gateways/channel-provider.ts";
 import { digest } from "./channel-journal.ts";
+import { ChannelSendError, channelSendDisposition } from "./channel-transport.ts";
 
 /** The conversation a reply's parts go to, and the id that names them to the transport. */
 export interface ReplyPartsTarget {
@@ -22,17 +24,21 @@ export function acceptedPrefixLength(parts: readonly string[], accepted: readonl
 }
 
 /**
- * Sends the parts the transport has not accepted yet. `onAccepted` receives the digests of every part accepted so far, after
- * each one. A part that fails ends the send: when earlier parts were accepted, the error says how many of the reply's parts
- * went out, and a later send of the draft sends only the rest.
+ * Sends the parts the transport has not accepted yet. Requires an `OutboxClaim` capability token from
+ * `claimThenEffect()`. `onAccepted` receives the digests of every part accepted so far, after each one. A part that
+ * fails ends the send: when earlier parts were accepted, the error preserves the failing part's certainty (`"unsent"`
+ * vs `"unknown"`) and says how many of the reply's parts went out.
  */
 export async function sendReplyParts(
 	provider: ChannelProvider,
 	target: ReplyPartsTarget,
 	parts: readonly string[],
+	claim: OutboxClaim<unknown>,
 	accepted: readonly string[] = [],
 	onAccepted?: (digests: readonly string[]) => void,
+	authorize?: () => boolean,
 ): Promise<void> {
+	assertOutboxClaim(claim);
 	const skip = acceptedPrefixLength(parts, accepted);
 	let recorded = accepted.slice(0, skip);
 	for (const [index, text] of parts.entries()) {
@@ -45,12 +51,14 @@ export async function sendReplyParts(
 				kind: "message",
 				eventId: `reply:${target.id}:${index + 1}/${parts.length}`,
 				final: index === parts.length - 1,
+				...(authorize ? { authorize } : {}),
 			});
 		} catch (error) {
 			if (recorded.length === 0) throw error;
 			const cause = error instanceof Error ? error.message : String(error);
-			throw new Error(
+			throw new ChannelSendError(
 				`${recorded.length} of ${parts.length} parts were sent before this one failed; sending the draft again sends the rest. ${cause}`,
+				channelSendDisposition(error),
 				{ cause: error },
 			);
 		}

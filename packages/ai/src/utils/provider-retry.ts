@@ -1,3 +1,4 @@
+import { unwrapProviderRequestGuardError } from "../provider-request-guard.ts";
 import { abortableSleep, createAbortError } from "./abort-signals.ts";
 
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
@@ -263,6 +264,8 @@ export async function retryProviderRequest<T>(
 		try {
 			return await request();
 		} catch (error) {
+			const guardError = unwrapProviderRequestGuardError(error);
+			if (guardError !== undefined) throw guardError;
 			if (options.signal?.aborted) throw createAbortError();
 			if (!isProviderError(error) || !isRetryableProviderError(error)) throw error;
 

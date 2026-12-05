@@ -87,25 +87,37 @@ it("defers normal answers only through their own submission, then sends the corr
 	expect(read([first], true)).toEqual({ kind: "waiting", usd: 2 });
 	expect(read([first, reporting], true)).toEqual({ kind: "waiting", usd: 2 });
 	expect(read([first, reporting, corrected], true)).toEqual({ kind: "waiting", usd: 5 });
-	expect(read([first, reporting, corrected])).toEqual({ kind: "answered", text: "Three in sample.conf", usd: 5 });
-	expect(read([first], true, batch, DAY_MS)).toEqual({ kind: "answered", text: "Three", usd: 2 });
-	expect(read([first, other])).toEqual({ kind: "answered", text: "Three", usd: 2 });
+	expect(read([first, reporting, corrected])).toEqual({
+		kind: "answered",
+		text: "Three in sample.conf",
+		usd: 5,
+		entryId: corrected.id,
+	});
+	expect(read([first], true, batch, DAY_MS)).toEqual({
+		kind: "answered",
+		text: "Three",
+		usd: 2,
+		entryId: first.id,
+	});
+	expect(read([first, other])).toEqual({ kind: "answered", text: "Three", usd: 2, entryId: first.id });
 });
 
 it("marks a length-only partial and clears the marker when reserved ordinary work finishes", () => {
 	const partial = frame("cut off", 1, "length");
-	expect(read([partial])).toEqual({ kind: "answered", text: "cut off", truncated: true, usd: 1 });
+	expect(read([partial])).toEqual({ kind: "answered", text: "cut off", truncated: true, usd: 1, entryId: partial.id });
 	const tool = frame("tool call", 2, "toolUse");
 	expect(read([partial, reserved(), tool, corrected])).toEqual({
 		kind: "answered",
 		text: "Three in sample.conf",
 		usd: 6,
+		entryId: corrected.id,
 	});
 	const next = reserved({ generation: 2, revision: 5, responseMode: "answer_only" });
 	expect(read([partial, reserved(), first, next, corrected])).toEqual({
 		kind: "answered",
 		text: "Three in sample.conf",
 		usd: 6,
+		entryId: corrected.id,
 	});
 });
 
@@ -121,6 +133,7 @@ it.each([
 		kind: "answered",
 		text: "Three",
 		usd: 2,
+		entryId: first.id,
 	});
 });
 
@@ -129,6 +142,7 @@ it("stops at a replayed reservation before admitting another answer or spend", (
 		kind: "answered",
 		text: "Three in sample.conf",
 		usd: 5,
+		entryId: corrected.id,
 	});
 });
 
@@ -165,8 +179,18 @@ it.each([
 		},
 	],
 ] as const)("preserves the earlier answer across %s, including during a correction", (_label, outside) => {
-	expect(read([first, outside, reporting, other], true)).toEqual({ kind: "answered", text: "Three", usd: 2 });
-	expect(read([first, reporting, outside, other], true)).toEqual({ kind: "answered", text: "Three", usd: 2 });
+	expect(read([first, outside, reporting, other], true)).toEqual({
+		kind: "answered",
+		text: "Three",
+		usd: 2,
+		entryId: first.id,
+	});
+	expect(read([first, reporting, outside, other], true)).toEqual({
+		kind: "answered",
+		text: "Three",
+		usd: 2,
+		entryId: first.id,
+	});
 });
 
 it.each(["aborted", "error", "stop"] as const)(
@@ -176,6 +200,7 @@ it.each(["aborted", "error", "stop"] as const)(
 			kind: "answered",
 			text: "Three",
 			usd: 3,
+			entryId: first.id,
 		});
 	},
 );
@@ -214,13 +239,19 @@ it("delivers a recovered revision only when the next transport retries its exact
 	const pending = [first, reporting, error];
 	const linked = retry("retried", error.id);
 	expect(read(pending, true)).toEqual({ kind: "waiting", usd: 3 });
-	expect(read([...pending, linked, corrected])).toEqual({ kind: "answered", text: "Three in sample.conf", usd: 6 });
+	expect(read([...pending, linked, corrected])).toEqual({
+		kind: "answered",
+		text: "Three in sample.conf",
+		usd: 6,
+		entryId: corrected.id,
+	});
 	expect(read([...pending, linked, again, retry("retried-again", again.id), corrected])).toEqual({
 		kind: "answered",
 		text: "Three in sample.conf",
 		usd: 8,
+		entryId: corrected.id,
 	});
-	const original = { kind: "answered", text: "Three", usd: 3 };
+	const original = { kind: "answered", text: "Three", usd: 3, entryId: error.id };
 	expect(read([...pending, retry("unlinked"), other])).toEqual(original);
 	expect(read([...pending, retry("wrong", "other-failure"), other])).toEqual(original);
 	expect(read([...pending, linked, retry("another-request"), other])).toEqual(original);
@@ -241,7 +272,7 @@ it("delivers a recovered revision only when the next transport retries its exact
 			other,
 		]),
 	).toEqual(original);
-	expect(read([...pending, linked, again, linked, other])).toEqual({ ...original, usd: 5 });
+	expect(read([...pending, linked, again, linked, other])).toEqual({ ...original, usd: 5, entryId: again.id });
 });
 
 it.each([TOOL_FAILURE_LEDGER_TRANSIENT_KIND, VERIFICATION_OBLIGATION_TRANSIENT_KIND, AUTHORITY_CONTEXT_CUSTOM_TYPE])(
@@ -266,6 +297,7 @@ it.each([TOOL_FAILURE_LEDGER_TRANSIENT_KIND, VERIFICATION_OBLIGATION_TRANSIENT_K
 			kind: "answered",
 			text: "Three in sample.conf",
 			usd: 5,
+			entryId: corrected.id,
 		});
 		expect(() => assertExtensionCustomType(kind)).toThrow(/reserved/);
 		const msg = records[0];
@@ -285,7 +317,12 @@ it.each([TOOL_FAILURE_LEDGER_TRANSIENT_KIND, VERIFICATION_OBLIGATION_TRANSIENT_K
 		const unproven = { ...row, origin: undefined };
 		expect(isHostContextEntry(unproven)).toBe(kind === AUTHORITY_CONTEXT_CUSTOM_TYPE);
 		if (kind !== AUTHORITY_CONTEXT_CUSTOM_TYPE) {
-			expect(read([first, reporting, unproven, other])).toEqual({ kind: "answered", text: "Three", usd: 2 });
+			expect(read([first, reporting, unproven, other])).toEqual({
+				kind: "answered",
+				text: "Three",
+				usd: 2,
+				entryId: first.id,
+			});
 		}
 	},
 );
@@ -315,7 +352,12 @@ it("treats an extension planner contribution and a peer between answers as outsi
 	};
 	for (const outside of [peer, injection]) {
 		expect(read([outside, other])).toEqual({ kind: "unanswered", reason: "mixed", usd: 0 });
-		expect(read([first, reporting, outside, other])).toEqual({ kind: "answered", text: "Three", usd: 2 });
+		expect(read([first, reporting, outside, other])).toEqual({
+			kind: "answered",
+			text: "Three",
+			usd: 2,
+			entryId: first.id,
+		});
 	}
 });
 
@@ -333,7 +375,7 @@ it("does not treat a legacy raw custom message as a host-persisted reservation",
 			timestamp: 1,
 		},
 	};
-	expect(read([first, raw, other])).toEqual({ kind: "answered", text: "Three", usd: 2 });
+	expect(read([first, raw, other])).toEqual({ kind: "answered", text: "Three", usd: 2, entryId: first.id });
 });
 
 it("keeps a real planner pointer and its cleared record in the same request after reopen", async ({
@@ -375,6 +417,7 @@ it("keeps a real planner pointer and its cleared record in the same request afte
 		kind: "answered",
 		text: "Three in sample.conf",
 		usd: 5,
+		entryId: corrected.id,
 	});
 });
 
@@ -394,5 +437,5 @@ it("never treats a raw nested custom message as a proven host context entry", ()
 		},
 	};
 	expect(isHostContextEntry(raw)).toBe(false);
-	expect(read([first, reporting, raw, other])).toEqual({ kind: "answered", text: "Three", usd: 2 });
+	expect(read([first, reporting, raw, other])).toEqual({ kind: "answered", text: "Three", usd: 2, entryId: first.id });
 });

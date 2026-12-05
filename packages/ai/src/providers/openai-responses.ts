@@ -26,14 +26,18 @@ import {
 } from "./openai-responses-shared.ts";
 import {
 	applyProviderPayloadHook,
+	assertProviderTransportAuthorized,
 	beginAssistantResponseStream,
 	completeAssistantStream,
 	createAssistantMessage,
 	createProviderRetryOptions,
 	createRetryFreeRequestOptions,
 	executeWithAuthRecovery,
+	markProviderTransportPreWire,
+	propagateProviderTransportGuard,
 	resolveCacheRetention,
 	terminateAssistantStreamWithError,
+	wrapProviderWireFetch,
 } from "./provider-runtime.ts";
 import { buildBaseOptions } from "./simple-options.ts";
 import { resolveXaiBuildModelId } from "./xai-responses-policy.ts";
@@ -81,6 +85,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 	context: Context,
 	options?: OpenAIResponsesOptions,
 ): AssistantMessageEventStream => {
+	markProviderTransportPreWire(options);
 	const stream = new AssistantMessageEventStream();
 	const buildModelId = resolveXaiBuildModelId(model, options?.serviceTier);
 	// A build id the catalog does not list is a catalog/policy mismatch; it fails this request through
@@ -98,7 +103,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 		} else {
 			missingCatalogModelId = buildModelId;
 		}
-		options = { ...options, serviceTier: undefined };
+		options = propagateProviderTransportGuard(options, { ...options, serviceTier: undefined });
 	}
 
 	// Start async processing
@@ -114,7 +119,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 				headers.set("x-grok-model-override", buildModelId);
 				const requestHeaders = Object.fromEntries(headers);
 				model = { ...model, headers: requestHeaders };
-				options = { ...options, headers: requestHeaders };
+				options = propagateProviderTransportGuard(options, { ...options, headers: requestHeaders });
 			}
 			// Create OpenAI client
 			let apiKey = options?.apiKey;
@@ -124,14 +129,17 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 			const cacheRetention = resolveCacheRetention(options?.cacheRetention);
 			const cacheSessionId = cacheRetention === "none" ? undefined : options?.sessionId;
 			const compat = getCompat(model);
-			let client = createOpenAIClient(model, apiKey, {
-				baseUrl: resolveOpenAIResponsesBaseUrl(model),
-				context,
-				callerHeaders: options?.headers,
-				session: cacheSessionId
-					? { id: cacheSessionId, format: compat.sessionAffinityFormat, includeLegacyAffinity: false }
-					: undefined,
-			});
+			const makeClient = (key: string) =>
+				createOpenAIClient(model, key, {
+					baseUrl: resolveOpenAIResponsesBaseUrl(model),
+					context,
+					callerHeaders: options?.headers,
+					session: cacheSessionId
+						? { id: cacheSessionId, format: compat.sessionAffinityFormat, includeLegacyAffinity: false }
+						: undefined,
+					fetch: wrapProviderWireFetch(options),
+				});
+			let client = makeClient(apiKey);
 			const toolNameMap = createOpenAIResponsesToolNameMap(context.tools ?? []);
 			const params = await applyProviderPayloadHook(
 				buildParams(model, context, options),
@@ -153,19 +161,15 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 				model.provider === "fugu" ? FUGU_DEFAULT_MAX_RETRIES : 0,
 			);
 			const executeCreate = () =>
-				retryProviderRequest(() => client.responses.create(params, requestOptions).withResponse(), retryOptions);
+				retryProviderRequest(() => {
+					assertProviderTransportAuthorized(options);
+					return client.responses.create(params, requestOptions).withResponse();
+				}, retryOptions);
 
 			const responseData = await executeWithAuthRecovery(model.provider, options, (replacementKey) => {
 				if (replacementKey) {
 					apiKey = replacementKey;
-					client = createOpenAIClient(model, apiKey, {
-						baseUrl: resolveOpenAIResponsesBaseUrl(model),
-						context,
-						callerHeaders: options?.headers,
-						session: cacheSessionId
-							? { id: cacheSessionId, format: compat.sessionAffinityFormat, includeLegacyAffinity: false }
-							: undefined,
-					});
+					client = makeClient(apiKey);
 				}
 				return executeCreate();
 			});
@@ -186,6 +190,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 			terminateAssistantStreamWithError(stream, output, options?.signal, error, {
 				formatError: formatOpenAIResponsesError,
 				scratchFields: ["index", "partialJson"],
+				requestOptions: options,
 			});
 		}
 	})();
@@ -208,10 +213,14 @@ export const streamSimpleOpenAIResponses: StreamFunction<"openai-responses", Sim
 	const clampedReasoning = requestedReasoning ? clampThinkingLevel(model, requestedReasoning) : undefined;
 	const reasoningEffort = clampedReasoning === "off" ? "none" : clampedReasoning;
 
-	return streamOpenAIResponses(model, context, {
-		...base,
-		reasoningEffort,
-	} satisfies OpenAIResponsesOptions);
+	return streamOpenAIResponses(
+		model,
+		context,
+		propagateProviderTransportGuard(options, {
+			...base,
+			reasoningEffort,
+		} satisfies OpenAIResponsesOptions),
+	);
 };
 
 function buildParams(model: Model<"openai-responses">, context: Context, options?: OpenAIResponsesOptions) {

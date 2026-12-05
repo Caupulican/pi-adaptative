@@ -13,7 +13,6 @@ import {
 	type ToolInvocationObservation,
 	type ToolInvocationReceipt,
 } from "../kernel/index.ts";
-import type { SessionManager } from "../kernel/node.ts";
 import { readToolFailureTelemetry, type ToolFailureTelemetry } from "../kernel/tool-failure-memory.ts";
 import {
 	decodePreservedExecuteDetails,
@@ -34,6 +33,12 @@ import {
 	decodeBackgroundToolImageManifest,
 	readBackgroundToolImage,
 } from "./background-tool-images.ts";
+import {
+	BACKGROUND_TOOL_TASK_CUSTOM_TYPE,
+	BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
+	loadBackgroundToolTaskRecordsNewestFirst,
+	taskNumber,
+} from "./background-tool-task-idempotency.ts";
 import { BackgroundToolTaskPersistence } from "./background-tool-task-persistence.ts";
 import { runningBackgroundToolTaskCount, runningBackgroundToolTaskIds } from "./background-tool-task-views.ts";
 import type { ArtifactStore } from "./context/context-artifacts.ts";
@@ -58,9 +63,11 @@ export const DEFAULT_BACKGROUND_TOOL_TASK_WAIT_TIMEOUT_MS = 300_000;
 export const DEFAULT_BACKGROUND_TOOL_TASK_MAX_RUNTIME_MS = 3_600_000;
 /** Grace for an abort-aware executor to publish its real terminal result before the host fences it. */
 export const DEFAULT_BACKGROUND_TOOL_TASK_CANCEL_GRACE_MS = 5_000;
-export const BACKGROUND_TOOL_TASK_CUSTOM_TYPE = "background_tool_task";
-/** Compact post-notification receipt; the preceding terminal snapshot remains the sole output owner. */
-export const BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE = "background_tool_task_delivery";
+export {
+	BACKGROUND_TOOL_TASK_CUSTOM_TYPE,
+	BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
+	loadBackgroundToolTaskRecordsNewestFirst,
+};
 
 const MAX_RETAINED_TERMINAL_TASKS = 64;
 const MAX_INLINE_OUTPUT_BYTES = 32 * 1024;
@@ -73,7 +80,6 @@ const MAX_TERMINAL_MESSAGE_BYTES = 24 * 1024;
 /** Consecutive delivery failures before parking (~16s backoff); kept queued until a task event or resume. */
 const MAX_CONSECUTIVE_NOTIFICATION_FAILURES = 10;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-const TASK_ID_PATTERN = /^tool-task-([1-9]\d*)$/;
 const RECORD_KEYS = [
 	"sessionId",
 	"taskId",
@@ -97,7 +103,6 @@ const RECORD_KEYS = [
 	"executionContext",
 	"executeMarker",
 ] as const;
-const DELIVERY_RECEIPT_KEYS = ["sessionId", "taskId", "completedAt", "terminalDelivery"] as const;
 
 export type BackgroundToolTaskStatus = "running" | "completed" | "failed" | "canceled";
 export type BackgroundToolTerminalDelivery = "pending" | "delivered";
@@ -334,75 +339,6 @@ interface BackgroundToolTaskState {
 	terminalWatchdog?: unknown;
 }
 
-/**
- * Read task snapshots plus compact delivery receipts on the active branch without rebuilding model
- * context. An exact receipt projects its matching full terminal snapshot as delivered; it never
- * replaces the snapshot or its output.
- */
-export function loadBackgroundToolTaskRecordsNewestFirst(
-	sessionManager: Pick<SessionManager, "getLatestCustomEntryOnBranch">,
-): unknown[] {
-	const delivered = new Set<string>();
-	let deliveryFromId: string | undefined;
-	for (;;) {
-		const entry = sessionManager.getLatestCustomEntryOnBranch(
-			BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
-			deliveryFromId,
-		);
-		if (!entry) break;
-		const identity = deliveryReceiptIdentity(entry.data);
-		if (identity) delivered.add(identity);
-		if (entry.parentId === null) break;
-		deliveryFromId = entry.parentId;
-	}
-	const records: unknown[] = [];
-	let fromId: string | undefined;
-	for (;;) {
-		const entry = sessionManager.getLatestCustomEntryOnBranch(BACKGROUND_TOOL_TASK_CUSTOM_TYPE, fromId);
-		if (!entry) return records;
-		const identity = terminalRecordDeliveryIdentity(entry.data);
-		records.push(
-			identity && delivered.has(identity) && isPlainRecord(entry.data)
-				? { ...entry.data, terminalDelivery: "delivered" }
-				: entry.data,
-		);
-		if (entry.parentId === null) return records;
-		fromId = entry.parentId;
-	}
-}
-
-function deliveryIdentity(sessionId: string, taskId: string, completedAt: string): string {
-	return `${sessionId}\0${taskId}\0${completedAt}`;
-}
-
-function deliveryReceiptIdentity(value: unknown): string | undefined {
-	if (!isPlainRecord(value) || !hasOnlyKeys(value, DELIVERY_RECEIPT_KEYS)) return undefined;
-	if (
-		typeof value.sessionId !== "string" ||
-		value.sessionId.length === 0 ||
-		typeof value.taskId !== "string" ||
-		taskNumber(value.taskId) === undefined ||
-		typeof value.completedAt !== "string" ||
-		!Number.isFinite(Date.parse(value.completedAt)) ||
-		value.terminalDelivery !== "delivered"
-	) {
-		return undefined;
-	}
-	return deliveryIdentity(value.sessionId, value.taskId, value.completedAt);
-}
-
-function terminalRecordDeliveryIdentity(value: unknown): string | undefined {
-	if (
-		!isPlainRecord(value) ||
-		typeof value.sessionId !== "string" ||
-		typeof value.taskId !== "string" ||
-		typeof value.completedAt !== "string"
-	) {
-		return undefined;
-	}
-	return deliveryIdentity(value.sessionId, value.taskId, value.completedAt);
-}
-
 /** One included record's body in the wake-up: its final output inline, or the wait hint that replaces it. */
 interface TerminalOutputProjection {
 	statusLine: string;
@@ -517,12 +453,14 @@ export function projectBackgroundToolTerminalDelivery(
 		const verification = retainedBackgroundToolVerification(record, record.taskId);
 		const projection = projections[index]!;
 		return {
+			sessionId: record.sessionId,
 			taskId: record.taskId,
 			toolCallId: record.toolCallId,
 			status: record.status,
 			toolName: record.toolName,
 			outputBytes: projection.outputBytes,
 			inlined: projection.omissionLine === undefined,
+			...(record.completedAt ? { completedAt: record.completedAt } : {}),
 			...(record.artifactId ? { artifactId: record.artifactId } : {}),
 			...(record.piToolInvocation ? { piToolInvocation: retainedToolInvocation(record) } : {}),
 			...(record.executionContext ? { executionContext: record.executionContext } : {}),
@@ -598,13 +536,6 @@ function summaryFor(
 	if (!firstLine) return prefix;
 	const remaining = Math.max(0, MAX_SUMMARY_CHARS - prefix.length - 2);
 	return `${prefix}: ${firstLine.slice(0, remaining)}`;
-}
-
-function taskNumber(taskId: string): number | undefined {
-	const match = TASK_ID_PATTERN.exec(taskId);
-	if (!match) return undefined;
-	const value = Number(match[1]);
-	return Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
 function cloneUsage(value: unknown): Usage | undefined {
@@ -848,6 +779,25 @@ export class BackgroundToolTaskController {
 		const mutationScope = this.deps.getMutationScope?.();
 		const mutationAnnouncer = this.deps.getMutationAnnouncer?.();
 		const sessionId = this.deps.getSessionId();
+		for (const existing of this.tasks.values()) {
+			if (
+				existing.record.status === "running" &&
+				existing.record.toolCallId === context.toolCall.id &&
+				existing.record.sessionId === sessionId &&
+				existing.record.piToolInvocation?.requestId === context.requestId
+			) {
+				const remainingMs = Math.max(
+					0,
+					(Date.parse(existing.record.deadlineAt ?? "") || this.now().getTime()) - this.now().getTime(),
+				);
+				return {
+					result: {
+						content: [{ type: "text", text: handoffStubText(context, existing.record.taskId, remainingMs) }],
+						details: { sessionId, taskId: existing.record.taskId, status: "running" as const },
+					},
+				};
+			}
+		}
 		const taskId = `tool-task-${this.nextTaskId++}`;
 		const startedAtTime = this.now();
 		const startedAt = startedAtTime.toISOString();
@@ -1292,12 +1242,15 @@ export class BackgroundToolTaskController {
 		}
 		this.nextTaskId = highestTaskNumber + 1;
 		latestRecords.sort((left, right) => taskNumber(left.taskId)! - taskNumber(right.taskId)!);
+		const currentSessionId = this.deps.getSessionId();
 		for (const record of latestRecords) {
+			if (record.status === "running" && record.sessionId !== currentSessionId) continue;
 			const state = this.createState(record, () => {});
 			this.tasks.set(record.taskId, state);
 			if (record.status !== "running") {
 				state.resolveTerminal(record);
-				if (record.terminalDelivery === "pending") this.notify(record, true);
+				if (record.terminalDelivery === "pending" && record.sessionId === currentSessionId)
+					this.notify(record, true);
 				continue;
 			}
 			// The model holds a handoff stub promising that the completion wake-up carries this task's

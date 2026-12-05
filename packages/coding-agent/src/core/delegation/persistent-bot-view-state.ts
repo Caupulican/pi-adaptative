@@ -90,8 +90,8 @@ export function botLiveState(
 		return "running";
 	if (liveAgent?.dispatch === "queued" || lane?.status === "queued") return "queued";
 	if (botRecord?.retired || liveAgent?.status === "retired") return "retired";
-	if (liveAgent?.awaitingParent) return "awaiting_parent";
 	if (liveAgent?.lastResult?.status === "failed" || lane?.status === "failed") return "failed";
+	if (liveAgent?.awaitingParent) return "awaiting_parent";
 	return "idle";
 }
 

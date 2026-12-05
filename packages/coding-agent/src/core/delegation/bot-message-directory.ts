@@ -188,15 +188,19 @@ export function createBotMessageDirectory(
 		ownLeader,
 		...(senderIsLeader && sourceAlias
 			? {
-					askRoot: (question: string) => host.getLeaders().askRoot(sourceAlias, question),
+					askRoot: (question: string, idempotencyKey?: string) =>
+						host.getLeaders().askRoot(sourceAlias, question, idempotencyKey),
 					startOwnedBot: (agentId: string, message: string, invocationId: string) =>
 						host.startOwnedBotAsChild(sender, sourceAlias, agentId, message, invocationId),
 					...(mayLead
-						? { lead: (request: LeadRequest) => host.getLeaders().delegateFrom(sourceAlias, request) }
+						? {
+								lead: (request: LeadRequest, idempotencyKey?: string) =>
+									host.getLeaders().delegateFrom(sourceAlias, request, idempotencyKey),
+							}
 						: {}),
-					sendToSubLeader: async (agentId: string, message: string) => {
+					sendToSubLeader: async (agentId: string, message: string, idempotencyKey?: string) => {
 						if (!leadsGoalHandedBy(host.leaderDelegations(), sourceAlias, agentId)) return false;
-						await host.getLeaders().update(agentId, message, sourceAlias);
+						await host.getLeaders().update(agentId, message, sourceAlias, idempotencyKey);
 						return true;
 					},
 				}
@@ -402,9 +406,9 @@ export function createBotMessageBroker(directory: BotMessageDirectory, ports: Bo
 		ownLeader: () => directory.ownLeader(),
 		...(askRoot
 			? {
-					askRoot: (question: string) => {
+					askRoot: (question: string, invocationId?: string) => {
 						directory.assertCurrent();
-						return askRoot(question);
+						return askRoot(question, invocationId ? ports.idempotencyKey(invocationId) : undefined);
 					},
 				}
 			: {}),
@@ -418,17 +422,21 @@ export function createBotMessageBroker(directory: BotMessageDirectory, ports: Bo
 			: {}),
 		...(lead
 			? {
-					lead: (request: LeadRequest) => {
+					lead: (request: LeadRequest, invocationId?: string) => {
 						directory.assertCurrent();
-						return lead(request);
+						return lead(request, invocationId ? ports.idempotencyKey(invocationId) : undefined);
 					},
 				}
 			: {}),
 		...(sendToSubLeader
 			? {
-					sendToSubLeader: (agentId: string, message: string) => {
+					sendToSubLeader: (agentId: string, message: string, invocationId?: string) => {
 						directory.assertCurrent();
-						return sendToSubLeader(agentId, message);
+						return sendToSubLeader(
+							agentId,
+							message,
+							invocationId ? ports.idempotencyKey(invocationId) : undefined,
+						);
 					},
 				}
 			: {}),

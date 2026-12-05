@@ -133,39 +133,61 @@ describe("durable continuous-chat accounting", () => {
 	it("keeps a dead reservation fenced until journal cancellation succeeds", () => {
 		const h = setup();
 		let refuse = true;
+		const canceled: string[] = [];
 		const journal = {
 			...h.journal,
-			cancelUndispatched: () => {
+			cancelUndispatched: (_identity: unknown, canceledToken: string) => {
 				if (refuse) throw new Error("journal unavailable");
+				canceled.push(canceledToken);
 			},
 		};
 		const timers = { now: h.now, setTimeout: () => 0, clearTimeout: () => {} };
 		const owners = { own: () => ({ pid: 123, hostname: "test" }), judge: () => "dead" as const };
 		const meter = new ContinuousChatSpendMeter(h.file, () => 100, timers, owners, undefined, journal);
 		const token = meter.claim(key, h.identity);
-		expect(() => meter.accountingWait(key)).toThrow("journal unavailable");
-		expect(JSON.parse(readFileSync(h.file, "utf8")).circuits[key]).toMatchObject({ status: "reserved", token });
+		expect(meter.accountingWait(key)).toBe(120_000);
+		expect(JSON.parse(readFileSync(h.file, "utf8")).circuits[key]).toMatchObject({
+			status: "held",
+			token,
+			pendingCancel: h.identity,
+		});
+		expect(canceled).toEqual([]);
 		refuse = false;
 		expect(meter.accountingWait(key)).toBe(120_000);
+		expect(canceled).toEqual([token]);
+		const settled = JSON.parse(readFileSync(h.file, "utf8")).circuits[key];
+		expect(settled).toMatchObject({ status: "held", token });
+		expect(settled.pendingCancel).toBeUndefined();
 	});
 
 	it("keeps an ambiguously stamped but undispatched token until journal cancellation succeeds", () => {
 		const h = setup();
 		let refuse = true;
+		const canceled: string[] = [];
 		const journal = {
 			...h.journal,
-			cancelUndispatched: () => {
+			cancelUndispatched: (_identity: unknown, canceledToken: string) => {
 				if (refuse) throw new Error("journal unavailable");
+				canceled.push(canceledToken);
 			},
 		};
 		const timers = { now: h.now, setTimeout: () => 0, clearTimeout: () => {} };
 		const meter = new ContinuousChatSpendMeter(h.file, () => 100, timers, undefined, undefined, journal);
 		const token = meter.claim(key, h.identity);
 		meter.attempt(key, token);
-		expect(() => meter.settle(key, token, false, undefined, undefined, false)).toThrow("journal unavailable");
-		expect(JSON.parse(readFileSync(h.file, "utf8")).circuits[key]).toMatchObject({ status: "flight", token });
+		expect(() => meter.settle(key, token, false, undefined, undefined, false)).not.toThrow();
+		expect(JSON.parse(readFileSync(h.file, "utf8")).circuits[key]).toMatchObject({
+			status: "held",
+			token,
+			pendingCancel: h.identity,
+		});
+		expect(canceled).toEqual([]);
 		refuse = false;
 		meter.settle(key, token, false, undefined, undefined, false);
+		expect(canceled).toEqual([token]);
+		const settled = JSON.parse(readFileSync(h.file, "utf8")).circuits[key];
+		expect(settled).toMatchObject({ status: "held", token });
+		expect(settled.pendingCancel).toBeUndefined();
 		expect(meter.accountingWait(key)).toBe(120_000);
 	});
 

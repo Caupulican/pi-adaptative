@@ -120,6 +120,9 @@ function fieldsForType(type: string): readonly string[] {
 				"requestOnlyProjectionReplacement",
 				"toolSchemaDisclosureExpansion",
 				"messageCount",
+				"metered",
+				"requestOwnerChannel",
+				"requestGoverningOrigin",
 			];
 		case "provider_request_terminal":
 			return ["requestId", "outcome", "assistantMessageEntryId"];
@@ -210,6 +213,29 @@ export function validateSessionLifecycleEntry(value: unknown): asserts value is 
 			}
 			if (record.toolSchemaDisclosureExpansion !== undefined && record.toolSchemaDisclosureExpansion !== true) {
 				throw lifecycleValidationError("toolSchemaDisclosureExpansion", "expected true when present");
+			}
+			if (record.metered !== undefined && typeof record.metered !== "boolean") {
+				throw lifecycleValidationError("metered", "expected boolean when present");
+			}
+			if (record.requestOwnerChannel !== undefined && record.requestOwnerChannel !== "none") {
+				if (
+					!record.requestOwnerChannel ||
+					typeof record.requestOwnerChannel !== "object" ||
+					Array.isArray(record.requestOwnerChannel)
+				) {
+					throw lifecycleValidationError("requestOwnerChannel", 'expected { channel, ref } or "none"');
+				}
+				const ownerChannel = record.requestOwnerChannel as Record<string, unknown>;
+				assertRecordKeys(ownerChannel, ["channel", "ref"]);
+				assertBoundedString(ownerChannel.channel, "requestOwnerChannel.channel", 256);
+				assertExternalId(ownerChannel.ref, "requestOwnerChannel.ref");
+			}
+			if (
+				record.requestGoverningOrigin !== undefined &&
+				record.requestGoverningOrigin !== "owner-typed" &&
+				record.requestGoverningOrigin !== "none"
+			) {
+				throw lifecycleValidationError("requestGoverningOrigin", 'expected "owner-typed" or "none"');
 			}
 			break;
 		case "provider_request_terminal":
@@ -512,7 +538,8 @@ export interface SessionLifecycleRepairPlan {
 	compactionClosers: readonly {
 		compactionId: string;
 		sourceEntryId: string;
-		outcome: "interrupted";
+		outcome: "interrupted" | "success";
+		compactionEntryId?: string;
 	}[];
 }
 
@@ -1035,11 +1062,36 @@ export function planSessionLifecycleRepair(
 		})),
 		toolClosers,
 		terminalPromotions: inspection.terminalPromotions,
-		compactionClosers: inspection.orphanedCompactions.map((start) => ({
-			compactionId: start.compactionId,
-			sourceEntryId: start.id,
-			outcome: "interrupted" as const,
-		})),
+		compactionClosers: inspection.orphanedCompactions.map((start) => {
+			const startPos = inspection.entryPositions.get(start.id);
+			let committedCompactionId: string | undefined;
+			if (startPos !== undefined) {
+				for (let index = startPos + 1; index < inspection.branchEntryIds.length; index++) {
+					const entryId = inspection.branchEntryIds[index]!;
+					const entry = inspection.entriesById.get(entryId);
+					if (!entry) continue;
+					if (entry.type === "compaction_start") break;
+					if (entry.type !== "compaction") continue;
+					const keptPos = inspection.entryPositions.get(entry.firstKeptEntryId);
+					if (keptPos !== undefined && keptPos < index) {
+						committedCompactionId = entry.id;
+						break;
+					}
+				}
+			}
+			return committedCompactionId !== undefined
+				? {
+						compactionId: start.compactionId,
+						sourceEntryId: start.id,
+						outcome: "success" as const,
+						compactionEntryId: committedCompactionId,
+					}
+				: {
+						compactionId: start.compactionId,
+						sourceEntryId: start.id,
+						outcome: "interrupted" as const,
+					};
+		}),
 	};
 }
 

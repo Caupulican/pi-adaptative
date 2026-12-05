@@ -174,6 +174,10 @@ export class RequestSpendBudget {
 		}));
 	}
 
+	assertNoFailure(): void {
+		if (this.failure) throw this.failure;
+	}
+
 	assertHealthy(): void {
 		if (this.failure) throw this.failure;
 		if (this.pending) throw new RequestSpendRefusal("A provider request still has unsettled usage.");

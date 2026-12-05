@@ -34,13 +34,25 @@ import { TextProtocolLiveFilter } from "./utils/tool-repair/text-protocol-live-f
 
 export { getEnvApiKey } from "./env-api-keys.ts";
 export {
+	assertProviderTransportAuthorized,
+	composeRequestGuards,
 	dispatchGuardedProviderRequest,
 	getProviderResponseAccount,
+	isProviderRequestGuardError,
 	isScopedProviderAccountKey,
+	markProviderTransportPreWire,
+	markProviderTransportWireSent,
+	noteRecoveredProviderApiKey,
 	type ProviderResponseAccount,
 	ProviderResponseAccountScope,
+	probeProviderTransportAuthorityRefusal,
+	probeRequestAuthorityRefusal,
+	propagateProviderTransportGuard,
 	providerResponseAccountFor,
+	RequestAuthorityRefusedError,
 	sameProviderResponseRoute,
+	throwIfAbortedOrAuthorityRefused,
+	wasProviderTransportWireSent,
 } from "./provider-request-guard.ts";
 
 let textToolProtocolBatchSequence = 0;

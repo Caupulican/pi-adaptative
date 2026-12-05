@@ -6,6 +6,8 @@
  * work placement (`remote-jobs.ts`): the hosting session's hub carries the job frames of its joined machines.
  */
 
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { AssistantMessage, UserMessage } from "@caupulican/pi-ai";
 import { createEmptyUsage } from "@caupulican/pi-ai/usage";
@@ -13,6 +15,7 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import { stampSessionMessageEntryId } from "../../kernel/message-revision.ts";
 import { warmHostIdentity } from "../../kernel/reliability/host-identity.ts";
+import { readFilePrefixSync } from "../../kernel/storage/bounded-file.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
 import { withHostFileWrite } from "../../utils/host-write-transition.ts";
 import { hostTransitionsFile } from "../agent-paths.ts";
@@ -22,12 +25,20 @@ import {
 	type PersistentBotTeamStore,
 	RESERVED_BOT_CREATOR_IDS,
 } from "../delegation/persistent-bot-team-store.ts";
-import { isFileLockContentionError, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { strictCanonicalDigest } from "../steering/canonical.ts";
+import {
+	isFileLockContentionError,
+	isMissingFileError,
+	withFileLockSync,
+	writeFileAtomicSync,
+} from "../util/atomic-file.ts";
+import { isPlainRecord } from "../util/value-guards.ts";
 import { type HostLock, type LinkHostOwner, linkHostOwner, takeHostLock, watchHostLockRelease } from "./host-lock.ts";
-import { RemoteHub } from "./hub.ts";
+import { RemoteHub, RemotePreWriteError } from "./hub.ts";
 import { JobTransport } from "./job-transport.ts";
 import { type HubMachineLinkState, hubMachinesFor, provideLinkContext } from "./link-context.ts";
 import { MachineChatLog, machineMessageReplyId } from "./machine-chat-log.ts";
+import { isMachineName, MAX_MESSAGE_CHARS, WIRE_ID } from "./protocol.ts";
 import {
 	type HubConfig,
 	type HubMachineRecord,
@@ -43,6 +54,104 @@ import { SEALED_FEATURE } from "./session-keys.ts";
 
 const DEFAULT_PORT = 7788;
 const DEFAULT_HOST = "127.0.0.1";
+
+const MAX_OUTGOING_RECEIPTS = 200;
+const MAX_OUTGOING_RECEIPT_BYTES = MAX_OUTGOING_RECEIPTS * 256;
+const DIGEST = /^[a-f0-9]{64}$/;
+
+interface OutgoingChatClaim {
+	readonly key: string;
+	readonly digest: string;
+}
+
+interface OutgoingChatReceipt extends OutgoingChatClaim {
+	/** Only a completed local transport write has a wire ID. */
+	readonly id?: string;
+}
+
+function readOutgoingReceipts(path: string): OutgoingChatReceipt[] {
+	try {
+		const { content, truncated } = readFilePrefixSync(path, MAX_OUTGOING_RECEIPT_BYTES, "Remote outgoing receipts");
+		const value: unknown = truncated ? undefined : JSON.parse(content.toString("utf8"));
+		if (
+			!Array.isArray(value) ||
+			value.length > MAX_OUTGOING_RECEIPTS ||
+			!value.every(
+				(entry): entry is OutgoingChatReceipt =>
+					isPlainRecord(entry) &&
+					typeof entry.key === "string" &&
+					DIGEST.test(entry.key) &&
+					typeof entry.digest === "string" &&
+					DIGEST.test(entry.digest) &&
+					(entry.id === undefined || (typeof entry.id === "string" && WIRE_ID.test(entry.id))),
+			) ||
+			new Set(value.map((entry) => entry.key)).size !== value.length
+		)
+			throw new Error("Remote outgoing receipts cannot be read safely.");
+		return value;
+	} catch (error) {
+		if (isMissingFileError(error)) return [];
+		throw error;
+	}
+}
+
+/** Local claim ownership for keyed hub sends, separate from the visible chat log. */
+class OutgoingChatReceipts {
+	private readonly dir: string;
+
+	constructor(agentDir: string) {
+		this.dir = join(agentDir, "remote", "outgoing-receipts");
+	}
+
+	/** Durable replay admission for keyed sends, kept outside the visible conversation. */
+	claim(machine: string, claim: OutgoingChatClaim, preflight: () => void): string | undefined {
+		return this.updateOutgoing(machine, claim, (receipts, index) => {
+			const existing = index < 0 ? undefined : receipts[index];
+			if (existing) {
+				if (existing.id === undefined) throw new Error("This remote send already has an unresolved claim.");
+				return { id: existing.id };
+			}
+			preflight();
+			// shortcut: older accepted keys expire at the receipt bound; unresolved effects keep custody.
+			if (receipts.length === MAX_OUTGOING_RECEIPTS) {
+				const oldest = receipts.findIndex((entry) => entry.id !== undefined);
+				if (oldest < 0) throw new Error("The remote outgoing receipt ledger is full of unresolved claims.");
+				receipts.splice(oldest, 1);
+			}
+			receipts.push(claim);
+			return { changed: true };
+		});
+	}
+
+	/** Release a proved unsent claim (no ID), or retain the locally accepted wire ID. */
+	finish(machine: string, claim: OutgoingChatClaim, id?: string): void {
+		this.updateOutgoing(machine, claim, (receipts, index) => {
+			if (receipts[index]?.id !== undefined || index < 0) return {};
+			if (id === undefined) receipts.splice(index, 1);
+			else receipts[index] = { ...claim, id };
+			return { changed: true };
+		});
+	}
+
+	private updateOutgoing(
+		machine: string,
+		claim: OutgoingChatClaim,
+		update: (receipts: OutgoingChatReceipt[], index: number) => { readonly changed?: true; readonly id?: string },
+	): string | undefined {
+		if (!isMachineName(machine)) throw new Error("Invalid remote machine name.");
+		mkdirSync(this.dir, { recursive: true });
+		const path = join(this.dir, `${machine}.json`);
+		return withFileLockSync(path, () => {
+			const receipts = readOutgoingReceipts(path);
+			const index = receipts.findIndex((entry) => entry.key === claim.key);
+			if (index >= 0 && receipts[index]!.digest !== claim.digest)
+				throw new Error("This remote send key already names different words.");
+			const result = update(receipts, index);
+			if (result.changed) writeFileAtomicSync(path, JSON.stringify(receipts), { mode: 0o600 });
+			return result.id;
+		});
+	}
+}
 
 export interface RemoteHubControllerDeps {
 	readonly agentDir: string;
@@ -60,6 +169,7 @@ export class RemoteHubController {
 	private listeningOn: { host: string; port: number } | undefined;
 	private readonly identity: MachineIdentity;
 	private readonly chats: MachineChatLog;
+	private readonly outgoing: OutgoingChatReceipts;
 	private readonly listeners = new Set<(change: BotTeamChange) => void>();
 	private readonly pendingPreviews = new Set<string>();
 	private readonly previewFailures = new Set<string>();
@@ -83,6 +193,7 @@ export class RemoteHubController {
 		this.timers = deps.timers ?? SYSTEM_TIMER_PORT;
 		this.identity = loadIdentity(deps.agentDir);
 		this.chats = new MachineChatLog(deps.agentDir);
+		this.outgoing = new OutgoingChatReceipts(deps.agentDir);
 		this.jobs = deps.jobs
 			? new RemoteJobs(
 					deps.agentDir,
@@ -466,11 +577,65 @@ export class RemoteHubController {
 	}
 
 	/** Sends the owner's own words to a joined machine; its answer arrives into the machine's chat, live where it is open. */
-	send(name: string, text: string): string {
-		const id = this.requireHub(name).send(name, text);
+	send(name: string, text: string, idempotencyKey?: string): string {
+		const hub = this.requireHub(name);
+		const { claim, replayId } = this.claimChat(hub, name, text, "send", idempotencyKey);
+		if (replayId !== undefined) return replayId;
+		const id = claim?.key ?? randomUUID();
+		this.sendRecordedChat(hub, name, text, id, claim);
 		harnessLog.debug("link", "a message was sent to a machine", { machine: name, chars: text.length });
-		this.chats.append(name, { at: this.timers.now(), from: "hub", text, id });
 		return id;
+	}
+
+	private assertChatAvailable(hub: RemoteHub, name: string, text: string): void {
+		if (this.hub !== hub || !hub.isConnected(name)) throw new Error(`${name} is not connected.`);
+		if (text.length === 0 || text.length > MAX_MESSAGE_CHARS)
+			throw new Error(`A message to ${name} is 1 to ${MAX_MESSAGE_CHARS} characters.`);
+	}
+
+	private claimChat(
+		hub: RemoteHub,
+		name: string,
+		text: string,
+		action: "send" | "ask",
+		idempotencyKey: string | undefined,
+	): { readonly claim?: OutgoingChatClaim; readonly replayId?: string } {
+		if (idempotencyKey === undefined) {
+			this.assertChatAvailable(hub, name, text);
+			return {};
+		}
+		const claim = {
+			key: strictCanonicalDigest([action, name, idempotencyKey]),
+			digest: strictCanonicalDigest(text),
+		};
+		const replayId = this.outgoing.claim(name, claim, () => this.assertChatAvailable(hub, name, text));
+		return replayId === undefined ? { claim } : { replayId };
+	}
+
+	private sendRecordedChat(hub: RemoteHub, name: string, text: string, id: string, claim?: OutgoingChatClaim): void {
+		try {
+			hub.send(name, text, id);
+		} catch (error) {
+			if (claim && error instanceof RemotePreWriteError) this.outgoing.finish(name, claim);
+			throw error;
+		}
+		// A failed local receipt must not report failure to the job owner after the socket accepted the frame.
+		try {
+			if (claim) this.outgoing.finish(name, claim, id);
+		} catch (error) {
+			harnessLog.warn("link", "an accepted remote send could not settle its outgoing claim", {
+				machine: name,
+				reason: error instanceof Error ? error.name : "unknown",
+			});
+		}
+		try {
+			this.chats.append(name, { at: this.timers.now(), from: "hub", text, id, recordId: `outgoing:${id}` });
+		} catch (error) {
+			harnessLog.warn("link", "an accepted remote send could not be added to chat", {
+				machine: name,
+				reason: error instanceof Error ? error.name : "unknown",
+			});
+		}
 	}
 
 	/**
@@ -478,17 +643,34 @@ export class RemoteHubController {
 	 * the answer, or the machine going silent, offline or revoked, ends the lane and reaches the asking session through
 	 * the one terminal notification every worker uses. Returns the turn's id; throws with the reason when it is refused.
 	 */
-	async ask(name: string, text: string): Promise<string> {
+	async ask(name: string, text: string, idempotencyKey?: string): Promise<string> {
 		const hub = this.requireHub(name);
+		const { claim, replayId } = this.claimChat(hub, name, text, "ask", idempotencyKey);
+		if (replayId !== undefined) return replayId;
 		const machine = this.jobs?.machines.byName(name);
 		// A session without worker ports places no lanes: the words still go, and the answer is chat only.
-		if (!this.jobs || !machine) return this.send(name, text);
-		const placed = await this.jobs.client.ask(machine, text, {}, (id) => {
-			hub.send(name, text, id);
-		});
-		if (placed.kind === "refused") throw new Error(placed.reason);
+		if (!this.jobs || !machine) {
+			const id = claim?.key ?? randomUUID();
+			this.sendRecordedChat(hub, name, text, id, claim);
+			return id;
+		}
+		let attempted = false;
+		let placed: Awaited<ReturnType<NonNullable<typeof this.jobs>["client"]["ask"]>>;
+		try {
+			placed = await this.jobs.client.ask(machine, text, {}, (id) => {
+				this.assertChatAvailable(hub, name, text);
+				attempted = true;
+				this.sendRecordedChat(hub, name, text, id, claim);
+			});
+		} catch (error) {
+			if (claim && !attempted) this.outgoing.finish(name, claim);
+			throw error;
+		}
+		if (placed.kind === "refused") {
+			if (claim && !attempted) this.outgoing.finish(name, claim);
+			throw new Error(placed.reason);
+		}
 		harnessLog.debug("link", "a conversation turn was placed on a machine", { machine: name, chars: text.length });
-		this.chats.append(name, { at: this.timers.now(), from: "hub", text, id: placed.handle.jobId });
 		return placed.handle.jobId;
 	}
 
@@ -530,11 +712,21 @@ export class RemoteHubController {
 		machineId: string,
 		transport: JobTransport,
 	): void {
-		harnessLog.debug("link", "a machine answered", { machine, chars: text.length, interim: final === false });
-		this.chats.append(machine, { at: this.timers.now(), from: "machine", text, id });
+		const recordId = `reply:${createHash("sha256")
+			.update(JSON.stringify([id, final !== false, text]))
+			.digest("hex")}`;
+		// shortcut: replay dedupe covers the bounded recent suffix; use a receipt index for older frames.
+		const recorded = this.chats
+			.readRecent(machine)
+			.some((entry) => entry.from === "machine" && entry.recordId === recordId);
+		if (!recorded) {
+			harnessLog.debug("link", "a machine answered", { machine, chars: text.length, interim: final === false });
+			this.chats.append(machine, { at: this.timers.now(), from: "machine", text, id, recordId });
+			this.notify([machine]);
+			this.queuePreview(machine);
+		}
+		// A replay may be completing the durable ask after the earlier chat append succeeded.
 		if (final !== false) transport.completeAsk(machineId, id, text);
-		this.notify([machine]);
-		this.queuePreview(machine);
 	}
 
 	/** Roster notifications are in-process signals and do not mutate the shared bot store. */

@@ -44,6 +44,9 @@ import {
 	createAssistantMessage,
 	createProviderRetryOptions,
 	finishTextOrThinkingBlock,
+	markProviderTransportPreWire,
+	prepareProviderWireSend,
+	propagateProviderTransportGuard,
 	resolveCacheRetention,
 	terminateAssistantStreamWithError,
 } from "./provider-runtime.ts";
@@ -626,6 +629,7 @@ export const streamCommandCode: StreamFunction<"command-code-generate", CommandC
 	context: Context,
 	options?: CommandCodeOptions,
 ): AssistantMessageEventStream => {
+	markProviderTransportPreWire(options);
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {
@@ -661,10 +665,10 @@ export const streamCommandCode: StreamFunction<"command-code-generate", CommandC
 				new Map((context.tools ?? []).map((tool) => [toolNameMap.toProviderName(tool.name), tool.parameters])),
 			);
 			for (let post = 0; ; post++) {
-				const response = await retryProviderRequest(
-					() => postGenerate(model, headers, body, options?.signal),
-					createProviderRetryOptions(options),
-				);
+				const response = await retryProviderRequest(() => {
+					prepareProviderWireSend(options);
+					return postGenerate(model, headers, body, options?.signal);
+				}, createProviderRetryOptions(options));
 				if (post === 0) await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);
 				const finishReason = await turn.readLeg(response, options?.signal);
 				if (finishReason !== "pause_turn" || post >= MAX_PAUSE_CONTINUATIONS) break;
@@ -675,6 +679,7 @@ export const streamCommandCode: StreamFunction<"command-code-generate", CommandC
 			turn?.reportUnreadEventKinds();
 			terminateAssistantStreamWithError(stream, output, options?.signal, error, {
 				formatError: (failure) => (failure instanceof Error ? failure.message : String(failure)),
+				requestOptions: options,
 			});
 		}
 	})();
@@ -694,9 +699,13 @@ export const streamSimpleCommandCode: StreamFunction<"command-code-generate", Si
 			? (model.thinkingLevelMap?.[clampedReasoning] ?? clampedReasoning)
 			: undefined;
 	const reasoning = reasoningEffort !== undefined && reasoningEffort !== "off";
-	return streamCommandCode(model, context, {
-		...base,
-		maxTokens: base.maxTokens ?? (reasoning ? model.maxTokens : undefined),
-		reasoningEffort,
-	} satisfies CommandCodeOptions);
+	return streamCommandCode(
+		model,
+		context,
+		propagateProviderTransportGuard(options, {
+			...base,
+			maxTokens: base.maxTokens ?? (reasoning ? model.maxTokens : undefined),
+			reasoningEffort,
+		} satisfies CommandCodeOptions),
+	);
 };

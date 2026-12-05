@@ -162,6 +162,7 @@ export interface RoutineAssemblyHost {
 		teamId: string,
 		message: string,
 		routine: TurnOriginRecord,
+		idempotencyKey?: string,
 	): Promise<TeamOperatorMessageDispatchResult>;
 	resolveLaneModel(configuredPattern: string | undefined): Model<Api> | undefined;
 	warn(message: string): void;
@@ -203,7 +204,10 @@ export class RoutineRuntimeAssembly {
 			const notice = (state: HarnessNotice | "clear") =>
 				this.deps.observeHarnessNotice?.("routine-bot-unreachable", () => ({ scope: routineId, state }));
 			try {
-				const result = await this.host.sendOperatorMessageToBot(target.agentId, prompt, { fromRoutine: origin });
+				const result = await this.host.sendOperatorMessageToBot(target.agentId, prompt, {
+					fromRoutine: origin,
+					idempotencyKey: origin.ref,
+				});
 				notice("clear");
 				return botScheduleAccepted(target.agentId, result.mode);
 			} catch (error) {
@@ -227,7 +231,7 @@ export class RoutineRuntimeAssembly {
 			}
 		}
 		if (target.kind === "team") {
-			const { deliveries } = await this.host.sendOperatorMessageToTeam(target.teamId, prompt, origin);
+			const { deliveries } = await this.host.sendOperatorMessageToTeam(target.teamId, prompt, origin, origin.ref);
 			const failed = deliveries.filter((delivery) => delivery.outcome === "failed");
 			const why = failed.map((delivery) => `${delivery.agentId}: ${delivery.detail ?? "not delivered"}`).join("; ");
 			if (failed.length === deliveries.length)

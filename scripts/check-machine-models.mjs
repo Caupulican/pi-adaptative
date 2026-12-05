@@ -26,6 +26,7 @@ import {
 	DELIVERY_CASCADES,
 	remoteJobDeliveryModel,
 } from "../packages/coding-agent/src/core/remote/remote-job-delivery-model.ts";
+import { OUTBOX_CASCADES, outboxIdempotencyModel } from "../packages/coding-agent/src/kernel/outbox-model.ts";
 import { exploreGraph, summarizeModel } from "../packages/coding-agent/src/kernel/machine-model-explore.ts";
 import { checkLiveness, livenessShapeFailures } from "../packages/coding-agent/src/kernel/machine-model-liveness.ts";
 import { crashLabel, modelShapeFailures, projectMachine } from "../packages/coding-agent/src/kernel/machine-model.ts";
@@ -43,6 +44,7 @@ const sourceRoot = join(root, "packages/coding-agent/src");
 const MODELS = [
 	{ spec: remoteJobDeliveryModel, cascades: DELIVERY_CASCADES },
 	{ spec: ordinaryWorkStopModel, cascades: {} },
+	{ spec: outboxIdempotencyModel, cascades: OUTBOX_CASCADES },
 ];
 const selected = modelName === undefined ? MODELS : MODELS.filter(({ spec }) => spec.name === modelName);
 if (!selected.length) throw new Error(`Unknown model ${modelName}. Available: ${MODELS.map(({ spec }) => spec.name).join(", ")}`);
