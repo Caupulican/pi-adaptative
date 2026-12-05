@@ -99,11 +99,6 @@ export function botFileReadPath(path: string, links: BotSessionLinks): string {
 	return resolve(dirname(path), readlinkSync(path));
 }
 
-/** Throws {@link BotSessionLinkError} when `path` is a symbolic link. */
-export function refuseLink(path: string): void {
-	botFileReadPath(path, "refuse");
-}
-
 /**
  * Why the file a pointer names does not hold its session, or undefined when it does, is missing or is empty (the
  * session is started there). Only its content decides (a directory, a FIFO or a device holds no session); a symbolic

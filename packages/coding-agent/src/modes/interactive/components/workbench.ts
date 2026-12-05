@@ -76,35 +76,24 @@ export interface WorkbenchOptions {
 	history?: RootConversationHistoryNavigation;
 	onInvalidateCachedConversations?: () => void;
 	editor: Container;
-	/** Rows directly above the input, in order: transient notices, widgets, session status. */
 	dock: Component[];
-	/** Rows directly below the input. */
 	dockBelow?: Component[];
-	/** Loader surface used directly only in the tiny-terminal fallback. */
 	nativeStatus?: Component;
 	brand: string;
-	/** Fallback title when no plan or goal names the work. */
 	title?: () => string;
-	/** The live conversation's name in the header, e.g. the active bot or team; "Conversation" when absent. */
 	conversationTitle?: () => string;
-	/** Label of the header chip that opens the Bot & Team chat switcher; absent hides the chip. */
 	switchChatChip?: () => string | undefined;
-	/** The Chats & Teams roster for the left pane: Brain, teams and bots. Absent, the pane offers only the Graph. */
 	chatRoster?: () => WorkbenchChatRosterSnapshot | undefined;
-	/** The checked-out branch, shown at the left of the status line under the input. */
+	autoFoldEmptyChats?: boolean;
 	branch?: () => string | null;
-	/** The current branch's pull request, shown after the branch; absent when there is none. */
 	pullRequest?: () => PullRequestView | undefined;
-	/** The model answering and its thinking level, shown at the right of the status line. */
 	model?: () => WorkbenchModelStatus | undefined;
 	readonly contextView?: () => SelfCompactionView | undefined;
 	readonly quotaWindows?: () => ActiveQuotaWindows | undefined;
 	readonly cacheHitPercent?: () => number | undefined;
 	readonly cacheRemainingMs?: () => number | undefined;
 	viewportRows: () => number;
-	/** Mounted for focus/lifecycle but not permanently reserved above the conversation. */
 	header?: Component;
-	/** The operator POV bar: the first row of the status band, above the editor's rules. */
 	operatorStatus?: Component;
 }
 
@@ -251,6 +240,7 @@ export class WorkbenchComponent extends Container {
 	private conversationFraction = DEFAULT_CONVERSATION_FRACTION;
 	/** The operator hid the whole left pane (alt+g, the Chats list's chevron): neither mode draws. */
 	private leftPaneHidden = false;
+	private chatRosterShownExplicitly = false;
 	/** The operator hid the Decision graph (its chevron): the Chats list keeps the left pane. */
 	private graphHidden = false;
 	private graphFraction = DEFAULT_GRAPH_FRACTION;
@@ -471,13 +461,11 @@ export class WorkbenchComponent extends Container {
 	hideLeftPane(): void {
 		this.leftPaneHidden = true;
 	}
-	/**
-	 * Show the left pane with what it would draw at the current width; a graph the operator hid returns only when
-	 * nothing else can take the pane, so the way back always opens something.
-	 */
+	/** Show the left pane; a hidden graph returns only when nothing else fits. */
 	showLeftPane(): void {
 		const opens = this.leftPaneToOpen(this.zoneWidth);
 		this.leftPaneHidden = false;
+		this.chatRosterShownExplicitly = true;
 		if (opens === "graph") this.graphHidden = false;
 	}
 	cycleGraphView(): void {
@@ -686,9 +674,7 @@ export class WorkbenchComponent extends Container {
 		for (const section of this.sections) if (!Array.isArray(section.body)) section.body.invalidate();
 	}
 
-	/**
-	 * The work's name; the application and location are on the terminal title and the status line.
-	 */
+	/** The work's name; the application and location are on the terminal title and the status line. */
 	private headline(columns: number): string {
 		const inner = Math.max(0, columns - 2);
 		const fallback = this.options.title?.() ?? "";
@@ -1060,15 +1046,21 @@ export class WorkbenchComponent extends Container {
 		return this.resolveLeftPaneMode(
 			zoneWidth,
 			() => !this.graphHidden && this.frameGraphModel !== undefined,
-			() => this.chatRosterForFrame() !== undefined,
+			() => {
+				const roster = this.chatRosterForFrame();
+				if (!roster) return false;
+				return (
+					!this.options.autoFoldEmptyChats ||
+					this.chatRosterShownExplicitly ||
+					roster.bots.length > 0 ||
+					roster.teams.length > 0 ||
+					roster.lanes.length > 0
+				);
+			},
 		);
 	}
 
-	/**
-	 * What showing the left pane would draw at `zoneWidth`, whatever hides it now. A hidden pane composes no
-	 * graph, so the graph counts when the host has a source; a graph the operator hid counts only when
-	 * nothing else would fit.
-	 */
+	/** What showing the left pane would draw at `zoneWidth`, whatever hides it now. */
 	private leftPaneToOpen(zoneWidth: number): WorkbenchLeftPaneMode | undefined {
 		const hasGraph = () => this.graphSource !== undefined;
 		const hasChats = () => this.options.chatRoster !== undefined;
@@ -1088,6 +1080,7 @@ export class WorkbenchComponent extends Container {
 		const next = (this.leftPaneKind ?? this.leftPaneMode) === "chats" ? "graph" : "chats";
 		this.leftPaneMode = next;
 		if (next === "graph") this.graphHidden = false;
+		else this.chatRosterShownExplicitly = true;
 		this.leftPaneHidden = false;
 		this.invalidate();
 	}

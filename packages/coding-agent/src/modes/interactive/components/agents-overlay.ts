@@ -58,7 +58,6 @@ export interface AgentsOverlayOptions {
 	viewportRows?: () => number;
 }
 
-const MAX_ROWS = 12;
 const MAX_FINISHED_WORKERS = 4;
 const ELAPSED_REDRAW_INTERVAL_MS = 1_000;
 
@@ -237,21 +236,6 @@ function projectWorkActivity(snapshot: AgentsOverlaySnapshot, nowMs: number): Wo
 			idleSpecialists > 0 ? text.idle(idleSpecialists) : undefined,
 			backgroundTools.length > 0 ? text.backgroundToolCount(backgroundTools.length) : undefined,
 		].filter((value): value is string => value !== undefined),
-	};
-}
-
-export function buildAgentsPanelModel(snapshot: AgentsOverlaySnapshot, nowMs: number): OrchestrationPanelModel {
-	const activity = projectWorkActivity(snapshot, nowMs);
-	const text = interfaceText().agentsOverlay;
-	const shown = activity.rows.slice(0, MAX_ROWS);
-	return {
-		label: text.agents,
-		// A specialist's own current state, never a task it finished several tasks ago.
-		status: activity.currentLanes.some((record) => record.status === "failed") ? "error" : "info",
-		summary: activity.summary,
-		rows: shown,
-		hiddenRowCount: activity.rows.length - shown.length,
-		emptyText: text.emptyAgents,
 	};
 }
 

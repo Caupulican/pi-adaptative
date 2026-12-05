@@ -87,15 +87,6 @@ export function unicodeTruncate(str: string, maxLength: number): string {
 	return `${chars.slice(0, maxLength).join("")}...`;
 }
 
-function quoteForShell(arg: string): string {
-	if (/^[A-Za-z0-9_./:=+-]+$/.test(arg)) return arg;
-	return `'${arg.replace(/'/g, `'"'"'`)}'`;
-}
-
-function gitCommand(globalOptions: string[], args: string[]): string {
-	return ["git", ...globalOptions, ...args].map(quoteForShell).join(" ");
-}
-
 function rawText(res: GitQueryResult, combine = false): string {
 	if (combine) return `${res.stderr}${res.stderr && res.stdout ? "\n" : ""}${res.stdout}`;
 	return res.stderr || res.stdout;
@@ -931,8 +922,4 @@ export async function executeFilteredGit(
 		default:
 			return { output: "", exitCode: -100, rawOut: "" };
 	}
-}
-
-export function makeGitCommandForDisplay(globalOptions: string[], subcommand: string, args: string[]): string {
-	return gitCommand(globalOptions, [subcommand, ...args]);
 }

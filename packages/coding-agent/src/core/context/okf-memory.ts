@@ -3,13 +3,7 @@ import { stringify } from "yaml";
 import { parseFrontmatter } from "../../utils/frontmatter.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import type { MemoryScope } from "./context-item.ts";
-import type {
-	MemoryEvidenceRef,
-	MemoryItem,
-	MemoryItemKind,
-	MemoryRef,
-	MemoryWriteRequest,
-} from "./memory-provider-contract.ts";
+import type { MemoryEvidenceRef, MemoryItem, MemoryItemKind, MemoryRef } from "./memory-provider-contract.ts";
 
 export const PI_OKF_PROVIDER_ID = "pi-okf";
 
@@ -284,30 +278,4 @@ export function formatOkfMemoryDocument(input: OkfMemoryDocumentInput): string {
 		},
 	};
 	return `---\n${stringify(frontmatter).trim()}\n---\n\n${input.body.trim()}\n`;
-}
-
-export function okfMemoryItemToWriteRequest(item: MemoryItem, reason: string): MemoryWriteRequest {
-	return {
-		providerId: item.providerId,
-		scope: item.scope,
-		kind: item.kind,
-		title: item.title,
-		summary: item.summary,
-		content: item.content,
-		evidenceRefs: item.evidenceRefs,
-		sensitivity: "normal",
-		reason,
-	};
-}
-
-export function validateOkfProjectRulePromotion(
-	request: OkfProjectRulePromotionRequest,
-): OkfProjectRulePromotionRejection[] {
-	const rejections: OkfProjectRulePromotionRejection[] = [];
-	if (request.item.kind !== "project_rule_candidate") rejections.push("not_project_rule_candidate");
-	if (request.approvalId === undefined && request.trustedConfigPath === undefined) {
-		rejections.push("missing_explicit_promotion_authority");
-	}
-	if (request.item.stale || request.item.conflict !== undefined) rejections.push("stale_or_conflicting_memory");
-	return rejections;
 }

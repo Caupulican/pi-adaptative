@@ -8,13 +8,7 @@
  * cleared the hard-constraint layer.
  */
 
-import type {
-	HardConstraintFlags,
-	PolicyAction,
-	PolicyCandidateScore,
-	PolicyFeatures,
-	PolicyHardConstraintCode,
-} from "./policy-types.ts";
+import type { HardConstraintFlags, PolicyAction, PolicyFeatures, PolicyHardConstraintCode } from "./policy-types.ts";
 
 const AGGRESSIVE_CONTEXT_ACTIONS: ReadonlySet<PolicyAction> = new Set([
 	"summarize",
@@ -108,39 +102,6 @@ export function computeContextRetentionSaving(inputs: ContextRetentionSavingInpu
 	return rawCost - compactCost - oneTimeCost;
 }
 
-/**
- * N_break_even(i) from decision-math-and-research.md: the number of remaining turns at
- * which packing/summarizing first becomes worthwhile. Returns +Infinity when the raw vs.
- * compact token gap never pays for itself (per-turn saving is zero or negative).
- */
-export function computeBreakEvenRemainingTurns(
-	inputs: Omit<ContextRetentionSavingInputs, "expectedRemainingTurns"> & { margin: number },
-): number {
-	const perTurnSaving = (inputs.rawTokens - inputs.compactTokens) * inputs.marginalInputTokenCost;
-	if (perTurnSaving <= 0) return Number.POSITIVE_INFINITY;
-	const oneTimeCost =
-		inputs.packCostTokens +
-		inputs.probabilityNeededAgain * inputs.retrievalCostTokens +
-		inputs.probabilityErrorIfDropped * inputs.errorCostTokens +
-		inputs.cacheImpactTokens +
-		inputs.margin;
-	return oneTimeCost / perTurnSaving;
-}
-
-/**
- * Hard cap override from policy-engine-spec.md: oversized raw tool output must be packed
- * regardless of break-even math, unless the item is pinned, current, or the latest
- * failure.
- */
-export function exceedsHardOutputCap(
-	rawTokens: number,
-	maxRawToolOutputTokens: number,
-	features: Pick<PolicyFeatures, "isPinned" | "isCurrentDiff" | "isLatestFailure">,
-): boolean {
-	if (features.isPinned || features.isCurrentDiff || features.isLatestFailure) return false;
-	return rawTokens > maxRawToolOutputTokens;
-}
-
 export interface ContextRetentionCandidateInput {
 	action: PolicyAction;
 	features: PolicyFeatures;
@@ -148,47 +109,6 @@ export interface ContextRetentionCandidateInput {
 	saving: ContextRetentionSavingInputs;
 	margin: number;
 	confidence: "low" | "medium" | "high";
-}
-
-/**
- * Score one context-retention candidate. Hard constraints are checked first and, if any
- * fire, the candidate is returned as unappliable (infinite cost, zero savings) no matter
- * what the break-even math says — a hard constraint can never be overridden by savings.
- */
-export function scoreContextRetentionCandidate(input: ContextRetentionCandidateInput): PolicyCandidateScore {
-	const hardConstraints = evaluateHardConstraints(input.action, input.features, input.flags);
-	if (hardConstraints.length > 0) {
-		return {
-			action: input.action,
-			expectedCostTokens: Number.POSITIVE_INFINITY,
-			expectedSavingsTokens: 0,
-			expectedReliabilityRisk: 1,
-			cacheImpactTokens: input.saving.cacheImpactTokens,
-			reworkRiskTokens: input.saving.probabilityErrorIfDropped * input.saving.errorCostTokens,
-			confidence: "low",
-			reasonCodes: hardConstraints,
-		};
-	}
-
-	const saving = computeContextRetentionSaving(input.saving);
-	const applied = saving > input.margin;
-	const decisionBearingLowConfidence = input.features.isDecisionBearing && input.confidence === "low";
-
-	return {
-		action: input.action,
-		expectedCostTokens: input.saving.packCostTokens + input.saving.cacheImpactTokens,
-		expectedSavingsTokens: Math.max(0, saving),
-		expectedReliabilityRisk: input.saving.probabilityErrorIfDropped,
-		cacheImpactTokens: input.saving.cacheImpactTokens,
-		reworkRiskTokens: input.saving.probabilityErrorIfDropped * input.saving.errorCostTokens,
-		confidence: input.confidence,
-		reasonCodes:
-			applied && !decisionBearingLowConfidence
-				? ["saving_above_margin"]
-				: decisionBearingLowConfidence
-					? ["low_confidence_decision_bearing"]
-					: ["saving_below_margin"],
-	};
 }
 
 const HARD_CONSTRAINT_REASON_TEXT: Record<PolicyHardConstraintCode, string> = {
@@ -207,15 +127,4 @@ const HARD_CONSTRAINT_REASON_TEXT: Record<PolicyHardConstraintCode, string> = {
 
 export function formatHardConstraintReason(code: PolicyHardConstraintCode): string {
 	return HARD_CONSTRAINT_REASON_TEXT[code];
-}
-
-/** Human-readable, deterministic summary of a scored candidate's reason codes. */
-export function formatCandidateReason(candidate: Pick<PolicyCandidateScore, "action" | "reasonCodes">): string {
-	const hardCodes = candidate.reasonCodes.filter(
-		(code): code is PolicyHardConstraintCode => code in HARD_CONSTRAINT_REASON_TEXT,
-	);
-	if (hardCodes.length > 0) {
-		return `${candidate.action} rejected: ${hardCodes.map(formatHardConstraintReason).join("; ")}`;
-	}
-	return `${candidate.action}: ${candidate.reasonCodes.join(", ")}`;
 }

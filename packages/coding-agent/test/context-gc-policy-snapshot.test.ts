@@ -17,6 +17,7 @@ import {
 } from "../src/core/context/context-gc-report.ts";
 import { enforcePromptPolicy } from "../src/core/context/context-prompt-enforcement.ts";
 import { correlateWithContextGc, planPromptPolicy } from "../src/core/context/context-prompt-policy.ts";
+import { acquireContextStoreRetention, pruneContextStores } from "../src/core/context/context-store-retention.ts";
 import { applyContextGc, packSupersededHostRecords } from "../src/core/context-gc.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { projectParentInputs } from "../src/core/parent-input-projection.ts";
@@ -482,3 +483,154 @@ it.each([false, true])(
 		expect(request.providerHistory?.offer === providerHistory.offer).toBe(!restricted);
 	},
 );
+
+it("invalidates cached context-gc original availability after lease disposal and retention removal", () => {
+	const agentDir = mkdtempSync(join(tmpdir(), "pi-gc-lease-"));
+	try {
+		const buildMessages = () => [
+			{
+				role: "assistant" as const,
+				api: "anthropic-messages" as const,
+				provider: "anthropic" as const,
+				model: "claude-sonnet-4-5",
+				timestamp: 1,
+				stopReason: "toolUse" as const,
+				usage: createEmptyUsage(),
+				content: [{ type: "toolCall" as const, id: "call-1", name: "bash", arguments: { command: "cat a.ts" } }],
+			},
+			{
+				role: "toolResult" as const,
+				toolName: "bash",
+				toolCallId: "call-1",
+				isError: false,
+				timestamp: 2,
+				content: [{ type: "text" as const, text: "line ".repeat(120) }],
+			},
+			{ role: "user" as const, content: "follow up", timestamp: 3 },
+		];
+		const lease1 = acquireContextStoreRetention(agentDir, "session-l6");
+		const firstMessages = buildMessages();
+		const first = applyContextGc(firstMessages, {
+			enabled: true,
+			preserveRecentMessages: 1,
+			packStrideMessages: 1,
+			minToolResultChars: 50,
+			tools: ["bash"],
+			storageDir: lease1.gcDir,
+			writePayloads: true,
+		});
+		expect(first.report.records[0]?.retrievalAvailable).toBe(true);
+		lease1.release();
+
+		pruneContextStores(agentDir, { maxAgeMs: 0, now: Date.now() + 60_000 });
+
+		const lease2 = acquireContextStoreRetention(agentDir, "session-l6");
+		try {
+			const reopened = applyContextGc(buildMessages(), {
+				enabled: true,
+				preserveRecentMessages: 1,
+				packStrideMessages: 1,
+				minToolResultChars: 50,
+				tools: ["bash"],
+				storageDir: lease2.gcDir,
+				writePayloads: false,
+			});
+			expect(reopened.report.records[0]?.retrievalAvailable).toBe(false);
+
+			const sameMessagesPreview = applyContextGc(firstMessages, {
+				enabled: true,
+				preserveRecentMessages: 1,
+				packStrideMessages: 1,
+				minToolResultChars: 50,
+				tools: ["bash"],
+				storageDir: lease2.gcDir,
+				writePayloads: false,
+			});
+			expect(sameMessagesPreview.report.records[0]?.retrievalAvailable).toBe(false);
+		} finally {
+			lease2.release();
+		}
+	} finally {
+		rmSync(agentDir, { recursive: true, force: true });
+	}
+});
+
+it("keeps already-accepted frozen packed bytes in plain unversioned arrays across lease disposal while refreshing availability", () => {
+	const agentDir = mkdtempSync(join(tmpdir(), "pi-gc-frozen-plain-"));
+	try {
+		const history: AgentMessage[] = [
+			{
+				role: "assistant",
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				timestamp: 1,
+				stopReason: "toolUse",
+				usage: createEmptyUsage(),
+				content: [{ type: "toolCall", id: "call-frozen", name: "bash", arguments: { command: "cat a.ts" } }],
+			},
+			{
+				role: "toolResult",
+				toolName: "bash",
+				toolCallId: "call-frozen",
+				isError: false,
+				timestamp: 2,
+				content: [{ type: "text", text: "line ".repeat(120) }],
+			},
+			{ role: "user", content: "follow up", timestamp: 3 },
+		];
+		const lease1 = acquireContextStoreRetention(agentDir, "session-l6-frozen");
+		const first = applyContextGc(history, {
+			enabled: true,
+			preserveRecentMessages: 1,
+			packStrideMessages: 1,
+			minToolResultChars: 50,
+			tools: ["bash"],
+			frozenBelow: 0,
+			storageDir: lease1.gcDir,
+			writePayloads: true,
+		});
+		expect(first.messages[1]).not.toBe(history[1]);
+		expect(first.report.records[0]?.retrievalAvailable).toBe(true);
+		lease1.release();
+
+		// Reacquire while file still exists on disk: frozen packed bytes stay compacted and retrieval stays available.
+		const lease2 = acquireContextStoreRetention(agentDir, "session-l6-frozen");
+		const stillOnDisk = applyContextGc(history, {
+			enabled: true,
+			preserveRecentMessages: 1,
+			packStrideMessages: 1,
+			minToolResultChars: 50,
+			tools: ["bash"],
+			frozenBelow: 2,
+			storageDir: lease2.gcDir,
+			writePayloads: false,
+		});
+		expect(stillOnDisk.messages[1]).toBe(first.messages[1]);
+		expect(stillOnDisk.report.records[0]?.retrievalAvailable).toBe(true);
+		lease2.release();
+
+		// Remove via retention, then reopen: frozen row MUST stay compacted while retrievalAvailable drops to false.
+		pruneContextStores(agentDir, { maxAgeMs: 0, now: Date.now() + 60_000 });
+		const lease3 = acquireContextStoreRetention(agentDir, "session-l6-frozen");
+		try {
+			const afterPrune = applyContextGc(history, {
+				enabled: true,
+				preserveRecentMessages: 1,
+				packStrideMessages: 1,
+				minToolResultChars: 50,
+				tools: ["bash"],
+				frozenBelow: 2,
+				storageDir: lease3.gcDir,
+				writePayloads: false,
+			});
+			expect(afterPrune.messages[1]).toBe(first.messages[1]);
+			expect(JSON.stringify(afterPrune.messages[1])).toContain("[Context GC packed");
+			expect(afterPrune.report.records[0]?.retrievalAvailable).toBe(false);
+		} finally {
+			lease3.release();
+		}
+	} finally {
+		rmSync(agentDir, { recursive: true, force: true });
+	}
+});

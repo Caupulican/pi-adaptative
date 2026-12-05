@@ -73,7 +73,7 @@ import {
 	restoreGivenBotInboxMail,
 	tellUnreadableInboxRecord,
 } from "./bot-inbox.ts";
-import { BotInboxDrain, type BotInboxGiven } from "./bot-inbox-drain.ts";
+import { awaitBotPromptAcceptance, BotEntryGates, BotInboxDrain, type BotInboxGiven } from "./bot-inbox-drain.ts";
 import { BotSessionHeldError, queueInBotInbox, sendToBotHost } from "./bot-inbox-send.ts";
 import { stopOperation } from "./bot-link-notices.ts";
 import { BotLoadedStops } from "./bot-loaded-stops.ts";
@@ -136,6 +136,7 @@ export class BotSessionHost {
 	private readonly stops: BotLoadedStops;
 	/** Sessions being closed: the next one of that bot opens once the file and the lock are free. */
 	private readonly closing = new Map<string, Promise<void>>();
+	private readonly entryGates = new BotEntryGates<BotSessionEntry>();
 	private readonly listeners = new Set<(change: readonly string[]) => void>();
 	private stopped = false;
 	/** The releases of bots retired or off the session path, and the ones owed. */
@@ -192,6 +193,9 @@ export class BotSessionHost {
 			links: keeps.links,
 			refuseMail: (agentId, origin, reason) => this.answers.refuse(agentId, origin, reason),
 			busy: (entry) => this.isBusy(entry),
+			onEndTurn: (entry) => {
+				this.entryGates.for(entry).stops++;
+			},
 		});
 		this.admission = new BotSessionAdmission({
 			store: () => ports.store(),
@@ -276,6 +280,7 @@ export class BotSessionHost {
 				const entry = this.entries.get(agentId);
 				return entry === undefined || this.stopped ? undefined : this.isBusy(entry);
 			},
+			stopEpoch: (agentId) => this.entryGates.stopEpoch(this.entries.get(agentId)),
 			takeStops: (agentId) => this.takeStops(agentId),
 			warn: (message) => ports.warn(message),
 			changed: (agentId) => this.changed(agentId),
@@ -449,12 +454,12 @@ export class BotSessionHost {
 		}
 	}
 
-	private isRunning(entry: BotSessionEntry): boolean {
-		return entry.inFlight > 0 || entry.session.getSessionWorkState().busy;
+	private isRunning(entry: BotSessionEntry, ownInFlight = 0): boolean {
+		return entry.inFlight > ownInFlight || entry.session.getSessionWorkState().busy;
 	}
 
-	private isBusy(entry: BotSessionEntry): boolean {
-		return this.isRunning(entry) || entry.session.deliverablePendingMessageCount > 0;
+	private isBusy(entry: BotSessionEntry, ownInFlight = 0): boolean {
+		return this.isRunning(entry, ownInFlight) || entry.session.deliverablePendingMessageCount > 0;
 	}
 
 	/**
@@ -609,54 +614,44 @@ export class BotSessionHost {
 		const recorded = origin === "owner" ? undefined : origin;
 		if (recorded?.ref !== undefined && branchHoldsTurnRef(entry.sessionManager, recorded.ref))
 			return { agentId, mode: "queued", messageId: recorded.ref, modelRef: entry.modelRef };
-		// A turn the owner's stop aborted ends first: the words start the next turn, never steer the one dying.
-		await entry.turnEnding;
-		// Admitted here as well as at the run's start: a refusal answers the owner's send itself, not a failed turn.
-		this.admitNow(entry);
-		const queued = mode === "queue";
-		const wasRunning = this.isBusy(entry);
-		const continued = entry.session.messages.length > 0;
-		let accept: (accepted: boolean, reason?: string) => void = () => {};
-		let wasAccepted = false;
-		const accepted = new Promise<{ accepted: boolean; reason?: string }>((resolve) => {
-			accept = (value, reason) => {
-				wasAccepted ||= value;
-				resolve({ accepted: value, ...(reason ? { reason } : {}) });
-			};
-		});
+		// Reserve inFlight before awaiting turnEnding so close/concurrent deliveries observe the pending send.
+		const gate = this.entryGates.for(entry);
+		const stopEpoch = gate.stops;
 		this.touch(entry);
 		entry.inFlight++;
 		this.changed(agentId);
-		void submitBotPrompt(this.ports.agentDir(), entry, message, queued, recorded, (success, ended) =>
-			accept(success, ended?.reason),
-		)
-			.then(
-				() => accept(false),
-				(error: unknown) => {
-					// Before acceptance the refusal is the send's own error; after it the turn failed and the owner is told.
-					if (wasAccepted) this.notify(agentId, interfaceText().botTeam.botTurnFailed(agentId, errorText(error)));
-					else accept(false, errorText(error));
-				},
-			)
-			.finally(() => {
+		try {
+			await entry.turnEnding;
+			if (this.stopped || this.entries.get(agentId) !== entry || this.closing.has(agentId))
+				throw new BotOwnerError((t) => t.botTeam.botSessionsClosing(agentId));
+			if (gate.stops !== stopEpoch) throw new BotOwnerError((t) => t.botTeam.botMessageNotTaken(agentId));
+			this.admitNow(entry);
+		} catch (error) {
+			entry.inFlight--;
+			this.settle(entry);
+			throw error;
+		}
+		const wasRunning =
+			gate.submitted > 0 ||
+			entry.session.getSessionWorkState().busy ||
+			entry.session.deliverablePendingMessageCount > 0;
+		const continued = entry.session.messages.length > 0;
+		gate.submitted++;
+		const { accepted: ok, reason } = await awaitBotPromptAcceptance(
+			(preflight) => submitBotPrompt(this.ports.agentDir(), entry, message, mode === "queue", recorded, preflight),
+			(error) => this.notify(agentId, interfaceText().botTeam.botTurnFailed(agentId, errorText(error))),
+			() => {
+				gate.submitted--;
 				entry.inFlight--;
 				this.settle(entry);
-			});
-		const outcome = await accepted;
-		if (!outcome.accepted) {
-			const { reason } = outcome;
-			throw new BotOwnerError((text) =>
-				reason === undefined
-					? text.botTeam.botMessageNotTaken(agentId)
-					: text.botTeam.botMessageRefused(agentId, reason),
+			},
+		);
+		if (!ok)
+			throw new BotOwnerError((t) =>
+				reason === undefined ? t.botTeam.botMessageNotTaken(agentId) : t.botTeam.botMessageRefused(agentId, reason),
 			);
-		}
-		return {
-			agentId,
-			mode: wasRunning ? (queued ? "queued" : "steered") : queued ? "queued" : continued ? "followed_up" : "started",
-			messageId: `bot-msg-${Date.now()}`,
-			modelRef: entry.modelRef,
-		};
+		const replyMode = mode === "queue" ? "queued" : wasRunning ? "steered" : continued ? "followed_up" : "started";
+		return { agentId, mode: replyMode, messageId: `bot-msg-${Date.now()}`, modelRef: entry.modelRef };
 	}
 
 	/**
@@ -970,10 +965,10 @@ export class BotSessionHost {
 	 */
 	private refusedNow(agentId: string): boolean {
 		const entry = this.entries.get(agentId);
-		if (!entry) return false;
-		const record = this.ports.store().getBot(agentId);
+		const record = entry ? this.ports.store().getBot(agentId) : undefined;
 		return (
 			record !== undefined &&
+			entry !== undefined &&
 			this.admission.modelRefusal(record, this.admission.define(record, entry.builtFor)) !== undefined
 		);
 	}
@@ -1049,21 +1044,17 @@ export class BotSessionHost {
 			const elsewhere = host && interfaceText().botTeam.botStopSentElsewhere(agentId, host.pid, host.hostSessionId);
 			return elsewhere ? { stopped: false, elsewhere } : { stopped: false };
 		}
-		const stop = {
-			agentId,
-			reasonCode: OWNER_STOPPED_REASON,
-			from,
-			at: OWNER_STOP_CLOCK.now(),
-			scope: WHOLE_FLEET_STOP_SCOPE,
-		};
-		const unwritten = writeOwnerStop(this.ports.agentDir(), stop, (message) => this.ports.warn(message));
-		const state = entry.session.getSessionWorkState();
+		const at = OWNER_STOP_CLOCK.now();
+		const stop = { agentId, reasonCode: OWNER_STOPPED_REASON, from, at, scope: WHOLE_FLEET_STOP_SCOPE };
+		const dir = this.ports.agentDir();
+		const unwritten = writeOwnerStop(dir, stop, (message) => this.ports.warn(message));
 		// What the stop ends: a turn or input in flight, and every worker lane in flight (one waiting for its retry included).
-		const turn = entry.inFlight > 0 || entry.session.deliverablePendingMessageCount > 0 || state.busyBesideWorkers;
+		const busy = entry.session.getSessionWorkState().busyBesideWorkers;
+		const turn = entry.inFlight > 0 || entry.session.deliverablePendingMessageCount > 0 || busy;
 		// Not taken from its record, the stop still ends the turn and own work; held in memory, it also applies whole.
 		const taken = unwritten === undefined ? this.stops.take(agentId, entry) : undefined;
 		const memory = taken?.stop || taken?.failure ? undefined : stop;
-		const [dir, end] = [this.ports.agentDir(), () => this.stops.endTurn(entry, stop)];
+		const end = () => this.stops.endTurn(entry, stop);
 		// What a failed take ended before it failed counts with what the fallback ends after it.
 		const rest = taken?.stop
 			? undefined

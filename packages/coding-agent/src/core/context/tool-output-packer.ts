@@ -132,17 +132,6 @@ export interface BroadQueryTracker {
 	recordBroadQuery(key: string): number;
 }
 
-export function createInMemoryBroadQueryTracker(): BroadQueryTracker {
-	const counts = new Map<string, number>();
-	return {
-		recordBroadQuery(key: string): number {
-			const next = (counts.get(key) ?? 0) + 1;
-			counts.set(key, next);
-			return next;
-		},
-	};
-}
-
 /** Normalize a search-tool call into a stable repetition key: same query, same broadness. */
 export function normalizeBroadQueryKey(input: {
 	toolName: string;

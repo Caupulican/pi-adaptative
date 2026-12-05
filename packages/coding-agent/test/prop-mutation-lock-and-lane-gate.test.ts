@@ -1,0 +1,126 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as fc from "fast-check";
+import { afterEach, describe, expect, it } from "vitest";
+import { MutationLockScope } from "../src/core/tools/file-mutation-queue.ts";
+import {
+	classifyLaneBashCommand,
+	isPathOutsideLane,
+	resolveLaneMutationPath,
+} from "../src/core/worktree-sync/lane-gate.ts";
+
+describe("prop: MutationLockScope mutual exclusion & WorktreeLaneGate containment", () => {
+	const tempDirs: string[] = [];
+
+	afterEach(() => {
+		for (const dir of tempDirs.splice(0)) {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("MutationLockScope serializes incompatible lock groups, shares compatible groups, and handles aborts cleanly", async () => {
+		await fc.assert(
+			fc.asyncProperty(
+				fc.array(
+					fc.record({
+						kind: fc.constantFrom<"mutation" | "shell" | "exclusive">("mutation", "shell", "exclusive"),
+						abortBeforeAcquire: fc.boolean(),
+						abortWhileQueued: fc.boolean(),
+					}),
+					{ minLength: 1, maxLength: 18 },
+				),
+				async (requests) => {
+					const scope = new MutationLockScope(`prop-lock-${Math.random().toString(36).slice(2)}`);
+					let activeGroup: "mutation" | "shell" | "exclusive" | undefined;
+					let activeCount = 0;
+					const pending: Promise<void>[] = [];
+
+					for (let i = 0; i < requests.length; i++) {
+						const req = requests[i]!;
+						const ac = new AbortController();
+						if (req.abortBeforeAcquire) {
+							ac.abort(new Error("pre-aborted"));
+						}
+						const task = scope
+							.acquireLock(req.kind, ac.signal)
+							.then(async () => {
+								if (activeCount > 0) {
+									expect(activeGroup).toBe(req.kind);
+									expect(req.kind).not.toBe("exclusive");
+								}
+								activeGroup = req.kind;
+								activeCount += 1;
+								await Promise.resolve();
+								activeCount -= 1;
+								if (activeCount === 0) activeGroup = undefined;
+								scope.releaseLock();
+							})
+							.catch((err) => {
+								expect(err).toBeInstanceOf(Error);
+							});
+						if (!req.abortBeforeAcquire && req.abortWhileQueued) {
+							ac.abort(new Error("queued-aborted"));
+						}
+						pending.push(task);
+					}
+
+					await Promise.all(pending);
+					expect(activeCount).toBe(0);
+					expect(scope.idle).toBe(true);
+					scope.requestDispose();
+				},
+			),
+			{ numRuns: 70 },
+		);
+	});
+
+	it("WorktreeLaneGate path helpers reject parent traversal escapes and keep inside paths consistent", () => {
+		const insideSegArb = fc.stringMatching(/^[a-zA-Z0-9_-]{1,12}$/);
+		const insidePathArb = fc.tuple(insideSegArb, insideSegArb).map(([a, b]) => `${a}/${b}.ts`);
+		const escapePathArb = fc.tuple(insideSegArb, insideSegArb).map(([a, b]) => `../${a}/${b}.ts`);
+
+		const base = mkdtempSync(join(tmpdir(), "pi-prop-lane-"));
+		tempDirs.push(base);
+		const worktreePath = join(base, "lane-wt");
+		mkdirSync(worktreePath, { recursive: true });
+
+		fc.assert(
+			fc.property(insidePathArb, escapePathArb, (insideRel, escapeRel) => {
+				const resolvedInside = resolveLaneMutationPath(worktreePath, insideRel);
+				expect(resolvedInside).toBeDefined();
+				if (resolvedInside) {
+					expect(isPathOutsideLane(resolvedInside, worktreePath)).toBe(false);
+				}
+
+				const resolvedEscape = resolveLaneMutationPath(worktreePath, escapeRel);
+				expect(resolvedEscape).toBeUndefined();
+				expect(isPathOutsideLane(join(worktreePath, escapeRel), worktreePath)).toBe(true);
+			}),
+			{ numRuns: 100 },
+		);
+	});
+
+	it("classifyLaneBashCommand blocks destructive main-branch mutations while admitting read-only git inspection", () => {
+		const blockedCmdArb = fc.constantFrom(
+			"git push origin main",
+			"git push --force origin HEAD:main",
+			"git -C /outside reset --hard",
+			"git branch -D main",
+			"git update-ref refs/heads/main HEAD",
+		);
+		const readOnlyCmdArb = fc.constantFrom("git status", "git diff HEAD", "git log -n 5 --oneline");
+
+		fc.assert(
+			fc.property(blockedCmdArb, readOnlyCmdArb, (blockedCmd, readOnlyCmd) => {
+				expect(classifyLaneBashCommand(blockedCmd, "main", { pushesForbidden: true }).verdict).toBe(
+					"main_mutation_refused",
+				);
+				expect(classifyLaneBashCommand(readOnlyCmd, "main", { pushesForbidden: true }).verdict).toBe(
+					"allowed_even_when_sync_required",
+				);
+			}),
+			{ numRuns: 20 },
+		);
+	});
+});

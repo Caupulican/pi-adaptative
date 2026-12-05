@@ -35,7 +35,7 @@ const HOLD_WORDS: Readonly<Record<RetentionHold, string>> = {
 	pending_notice: "with a notice not yet delivered",
 	pending_approval: "with an approval pending",
 	open_plan: "under an open plan",
-	receipt_outbox: "with a result or charge not yet received by the parent",
+	receipt_outbox: "with an undelivered result or charge",
 	awaiting_parent: "whose last result the parent has not yet answered",
 	host_event_custody: "with host events still in flight",
 	resume_basis: "that an active agent resumes from",
@@ -581,7 +581,7 @@ export const NOTICES = {
 	collaboration: {
 		controlHandoffFailed: (error: string) => `Collaboration control handoff failed: ${error}`,
 		cleanupExhausted: (jobId: string, agentId: string, error: string) =>
-			`Collaboration cleanup exhausted for ${jobId}/${agentId}; live work remains fenced: ${error}`,
+			`Collaboration cleanup failed for ${jobId}/${agentId}; active work remains isolated: ${error}`,
 		peerDeliveryFailed: (error: string) => `Collaboration peer delivery failed: ${error}`,
 		handoffFailed: (error: string) => `Collaboration handoff failed: ${error}`,
 		signalFailed: (error: string) => `Collaboration signal failed: ${error}`,

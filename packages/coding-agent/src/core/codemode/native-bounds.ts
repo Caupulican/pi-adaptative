@@ -76,12 +76,6 @@ function runCompiledOnce(
 	return execPikeVM(compiled.program, input, startIndex, budget);
 }
 
-export function chargeRegExp(rx: RegExp, input: string, budget: BuiltinsBudget): void {
-	getCompiledRegExp(rx);
-	assertRegExpInputLimit(input);
-	chargeLinearRegExp(rx.source.length, input.length, budget);
-}
-
 /** Bounded RegExp.prototype.exec implementation honoring lastIndex, flags, captures, and linear work budgets. */
 export function execSafeRegExp(rx: RegExp, input: string, budget: BuiltinsBudget): BoundedRegExpMatch | null {
 	const compiled = getCompiledRegExp(rx);

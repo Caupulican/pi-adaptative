@@ -158,21 +158,6 @@ function encodeSelection(
 		: { block: allIds.filter((id) => !enabled.has(id)) };
 }
 
-/**
- * Encode an enabled set back into a filter.
- *  - all enabled            -> enumerated { allow: [...allIds] } (or { allow: ["*"] } only when the
- *                              original was already a wildcard / the caller chose grant-all)
- *  - some but not all       -> { allow: [...enabled, in allIds order] }
- *  - none enabled           -> { block: ["*"] }
- */
-export function encodeResourceSelection(
-	enabled: Set<string>,
-	allIds: string[],
-	options?: EncodeResourceSelectionOptions,
-): ResourceProfileFilterSettings | undefined {
-	return encodeSelection(enabled, allIds, "allow", options);
-}
-
 export type ResourceFraming = "allow" | "block";
 
 /**

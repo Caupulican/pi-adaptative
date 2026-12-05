@@ -241,12 +241,18 @@ const OUTBOX_CAST_PATTERNS = [
 	/<\s*OutboxClaim\b/,
 	/\bOUTBOX_CLAIM_BRAND\b/,
 ];
+const TRANSPORT_CHECK_TOKENS = TRANSPORT_TOKENS.flatMap(callForms);
+const OUTBOX_CAST_MARKERS = ["OutboxClaim", "OUTBOX_CLAIM_BRAND"];
+
 for (const path of filesScanned) {
 	const file = repoRelative(root, path);
 	const raw = readFileSync(path, "utf8");
+	const hasOutboxMarker = file !== OUTBOX_MINT_FILE && OUTBOX_CAST_MARKERS.some((marker) => raw.includes(marker));
+	const hasTransport = TRANSPORT_CHECK_TOKENS.some((token) => raw.includes(token));
+	if (!hasOutboxMarker && !hasTransport) continue;
 	const lines = raw.split(/\r?\n/);
 	const source = { file, lines, lineStarts: lineStartsOf(lines), masked: undefined };
-	if (file !== OUTBOX_MINT_FILE) {
+	if (hasOutboxMarker) {
 		const maskedLines = maskedSource(source).split("\n");
 		maskedLines.forEach((maskedLine, index) => {
 			if (OUTBOX_CAST_PATTERNS.some((pattern) => pattern.test(maskedLine))) {
@@ -256,6 +262,7 @@ for (const path of filesScanned) {
 			}
 		});
 	}
+	if (!hasTransport) continue;
 	lines.forEach((line, index) => {
 		if (isCommentLine(line)) return;
 		for (const transport of TRANSPORT_TOKENS) {

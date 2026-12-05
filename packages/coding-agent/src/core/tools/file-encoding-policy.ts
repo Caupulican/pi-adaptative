@@ -1,5 +1,3 @@
-import { splitBom, stripBom } from "../../utils/text.ts";
-
 /**
  * Offset of the first byte where strict UTF-8 decoding fails, or -1 when the buffer is well-formed.
  * The offset is the start of the offending sequence — the byte a reader has to look at — not the
@@ -71,34 +69,6 @@ export function isConsistentlyCRLF(text: string): boolean {
 	}
 	const withoutCRLF = text.replace(/\r\n/g, "");
 	return !withoutCRLF.includes("\n");
-}
-
-/**
- * Preservation of BOM and line endings.
- */
-export function applyEncodingPreservation(existingContent: string, newContent: string): string {
-	const { bom, text: cleanExisting } = splitBom(existingContent);
-	const hasBOM = bom.length > 0;
-	const isCRLF = isConsistentlyCRLF(cleanExisting);
-
-	// Strip BOM from newContent if it starts with one to avoid duplicates
-	const cleanNewContent = stripBom(newContent);
-
-	let finalContent = cleanNewContent;
-
-	// Preserve dominant CRLF line endings if the newContent has only LF
-	const hasNewCRLF = cleanNewContent.includes("\r\n");
-	const hasNewLF = cleanNewContent.includes("\n");
-	if (isCRLF && hasNewLF && !hasNewCRLF) {
-		finalContent = cleanNewContent.replace(/\n/g, "\r\n");
-	}
-
-	// Preserve BOM
-	if (hasBOM) {
-		finalContent = `${bom}${finalContent}`;
-	}
-
-	return finalContent;
 }
 
 /**

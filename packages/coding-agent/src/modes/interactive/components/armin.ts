@@ -4,6 +4,7 @@
 
 import type { Component, TUI } from "@caupulican/pi-tui";
 import { theme } from "../../../presentation/theme-model.ts";
+import { reducedMotionFromEnv } from "./flow-animator.ts";
 
 // XBM image: 31x36 pixels, LSB first, 1=background, 0=foreground
 const WIDTH = 31;
@@ -73,6 +74,11 @@ export class ArminComponent implements Component {
 		this.ui = ui;
 		this.effect = EFFECTS[Math.floor(Math.random() * EFFECTS.length)];
 		this.finalGrid = buildFinalGrid();
+		if (reducedMotionFromEnv()) {
+			this.currentGrid = this.finalGrid.map((row) => [...row]);
+			this.updateDisplay();
+			return;
+		}
 		this.currentGrid = this.createEmptyGrid();
 
 		this.initEffect();
@@ -81,6 +87,15 @@ export class ArminComponent implements Component {
 
 	invalidate(): void {
 		this.cachedWidth = 0;
+	}
+
+	handleInput(_data: string): void {
+		if (this.interval) {
+			this.stopAnimation();
+			this.currentGrid = this.finalGrid.map((row) => [...row]);
+			this.updateDisplay();
+			this.ui.requestRender();
+		}
 	}
 
 	render(width: number): string[] {
@@ -178,7 +193,6 @@ export class ArminComponent implements Component {
 	}
 
 	private startAnimation(): void {
-		const fps = this.effect === "glitch" ? 60 : 30;
 		this.interval = setInterval(() => {
 			const done = this.tickEffect();
 			this.updateDisplay();
@@ -186,7 +200,8 @@ export class ArminComponent implements Component {
 			if (done) {
 				this.stopAnimation();
 			}
-		}, 1000 / fps);
+		}, 1000 / 20);
+		this.interval.unref?.();
 	}
 
 	private stopAnimation(): void {

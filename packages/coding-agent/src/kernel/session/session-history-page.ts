@@ -45,12 +45,16 @@ function appendCompatible(before: Stats, after: Stats): boolean {
 	);
 }
 
+const COALESCE_GAP_BYTES = 64 * 1024;
+const COALESCE_MAX_WINDOW_BYTES = 512 * 1024;
+
 export async function readSessionHistoryPage(
 	source: SessionHistoryPageSource,
 	start: string | null,
 	{ signal, stopBefore, positionsOnly, usersOnly }: SessionHistoryPageOptions = {},
 ): Promise<SessionHistoryPage> {
 	const records: SessionHistoryPage["records"][number][] = [];
+	const coldPending: Array<{ slotIndex: number; id: string; location: SessionEntryFileLocation }> = [];
 	const { file, revision } = source;
 	let cursor = start;
 	let bytes = 0;
@@ -95,28 +99,51 @@ export async function readSessionHistoryPage(
 					cursor = entry.parentId;
 					continue;
 				}
-				let stored: SessionEntry;
 				if (location) {
 					if (!file || !revision) throw new Error(`Missing transcript file for ${id}`);
-					if (!handle) {
-						handle = await open(file, "r");
-						if (!appendCompatible(revision, await handle.stat())) throw new Error("Transcript file changed");
-					}
-					const buffer = Buffer.allocUnsafe(location.length);
-					await readFileRangeInto(handle, buffer, location.offset, file, signal);
-					const parsed = parseSessionEntryLine(buffer.toString("utf8"), true);
-					if (parsed?.type !== "message" || parsed.id !== id)
-						throw new Error(`Invalid transcript position for ${id}`);
-					stored = parsed;
+					const slotIndex = records.length;
+					records.push({ id });
+					coldPending.push({ slotIndex, id, location });
 				} else {
 					// The retention owner can replace content/output on a hot message after this page was read.
-					stored = entry.type === "message" ? { ...entry, message: { ...entry.message } } : entry;
+					const stored = entry.type === "message" ? { ...entry, message: { ...entry.message } } : entry;
+					records.push({ id, message: sessionHistoryMessage(stored) });
 				}
-				const message = sessionHistoryMessage(stored);
-				records.push({ id, message });
 				bytes += size;
 			}
 			cursor = entry.parentId;
+		}
+		if (coldPending.length > 0 && file && revision) {
+			handle = await open(file, "r");
+			if (!appendCompatible(revision, await handle.stat())) throw new Error("Transcript file changed");
+			coldPending.sort((a, b) => a.location.offset - b.location.offset);
+			let batchStart = 0;
+			while (batchStart < coldPending.length) {
+				const rangeOffset = coldPending[batchStart]!.location.offset;
+				let rangeEnd = rangeOffset + coldPending[batchStart]!.location.length;
+				let batchEnd = batchStart + 1;
+				while (batchEnd < coldPending.length) {
+					const next = coldPending[batchEnd]!.location;
+					const nextEnd = next.offset + next.length;
+					if (next.offset - rangeEnd > COALESCE_GAP_BYTES || nextEnd - rangeOffset > COALESCE_MAX_WINDOW_BYTES)
+						break;
+					if (nextEnd > rangeEnd) rangeEnd = nextEnd;
+					batchEnd++;
+				}
+				const batchBuffer = Buffer.allocUnsafe(rangeEnd - rangeOffset);
+				await readFileRangeInto(handle, batchBuffer, rangeOffset, file, signal);
+				for (let idx = batchStart; idx < batchEnd; idx++) {
+					const item = coldPending[idx]!;
+					const relStart = item.location.offset - rangeOffset;
+					const line = batchBuffer.toString("utf8", relStart, relStart + item.location.length);
+					const parsed = parseSessionEntryLine(line, true);
+					if (parsed?.type !== "message" || parsed.id !== item.id) {
+						throw new Error(`Invalid transcript position for ${item.id}`);
+					}
+					records[item.slotIndex] = { id: item.id, message: sessionHistoryMessage(parsed) };
+				}
+				batchStart = batchEnd;
+			}
 		}
 		if (
 			handle &&

@@ -129,6 +129,17 @@ export interface ModelReport {
 	readonly fired: readonly string[];
 }
 
+export function replaceModelStep<V>(
+	spec: ModelSpec<V>,
+	stepName: string,
+	patch: Partial<Pick<ModelAction<V>, "guard" | "apply">>,
+): ModelSpec<V> {
+	return {
+		...spec,
+		actions: spec.actions.map((step) => (step.name === stepName ? { ...step, ...patch } : step)),
+	};
+}
+
 /** Returns the spec when it is well formed, and throws when it is not: the explorer relies on every rule it checks. */
 export function defineModel<V>(spec: ModelSpec<V>): ModelSpec<V> {
 	const failures = modelShapeFailures(spec);

@@ -96,6 +96,8 @@ export const SELECTORS = {
 		statusAll: " [tudo]",
 		statusLabelTimestamps: " [+hora do rótulo]",
 		empty: "  Nenhuma entrada encontrada",
+		emptyHints: (clearSearchKey: string, resetKey: string, statusLabels: string) =>
+			`  ${clearSearchKey} para limpar a busca · ${resetKey} para tudo · (0/0)${statusLabels}`,
 		search: "Digite para buscar:",
 		labelPrompt: "Rótulo (vazio para remover):",
 		roleUser: "você: ",

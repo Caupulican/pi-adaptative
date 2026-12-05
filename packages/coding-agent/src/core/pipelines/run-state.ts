@@ -1,10 +1,9 @@
 import { lstatSync, mkdirSync, opendirSync, statSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, join } from "node:path";
 import { assertPortablePathSegment } from "../../utils/work-directory.ts";
 import { canonicalPathScopeIdentity, isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../util/bounded-file.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
 import { assertProjectPipelineDirectory } from "./discover.ts";
 import {
 	clonePipelineRun,
@@ -278,14 +277,4 @@ export function loadPipelineRunById(cwd: string, runId: string): PipelineRun | u
 		return undefined;
 	}
 	return readPipelineRun(runRoot);
-}
-
-export function decodePipelineRunPayload(data: unknown): PipelineRun | undefined {
-	if (!isPlainRecord(data)) return undefined;
-	const value = data.run ?? data;
-	return parsePipelineRun(value);
-}
-
-export function pipelineRunParentDir(runRoot: string): string {
-	return dirname(runRoot);
 }

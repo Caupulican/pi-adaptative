@@ -199,29 +199,6 @@ export class TransformersRuntimeResidencyAdapter implements RuntimeResidencyAdap
 	}
 }
 
-export class AdvisoryRuntimeResidencyAdapter implements RuntimeResidencyAdapter {
-	readonly id: string;
-	readonly residencyControl = "advisory" as const;
-	private readonly residents: RuntimeResidentModel[];
-
-	constructor(id: string, residents: Omit<RuntimeResidentModel, "adapterId" | "residencyControl">[]) {
-		this.id = id;
-		this.residents = residents.map((resident) => ({
-			...resident,
-			adapterId: id,
-			residencyControl: this.residencyControl,
-		}));
-	}
-
-	async list(): Promise<RuntimeResidentModel[]> {
-		return [...this.residents];
-	}
-
-	async ensureResident(_model: string): Promise<void> {}
-
-	async release(_model: string): Promise<void> {}
-}
-
 export function planRuntimeResidency(args: {
 	budgetBytes: number;
 	residents: readonly RuntimeResidentModel[];

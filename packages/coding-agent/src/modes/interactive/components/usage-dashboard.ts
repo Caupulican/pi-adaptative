@@ -229,7 +229,7 @@ function formatProviderCardLines(overview: UsageOverview, width: number, now: nu
 			for (const w of snapshot.windows) {
 				const label = theme.fg("text", padLabel(w.label, labelWidth));
 				const bar = quotaBar(w.usedPercent, 12);
-				const percentStr = percentTone(w.usedPercent)(`${Math.round(w.usedPercent)}%`.padEnd(4));
+				const percentStr = percentTone(w.usedPercent)(`${Math.round(w.usedPercent)}%`.padStart(4));
 				const resetStr = w.resetsAt !== undefined ? theme.fg("dim", `  ↻ ${span(w.resetsAt - now)}`) : "";
 				const detailStr = w.detail ? theme.fg("dim", `  ${w.detail}`) : "";
 				lines.push(`    ${label}  ${bar} ${percentStr}${resetStr}${detailStr}`);
@@ -326,13 +326,15 @@ export function formatCostBreakdownLines(overview: UsageOverview, width: number)
 			: []),
 	];
 	const labelW = Math.max(20, ...buckets.map((b) => visibleWidth(b.label)));
+	const costW = Math.max(0, ...buckets.map((b) => visibleWidth(dollars(b.cost))));
 	for (const bucket of buckets) {
 		const pct = sharePct(bucket.cost);
 		const bar = theme.fg("muted", filledBar(pct, 12));
 		const pctStr = `${pct}%`.padStart(4);
+		const costStr = dollars(bucket.cost).padStart(costW);
 		const detail = bucket.detail ? theme.fg("dim", `  (${bucket.detail})`) : "";
 		lines.push(
-			`    ${theme.fg("text", padLabel(bucket.label, labelW))}  ${bar} ${theme.fg("muted", pctStr)}  ${theme.fg("text", dollars(bucket.cost))}${detail}`,
+			`    ${theme.fg("text", padLabel(bucket.label, labelW))}  ${bar} ${theme.fg("muted", pctStr)}  ${theme.fg("text", costStr)}${detail}`,
 		);
 	}
 	const models = overview.taskMetrics?.models ?? [];
@@ -395,22 +397,6 @@ export function formatTaskMetricsLines(overview: UsageOverview, width: number): 
 	}
 	return lines;
 }
-
-export function formatUsageOverviewLines(overview: UsageOverview, width: number, now = overview.at): string[] {
-	const [kpi1, kpi2] = formatKpiRows(overview, width);
-	const costLines = formatCostBreakdownLines(overview, width);
-	const taskLines = formatTaskMetricsLines(overview, width);
-	const providerLines = formatProviderCardLines(overview, width, now);
-	const sections = [costLines, ...(taskLines.length > 0 ? [taskLines] : []), providerLines];
-	const body: string[] = [];
-	for (let i = 0; i < sections.length; i++) {
-		if (i > 0) body.push("");
-		body.push(...sections[i]!);
-	}
-	return [kpi1, kpi2, "", ...body].map((line) => truncateToWidth(line, Math.max(1, width), "…"));
-}
-
-export const USAGE_OVERVIEW_HEADER_LINES = 3;
 
 export interface UsageDashboardOptions {
 	onDispose?(): void;

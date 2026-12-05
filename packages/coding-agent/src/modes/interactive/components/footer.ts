@@ -10,6 +10,7 @@ import type { SettingsManager } from "../../../core/settings-manager.ts";
 import { messageContentEpoch, messageRevision } from "../../../kernel/message-revision.ts";
 import type { SessionManager } from "../../../kernel/node.ts";
 import { theme } from "../../../presentation/theme-model.ts";
+import { isOfflineModeEnabled } from "../../../utils/managed-tool-policy.ts";
 import { formatExtensionStatuses, sanitizeStatusText } from "./footer-status-text.ts";
 import { type SelfCompactionGauge, selfCompactionGauge } from "./self-compaction-gauge.ts";
 
@@ -529,6 +530,9 @@ export class FooterComponent implements Component {
 		const extensionStatuses = this.footerData.getExtensionStatuses();
 		const autonomyStatus = this.footerData.getAutonomyStatus();
 		const statusParts: string[] = [];
+		if (isOfflineModeEnabled()) {
+			statusParts.push(theme.fg("warning", interfaceText().common.offline));
+		}
 		if (autonomyStatus) {
 			const sanitizedAutonomyStatus = sanitizeStatusText(autonomyStatus);
 			if (sanitizedAutonomyStatus) {

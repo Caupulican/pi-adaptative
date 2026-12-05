@@ -11,7 +11,7 @@ import { keyText } from "../../presentation/keybinding-hints.ts";
 /** The placeholder for the input. A badge means the owner is chatting with a bot rather than the root chat. */
 export function composeEditorPlaceholder(botTeamBadge: string | undefined): string {
 	const text = interfaceText().frame.placeholder;
-	if (botTeamBadge) return text.botTeam(botTeamBadge);
+	if (botTeamBadge) return text.botTeam(botTeamBadge, keyText("app.chat.switch"));
 	const withKeys = (binding: Keybinding, phrase: (keys: string) => string): string => {
 		const keys = keyText(binding);
 		return keys ? phrase(keys) : "";

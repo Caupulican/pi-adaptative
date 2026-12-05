@@ -1,3 +1,4 @@
+import { fuzzyMatch } from "../fuzzy.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { libraryText } from "../library-text.ts";
 import { getCenteredVisibleRange } from "../list-window.ts";
@@ -46,6 +47,7 @@ export class SelectList implements Component {
 	private maxVisible: number = 5;
 	private theme: SelectListTheme;
 	private layout: SelectListLayoutOptions;
+	private cachedPrimaryColumnWidth: number | undefined;
 
 	public onSelect?: (item: SelectItem) => void;
 	public onCancel?: () => void;
@@ -60,7 +62,57 @@ export class SelectList implements Component {
 	}
 
 	setFilter(filter: string): void {
-		this.filteredItems = this.items.filter((item) => item.value.toLowerCase().startsWith(filter.toLowerCase()));
+		const trimmed = filter.trim();
+		if (!trimmed) {
+			this.filteredItems = this.items;
+			this.selectedIndex = 0;
+			return;
+		}
+
+		const needle = trimmed.toLowerCase();
+		const ranked: Array<{ item: SelectItem; tier: number; score: number; index: number }> = [];
+
+		for (let i = 0; i < this.items.length; i++) {
+			const item = this.items[i]!;
+			const valueLower = item.value.toLowerCase();
+			const labelLower = item.label.toLowerCase();
+			if (valueLower === needle || labelLower === needle) {
+				ranked.push({ item, tier: 0, score: 0, index: i });
+				continue;
+			}
+			if (valueLower.startsWith(needle) || labelLower.startsWith(needle)) {
+				ranked.push({ item, tier: 1, score: valueLower.startsWith(needle) ? 0 : 1, index: i });
+				continue;
+			}
+			if (valueLower.includes(needle) || labelLower.includes(needle)) {
+				ranked.push({ item, tier: 2, score: valueLower.indexOf(needle), index: i });
+				continue;
+			}
+			const primaryMatch = fuzzyMatch(trimmed, item.value);
+			if (primaryMatch.matches) {
+				ranked.push({ item, tier: 3, score: primaryMatch.score, index: i });
+				continue;
+			}
+			const labelMatch = item.label !== item.value ? fuzzyMatch(trimmed, item.label) : primaryMatch;
+			if (labelMatch.matches) {
+				ranked.push({ item, tier: 3, score: labelMatch.score + 1, index: i });
+				continue;
+			}
+			if (item.description) {
+				const descLower = item.description.toLowerCase();
+				if (descLower.includes(needle)) {
+					ranked.push({ item, tier: 4, score: descLower.indexOf(needle), index: i });
+					continue;
+				}
+				const descMatch = fuzzyMatch(trimmed, `${item.value} ${item.description}`);
+				if (descMatch.matches) {
+					ranked.push({ item, tier: 5, score: descMatch.score, index: i });
+				}
+			}
+		}
+
+		ranked.sort((a, b) => a.tier - b.tier || a.score - b.score || a.index - b.index);
+		this.filteredItems = ranked.map((entry) => entry.item);
 		// Reset selection when filter changes
 		this.selectedIndex = 0;
 	}
@@ -181,12 +233,16 @@ export class SelectList implements Component {
 	}
 
 	private getPrimaryColumnWidth(): number {
+		if (this.cachedPrimaryColumnWidth !== undefined) {
+			return this.cachedPrimaryColumnWidth;
+		}
 		const { min, max } = this.getPrimaryColumnBounds();
-		const widestPrimary = this.filteredItems.reduce((widest, item) => {
+		const widestPrimary = this.items.reduce((widest, item) => {
 			return Math.max(widest, visibleWidth(this.getDisplayValue(item)) + PRIMARY_COLUMN_GAP);
 		}, 0);
 
-		return clamp(widestPrimary, min, max);
+		this.cachedPrimaryColumnWidth = clamp(widestPrimary, min, max);
+		return this.cachedPrimaryColumnWidth;
 	}
 
 	private getPrimaryColumnBounds(): { min: number; max: number } {

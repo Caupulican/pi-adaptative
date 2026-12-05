@@ -489,19 +489,18 @@ export function showTrustSelector(host: SessionFlowHost): void {
 
 export function showSessionSelector(host: SessionFlowHost): void {
 	const agentDir = host.runtimeHost.services.agentDir;
+	const cwd = host.sessionManager.getCwd();
+	const sessionDir = host.sessionManager.getSessionDir();
+	const defaultSessionsRoot = sessionsDir(agentDir);
+	const usesDefaultSessionDir = host.sessionManager.usesDefaultSessionDir();
+	const allScopeMode = usesDefaultSessionDir ? "recursive" : "flat";
 	host.showSelector((done) => {
 		const selector = new SessionSelectorComponent(
+			(onProgress) => SessionManager.list(cwd, agentDir, sessionDir, onProgress),
 			(onProgress) =>
-				SessionManager.list(
-					host.sessionManager.getCwd(),
-					agentDir,
-					host.sessionManager.getSessionDir(),
-					onProgress,
-				),
-			(onProgress) =>
-				host.sessionManager.usesDefaultSessionDir()
-					? SessionManager.listAll(sessionsDir(agentDir), onProgress)
-					: SessionManager.listAll(sessionsDir(agentDir), host.sessionManager.getSessionDir(), onProgress),
+				usesDefaultSessionDir
+					? SessionManager.listAll(defaultSessionsRoot, onProgress)
+					: SessionManager.listAll(defaultSessionsRoot, sessionDir, onProgress),
 			async (sessionPath) => {
 				done();
 				await handleResumeSession(host, sessionPath);
@@ -515,6 +514,10 @@ export function showSessionSelector(host: SessionFlowHost): void {
 			() => host.ui.requestRender(),
 			{
 				agentDir,
+				cwd,
+				sessionDir,
+				allSessionDir: usesDefaultSessionDir ? defaultSessionsRoot : sessionDir,
+				allScopeMode,
 				renameSession: async (sessionFilePath: string, nextName: string | undefined) => {
 					const next = (nextName ?? "").trim();
 					if (!next) return;
@@ -538,7 +541,7 @@ export function showSessionSelector(host: SessionFlowHost): void {
 
 			host.sessionManager.getSessionFile(),
 		);
-		return { component: selector, focus: selector };
+		return { component: selector, focus: selector, onSuperseded: () => selector.dispose() };
 	});
 }
 
@@ -754,7 +757,6 @@ export async function handleCloneCommand(host: CloneCommandHost, newSessionName?
 		if (newSessionName) {
 			await host.session.setSessionNameAsync(newSessionName);
 		}
-		host.editor.setText("");
 		host.showStatus(newSessionName ? words.cloned(newSessionName) : words.clonedUnnamed);
 	} catch (error: unknown) {
 		host.showError(error instanceof Error ? error.message : String(error));

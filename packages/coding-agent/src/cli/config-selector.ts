@@ -2,7 +2,8 @@
  * TUI config selector for `pi config` command
  */
 
-import { ProcessTerminal, TUI } from "@caupulican/pi-tui";
+import { ProcessTerminal, setKeybindings, TUI } from "@caupulican/pi-tui";
+import { KeybindingsManager } from "../core/keybindings.ts";
 import type { ResolvedPaths } from "../core/package-manager.ts";
 import type { PackageSource, Settings } from "../core/settings/settings-schema.ts";
 import { ConfigSelectorComponent } from "../modes/interactive/components/config-selector.ts";
@@ -35,6 +36,7 @@ export interface ConfigSelectorOptions {
 export async function selectConfig(options: ConfigSelectorOptions): Promise<void> {
 	// The theme and the language are set before the screen is drawn.
 	const stopThemeWatcher = await prepareStandaloneScreen(options.settingsManager, true);
+	setKeybindings(KeybindingsManager.create(options.agentDir));
 
 	return new Promise((resolve) => {
 		const ui = new TUI(new ProcessTerminal());

@@ -104,21 +104,6 @@ export interface SubscriptionAllowancePort {
 	subscribe(listener: (accountKey: string) => void): () => void;
 }
 
-/**
- * Whether a model's turns cost no marginal dollars: a subscription login whose account has allowance at the owner-channel
- * quota line, or reports none. Past that line, extra usage is money.
- */
-export function hasAllowance(
-	registry: { isUsingSubscription(model: Model<Api>): boolean },
-	allowance: SubscriptionAllowancePort,
-	model: Model<Api>,
-): boolean {
-	return (
-		!isMeteredSpend(model, registry) &&
-		allowance.read(DEFAULT_OWNER_QUOTA_MAX_USED_PERCENT, model).kind !== "exhausted"
-	);
-}
-
 /** A subscription's used-up usage windows, held as a model exhaustion until the last of them resets. */
 export interface UsageWindowExhaustion extends ModelExhaustion {
 	readonly until: number;

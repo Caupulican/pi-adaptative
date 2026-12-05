@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { CI_STATUS_COMMAND } from "../../cli/fast-command-ids.ts";
 import { getStableSelfLaunchTarget } from "../../core/process-matrix/self-launch-target.ts";
 import { boundedRedactedDiagnosticText } from "../../core/security/secret-text.ts";
 import { CiSourceStore, ciSourceRetainedAttempts, ciSourceRetiredRuns } from "./ci-source-store.ts";
@@ -27,7 +28,8 @@ export {
 	statusDirectory,
 	statusFile,
 } from "./ci-status-record.ts";
-export const CI_STATUS_COMMAND = "--ci-status";
+export { CI_STATUS_COMMAND };
+
 const REGISTRATION_INTERVAL_MS = 20_000;
 
 export function prePushTargets(stdin: string): { sha: string; branch: string }[] {

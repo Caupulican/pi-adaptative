@@ -87,12 +87,7 @@ function serializeStringArray(values: string[]): string {
 }
 
 function serializeCost(cost: ImagesModel<"openrouter-images">["cost"]): string {
-	return `{
-				input: ${cost.input},
-				output: ${cost.output},
-				cacheRead: ${cost.cacheRead},
-				cacheWrite: ${cost.cacheWrite},
-			}`;
+	return `{ input: ${cost.input}, output: ${cost.output}, cacheRead: ${cost.cacheRead}, cacheWrite: ${cost.cacheWrite} }`;
 }
 
 function generateImageModelsFile(models: ImagesModel<"openrouter-images">[]): string {

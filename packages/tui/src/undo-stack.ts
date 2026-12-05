@@ -34,7 +34,6 @@ export class UndoStack<S> {
 		const encoded = serialize(state);
 		const bytes = encoded.byteLength;
 		if (bytes > this.maxBytes) {
-			this.clear();
 			return;
 		}
 		this.stack.push({ state: deserialize(encoded) as S, bytes });

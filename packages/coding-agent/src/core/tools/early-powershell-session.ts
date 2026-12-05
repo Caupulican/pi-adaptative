@@ -200,14 +200,3 @@ export async function disposeUnclaimedCliPowerShellWarmStart(): Promise<void> {
 	ready.releaseStartupListeners();
 	await releaseWarmStartChild(ready.child);
 }
-
-export async function resetCliPowerShellWarmStartForTests(): Promise<void> {
-	const pending = warmStart;
-	warmStart = null;
-	warmStartClaimed = false;
-	if (!pending) return;
-	const ready = await pending;
-	if (!ready) return;
-	ready.releaseStartupListeners();
-	await releaseWarmStartChild(ready.child);
-}

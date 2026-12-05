@@ -1181,10 +1181,6 @@ export function applyGoalEvent(
 	return unblocked;
 }
 
-export function shouldContinueGoalLoop(args: { state: GoalState; maxStallTurns: number; now: string }): boolean {
-	return isGoalExecutionActive(args.state.status);
-}
-
 export function serializeGoalState(state: GoalState): string {
 	return JSON.stringify(cloneGoalStateForStorage(state), null, 2);
 }

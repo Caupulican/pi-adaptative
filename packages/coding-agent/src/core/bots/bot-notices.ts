@@ -292,15 +292,6 @@ function recordDeliveryUnlocked(agentDir: string, agentId: string, deliveryId: s
 	});
 }
 
-/** Adds a told notice's delivery id to the ids kept apart from the chat, dropping the oldest beyond the kept many. */
-function recordDelivery(agentDir: string, agentId: string, deliveryId: string): void {
-	withFileLockSync(
-		deliveredPath(agentDir, agentId),
-		() => recordDeliveryUnlocked(agentDir, agentId, deliveryId),
-		NOTICE_LOCK_OPTIONS,
-	);
-}
-
 export function routedTargetDeliveryId(originAgentId: string, targetAgentId: string, deliveryId: string): string {
 	return targetAgentId !== originAgentId ? `lead-route:${originAgentId}:${deliveryId}` : deliveryId;
 }
@@ -531,20 +522,6 @@ export function abortRoutedBotNotice(
 		if (isFileLockContentionError(error)) return "contended";
 		warn(interfaceText().botTeam.botNoticeDeliveriesNotKept(originAgentId, errorText(error)));
 		return "incomplete";
-	}
-}
-
-/** Records a notice's delivery id for deduplication on `agentId`, reporting any write error through `warn`. */
-export function recordBotNoticeDelivery(
-	agentDir: string,
-	agentId: string,
-	deliveryId: string,
-	warn: (message: string) => void,
-): void {
-	try {
-		recordDelivery(agentDir, agentId, deliveryId);
-	} catch (error) {
-		warn(interfaceText().botTeam.botNoticeDeliveriesNotKept(agentId, errorText(error)));
 	}
 }
 

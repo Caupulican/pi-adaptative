@@ -71,19 +71,19 @@ export const FRAME = {
 	operator: {
 		/** Phase labels; the row draws them in capitals and lowercases them where the value speaks for itself. */
 		working: "WORKING",
-		livenessFault: "LIVENESS FAULT",
+		livenessFault: "STALLED",
 		needsInput: "NEEDS INPUT",
 		blocked: "BLOCKED",
 		done: "DONE",
 		ready: "READY",
-		systemOneEvaluating: "S1 EVAL",
+		systemOneEvaluating: "REVIEWING",
 		continuing: "CONTINUING",
 		retrying: "RETRYING",
 		background: "BACKGROUND",
 		next: "NEXT",
 		route: "ROUTE",
 		peer: "PEER",
-		systemOne: "S1",
+		systemOne: "Review",
 		goal: "Goal",
 		/** Labels the live watch count: "watching 2". */
 		watching: "Watching",
@@ -98,7 +98,7 @@ export const FRAME = {
 		workers: "Workers",
 		backgroundTools: "Background tools",
 		/** What a phase says when no live action describes it. */
-		livenessValue: "active objective without execution path",
+		livenessValue: "active objective has no runnable step",
 		needsInputValue: "waiting for your input",
 		blockedValue: "execution blocked",
 		doneValue: "objective completed",
@@ -136,6 +136,7 @@ export const FRAME = {
 		/** Windows Terminal swallows alt+enter, so the follow-up gesture there is typed. */
 		followUpWindows: ">> follow-up",
 		workArea: (keys: string) => `${keys} work area`,
-		botTeam: (badge: string) => `Message ${badge} directly · @bot · /chat root or Alt+A to switch`,
+		botTeam: (badge: string, switchKey: string) =>
+			`Message ${badge} directly · @bot · /chat root or ${switchKey} to switch`,
 	},
 };

@@ -12,7 +12,7 @@ export const LOCAL_MODELS = {
 		thinkingInheritDescription: "Use current session default for this tier.",
 		/** `/models stop`. */
 		stopStopped: (sidecars: number, prismServer: boolean) =>
-			`Pi-managed local model server stopped${sidecars > 0 ? ` (${sidecars} Transformers sidecar(s))` : ""}${prismServer ? " (prism llama.cpp server)" : ""}; models remain installed.`,
+			`Pi-managed local model server stopped${sidecars > 0 ? ` (${sidecars} Transformers background ${sidecars === 1 ? "worker" : "workers"})` : ""}${prismServer ? " (prism llama.cpp server)" : ""}; models remain installed.`,
 		stopNone: "No pi-managed server running (a system server, if any, is not pi's to stop).",
 		/** `/models import`. */
 		imported: (args: {
@@ -90,7 +90,7 @@ export const LOCAL_MODELS = {
 		transformersUnavailable: (venvDir: string) => `Transformers runtime is still unavailable at ${venvDir}.`,
 		downloadFailed: (error: string) => `Model download failed: ${error}`,
 		downloadFailedLabel: "Model download failed",
-		sidecarStartFailed: (reason: string) => `Could not start Transformers sidecar: ${reason}`,
+		sidecarStartFailed: (reason: string) => `Could not start the Transformers runtime: ${reason}`,
 		notAutoRegistered: (reason: string) => `Installed, but not auto-registered: ${reason}`,
 		addToModelsJson: (path: string, snippet: string) => `Add this to ${path} yourself:\n${snippet}`,
 		registeredAs: (what: string, modelRef: string) =>
@@ -113,7 +113,7 @@ export const LOCAL_MODELS = {
 		removalRegistration: (entry: string) => `  - the ${entry} entry in models.json`,
 		removalFitness: "  - its cached fitness report for this host",
 		removalRun: (command: string) => `Run: ${command}`,
-		stoppedSidecarNote: "It will stop this session's Transformers sidecar if running.",
+		stoppedSidecarNote: "It will stop this session's Transformers runtime if running.",
 		weightsRemain: (cacheDir: string) => `Cached weights remain under ${cacheDir}.`,
 		weightsAt: (gigabytes: string, dir: string) => `  - downloaded model weights (${gigabytes} GB) at ${dir}`,
 		noWeights: (cacheDir: string) => `  - no cached weights found under ${cacheDir}`,

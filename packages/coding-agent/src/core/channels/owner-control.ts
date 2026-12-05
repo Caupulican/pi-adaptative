@@ -61,6 +61,7 @@ export {
 
 import type { ResolvedChannelPolicy } from "./channel-policy.ts";
 import {
+	attachChannelSendAuthorize,
 	ChannelAuthorizationError,
 	channelSendDisposition,
 	isChannelSendPermanentUnsent,
@@ -601,15 +602,19 @@ export async function sendOwnerControlReply(
 	if (auth === "fault") return "unauthorized_fault";
 	const bounded = text.length > MAX_CONTROL_REPLY_CHARS ? `${text.slice(0, MAX_CONTROL_REPLY_CHARS - 1)}…` : text;
 	try {
-		await provider.send({
-			conversationKey: event.conversationKey,
-			address: event.address,
-			text: bounded,
-			kind: "message",
-			eventId: `control:${digest(key).slice(0, 16)}`,
-			...(final ? { final: true } : {}),
-			...(authorize ? { authorize } : {}),
-		});
+		await provider.send(
+			attachChannelSendAuthorize(
+				{
+					conversationKey: event.conversationKey,
+					address: event.address,
+					text: bounded,
+					kind: "message",
+					eventId: `control:${digest(key).slice(0, 16)}`,
+					...(final ? { final: true } : {}),
+				},
+				authorize,
+			),
+		);
 		return "sent";
 	} catch (error) {
 		if (error instanceof ChannelAuthorizationError)

@@ -234,23 +234,6 @@ export function isProtectedCredentialPath(
 	).isProtected(rawPath);
 }
 
-export async function isProtectedCredentialPathAsync(
-	rawPath: string,
-	cwd: string,
-	boundary?: CredentialExposureBoundary,
-	executionContext?: ExecutionContext,
-	pathAuthority?: ExecutionPathAuthority,
-	signal?: AbortSignal,
-): Promise<boolean> {
-	return createCredentialPathPolicy(
-		cwd,
-		boundary,
-		executionContext,
-		boundary?.getPathProbe?.(executionContext),
-		pathAuthority,
-	).isProtectedAsync(rawPath, signal);
-}
-
 /** A filesystem fact the credential walk asks for, answered by the policy's synchronous or asynchronous method. */
 interface PathQuery {
 	readonly kind: "protected" | "token" | "file" | "storage" | "extension";
@@ -938,19 +921,6 @@ export async function assessCredentialExposureAsync(
 		toolCredentialAssessment(toolName, args, paths, boundary?.grepToolSkipsProtectedFiles === true, harnessTool),
 		signal,
 	);
-}
-
-export async function credentialToolBlockReasonAsync(
-	toolName: string,
-	args: unknown,
-	cwd: string,
-	boundary?: CredentialExposureBoundary,
-	executionContext?: ExecutionContext,
-	pathAuthority?: ExecutionPathAuthority,
-	signal?: AbortSignal,
-): Promise<string | undefined> {
-	return (await assessCredentialExposureAsync(toolName, args, cwd, boundary, executionContext, pathAuthority, signal))
-		.reason;
 }
 
 /**

@@ -45,20 +45,3 @@ export function isToolArgumentValidationLogRecord(value: unknown): value is Tool
 		Array.isArray(record.repairsApplied)
 	);
 }
-
-export function isToolExecutionFailureLogRecord(value: unknown): value is ToolExecutionFailureLogRecord {
-	if (!value || typeof value !== "object") return false;
-	const record = value as Partial<ToolExecutionFailureLogRecord>;
-	return (
-		record.kind === TOOL_EXECUTION_FAILURE_LOG_KIND &&
-		record.version === 1 &&
-		typeof record.recordId === "string" &&
-		typeof record.ts === "string" &&
-		typeof record.sessionId === "string" &&
-		typeof record.tool === "string" &&
-		(record.state === "failed" || record.state === "rejected") &&
-		typeof record.phase === "string" &&
-		typeof record.failureCode === "string" &&
-		typeof record.nextAction === "string"
-	);
-}

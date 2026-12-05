@@ -153,10 +153,6 @@ export function getSelfUpdateUnavailableInstruction(
 	return `Update ${_updatePackageName} using the package manager, wrapper, or source checkout that provides this installation.`;
 }
 
-export function getUpdateInstruction(packageName: string): string {
-	return getSelfUpdateUnavailableInstruction(packageName);
-}
-
 // =============================================================================
 // Package Asset Paths (shipped with executable)
 // =============================================================================
@@ -234,11 +230,6 @@ export function getReadmePath(): string {
 /** Get path to docs directory */
 export function getDocsPath(): string {
 	return resolve(join(getPackageDir(), "docs"));
-}
-
-/** Get path to examples directory */
-export function getExamplesPath(): string {
-	return resolve(join(getPackageDir(), "examples"));
 }
 
 /** Get path to CHANGELOG.md */
@@ -326,7 +317,6 @@ try {
 }
 
 const piConfigName: string | undefined = pkg.piConfig?.name;
-export const PACKAGE_NAME: string = pkg.name || "@caupulican/pi-adaptative";
 export const APP_NAME: string = piConfigName || "pi";
 export const APP_TITLE: string = piConfigName ? APP_NAME : "π";
 export const CONFIG_DIR_NAME: string = pkg.piConfig?.configDir || ".pi";
@@ -392,24 +382,9 @@ export function getCustomThemesDir(): string {
 	return join(getAgentDir(), "themes");
 }
 
-/** Get path to models.json */
-export function getModelsPath(): string {
-	return join(getAgentDir(), "models.json");
-}
-
 /** Get path to auth.json */
 export function getAuthPath(): string {
 	return join(getAgentDir(), "auth.json");
-}
-
-/** Get path to settings.json */
-export function getSettingsPath(): string {
-	return join(getAgentDir(), "settings.json");
-}
-
-/** Get path to tools directory */
-export function getToolsDir(): string {
-	return join(getAgentDir(), "tools");
 }
 
 /** Get path to managed binaries directory (fd, rg, jq, uv) */

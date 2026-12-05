@@ -392,11 +392,6 @@ function recordedInputs(key: string | undefined): RecordedInput[] {
 	return recordedPayloadOf(parsed)?.inputs ?? [];
 }
 
-/** The image sequences a serialized record names. */
-export function recordedSequences(key: string | undefined): number[] {
-	return recordedInputs(key).flatMap((input) => input.images?.map((image) => image.sequence) ?? []);
-}
-
 /** The input identities a serialized record names. */
 export function recordedIds(key: string | undefined): Set<string> {
 	return new Set(recordedInputs(key).flatMap((input) => (input.id === undefined ? [] : [input.id])));

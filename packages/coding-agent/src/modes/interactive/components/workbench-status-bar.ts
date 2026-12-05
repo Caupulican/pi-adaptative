@@ -4,6 +4,7 @@ import type { SelfCompactionView } from "../../../core/compaction/self-compactio
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { PullRequestView } from "../../../core/pull-request-view.ts";
 import { type ThemeColor, theme } from "../../../presentation/theme-model.ts";
+import { isOfflineModeEnabled } from "../../../utils/managed-tool-policy.ts";
 import { formatTokens } from "./footer.ts";
 import { paintGauge, selfCompactionGauge } from "./self-compaction-gauge.ts";
 import { type ActiveQuotaWindows, formatQuotaStatus, formatResetCountdown } from "./usage-window-status.ts";
@@ -24,6 +25,7 @@ export interface WorkbenchStatusLineInput {
 	cacheRemainingMs?: number;
 	model?: WorkbenchModelStatus;
 	mouseMode: boolean;
+	offline?: boolean;
 	now?: number;
 }
 
@@ -129,6 +131,10 @@ function formatRightSide(input: Omit<WorkbenchStatusLineInput, "columns">): {
 	width: number;
 } {
 	const parts: Array<{ text: string; width: number }> = [];
+	if (input.offline ?? isOfflineModeEnabled()) {
+		const offlineLabel = interfaceText().common.offline;
+		parts.push({ text: theme.fg("warning", offlineLabel), width: visibleWidth(offlineLabel) });
+	}
 	if (!input.mouseMode) {
 		const label = interfaceText().panes.terminalMouse;
 		parts.push({ text: theme.fg("muted", label), width: visibleWidth(label) });
@@ -252,6 +258,7 @@ function statusThemeSignature(thinking: string | undefined): string {
 		theme.fg("mdLink", "l") +
 		theme.bg("selectedBg", "b") +
 		thinkingSig +
+		interfaceText().common.offline +
 		interfaceText().panes.terminalMouse +
 		interfaceText().frame.footer.fastBadge
 	);
@@ -286,6 +293,7 @@ function buildStatusCacheKey(
 		pr?.state,
 		pr?.url,
 		input.mouseMode,
+		input.offline ?? isOfflineModeEnabled(),
 		Boolean(model),
 		model?.name,
 		model?.thinking,

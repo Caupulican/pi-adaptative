@@ -306,20 +306,6 @@ export interface PinnedToolAsset {
 	expectedSha256: string;
 }
 
-export function getPinnedToolAsset(
-	tool: ManagedToolName,
-	targetPlatform: string = platform(),
-	targetArchitecture: string = arch(),
-): PinnedToolAsset | null {
-	const config: ToolConfig = TOOLS[tool];
-	const version = config.pinnedVersion;
-	if (!config.sha256ByAsset) return null;
-	const assetName = config.getAssetName(version, targetPlatform, targetArchitecture);
-	if (!assetName) return null;
-	const expectedSha256 = config.sha256ByAsset[assetName];
-	return expectedSha256 ? { version, assetName, expectedSha256 } : null;
-}
-
 // Check if a command exists in PATH by trying to run it
 function commandExists(cmd: string): boolean {
 	try {

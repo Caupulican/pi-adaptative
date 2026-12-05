@@ -5,12 +5,13 @@
  */
 
 import { APP_NAME } from "../config.ts";
+import { DECISIONS_COMMAND } from "./fast-command-ids.ts";
 
 export const ACCOUNTING_RECONCILE_HELP =
 	"accounting-reconcile [--cwd <path> | --session <file> | --all]  Recover historical accounting without starting a model";
 
 /** The first argument that runs the decision ledger's command. */
-export const DECISIONS_COMMAND = "decisions";
+export { DECISIONS_COMMAND };
 
 export const DECISIONS_HELP =
 	"decisions <report [--json] | export --out <file> [--program <id>] [--force]> [--cwd <path> | --all] [--days <n>]  Total the decision ledger, or write its evaluations out as replay cases";

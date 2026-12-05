@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, AssistantMessage, Model, ProviderResponseTicket, Usage } from "@caupulican/pi-ai";
@@ -693,5 +693,72 @@ describe("continuous chat response accounting circuit", () => {
 		expect(liveRepair.cleared).toBe(0);
 		expect(liveRepair.remaining).toBe(0);
 		expect(JSON.parse(readFileSync(h.spendFile, "utf8")).circuits["b".repeat(64)]?.status).toBe("reserved");
+	});
+
+	it("retires a reserved circuit whose owner dies between the initial read and receipt scan (and when already dead)", () => {
+		for (const dieDuringPendingCancel of [true, false]) {
+			const dir = mkdtempSync(join(tmpdir(), "pi-summary-l2-"));
+			directories.push(dir);
+			const spendFile = join(dir, "spend.json");
+			const timers: TimerPort = { now: () => 5_000, setTimeout: () => 0, clearTimeout: () => {} };
+			const keyA = "a".repeat(64);
+			const keyB = "b".repeat(64);
+			const keyC = "c".repeat(64);
+			const tokenA = "11111111-1111-4111-8111-111111111111";
+			const tokenB = "22222222-2222-4222-8222-222222222222";
+			const identityOf = (sessionId: string) => ({
+				sessionId,
+				sessionFile: join(dir, `${sessionId}.jsonl`),
+				headerTimestamp: "1970-01-01T00:00:00.000Z",
+				persisted: true as const,
+			});
+			const idA = identityOf("sess-a");
+			const idB = identityOf("sess-b");
+			const idC = identityOf("sess-c");
+			writeFileSync(
+				spendFile,
+				JSON.stringify({
+					schemaVersion: 3,
+					day: "1970-01-01",
+					usd: 0,
+					archivedMeasuredUsd: 0,
+					circuits: {
+						[keyA]: { status: "held", token: tokenA, until: 125_000, pendingCancel: idA },
+						[keyB]: { status: "reserved", token: tokenB, owner: { pid: 202, hostname: "test" }, identity: idB },
+					},
+				}),
+			);
+			let ownerBAlive = dieDuringPendingCancel;
+			const cancelled: string[] = [];
+			const meter = new ContinuousChatSpendMeter(
+				spendFile,
+				() => 10,
+				timers,
+				{
+					own: () => ({ pid: 303, hostname: "test" }),
+					judge: (owner) => (owner.pid === 202 ? (ownerBAlive ? "alive" : "dead") : "alive"),
+				},
+				undefined,
+				{
+					read: () => ({ kind: "missing" }),
+					acknowledge: () => {},
+					cancelUndispatched: (_identity, token) => {
+						cancelled.push(token);
+						if (token === tokenA) ownerBAlive = false;
+					},
+					requestRecovery: () => ({ kind: "missing" }),
+				},
+			);
+			expect(meter.hold(true)).toBeUndefined();
+			const tokenC = meter.claim(keyC, idC, true);
+			expect(tokenC).toBeTypeOf("string");
+			expect(cancelled).toEqual([tokenA, tokenB]);
+			const state = JSON.parse(readFileSync(spendFile, "utf8")) as {
+				circuits: Record<string, { status: string; token: string; pendingCancel?: unknown }>;
+			};
+			expect(state.circuits[keyB]).toMatchObject({ status: "held", token: tokenB });
+			expect(state.circuits[keyB]?.pendingCancel).toBeUndefined();
+			expect(state.circuits[keyC]).toMatchObject({ status: "reserved", token: tokenC });
+		}
 	});
 });

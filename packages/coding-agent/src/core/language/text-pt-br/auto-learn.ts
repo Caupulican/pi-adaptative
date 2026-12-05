@@ -28,7 +28,7 @@ export const AUTO_LEARN = {
 	reloadBlockers: (value: string) => `Bloqueios de recarga automática do Pi: ${value}`,
 	reloadBlockerCount: (count: number) => `${count} ${count === 1 ? "outra sessão" : "outras sessões"}`,
 	inFlight: (count: number) =>
-		`Trabalho em andamento que segura a recarga: ${count > 0 ? `${count} ${count === 1 ? "unidade" : "unidades"}` : "nenhum"}`,
+		`Tarefas aguardando antes de recarregar: ${count > 0 ? `${count} ${count === 1 ? "tarefa" : "tarefas"}` : "nenhuma"}`,
 	runs: "Execuções:",
 	noRuns: "- nenhuma",
 	runLine: (kind: string, model: string, status: string, logPath: string) =>

@@ -148,8 +148,12 @@ export function readOrdinaryLateAnswer(
 	settlePending = false,
 ): OrdinaryLateAnswer | undefined {
 	if (!record) return { state: "none", spend: [] };
-	// A request held because its worker kept it waiting past every check still settles when that worker reports.
-	const pending = record.status === "active" || record.status === "waiting" || awaitsLaunchedWork(record);
+	// A request held because its worker kept it waiting, or paused at an interrupted recoverable checkpoint, still settles later.
+	const pending =
+		record.status === "active" ||
+		record.status === "waiting" ||
+		(record.status === "unverified" && record.reason === "process_interrupted") ||
+		awaitsLaunchedWork(record);
 	if (pending && !settlePending) return { state: "pending" };
 	const read = turns();
 	const start = read.findIndex((entry) => entry.id === afterEntryId);

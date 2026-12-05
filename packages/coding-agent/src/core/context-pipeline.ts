@@ -108,6 +108,7 @@ import {
 	applyContextGc,
 	type ContextGcReport,
 	type ContextGcResult,
+	invalidateStoredContextOriginals,
 	type SentPrefixRewriteBatch,
 } from "./context-gc.ts";
 import type { ParentExecutionPolicy } from "./delegation/parent-execution-context.ts";
@@ -485,18 +486,13 @@ export class ContextPipeline {
 		const inheritedLeases = this._inheritedContextStoreLeases ?? [];
 		this._inheritedContextStoreLeases = undefined;
 		for (const release of [
-			() => {
-				this._pathAliasRuntime?.close();
-				this._pathAliasRuntime = undefined;
-			},
-			() => {
-				this._contextStoreRetentionLease?.release();
-				this._contextStoreRetentionLease = undefined;
-			},
+			() => this._pathAliasRuntime?.close(),
+			() => this._contextStoreRetentionLease?.release(),
 			...inheritedLeases.map((lease) => () => lease.release()),
 			() => {
-				if (this._ephemeralContextRoot) removeProcessScratchDirectory(this._ephemeralContextRoot);
-				this._ephemeralContextRoot = undefined;
+				if (!this._ephemeralContextRoot) return;
+				removeProcessScratchDirectory(this._ephemeralContextRoot);
+				invalidateStoredContextOriginals(this._ephemeralContextRoot);
 			},
 		]) {
 			try {
@@ -505,6 +501,9 @@ export class ContextPipeline {
 				failures.push(error);
 			}
 		}
+		this._pathAliasRuntime = undefined;
+		this._contextStoreRetentionLease = undefined;
+		this._ephemeralContextRoot = undefined;
 		this._auditHistory.clear();
 		this._acceptedPromptPreviews = new AcceptedPromptPreviews();
 		this._coveredChars.fold([]);

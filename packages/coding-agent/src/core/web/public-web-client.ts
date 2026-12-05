@@ -7,9 +7,10 @@ import ipaddr from "ipaddr.js";
 import type { PublicWebOperations, WebResponse } from "./public-web-http.ts";
 import { requestPublicWeb } from "./public-web-http.ts";
 import { sharedWebCache, WebCache, waitForWebOperation } from "./web-cache.ts";
+import { MAX_WEBFETCH_TIMEOUT_SECONDS } from "./webfetch-limits.ts";
 
 export const MAX_WEB_RESPONSE_BYTES = 5 * 1024 * 1024;
-export const MAX_WEB_TIMEOUT_SECONDS = 120;
+export const MAX_WEB_TIMEOUT_SECONDS = MAX_WEBFETCH_TIMEOUT_SECONDS;
 const MAX_REDIRECTS = 5;
 export const PI_USER_AGENT = "Pi-Adaptative-WebFetch";
 const MAX_RETRY_DELAY_MS = 5_000;

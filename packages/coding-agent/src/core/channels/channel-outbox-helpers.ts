@@ -12,7 +12,9 @@ import {
 	type BatchBranchSource,
 	type BatchOutcome,
 	batchTranscriptMatches,
+	type DeferredUsageResetDelivery,
 	readBatchOutcome,
+	resolveDeferredUsageWait,
 } from "./batch-outcome.ts";
 import { isShippedChannelProvider } from "./built-in-providers.ts";
 import {
@@ -799,7 +801,8 @@ export function superviseRecoverableOwnerBatches<TRun extends SupervisedOwnerRun
 	readonly canAdmit?: (now: number) => boolean;
 	readonly readNow?: () => number;
 	readonly hasRoom: (state: ChannelJournalState, now: number) => boolean;
-	readonly perTurnLimitUsd: number | undefined;
+	readonly readQuota?: () => OwnerQuotaAllowance;
+	readonly perTurnLimitUsd?: number | undefined;
 	readonly readBaseUsd?: (batch: ChannelBatchRecord, now: number) => number;
 	readonly onUsage: (ref: string, usd: number) => void;
 	readonly onStarted: () => void;
@@ -810,8 +813,11 @@ export function superviseRecoverableOwnerBatches<TRun extends SupervisedOwnerRun
 	) => void;
 	readonly warn?: (message: string) => void;
 }): void {
-	const { name, policy, journal, sessionId, expectedHolder, now, ownerRuns, source, isHolding, perTurnLimitUsd } =
-		options;
+	const { name, policy, journal, sessionId, expectedHolder, now, ownerRuns, source, isHolding } = options;
+	const initialQuota = options.perTurnLimitUsd === undefined ? options.readQuota?.() : undefined;
+	const perTurnLimitUsd =
+		options.perTurnLimitUsd ??
+		(initialQuota && ownerDollarsApply(initialQuota) ? policy.ownerMaxUsdPerTurn : undefined);
 	const state = options.state ?? journal?.read().result;
 	const delivery = options.delivery ?? source?.ownerDelivery;
 	if (!state || !delivery?.resumeRecoverableBatch) return;
@@ -865,22 +871,45 @@ export function superviseRecoverableOwnerBatches<TRun extends SupervisedOwnerRun
 						}),
 					}
 				: current;
+		const filteredState = (current: ChannelJournalState): ChannelJournalState => ({
+			...current,
+			batches: current.batches.filter((entry) => entry.id !== batch.id),
+		});
 		const roomOk =
 			perTurnLimitUsd !== undefined
 				? (options.canAdmit?.(now) ?? true) && ownerPoolFits(name, candidateStateFor(state), policy, now)
-				: options.hasRoom(
-						{
-							...state,
-							batches: state.batches.filter((entry) => entry.id !== batch.id),
-						},
-						now,
-					);
-		if (!roomOk) {
+				: options.hasRoom(filteredState(state), now);
+		const deferred = resolveDeferredUsageWait({
+			name,
+			batch,
+			delivery,
+			roomOk,
+			perTurnLimitUsd,
+			ownerMaxUsdPerTurn: policy.ownerMaxUsdPerTurn,
+			ownerMaxUsdPerDay: policy.ownerMaxUsdPerDay,
+			readQuota: options.readQuota,
+			isLateOwed,
+			isLive: (at) =>
+				!run.stopped && ownerRuns.get(batch.id) === run && at < expiresAt && options.ownerLive(senderDigest)(),
+			isStopped: () => Boolean(run.stopped) || ownerRuns.get(batch.id) !== run,
+			onStop: (why) => options.onStop(batch.id, run, why),
+			readNow: () => (options.readNow ? options.readNow() : now),
+			readBaseUsd: (at) =>
+				options.readBaseUsd?.(batch, at) ??
+				(source ? Math.max(batch.usd ?? 0, readBatchOutcome(source, name, batch, at).usd) : (batch.usd ?? 0)),
+			canAdmit: (at, limit) => {
+				const latest = journal?.read().result ?? state;
+				return limit !== undefined
+					? (options.canAdmit?.(at) ?? true) && ownerPoolFits(name, candidateStateFor(latest), policy, at)
+					: options.hasRoom(filteredState(latest), at);
+			},
+		});
+		if (!roomOk && !deferred.deferResume) {
 			options.onStop(batch.id, run, "quota");
 			continue;
 		}
 		let clearedQuota = false;
-		if (perTurnLimitUsd !== undefined && batch.quota === true && journal) {
+		if (!deferred.deferResume && perTurnLimitUsd !== undefined && batch.quota === true && journal) {
 			const reserved = journal.update(now, (current) => {
 				const target = current.batches.find(sameBatch);
 				const stillEligible =
@@ -931,7 +960,10 @@ export function superviseRecoverableOwnerBatches<TRun extends SupervisedOwnerRun
 			senderDigest,
 			...(policy.ownerFullAuthority ? { full: true as const } : {}),
 		};
-		const scheduled = !(isHolding && !isHolding()) && delivery.resumeRecoverableBatch(origin, guarded);
+		const scheduled =
+			!(isHolding && !isHolding()) &&
+			(delivery as DeferredUsageResetDelivery).resumeRecoverableBatch?.(origin, guarded, deferred.resumeOptions) ===
+				true;
 		if (!scheduled) {
 			run.unobserve?.();
 			ownerRuns.delete(batch.id);

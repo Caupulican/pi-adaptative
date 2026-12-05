@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { type Static, Type } from "typebox";
+import { Type } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
 import { parentInputOf } from "../../kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
@@ -110,8 +110,6 @@ const raiseNoteParameters = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-
-export type RaiseNoteInput = Static<typeof raiseNoteParameters>;
 
 /** What one review raised, before the host decides which notes are delivered. */
 export interface ReviewCapture {

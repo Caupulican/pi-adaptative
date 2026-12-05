@@ -45,13 +45,15 @@ export const PANES = {
 	stacked: "Stacked",
 	latest: "Latest ↓",
 	expand: "expand",
-	modal: "Modal",
+	modal: "Switch…",
 	/** Newer rows wait below a pane the operator pinned: the meta says so. */
 	newRows: "new",
+	boundaryTop: "⇤ top",
+	boundaryEnd: "end ⇥",
 	noAgents: "No agents",
 	noOpenSteps: "No open steps",
 	/** Why a wheel does nothing in the workbench: the terminal owns the mouse. */
-	terminalMouse: "terminal mouse",
+	terminalMouse: "mouse: terminal",
 	pullRequestState: (state: string) => PULL_REQUEST_STATE[state] ?? state,
 	/** What the workbench's workspace pane says about what it observed, and when it could not observe. */
 	workspace: {
@@ -98,8 +100,8 @@ export const PANES = {
 		failed: (count: number) => `${count} failed`,
 		unknownEffects: (count: number) => `${count} with unknown effects`,
 		unclassified: (count: number) => `${count} unclassified`,
-		postprocessingFaults: (count: number) => `${count} postprocessing faults`,
-		conflictingReceipts: (count: number) => `${count} conflicting receipts`,
+		postprocessingFaults: (count: number) => `${count} cleanup ${count === 1 ? "error" : "errors"}`,
+		conflictingReceipts: (count: number) => `${count} conflicting ${count === 1 ? "outcome" : "outcomes"}`,
 		otherToolErrorResults: (count: number) =>
 			`${count} tool error ${count === 1 ? "result" : "results"} outside this turn`,
 		mouseUnavailable: "This terminal has no mouse to hand over",

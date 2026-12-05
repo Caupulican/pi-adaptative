@@ -7,7 +7,6 @@ export * from "./completion-proof.ts";
 export * from "./config.ts";
 export * from "./control-directive.ts";
 export * from "./controller.ts";
-export * from "./evals/replay.ts";
 export * from "./execution-state.ts";
 export * from "./integrity-hooks.ts";
 export * from "./policy.ts";

@@ -21,12 +21,32 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+	BACKGROUND_TOOL_TASK_CASCADES,
+	backgroundToolTaskModel,
+} from "../packages/coding-agent/src/core/background-tool-task-model.ts";
+import {
+	CACHE_CUSTODY_CASCADES,
+	cacheCustodyModel,
+} from "../packages/coding-agent/src/core/context/cache-custody-model.ts";
+import {
+	CONTINUOUS_CHAT_SPEND_CASCADES,
+	continuousChatSpendModel,
+} from "../packages/coding-agent/src/core/memory/continuous-chat-spend-model.ts";
 import { ordinaryWorkStopModel } from "../packages/coding-agent/src/core/ordinary-work-model.ts";
+import {
+	PROVIDER_ADMISSION_CASCADES,
+	providerAdmissionModel,
+} from "../packages/coding-agent/src/core/provider-admission/provider-admission-model.ts";
 import {
 	DELIVERY_CASCADES,
 	remoteJobDeliveryModel,
 } from "../packages/coding-agent/src/core/remote/remote-job-delivery-model.ts";
 import { OUTBOX_CASCADES, outboxIdempotencyModel } from "../packages/coding-agent/src/kernel/outbox-model.ts";
+import {
+	SESSION_BUNDLE_CASCADES,
+	sessionBundleLifecycleModel,
+} from "../packages/coding-agent/src/kernel/session/session-bundle-lifecycle-model.ts";
 import { exploreGraph, summarizeModel } from "../packages/coding-agent/src/kernel/machine-model-explore.ts";
 import { checkLiveness, livenessShapeFailures } from "../packages/coding-agent/src/kernel/machine-model-liveness.ts";
 import { crashLabel, modelShapeFailures, projectMachine } from "../packages/coding-agent/src/kernel/machine-model.ts";
@@ -45,6 +65,11 @@ const MODELS = [
 	{ spec: remoteJobDeliveryModel, cascades: DELIVERY_CASCADES },
 	{ spec: ordinaryWorkStopModel, cascades: {} },
 	{ spec: outboxIdempotencyModel, cascades: OUTBOX_CASCADES },
+	{ spec: continuousChatSpendModel, cascades: CONTINUOUS_CHAT_SPEND_CASCADES },
+	{ spec: sessionBundleLifecycleModel, cascades: SESSION_BUNDLE_CASCADES },
+	{ spec: cacheCustodyModel, cascades: CACHE_CUSTODY_CASCADES },
+	{ spec: providerAdmissionModel, cascades: PROVIDER_ADMISSION_CASCADES },
+	{ spec: backgroundToolTaskModel, cascades: BACKGROUND_TOOL_TASK_CASCADES },
 ];
 const selected = modelName === undefined ? MODELS : MODELS.filter(({ spec }) => spec.name === modelName);
 if (!selected.length) throw new Error(`Unknown model ${modelName}. Available: ${MODELS.map(({ spec }) => spec.name).join(", ")}`);

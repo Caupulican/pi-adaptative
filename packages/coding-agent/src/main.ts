@@ -4,54 +4,35 @@
  * Parses CLI arguments into createAgentSession() options.
  */
 
-import { type ImageContent, modelsAreEqual } from "@caupulican/pi-ai";
+import { modelsAreEqual } from "@caupulican/pi-ai";
 import type { Api, Model } from "@caupulican/pi-ai/types";
-import { applyTerminalSettings, ProcessTerminal, setKeybindings, TUI } from "@caupulican/pi-tui";
 import chalk from "chalk";
 import { type AppMode, type Args, type Mode, parseArgs, printHelp, resolveAppMode } from "./cli/args.ts";
-import { handleAuthCommand, refreshStaleModelCatalogs } from "./cli/auth-check.ts";
-import { runCollaborationPeer } from "./cli/collaboration-peer.ts";
-import { runCollaborationWorker } from "./cli/collaboration-worker.ts";
 import { processFileArguments } from "./cli/file-processor.ts";
 import { buildInitialMessage } from "./cli/initial-message.ts";
 import { applyLaunchEnvironment, isSupervisedInteractiveLaunch, isTruthyEnvFlag } from "./cli/launch.ts";
-import { runLfm3Cli } from "./cli/lfm3-command.ts";
-import { listModels } from "./cli/list-models.ts";
 import { readPipedInput } from "./cli/piped-stdin.ts";
 import { promptConfirm } from "./cli/prompt-confirm.ts";
-import { runAccountingReconcileCommand } from "./cli/reconcile-accounting.ts";
 import { initializeRuntimeChildChannel } from "./cli/runtime-channel.ts";
 import { applyRuntimeRestartArgs, bindInteractiveRuntimeRestart } from "./cli/runtime-restart.ts";
 import { superviseInteractiveRuntime } from "./cli/runtime-supervision.ts";
-import { selectSession } from "./cli/session-picker.ts";
-import { ENV_SESSION_DIR, expandTildePath, getAgentDir, VERSION } from "./config.ts";
-import {
-	type AgentSessionRuntime,
-	type CreateAgentSessionRuntimeFactory,
-	CreatedSessionFailure,
-	createAgentSessionRuntime,
-	prepareAgentSessionRuntime,
-} from "./core/agent-session-runtime.ts";
-import {
-	type AgentSessionRuntimeDiagnostic,
-	createAgentSessionFromServices,
-	createAgentSessionServices,
-} from "./core/agent-session-services.ts";
+import { ENV_SESSION_DIR, expandTildePath, getAgentDir, getSessionsDir, VERSION } from "./config.ts";
+import type { AgentSessionRuntime, CreateAgentSessionRuntimeFactory } from "./core/agent-session-runtime.ts";
+import type { AgentSessionRuntimeDiagnostic } from "./core/agent-session-services.ts";
 import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
 import { AuthStorage } from "./core/auth-storage.ts";
 import { exportWorkerCommitterIdentity } from "./core/autonomy/worker-git-identity.ts";
+import type { BedrockScopeSettingsSource } from "./core/bedrock-scope.ts";
 import { SessionNativePiActivityRuntime } from "./core/collaboration/native-pi-runtime.ts";
 import { createCollaborationPeerContext } from "./core/collaboration/peer-context.ts";
-import { formatDoctorReport, runDoctor, runUpdatePreflight } from "./core/doctor.ts";
-import { exportFromFile } from "./core/export-html/index.ts";
 import { onToolOnlyIgnored } from "./core/extensions/tool-only-api.ts";
 import type { ExtensionFactory } from "./core/extensions/types.ts";
 import { dropSessionSecretsFromProcess } from "./core/harness-environment.ts";
 import { configureHttpDispatcher, disposeHttpDispatcher } from "./core/http-dispatcher.ts";
-import { KeybindingsManager } from "./core/keybindings.ts";
 import { applyInterfaceLanguage, bindInterfaceLanguage } from "./core/language/language-binding.ts";
 import { configureTuiDiagnosticWorkDir } from "./core/log/debug-work-run.ts";
 import { formatLaneWorkerRefusal } from "./core/model-capability.ts";
+import type { ModelRegistry } from "./core/model-registry.ts";
 import {
 	resolveCliModel,
 	resolveCliProviderDefault,
@@ -104,8 +85,6 @@ import { CiSessionResource } from "./host/ci/ci-session-resource.ts";
 import { probeProcessLiveness } from "./kernel/reliability/process-tree.ts";
 import { assertValidSessionId, type SessionManager } from "./kernel/session/session-manager.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
-import { terminalCapabilityOverridesFromSettings } from "./modes/interactive/terminal-capability-settings.ts";
-import { handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
 import { normalizePath, resolveCliPaths, resolvePath } from "./utils/paths.ts";
 import { getWorkRoot, PI_WORK_ROOT_ENV } from "./utils/work-directory.ts";
 
@@ -195,25 +174,10 @@ function toPrintOutputMode(appMode: AppMode): Exclude<Mode, "rpc"> {
 	return appMode === "json" ? "json" : "text";
 }
 
-async function prepareInitialMessage(
-	parsed: Args,
-	autoResizeImages: boolean,
-	stdinContent?: string,
-): Promise<{
-	initialMessage?: string;
-	initialImages?: ImageContent[];
-}> {
-	if (parsed.fileArgs.length === 0) {
-		return buildInitialMessage({ parsed, stdinContent });
-	}
-
+async function prepareInitialMessage(parsed: Args, autoResizeImages: boolean, stdinContent?: string) {
+	if (parsed.fileArgs.length === 0) return buildInitialMessage({ parsed, stdinContent });
 	const { text, images } = await processFileArguments(parsed.fileArgs, { autoResizeImages });
-	return buildInitialMessage({
-		parsed,
-		fileText: text,
-		fileImages: images,
-		stdinContent,
-	});
+	return buildInitialMessage({ parsed, fileText: text, fileImages: images, stdinContent });
 }
 
 /** Result from resolving a session argument */
@@ -227,14 +191,9 @@ type ResolvedSession =
  * Resolve a session argument to a file path.
  * If it looks like a path, use as-is. Otherwise try to match as session ID prefix.
  */
-async function findLocalSessionByExactId(
-	sessionId: string,
-	cwd: string,
-	sessionDir?: string,
-): Promise<{ type: "local"; path: string } | undefined> {
-	const localSessions = await listSessions(cwd, sessionDir);
-	const localMatch = localSessions.find((s) => s.id === sessionId);
-	return localMatch ? { type: "local", path: localMatch.path } : undefined;
+async function findLocalSessionByExactId(sessionId: string, cwd: string, sessionDir?: string) {
+	const localMatch = (await listSessions(cwd, sessionDir)).find((s) => s.id === sessionId);
+	return localMatch ? { type: "local" as const, path: localMatch.path } : undefined;
 }
 
 async function resolveSessionPath(sessionArg: string, cwd: string, sessionDir?: string): Promise<ResolvedSession> {
@@ -243,25 +202,13 @@ async function resolveSessionPath(sessionArg: string, cwd: string, sessionDir?: 
 		return { type: "path", path: resolvePath(sessionArg, cwd) };
 	}
 
-	// Try to match as session ID in current project first
-	const localSessions = await listSessions(cwd, sessionDir);
-	const localMatch =
-		localSessions.find((s) => s.id === sessionArg) ?? localSessions.find((s) => s.id.startsWith(sessionArg));
-
-	if (localMatch) {
-		return { type: "local", path: localMatch.path };
-	}
-
-	// Try global search across all projects
-	const allSessions = await listAllSessions(sessionDir);
-	const globalMatch =
-		allSessions.find((s) => s.id === sessionArg) ?? allSessions.find((s) => s.id.startsWith(sessionArg));
-
-	if (globalMatch) {
-		return { type: "global", path: globalMatch.path, cwd: globalMatch.cwd };
-	}
-
-	// Not found anywhere
+	// Try to match as session ID in current project first, then globally across all projects
+	const matchById = (sessions: Awaited<ReturnType<typeof listSessions>>) =>
+		sessions.find((s) => s.id === sessionArg) ?? sessions.find((s) => s.id.startsWith(sessionArg));
+	const localMatch = matchById(await listSessions(cwd, sessionDir));
+	if (localMatch) return { type: "local", path: localMatch.path };
+	const globalMatch = matchById(await listAllSessions(sessionDir));
+	if (globalMatch) return { type: "global", path: globalMatch.path, cwd: globalMatch.cwd };
 	return { type: "not_found", arg: sessionArg };
 }
 
@@ -275,27 +222,18 @@ function collectSessionModeConflicts(parsed: Args): string[] {
 }
 
 function validateForkFlags(parsed: Args): void {
-	if (!parsed.fork) return;
-
-	const conflictingFlags = collectSessionModeConflicts(parsed);
-	if (conflictingFlags.length > 0) {
-		refuseInvocation(`Error: --fork cannot be combined with ${conflictingFlags.join(", ")}`);
-	}
+	const conflicts = parsed.fork ? collectSessionModeConflicts(parsed) : [];
+	if (conflicts.length > 0) refuseInvocation(`Error: --fork cannot be combined with ${conflicts.join(", ")}`);
 }
 
 function validateSessionIdFlags(parsed: Args): void {
 	if (parsed.sessionId === undefined) return;
-
-	const conflictingFlags = collectSessionModeConflicts(parsed);
-	if (conflictingFlags.length > 0) {
-		refuseInvocation(`Error: --session-id cannot be combined with ${conflictingFlags.join(", ")}`);
-	}
-
+	const conflicts = collectSessionModeConflicts(parsed);
+	if (conflicts.length > 0) refuseInvocation(`Error: --session-id cannot be combined with ${conflicts.join(", ")}`);
 	try {
 		assertValidSessionId(parsed.sessionId);
 	} catch (error: unknown) {
-		const message = error instanceof Error ? error.message : String(error);
-		refuseInvocation(`Error: ${message}`);
+		refuseInvocation(`Error: ${error instanceof Error ? error.message : String(error)}`);
 	}
 }
 
@@ -303,8 +241,7 @@ function forkSessionOrExit(sourcePath: string, cwd: string, sessionDir?: string,
 	try {
 		return forkSession(sourcePath, cwd, sessionDir, { id: sessionId });
 	} catch (error: unknown) {
-		const message = error instanceof Error ? error.message : String(error);
-		refuseInvocation(`Error: ${message}`);
+		refuseInvocation(`Error: ${error instanceof Error ? error.message : String(error)}`);
 	}
 }
 
@@ -315,9 +252,7 @@ async function createSessionManager(
 	settingsManager: SettingsManager,
 	hasHumanUI: boolean,
 ): Promise<SessionManager> {
-	if (parsed.noSession || parsed.help || parsed.listModels !== undefined) {
-		return inMemorySession(cwd);
-	}
+	if (parsed.noSession || parsed.help || parsed.listModels !== undefined) return inMemorySession(cwd);
 
 	if (parsed.fork) {
 		if (parsed.sessionId) {
@@ -370,12 +305,22 @@ async function createSessionManager(
 		if (!hasHumanUI) {
 			refuseInvocation("Error: --resume requires --session-mode user; use --session <id> for workers.");
 		}
-		const { prepareStandaloneScreen } = await import("./cli/standalone-screen.ts");
+		const [{ selectSession }, { prepareStandaloneScreen }] = await Promise.all([
+			import("./cli/session-picker.ts"),
+			import("./cli/standalone-screen.ts"),
+		]);
 		const stopThemeWatcher = await prepareStandaloneScreen(settingsManager, true);
 		try {
 			const selectedPath = await selectSession(
 				(onProgress) => listSessions(cwd, sessionDir, onProgress),
 				(onProgress) => listAllSessions(sessionDir, onProgress),
+				{
+					agentDir: getAgentDir(),
+					cwd,
+					sessionDir,
+					allSessionDir: sessionDir ?? getSessionsDir(),
+					allScopeMode: sessionDir ? "flat" : "recursive",
+				},
 			);
 			if (!selectedPath) {
 				console.log(chalk.dim("No session selected"));
@@ -387,18 +332,54 @@ async function createSessionManager(
 		}
 	}
 
-	if (parsed.continue) {
-		return continueRecentSession(cwd, sessionDir);
-	}
-
-	if (parsed.sessionId) {
-		const existingSession = await findLocalSessionByExactId(parsed.sessionId, cwd, sessionDir);
-		if (existingSession) {
-			return openSession(existingSession.path, sessionDir);
-		}
-	}
+	if (parsed.continue) return continueRecentSession(cwd, sessionDir);
+	const existingSession = parsed.sessionId
+		? await findLocalSessionByExactId(parsed.sessionId, cwd, sessionDir)
+		: undefined;
+	if (existingSession) return openSession(existingSession.path, sessionDir);
 
 	return createSession(cwd, sessionDir, { id: parsed.sessionId });
+}
+
+/** @internal Fast `--list-models` gate: only bypass extension loading when no explicit extensions or factories are requested. */
+export function canUseFastListModelsPath(
+	parsed: Pick<Args, "listModels" | "noExtensions">,
+	resolvedExtensionPaths: readonly string[] | undefined,
+	extensionFactories?: readonly ExtensionFactory[],
+): boolean {
+	return (
+		parsed.listModels !== undefined &&
+		parsed.noExtensions === true &&
+		!resolvedExtensionPaths?.length &&
+		!extensionFactories?.length
+	);
+}
+
+/** @internal Fast `--list-models` registry preparation with saved Bedrock scope, exported for boundary regressions. */
+export async function prepareFastListModelsRegistry(options: {
+	authStorage: AuthStorage;
+	settingsManager: BedrockScopeSettingsSource;
+	agentDir?: string;
+	env?: NodeJS.ProcessEnv;
+}): Promise<ModelRegistry> {
+	const [{ bindSavedBedrockScope }, { ModelRegistry: Registry }, { configFile }] = await Promise.all([
+		import("./core/bedrock-scope.ts"),
+		import("./core/model-registry.ts"),
+		import("./core/agent-paths.ts"),
+	]);
+	const registry = options.agentDir
+		? Registry.create(options.authStorage, configFile(options.agentDir, "models.json"))
+		: Registry.create(options.authStorage);
+	bindSavedBedrockScope(options.settingsManager, registry, options.env);
+	return registry;
+}
+
+async function runListModels(
+	modelRegistry: Parameters<typeof import("./cli/list-models.ts").listModels>[0],
+	arg: string | true,
+) {
+	const { listModels } = await import("./cli/list-models.ts");
+	await listModels(modelRegistry, typeof arg === "string" ? arg : undefined);
 }
 
 /** @internal CLI session construction, exported for boundary regressions. */
@@ -551,7 +532,16 @@ async function showStartupSelector<T>(
 	title: string,
 	options: Array<{ label: string; value: T }>,
 ): Promise<T | undefined> {
-	const [{ ExtensionSelectorComponent }, { prepareStandaloneScreen }] = await Promise.all([
+	const [
+		{ applyTerminalSettings, ProcessTerminal, setKeybindings, TUI },
+		{ KeybindingsManager },
+		{ terminalCapabilityOverridesFromSettings },
+		{ ExtensionSelectorComponent },
+		{ prepareStandaloneScreen },
+	] = await Promise.all([
+		import("@caupulican/pi-tui"),
+		import("./core/keybindings.ts"),
+		import("./modes/interactive/terminal-capability-settings.ts"),
 		import("./modes/interactive/components/extension-selector.ts"),
 		import("./cli/standalone-screen.ts"),
 	]);
@@ -567,9 +557,7 @@ async function showStartupSelector<T>(
 
 		let settled = false;
 		const finish = (result: T | undefined) => {
-			if (settled) {
-				return;
-			}
+			if (settled) return;
 			settled = true;
 			ui.stop();
 			resolve(result);
@@ -607,9 +595,7 @@ function resolveProjectTrusted(options: {
 	/** Whether this invocation runs a session (not --help or --list-models), so an untrusted run is worth announcing. */
 	runsSession: boolean;
 }): boolean {
-	if (options.trustOverride !== undefined) {
-		return options.trustOverride;
-	}
+	if (options.trustOverride !== undefined) return options.trustOverride;
 	const trusted = resolveProjectTrust(options.cwd, options.trustStore, options.trustDefault);
 	// The interactive app announces it in the conversation; other modes would otherwise read project
 	// settings (toolkit scripts, models, extensions) silently not applying as them being broken.
@@ -627,22 +613,17 @@ export interface MainOptions {
 }
 
 export async function main(args: string[], options?: MainOptions) {
-	if (args[0] === "lfm3") {
-		await runLfm3Cli(args.slice(1));
-		return;
-	}
-	if (args[0] === "accounting-reconcile") {
-		await runAccountingReconcileCommand(args.slice(1));
-		return;
-	}
+	if (args[0] === "lfm3") return (await import("./cli/lfm3-command.ts")).runLfm3Cli(args.slice(1));
+	if (args[0] === "accounting-reconcile")
+		return (await import("./cli/reconcile-accounting.ts")).runAccountingReconcileCommand(args.slice(1));
 	if (args[0] === "--collaboration-peer") {
-		console.log(JSON.stringify(await runCollaborationPeer(args.slice(1))));
+		console.log(
+			JSON.stringify(await (await import("./cli/collaboration-peer.ts")).runCollaborationPeer(args.slice(1))),
+		);
 		return;
 	}
-	if (args[0] === "--collaboration-worker") {
-		await runCollaborationWorker(args.slice(1));
-		return;
-	}
+	if (args[0] === "--collaboration-worker")
+		return (await import("./cli/collaboration-worker.ts")).runCollaborationWorker(args.slice(1));
 	const runtimeChannel = initializeRuntimeChildChannel();
 	resetTimings();
 	const workAgentDir = getAgentDir();
@@ -655,33 +636,22 @@ export async function main(args: string[], options?: MainOptions) {
 	}
 
 	if (args[0] === "doctor") {
-		// Interactive command: show fff-node install progress rather than a
-		// silent multi-second gap (runUpdatePreflight's background run stays
-		// quiet -- see the `{ silent: true }` default on runDoctor).
+		const { formatDoctorReport, runDoctor } = await import("./core/doctor.ts");
 		const report = await runDoctor(undefined, { silent: false });
 		console.log(formatDoctorReport(report));
 		process.exitCode = report.checks.some((check) => !check.present) ? 1 : 0;
 		return;
 	}
 
-	if (await handlePackageCommand(args)) {
-		// Verify + provision required tooling right after an update, instead of
-		// leaving it to lazy first-use (see doctor.ts's module doc). Best-effort
-		// and non-fatal: runUpdatePreflight() never throws, so a broken
-		// environment check can't turn a successful update into a failed one.
-		if (args[0] === "update" && process.exitCode !== 1) {
-			await runUpdatePreflight();
+	if (["install", "remove", "uninstall", "update", "list"].includes(args[0] ?? "")) {
+		if (await (await import("./package-manager-cli.ts")).handlePackageCommand(args)) {
+			if (args[0] === "update" && process.exitCode !== 1)
+				await (await import("./core/doctor.ts")).runUpdatePreflight();
+			return;
 		}
-		return;
 	}
-
-	if (await handleConfigCommand(args)) {
-		return;
-	}
-
-	if (await handleAuthCommand(args)) {
-		return;
-	}
+	if (args[0] === "config" && (await (await import("./package-manager-cli.ts")).handleConfigCommand(args))) return;
+	if (args[0] === "auth" && (await (await import("./cli/auth-check.ts")).handleAuthCommand(args))) return;
 
 	const parsed = parseArgs(args);
 	const runtimeRestart = runtimeChannel?.handoff;
@@ -723,6 +693,7 @@ export async function main(args: string[], options?: MainOptions) {
 	if (parsed.export) {
 		let result: string;
 		try {
+			const { exportFromFile } = await import("./core/export-html/index.ts");
 			const outputPath = parsed.messages.length > 0 ? parsed.messages[0] : undefined;
 			result = await exportFromFile(parsed.export, outputPath);
 		} catch (error: unknown) {
@@ -780,9 +751,7 @@ export async function main(args: string[], options?: MainOptions) {
 	if (hosted !== undefined) refuseInvocation(hosted);
 	if (parsed.name !== undefined) {
 		const name = parsed.name.trim();
-		if (!name) {
-			refuseInvocation("Error: --name requires a non-empty value");
-		}
+		if (!name) refuseInvocation("Error: --name requires a non-empty value");
 		sessionManager.appendSessionInfo(name);
 	}
 	time("createSessionManager");
@@ -802,7 +771,22 @@ export async function main(args: string[], options?: MainOptions) {
 	const resolvedPromptTemplatePaths = resolveCliPaths(cwd, parsed.promptTemplates);
 	const resolvedThemePaths = resolveCliPaths(cwd, parsed.themes);
 	const authStorage = AuthStorage.create();
-	if (!offlineMode && !parsed.help) await refreshStaleModelCatalogs(authStorage);
+	if (!offlineMode && !parsed.help) {
+		await (await import("./cli/auth-check.ts")).refreshStaleModelCatalogs(authStorage);
+	}
+	if (canUseFastListModelsPath(parsed, resolvedExtensionPaths, options?.extensionFactories)) {
+		const modelRegistry = await prepareFastListModelsRegistry({
+			authStorage,
+			settingsManager: startupSettingsManager,
+			agentDir,
+		});
+		await runListModels(modelRegistry, parsed.listModels!);
+		return;
+	}
+	const [
+		{ CreatedSessionFailure, createAgentSessionRuntime, prepareAgentSessionRuntime },
+		{ createAgentSessionFromServices, createAgentSessionServices },
+	] = await Promise.all([import("./core/agent-session-runtime.ts"), import("./core/agent-session-services.ts")]);
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 		cwd,
 		agentDir,
@@ -1198,8 +1182,7 @@ export async function main(args: string[], options?: MainOptions) {
 	}
 
 	if (parsed.listModels !== undefined) {
-		const searchPattern = typeof parsed.listModels === "string" ? parsed.listModels : undefined;
-		await listModels(modelRegistry, searchPattern);
+		await runListModels(modelRegistry, parsed.listModels);
 		await disposeRuntimeAndExit(runtime, 0, "completed");
 		return;
 	}

@@ -7040,9 +7040,9 @@ describe("outbox idempotency round 62 regressions", () => {
 		mkdirSync(recoveryDir, { recursive: true });
 		let changes = 0;
 		const failures: string[] = [];
-		const origWatchPath = fsWatch.watchPath;
+		const origWatchPath = fsWatch.fsWatchSeam.watchPath;
 		let extraFailOnce = true;
-		vi.spyOn(fsWatch, "watchPath").mockImplementation((target, options, listener) => {
+		vi.spyOn(fsWatch.fsWatchSeam, "watchPath").mockImplementation((target, options, listener) => {
 			if (target === recoveryDir && extraFailOnce) {
 				extraFailOnce = false;
 				throw Object.assign(new Error("EMFILE: too many open files"), { code: "EMFILE" });
@@ -8307,10 +8307,10 @@ describe("outbox idempotency round 62 regressions", () => {
 		mkdirSync(recoveryDir, { recursive: true });
 		let changes = 0;
 		const failures: string[] = [];
-		const origWatchPath = fsWatch.watchPath;
+		const origWatchPath = fsWatch.fsWatchSeam.watchPath;
 		let blockPrimary = true;
 		let blockExtra = true;
-		vi.spyOn(fsWatch, "watchPath").mockImplementation((target, options, listener) => {
+		vi.spyOn(fsWatch.fsWatchSeam, "watchPath").mockImplementation((target, options, listener) => {
 			if (target === channelsDir && blockPrimary) {
 				throw Object.assign(new Error("EMFILE primary open"), { code: "EMFILE" });
 			}

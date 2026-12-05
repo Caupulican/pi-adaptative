@@ -1,4 +1,5 @@
 import * as os from "node:os";
+import { dirname } from "node:path";
 import {
 	type Component,
 	Container,
@@ -12,7 +13,7 @@ import {
 } from "@caupulican/pi-tui";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import { sessionStorageRootsOfFile } from "../../../core/orchestration-homes.ts";
+import { canonicalPath, sessionStorageRootsOfFile } from "../../../core/orchestration-homes.ts";
 import { deleteForegroundSessionBundle } from "../../../core/session-artifact-bundle.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import type { SessionInfo, SessionListProgress } from "../../../kernel/node.ts";
@@ -20,9 +21,18 @@ import { keyHint, keyText } from "../../../presentation/keybinding-hints.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { canonicalizePath as _canonicalizePath } from "../../../utils/paths.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
+import {
+	type AllScopeMode,
+	beginSessionListLoad,
+	finishSessionListLoad,
+	getCachedSessionList,
+	invalidateSessionCacheEpoch,
+	publishSessionListCache,
+	removeDeletedSessionFromSharedCache,
+	type SessionScope,
+	sessionCacheKey,
+} from "./session-selector-cache.ts";
 import { filterAndSortSessions, hasSessionName, type NameFilter, type SortMode } from "./session-selector-search.ts";
-
-type SessionScope = "current" | "all";
 
 function shortenPath(path: string): string {
 	const home = os.homedir();
@@ -297,6 +307,7 @@ class SessionList implements Component, Focusable {
 	private showPath = false;
 	private confirmingDeletePath: string | null = null;
 	private currentSessionCanonicalPath?: string;
+	private loading = false;
 	public onSelect?: (sessionPath: string) => void;
 	public onCancel?: () => void;
 	public onExit: () => void = () => {};
@@ -365,7 +376,12 @@ class SessionList implements Component, Focusable {
 		this.filterSessions(this.searchInput.getValue());
 	}
 
+	setLoading(loading: boolean): void {
+		this.loading = loading;
+	}
+
 	private filterSessions(query: string): void {
+		const previousPath = this.filteredSessions[this.selectedIndex]?.session.path;
 		const trimmed = query.trim();
 		const nameFiltered =
 			this.nameFilter === "all" ? this.allSessions : this.allSessions.filter((session) => hasSessionName(session));
@@ -384,7 +400,11 @@ class SessionList implements Component, Focusable {
 				ancestorContinues: [],
 			}));
 		}
-		this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.filteredSessions.length - 1));
+		const keptIndex = previousPath
+			? this.filteredSessions.findIndex((node) => node.session.path === previousPath)
+			: -1;
+		this.selectedIndex =
+			keptIndex >= 0 ? keptIndex : Math.min(this.selectedIndex, Math.max(0, this.filteredSessions.length - 1));
 	}
 
 	private setConfirmingDeletePath(path: string | null): void {
@@ -420,6 +440,12 @@ class SessionList implements Component, Focusable {
 		lines.push(""); // Blank line after search
 
 		if (this.filteredSessions.length === 0) {
+			if (this.loading) {
+				lines.push(theme.fg("dim", "  ░░░░░░░░░░░░░░░░░░░░░░░░  ···"));
+				lines.push(theme.fg("dim", "  ░░░░░░░░░░░░░░░░░░  ···"));
+				lines.push(theme.fg("dim", "  ░░░░░░░░░░░░░░░░░░░░  ···"));
+				return lines;
+			}
 			const text = interfaceText().selectors.session;
 			let emptyMessage: string;
 			if (this.nameFilter === "named") {
@@ -574,12 +600,6 @@ class SessionList implements Component, Focusable {
 			return;
 		}
 
-		// Ctrl+D: initiate delete confirmation (useful on terminals that don't distinguish Ctrl+Backspace from Backspace)
-		if (kb.matches(keyData, "app.session.delete")) {
-			this.startDeleteConfirmationForSelectedSession();
-			return;
-		}
-
 		// Rename selected session
 		if (kb.matches(keyData, "app.session.rename")) {
 			const selected = this.filteredSessions[this.selectedIndex];
@@ -589,15 +609,13 @@ class SessionList implements Component, Focusable {
 			return;
 		}
 
-		// Ctrl+Backspace: non-invasive convenience alias for delete
-		// Only triggers deletion when the query is empty; otherwise it is forwarded to the input
-		if (kb.matches(keyData, "app.session.deleteNoninvasive")) {
+		// Delete shortcuts only open confirmation when search is empty so editing text never deletes a session
+		if (kb.matches(keyData, "app.session.delete") || kb.matches(keyData, "app.session.deleteNoninvasive")) {
 			if (this.searchInput.getValue().length > 0) {
 				this.searchInput.handleInput(keyData);
 				this.filterSessions(this.searchInput.getValue());
 				return;
 			}
-
 			this.startDeleteConfirmationForSelectedSession();
 			return;
 		}
@@ -681,6 +699,38 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	private mode: "list" | "rename" = "list";
 	private renameInput = new Input();
 	private renameTargetPath: string | null = null;
+	private renameStatusText = new Text("", 1, 0);
+	private deletingPath: string | null = null;
+	private readonly agentDir: string;
+	private readonly cwdRoot: string;
+	private readonly sessionDirRoot: string;
+	private readonly allSessionDirRoot: string;
+	private readonly allScopeMode: AllScopeMode;
+	private readonly revalidatedScopes = new Set<SessionScope>();
+	private readonly activeLoadEpochs = new Map<SessionScope, { key: string; epoch: number }>();
+	private disposed = false;
+
+	private cacheKey(scope: SessionScope): string {
+		return sessionCacheKey({
+			agentDir: this.agentDir,
+			scope,
+			cwdRoot: this.cwdRoot,
+			sessionDirRoot: this.sessionDirRoot,
+			allSessionDirRoot: this.allSessionDirRoot,
+			allScopeMode: this.allScopeMode,
+		});
+	}
+
+	/** Invalidate any in-flight shared cache publication owned by this selector (on close, selection, or superseding). */
+	dispose(): void {
+		if (this.disposed) return;
+		this.disposed = true;
+		this.header.setStatusMessage(null);
+		for (const { key, epoch } of this.activeLoadEpochs.values()) {
+			invalidateSessionCacheEpoch(key, epoch);
+		}
+		this.activeLoadEpochs.clear();
+	}
 
 	// Focusable implementation - propagate to sessionList for IME cursor positioning
 	private _focused = false;
@@ -719,6 +769,10 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		requestRender: () => void,
 		options: {
 			agentDir: string;
+			cwd?: string;
+			sessionDir?: string;
+			allSessionDir?: string;
+			allScopeMode?: AllScopeMode;
 			renameSession?: (sessionPath: string, currentName: string | undefined) => Promise<void>;
 			showRenameHint?: boolean;
 			keybindings?: KeybindingsManager;
@@ -727,6 +781,15 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	) {
 		super();
 		this.keybindings = options?.keybindings ?? KeybindingsManager.create();
+		this.agentDir = options.agentDir;
+		this.cwdRoot = canonicalPath(options?.cwd ?? process.cwd());
+		this.sessionDirRoot = options?.sessionDir
+			? canonicalPath(options.sessionDir)
+			: currentSessionFilePath
+				? dirname(canonicalPath(currentSessionFilePath))
+				: "";
+		this.allSessionDirRoot = options?.allSessionDir ? canonicalPath(options.allSessionDir) : "";
+		this.allScopeMode = options?.allScopeMode ?? "recursive";
 		this.currentSessionsLoader = currentSessionsLoader;
 		this.allSessionsLoader = allSessionsLoader;
 		this.onCancel = onCancel;
@@ -737,15 +800,21 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		this.canRename = !!renameSession;
 		this.header.setShowRenameHint(options?.showRenameHint ?? this.canRename);
 
-		// Create session list (starts empty, will be populated after load)
+		const cachedCurrent = getCachedSessionList(this.cacheKey("current")) ?? null;
+		const cachedAll = getCachedSessionList(this.cacheKey("all")) ?? null;
+		this.currentSessions = cachedCurrent;
+		this.allSessions = cachedAll;
+
+		// Create session list (starts with cached SWR entries when available)
 		this.sessionList = new SessionList(
-			[],
+			cachedCurrent ?? [],
 			false,
 			this.sortMode,
 			this.nameFilter,
 			this.keybindings,
 			currentSessionFilePath,
 		);
+		this.sessionList.setLoading(!cachedCurrent);
 
 		this.buildBaseLayout(this.sessionList);
 
@@ -753,8 +822,8 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			void this.confirmRename(value);
 		};
 
-		// Ensure header status timeouts are cleared when leaving the selector
-		const clearStatusMessage = () => this.header.setStatusMessage(null);
+		// Ensure header status timeouts and pending publication ownership are cleared when leaving the selector
+		const clearStatusMessage = () => this.dispose();
 		this.sessionList.onSelect = (sessionPath) => {
 			clearStatusMessage();
 			onSelect(sessionPath);
@@ -796,6 +865,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 
 		// Handle session deletion
 		this.sessionList.onDeleteSession = async (sessionPath: string) => {
+			if (this.deletingPath) return;
 			const listedSessions = [...(this.currentSessions ?? []), ...(this.allSessions ?? [])];
 			const selected = listedSessions.find((session) => session.path === sessionPath);
 			if (!selected) {
@@ -806,6 +876,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 				this.requestRender();
 				return;
 			}
+			this.deletingPath = sessionPath;
 			try {
 				const result = await deleteForegroundSessionBundle({
 					agentDir: options.agentDir,
@@ -816,11 +887,19 @@ export class SessionSelectorComponent extends Container implements Focusable {
 				});
 
 				if (result.foreground.ok) {
+					const affectedKeys = [this.cacheKey("current"), this.cacheKey("all")];
+					removeDeletedSessionFromSharedCache(affectedKeys, sessionPath);
+					if (this.disposed) return;
+
 					if (this.currentSessions) {
-						this.currentSessions = this.currentSessions.filter((s) => s.path !== sessionPath);
+						this.currentSessions =
+							getCachedSessionList(this.cacheKey("current")) ??
+							this.currentSessions.filter((s) => s.path !== sessionPath);
 					}
 					if (this.allSessions) {
-						this.allSessions = this.allSessions.filter((s) => s.path !== sessionPath);
+						this.allSessions =
+							getCachedSessionList(this.cacheKey("all")) ??
+							this.allSessions.filter((s) => s.path !== sessionPath);
 					}
 
 					const sessions = this.scope === "all" ? (this.allSessions ?? []) : (this.currentSessions ?? []);
@@ -853,6 +932,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 					}
 					await this.refreshSessionsAfterMutation();
 				} else {
+					if (this.disposed) return;
 					logSessionError("the session's files could not be deleted", result.foreground.error);
 					this.header.setStatusMessage(
 						{ type: "error", message: interfaceText().selectors.session.deleteFailed },
@@ -865,6 +945,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 					"a session deletion did not finish",
 					error instanceof Error ? error.message : String(error),
 				);
+				if (this.disposed) return;
 				await this.refreshSessionsAfterMutation();
 				this.header.setStatusMessage(
 					{
@@ -873,9 +954,11 @@ export class SessionSelectorComponent extends Container implements Focusable {
 					},
 					5000,
 				);
+			} finally {
+				this.deletingPath = null;
 			}
 
-			this.requestRender();
+			if (!this.disposed) this.requestRender();
 		};
 
 		// Start loading current sessions immediately
@@ -892,6 +975,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		this.renameInput.setValue(currentName ?? "");
 		this.renameInput.focused = true;
 
+		this.renameStatusText.setText("");
 		const panel = new Container();
 		const text = interfaceText().selectors.session;
 		panel.addChild(new Text(theme.bold(text.renameTitle), 1, 0));
@@ -905,6 +989,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 				0,
 			),
 		);
+		panel.addChild(this.renameStatusText);
 
 		this.buildBaseLayout(panel, { showHeader: false });
 		this.requestRender();
@@ -913,6 +998,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	private exitRenameMode(): void {
 		this.mode = "list";
 		this.renameTargetPath = null;
+		this.renameStatusText.setText("");
 
 		this.buildBaseLayout(this.sessionList);
 
@@ -921,7 +1007,11 @@ export class SessionSelectorComponent extends Container implements Focusable {
 
 	private async confirmRename(value: string): Promise<void> {
 		const next = value.trim();
-		if (!next) return;
+		if (!next) {
+			this.renameStatusText.setText(theme.fg("error", interfaceText().selectors.session.renameTitle));
+			this.requestRender();
+			return;
+		}
 		const target = this.renameTargetPath;
 		if (!target) {
 			this.exitRenameMode();
@@ -938,12 +1028,17 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		try {
 			await renameSession(target, next);
 			await this.refreshSessionsAfterMutation();
-		} finally {
 			this.exitRenameMode();
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			logSessionError("the session could not be renamed", detail);
+			this.renameStatusText.setText(theme.fg("error", detail || interfaceText().selectors.session.loadFailed));
+			this.requestRender();
 		}
 	}
 
 	private async loadScope(scope: SessionScope, reason: "initial" | "refresh" | "toggle"): Promise<void> {
+		if (this.disposed) return;
 		const showCwd = scope === "all";
 
 		// Mark loading
@@ -954,14 +1049,19 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		}
 
 		const seq = scope === "all" ? ++this.allLoadSeq : ++this.currentLoadSeq;
+		const key = this.cacheKey(scope);
+		const epoch = beginSessionListLoad(key);
+		this.activeLoadEpochs.set(scope, { key, epoch });
+		const isCurrentSeq = () =>
+			!this.disposed && (scope === "current" ? seq === this.currentLoadSeq : seq === this.allLoadSeq);
+		const cached = getCachedSessionList(key);
 		this.header.setScope(scope);
 		this.header.setLoading(true);
+		this.sessionList.setLoading(!cached && !(scope === "all" ? this.allSessions : this.currentSessions)?.length);
 		this.requestRender();
 
 		const onProgress = (loaded: number, total: number) => {
-			if (scope !== this.scope) return;
-			if (scope === "current" && seq !== this.currentLoadSeq) return;
-			if (scope === "all" && seq !== this.allLoadSeq) return;
+			if (scope !== this.scope || !isCurrentSeq()) return;
 			this.header.setProgress(loaded, total);
 			this.requestRender();
 		};
@@ -971,6 +1071,11 @@ export class SessionSelectorComponent extends Container implements Focusable {
 				? this.currentSessionsLoader(onProgress)
 				: this.allSessionsLoader(onProgress));
 
+			if (this.disposed || !isCurrentSeq()) return;
+
+			// Fence shared cache writes by shared epoch while always settling a live selector's own UI state.
+			publishSessionListCache(key, epoch, sessions);
+			this.revalidatedScopes.add(scope);
 			if (scope === "current") {
 				this.currentSessions = sessions;
 				this.currentLoading = false;
@@ -980,10 +1085,9 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			}
 
 			if (scope !== this.scope) return;
-			if (scope === "current" && seq !== this.currentLoadSeq) return;
-			if (scope === "all" && seq !== this.allLoadSeq) return;
 
 			this.header.setLoading(false);
+			this.sessionList.setLoading(false);
 			this.sessionList.setSessions(sessions, showCwd);
 			this.requestRender();
 
@@ -991,6 +1095,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 				this.onCancel();
 			}
 		} catch (err) {
+			if (!isCurrentSeq()) return;
 			if (scope === "current") {
 				this.currentLoading = false;
 			} else {
@@ -998,17 +1103,21 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			}
 
 			if (scope !== this.scope) return;
-			if (scope === "current" && seq !== this.currentLoadSeq) return;
-			if (scope === "all" && seq !== this.allLoadSeq) return;
 
 			logSessionError("the session list could not be loaded", err instanceof Error ? err.message : String(err));
 			this.header.setLoading(false);
+			this.sessionList.setLoading(false);
 			this.header.setStatusMessage({ type: "error", message: interfaceText().selectors.session.loadFailed }, 4000);
 
 			if (reason === "initial") {
 				this.sessionList.setSessions([], showCwd);
 			}
 			this.requestRender();
+		} finally {
+			if (this.activeLoadEpochs.get(scope)?.epoch === epoch) {
+				this.activeLoadEpochs.delete(scope);
+			}
+			finishSessionListLoad(key);
 		}
 	}
 
@@ -1028,6 +1137,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	}
 
 	private async refreshSessionsAfterMutation(): Promise<void> {
+		this.revalidatedScopes.clear();
 		await this.loadScope(this.scope, "refresh");
 	}
 
@@ -1037,22 +1147,27 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			this.header.setScope(this.scope);
 
 			if (this.allSessions !== null) {
-				this.header.setLoading(false);
 				this.sessionList.setSessions(this.allSessions, true);
-				this.requestRender();
+			}
+
+			if (!this.revalidatedScopes.has("all") && !this.allLoading) {
+				void this.loadScope("all", "toggle");
 				return;
 			}
 
-			if (!this.allLoading) {
-				void this.loadScope("all", "toggle");
-			}
+			this.header.setLoading(this.allLoading);
+			if (this.allSessions !== null) this.requestRender();
 			return;
 		}
 
 		this.scope = "current";
 		this.header.setScope(this.scope);
-		this.header.setLoading(this.currentLoading);
 		this.sessionList.setSessions(this.currentSessions ?? [], false);
+		if (!this.revalidatedScopes.has("current") && !this.currentLoading) {
+			void this.loadScope("current", "toggle");
+			return;
+		}
+		this.header.setLoading(this.currentLoading);
 		this.requestRender();
 	}
 

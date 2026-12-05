@@ -67,14 +67,6 @@ function decideCheck(
 	return { passed: true, reason: `\`${check.command}\` exited ${exitCode} as expected.` };
 }
 
-export function judgeRequirementCheck(
-	check: RequirementCheck,
-	exitCode: number,
-	output: string,
-): Pick<RequirementCheckResult, "passed" | "reason"> {
-	return decideCheck(check, exitCode, (text) => output.includes(text));
-}
-
 /** Match expectations against the whole run while retaining only a bounded diagnostic tail. */
 export class RequirementCheckOutput {
 	tail = "";

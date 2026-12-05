@@ -15,6 +15,7 @@ import type { AgentEvent, AgentMessage } from "../kernel/types.ts";
 import type { PromptOptions } from "./agent-session-contracts.ts";
 import type { MeteredMoveGate } from "./agent-session-model-access.ts";
 import { createOwnerDraftDecisions } from "./autonomy/owner-draft-decisions.ts";
+import { resolveRestoredRefusalOrigin } from "./channels/batch-outcome.ts";
 import {
 	isOwnerChannelRevocationEntry,
 	OWNER_CHANNEL_REVOCATION_TYPE,
@@ -32,7 +33,6 @@ import { IndependentObserverSet } from "./observer-dispatch.ts";
 import { isMeteredSpend, type ModelBilling } from "./orchestration/risk-budget.ts";
 import type { OrdinaryWorkController } from "./ordinary-work-controller.ts";
 import { governingOrdinaryWorkOrigin, ordinaryWorkSnapshotOwner } from "./ordinary-work-late-answer.ts";
-import { ORDINARY_WORK_CONTINUATION_TYPE, ordinaryWorkContinuationRef } from "./ordinary-work-policy.ts";
 import { cancelScheduledOrdinaryWorkResume } from "./ordinary-work-resume.ts";
 import { awaitsLaunchedWork } from "./ordinary-work-wait.ts";
 import type { OwnerDecisionItem } from "./owner-decisions/owner-decision-queue.ts";
@@ -41,7 +41,6 @@ import { awaitSessionMutation } from "./session-mutation-queue.ts";
 import {
 	entryTurnOrigin,
 	isDecisiveOrigin,
-	isHostContextEntry,
 	isRemoteOwnerOrigin,
 	ownerChannelTurnOrigin,
 	type RunAuthorizationScope,
@@ -94,6 +93,12 @@ interface OwnerChannelRun {
 	readonly senderDigest: string;
 	/** The batch was offered under `ownerAuthority: "full"` (`OwnerChannelOrigin.full`). */
 	readonly full: boolean;
+	/** Late-owed resume registered for ordinary-work recovery only; live/full tool authority stays closed. */
+	readonly authorityEnded?: boolean;
+	/** Batch entered through in-process `submit()` rather than crash/restart adoption. */
+	readonly submitted?: boolean;
+	/** Optional live admission check re-evaluated when a deferred usage-reset wait wakes. */
+	readonly canWake?: () => boolean;
 	/** An accepted approval delivery whose entry has not landed on the branch yet. */
 	approvalPending: boolean;
 	/**
@@ -124,6 +129,8 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 	private readonly uncertainOpeningAppends = new Set<string>();
 	private readonly draftListeners = new IndependentObserverSet<(view: OwnerDraftView) => void>();
 	private readonly controlValue: OwnerChannelControl;
+	private probingRecoveryRef: string | undefined;
+	private checkingUsageWaitRef: string | undefined;
 
 	constructor(
 		host: OwnerChannelSessionHost,
@@ -359,7 +366,7 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 			if (origin.k === "owner-channel" && origin.channel && origin.ref && origin.ref !== excludedRef) {
 				if (this.isBatchRevoked(origin.channel, origin.ref)) continue;
 				const kept = this.runs.get(origin.ref);
-				if (kept !== undefined && answersLive(kept.live)) return true;
+				if (kept !== undefined && kept.authorityEnded !== true && answersLive(kept.live)) return true;
 			}
 		}
 		return false;
@@ -521,18 +528,25 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 	/** Whether the run `origin` decided still holds the owner's authority: the channels core's kept answer, false without one. */
 	isOwnerChannelLive(origin: TurnOriginRecord): boolean {
 		const run = this.runOf(origin);
+		return run !== undefined && run.authorityEnded !== true && answersLive(run.live);
+	}
+
+	/** Whether the remote-owner batch `origin` names is registered for ordinary-work resume (reply authority may have ended). */
+	isOwnerChannelRecoverable(origin: TurnOriginRecord): boolean {
+		const run = this.runOf(origin);
 		return run !== undefined && answersLive(run.live);
 	}
 
 	/** Whether the run `origin` decided holds the owner's own authority: offered under "full" and still live. */
 	isOwnerChannelFull(origin: TurnOriginRecord): boolean {
 		const run = this.runOf(origin);
-		return run?.full === true && answersLive(run.live);
+		return run?.full === true && run.authorityEnded !== true && answersLive(run.live);
 	}
 
 	/** The digest of the verified sender whose batch opened the run `origin` decided; none once that batch is dropped. */
 	ownerChannelSender(origin: TurnOriginRecord): string | undefined {
-		return this.runOf(origin)?.senderDigest;
+		const run = this.runOf(origin);
+		return run && run.authorityEnded !== true ? run.senderDigest : undefined;
 	}
 
 	/** True from an accepted approval delivery until its entry lands on the branch or it ends undelivered. */
@@ -553,6 +567,9 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		};
 	}
 
+	isInProcessSubmittedBatch(ref: string): boolean {
+		return this.runs.get(ref)?.submitted === true;
+	}
 	hasInFlightOpeningAppend(ref: string): boolean {
 		return (this.inFlightOpeningAppends.get(ref) ?? 0) > 0 || this.uncertainOpeningAppends.has(ref);
 	}
@@ -606,7 +623,7 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 			this.isBatchRevoked(origin.channel, origin.ref) ||
 			!answersLive(live)
 				? undefined
-				: this.keep(origin, live);
+				: this.keep(origin, live, false, false, true);
 		if (run !== undefined && approval !== false) run.approvalPending = true;
 		this.pendingApprovalCommits.delete(origin.ref);
 		if (run === undefined) {
@@ -671,8 +688,14 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 			);
 	}
 
-	/** Keep the batch's answer, evicting at capacity (`MAX_OWNER_CHANNEL_RUNS`); undefined when nothing may be evicted. */
-	private keep(origin: OwnerChannelOrigin, live: () => boolean, committed = false): OwnerChannelRun | undefined {
+	private keep(
+		origin: OwnerChannelOrigin,
+		live: () => boolean,
+		committed = false,
+		authorityEnded = false,
+		submitted = false,
+		canWake?: () => boolean,
+	): OwnerChannelRun | undefined {
 		if (this.runs.size >= MAX_OWNER_CHANNEL_RUNS) {
 			const deciding = this.getForeground().turnOrigin.origin();
 			const decidingRef = isRemoteOwnerOrigin(deciding) ? deciding?.ref : undefined;
@@ -690,6 +713,9 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 			live,
 			senderDigest: origin.senderDigest,
 			full: origin.full === true,
+			...(authorityEnded ? { authorityEnded: true as const } : {}),
+			...(submitted ? { submitted: true as const } : {}),
+			...(canWake ? { canWake } : {}),
 			approvalPending: false,
 			preparing: false,
 			committed,
@@ -755,8 +781,16 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		return origin?.k === "owner-channel" && origin.channel === channel && origin.ref === ref;
 	}
 
-	/** Resume a recoverable ordinary-work turn for `origin` under live owner-channel tool-gate supervision. */
-	resumeRecoverableBatch(origin: OwnerChannelOrigin, live: () => boolean): boolean {
+	/**
+	 * Resume a recoverable ordinary-work turn for `origin` under owner-channel supervision; when
+	 * `options.authorityEnded` is true (late-owed reply already sent), restore work without granting live/full gate authority.
+	 * When `options.deferResume` is true (waiting on a verified usage reset), register custody without dispatching now.
+	 */
+	resumeRecoverableBatch(
+		origin: OwnerChannelOrigin,
+		live: () => boolean,
+		options?: { readonly authorityEnded?: boolean; readonly deferResume?: boolean; readonly canWake?: () => boolean },
+	): boolean {
 		if (
 			this.isClosed() ||
 			this.isBatchRevoked(origin.channel, origin.ref) ||
@@ -769,18 +803,21 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		if (governing?.k !== "owner-channel" || governing.channel !== origin.channel || governing.ref !== origin.ref)
 			return false;
 		this.runs.delete(origin.ref);
+		const authorityEnded = options?.authorityEnded === true;
 		const effectiveOrigin: OwnerChannelOrigin = {
 			channel: origin.channel,
 			ref: origin.ref,
 			senderDigest: origin.senderDigest,
-			...(origin.full === true ? { full: true as const } : {}),
+			...(!authorityEnded && origin.full === true ? { full: true as const } : {}),
 		};
-		const kept = this.keep(effectiveOrigin, live, true);
+		const kept = this.keep(effectiveOrigin, live, true, authorityEnded, false, options?.canWake);
 		if (!kept) return false;
-		this.host.restoreOrdinaryWorkAfterResume?.();
-		if (!this.host.ordinaryWork.recoverableRecord?.()) {
-			if (this.runs.get(origin.ref) === kept) this.runs.delete(origin.ref);
-			return false;
+		if (!options?.deferResume) {
+			this.host.restoreOrdinaryWorkAfterResume?.();
+			if (!this.host.ordinaryWork.recoverableRecord?.()) {
+				if (this.runs.get(origin.ref) === kept) this.runs.delete(origin.ref);
+				return false;
+			}
 		}
 		return true;
 	}
@@ -869,13 +906,45 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 
 	/** Whether `entryId` names the assistant refusal currently held by an active, authorized usage-reset wait. */
 	hasPendingUsageResetForEntry(entryId: string): boolean {
-		const entry = this.getSessionManager()
-			.getBranch()
-			.find((item) => item.id === entryId);
+		const branch = this.getSessionManager().getBranch();
+		const entry = branch.find((item) => item.id === entryId);
 		if (entry?.type !== "message" || entry.message.role !== "assistant" || entry.message.stopReason !== "error") {
 			return false;
 		}
-		return this.host.hasPendingUsageResetFor?.(entry.message) === true;
+		const origin = resolveRestoredRefusalOrigin(branch, entryId);
+		const prev = this.checkingUsageWaitRef;
+		if (origin?.k === "owner-channel") this.checkingUsageWaitRef = origin.ref;
+		try {
+			return this.host.hasPendingUsageResetFor?.(entry.message) === true;
+		} finally {
+			this.checkingUsageWaitRef = prev;
+		}
+	}
+
+	/** Whether recoverable `channel:ref` currently holds a verified usage-reset wait on its trailing refusal. */
+	hasPendingUsageResetForBatch(channel: string, ref: string): boolean {
+		if (this.isClosed() || this.isBatchRevoked(channel, ref)) return false;
+		const branch = this.getSessionManager().getBranch();
+		const current = this.host.ordinaryWork.recoverableRecord?.() ?? this.activeResumableRecord();
+		const governing = current ? governingOrdinaryWorkOrigin(branch, current) : undefined;
+		if (governing?.k !== "owner-channel" || governing.channel !== channel || governing.ref !== ref) return false;
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (!entry) continue;
+			if (entry.type === "custom_message") break;
+			if (entry.type !== "message") continue;
+			if (entry.message.role !== "assistant" || entry.message.stopReason !== "error") break;
+			const origin = resolveRestoredRefusalOrigin(branch, entry.id);
+			if (origin?.k !== "owner-channel" || origin.channel !== channel || origin.ref !== ref) return false;
+			const prev = this.probingRecoveryRef;
+			this.probingRecoveryRef = ref;
+			try {
+				return this.host.hasPendingUsageResetFor?.(entry.message) === true;
+			} finally {
+				this.probingRecoveryRef = prev;
+			}
+		}
+		return false;
 	}
 
 	/** Resolves the governing scope (authorization predicate + origin) for postflight claim correction on `opening`. */
@@ -904,216 +973,37 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 	/** Derives repeatable scope (authorization + owner-channel origin) for a restored refusal on the branch. */
 	restoredRefusalScope(refusal?: AssistantMessage): RunAuthorizationScope | undefined {
 		const manager = this.getSessionManager();
-		const branch = manager.getBranch();
-		const isTranscript = (entry: (typeof branch)[number]): boolean =>
-			entry.type === "message" ||
-			(entry.type === "custom_message" && !isHostContextEntry(entry)) ||
-			entry.type === "compaction" ||
-			entry.type === "branch_summary";
-		let refusalIdx = -1;
-		if (refusal) {
-			const refusalEntryId = manager.getMessageEntryId?.(refusal);
-			if (refusalEntryId) refusalIdx = branch.findLastIndex((entry) => entry.id === refusalEntryId);
+		const refusalEntryId = refusal ? manager.getMessageEntryId?.(refusal) : undefined;
+		const origin = resolveRestoredRefusalOrigin(manager.getBranch(), refusalEntryId);
+		if (!origin) return undefined;
+		if (origin.k === "owner-channel") {
+			return { isAuthorized: () => this.isContinuationRecoveryAuthorized(origin), origin };
 		}
-		if (refusalIdx === -1) {
-			for (let i = branch.length - 1; i >= 0; i--) {
-				const entry = branch[i];
-				if (!entry || !isTranscript(entry)) continue;
-				if (
-					entry.type === "message" &&
-					entry.message.role === "assistant" &&
-					entry.message.stopReason === "error"
-				) {
-					refusalIdx = i;
-				}
-				break;
-			}
+		return isDecisiveOrigin(origin) ? { origin } : undefined;
+	}
+
+	/** Allows restored usage-reset continuation for live turns and non-revoked `authorityEnded` recovery custody. */
+	private isContinuationRecoveryAuthorized(origin: TurnOriginRecord): boolean {
+		const liveRun = this.runOf(origin);
+		if (this.isOwnerChannelLive(origin)) {
+			return this.checkingUsageWaitRef === origin.ref || !liveRun?.canWake || liveRun.canWake();
 		}
-		if (refusalIdx === -1) return undefined;
-		const refusalEntry = branch[refusalIdx];
-		let correlatedTerminal: (typeof branch)[number] | undefined;
-		if (refusalEntry) {
-			for (let i = branch.length - 1; i > refusalIdx; i--) {
-				const entry = branch[i];
-				if (entry?.type === "provider_request_terminal" && entry.assistantMessageEntryId === refusalEntry.id) {
-					correlatedTerminal = entry;
-					break;
-				}
-			}
-		}
-		let correlatedSnapshot: Extract<(typeof branch)[number], { type: "request_snapshot" }> | undefined;
-		if (correlatedTerminal?.type === "provider_request_terminal") {
-			for (let i = refusalIdx - 1; i >= 0; i--) {
-				const entry = branch[i];
-				if (entry?.type === "request_snapshot" && entry.requestId === correlatedTerminal.requestId) {
-					correlatedSnapshot = entry;
-					break;
-				}
-			}
-		} else {
-			const terminatedRequestIds = new Set<string>();
-			for (let i = refusalIdx - 1; i >= 0; i--) {
-				const entry = branch[i];
-				if (!entry) continue;
-				if (entry.type === "provider_request_terminal") {
-					terminatedRequestIds.add(entry.requestId);
-					continue;
-				}
-				if (entry.type === "request_snapshot") {
-					if (terminatedRequestIds.has(entry.requestId)) continue;
-					correlatedSnapshot = entry;
-					break;
-				}
-				if (isTranscript(entry)) break;
-			}
-		}
-		const noOwnerChannel = correlatedSnapshot?.requestOwnerChannel === "none";
-		if (correlatedSnapshot?.requestOwnerChannel !== undefined && correlatedSnapshot.requestOwnerChannel !== "none") {
-			const origin = ownerChannelTurnOrigin(correlatedSnapshot.requestOwnerChannel);
-			return { isAuthorized: () => this.isOwnerChannelLive(origin), origin };
-		}
-		if (correlatedSnapshot?.requestGoverningOrigin === "owner-typed") {
-			return { origin: { v: 1, k: "owner-typed" } };
-		}
-		if (correlatedSnapshot?.requestGoverningOrigin === "none") {
-			return undefined;
-		}
-		const isSameRunNonDecisive = (customOrigin: TurnOriginRecord | undefined): boolean =>
-			customOrigin !== undefined &&
-			!isDecisiveOrigin(customOrigin) &&
-			(customOrigin.k === "extension-message" || customOrigin.k === "worker-result");
-		const continuationOrigin = (index: number, details: unknown): TurnOriginRecord | undefined => {
-			const ref = ordinaryWorkContinuationRef(details);
-			if (!ref) return undefined;
-			const openIdx = branch.findIndex((item) => item.id === ref.openingEntryId);
-			if (openIdx === -1 || openIdx >= index) return undefined;
-			return governingOrdinaryWorkOrigin(branch.slice(0, index), {
-				openingEntryId: ref.openingEntryId,
-				frontierEntryId: branch[index - 1]?.id ?? ref.openingEntryId,
-			});
-		};
-		const isRetriedInterruptedRequest = (
-			terminalIdx: number,
-			requestId: string,
-			retriedIds: ReadonlySet<string>,
-		): boolean => {
-			for (let k = terminalIdx - 1; k >= 0; k--) {
-				const prev = branch[k];
-				if (!prev) continue;
-				if (prev.type === "request_snapshot" && prev.requestId === requestId) return false;
-				if (
-					prev.type === "message" &&
-					prev.message.role === "assistant" &&
-					prev.message.stopReason === "error" &&
-					retriedIds.has(prev.id)
-				) {
-					return true;
-				}
-			}
+		if (
+			origin.k !== "owner-channel" ||
+			!origin.channel ||
+			!origin.ref ||
+			this.isBatchRevoked(origin.channel, origin.ref) ||
+			!this.hasCommittedBranchEntry(origin.ref)
+		) {
 			return false;
-		};
-		const trackRetryLink = (
-			entryIdx: number,
-			entry: (typeof branch)[number],
-			interruptedIds: Set<string>,
-			retriedIds: Set<string>,
-			crossedExtensionContext: boolean,
-		): "stop" | "skip" | "none" => {
-			if (entry.type === "provider_request_terminal" && entry.outcome === "interrupted") {
-				const retried = isRetriedInterruptedRequest(entryIdx, entry.requestId, retriedIds);
-				if (!retried) interruptedIds.add(entry.requestId);
-				if (crossedExtensionContext && !retried) {
-					return "stop";
-				}
-				return "skip";
-			}
-			if (entry.type === "request_snapshot") {
-				if (!interruptedIds.has(entry.requestId) && entry.retryOfAssistantEntryId) {
-					retriedIds.add(entry.retryOfAssistantEntryId);
-				}
-				return "skip";
-			}
-			return "none";
-		};
-		const claimOrigin = (index: number): TurnOriginRecord | undefined => {
-			let sawExtensionContext = false;
-			const interruptedIds = new Set<string>();
-			const retriedIds = new Set<string>();
-			for (let j = index - 1; j >= 0; j--) {
-				const entry = branch[j];
-				if (!entry || isHostContextEntry(entry)) continue;
-				const linkState = trackRetryLink(j, entry, interruptedIds, retriedIds, sawExtensionContext);
-				if (linkState === "stop") return undefined;
-				if (linkState === "skip") continue;
-				if (entry.type === "custom_message") {
-					if (entry.customType === "claim_delivery") {
-						if (sawExtensionContext) return undefined;
-						continue;
-					}
-					if (entry.customType === ORDINARY_WORK_CONTINUATION_TYPE) return continuationOrigin(j, entry.details);
-					const customOrigin = entryTurnOrigin(entry);
-					if (isSameRunNonDecisive(customOrigin)) {
-						sawExtensionContext = true;
-						continue;
-					}
-					return customOrigin;
-				}
-				if (entry.type !== "message") continue;
-				if (
-					entry.message.role === "toolResult" ||
-					(entry.message.role === "assistant" && entry.message.stopReason === "toolUse")
-				)
-					continue;
-				if (entry.message.role === "assistant") {
-					if (sawExtensionContext && !(entry.message.stopReason === "error" && retriedIds.has(entry.id)))
-						return undefined;
-					continue;
-				}
-				return entryTurnOrigin(entry);
-			}
-			return undefined;
-		};
-		let sawExtensionContext = false;
-		const interruptedIds = new Set<string>();
-		const retriedIds = new Set<string>();
-		for (let i = refusalIdx; i >= 0; i--) {
-			const entry = branch[i];
-			if (!entry) continue;
-			const linkState = trackRetryLink(i, entry, interruptedIds, retriedIds, sawExtensionContext);
-			if (linkState === "stop") return undefined;
-			if (linkState === "skip") continue;
-			if (entry.type !== "message" && entry.type !== "custom_message") continue;
-			if (isHostContextEntry(entry)) continue;
-			let origin: TurnOriginRecord | undefined;
-			if (entry.type === "custom_message") {
-				if (entry.customType === ORDINARY_WORK_CONTINUATION_TYPE) {
-					origin = continuationOrigin(i, entry.details);
-				} else if (entry.customType === "claim_delivery") {
-					origin = claimOrigin(i);
-				} else {
-					const customOrigin = entryTurnOrigin(entry);
-					if (isSameRunNonDecisive(customOrigin)) {
-						sawExtensionContext = true;
-						continue;
-					}
-					origin = customOrigin;
-				}
-			} else {
-				const role = entry.message.role;
-				if (role === "toolResult" || (role === "assistant" && entry.message.stopReason === "toolUse")) continue;
-				if (role === "assistant" && entry.message.stopReason === "error") {
-					if (sawExtensionContext && !retriedIds.has(entry.id)) return undefined;
-					continue;
-				}
-				origin = entryTurnOrigin(entry);
-			}
-			if (!origin) return undefined;
-			if (origin.k === "owner-channel") {
-				return noOwnerChannel ? undefined : { isAuthorized: () => this.isOwnerChannelLive(origin), origin };
-			}
-			return isDecisiveOrigin(origin) ? { origin } : undefined;
 		}
-		return undefined;
+		if (this.probingRecoveryRef === origin.ref) {
+			return this.host.ordinaryWork.recoverableRecord?.() !== undefined;
+		}
+		const run = this.runOf(origin);
+		if (run === undefined || !answersLive(run.live)) return false;
+		if (this.checkingUsageWaitRef === origin.ref) return true;
+		return run.canWake ? run.canWake() : true;
 	}
 
 	/** Derives repeatable channel authorization if the branch's latest turn ending in a refusal opened on an owner channel. */

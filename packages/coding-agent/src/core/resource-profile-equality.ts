@@ -16,10 +16,6 @@ export function resourceProfileKindFilterEqual(
 	return stringListsEqual(a?.allow, b?.allow) && stringListsEqual(a?.block, b?.block);
 }
 
-export function resourceProfileSettingsEqual(a: ResourceProfileSettings, b: ResourceProfileSettings): boolean {
-	return RESOURCE_PROFILE_KINDS.every((kind) => resourceProfileKindFilterEqual(a[kind], b[kind]));
-}
-
 export function resourceProfileSettingsChangedKinds(
 	a: ResourceProfileSettings,
 	b: ResourceProfileSettings,

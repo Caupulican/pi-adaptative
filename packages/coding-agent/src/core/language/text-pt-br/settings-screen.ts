@@ -322,7 +322,7 @@ export const SETTINGS_SCREEN = {
 		contextCuration: {
 			label: "Curadoria de contexto",
 			description:
-				"Curador local opcional: resume os textos compactados pelo GC e pontua a relevância de trechos antigos em pequenas tarefas locais",
+				"Curador local opcional: resume o contexto compactado e pontua a relevância de trechos antigos usando modelos locais pequenos",
 		},
 		systemOneProvider: { label: "Provedor do System One" },
 		peer: { label: "Peer" },
@@ -690,7 +690,7 @@ export const SETTINGS_SCREEN = {
 		enabled: {
 			label: "Ativado",
 			description:
-				"Curador local: resume os textos compactados pelo GC e pontua a relevância de trechos antigos. Exige um modelo local apto ao resumo (rode /fitness <model>).",
+				"Curador local: resume o contexto compactado e pontua a relevância de trechos antigos. Exige um modelo local apto ao resumo (rode /fitness <model>).",
 		},
 		model: {
 			label: "Modelo curador",
@@ -780,7 +780,7 @@ export const SETTINGS_SCREEN = {
 		reflectionReview: {
 			label: "Revisão por reflexão",
 			description:
-				"Inclui um sinal durável de reflexão da sessão raiz em turnos externos elegíveis; sinais de turno concluído se juntam a ele",
+				"Inclui um sinal durável de reflexão da sessão raiz em turnos externos elegíveis, combinando os sinais de turnos concluídos",
 		},
 		reflectionToolTrigger: {
 			label: "Gatilho de ferramentas da reflexão",

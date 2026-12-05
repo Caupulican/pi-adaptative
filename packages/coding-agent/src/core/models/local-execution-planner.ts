@@ -1,4 +1,4 @@
-import { BONSAI_27B, type PrismBackend, type PrismModelDescriptor } from "./llamacpp-runtime.ts";
+import { BONSAI_27B, type PrismModelDescriptor } from "./llamacpp-runtime.ts";
 
 function descriptor(args: PrismModelDescriptor): PrismModelDescriptor {
 	return args;
@@ -122,22 +122,3 @@ export type PrismSpeculationPlan =
 			minimumContext: 16_384;
 	  }
 	| { enabled: false; reason: "not-requested" | "model-has-no-matched-drafter" | "backend-not-validated" };
-
-/** MTP is deliberately absent: Bonsai acceleration uses only the model's exact paired drafter. */
-export function planPrismSpeculation(
-	descriptor: PrismModelDescriptor,
-	args: { requested: boolean; backend: PrismBackend },
-): PrismSpeculationPlan {
-	if (!args.requested) return { enabled: false, reason: "not-requested" };
-	if (!descriptor.matchedDrafter) return { enabled: false, reason: "model-has-no-matched-drafter" };
-	if (args.backend !== descriptor.matchedDrafter.validatedBackend) {
-		return { enabled: false, reason: "backend-not-validated" };
-	}
-	return {
-		enabled: true,
-		kind: descriptor.matchedDrafter.kind,
-		drafterFile: descriptor.matchedDrafter.file,
-		draftMax: descriptor.matchedDrafter.draftMax,
-		minimumContext: descriptor.matchedDrafter.minimumContext,
-	};
-}

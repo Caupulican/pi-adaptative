@@ -71,17 +71,6 @@ export type WorkerAdaptationNeedKind =
 	| "runtime"
 	| "dedup_restructure";
 
-export interface WorkerAdaptationSignal {
-	readonly schema_version: "1.0";
-	readonly signal_id: string;
-	readonly attempt_id: string;
-	readonly need_kind: WorkerAdaptationNeedKind;
-	readonly description: string;
-	readonly suggested_specialties?: readonly string[];
-	readonly evidence_refs: readonly string[];
-	readonly blocking?: boolean;
-}
-
 export type CapabilityReuseExpectation = "one_shot" | "session" | "project" | "global" | "unknown";
 
 export interface CapabilityGap {

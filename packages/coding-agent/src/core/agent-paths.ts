@@ -88,7 +88,6 @@ import {
 	pruneWorkTenant,
 	removeWorkRun,
 } from "../utils/work-directory.ts";
-import { getReloadCoordinationDir } from "./reload-blockers.ts";
 
 /**
  * `<agentDir>/logs` -- the harness's own log tree. Declared once, here: `AGENT_ROOT_DIRECTORY_NAMES` marks it an expected
@@ -276,11 +275,6 @@ export function botHomeName(botId: string): string {
 /** `<agentDir>/bots/<name>` -- one bot's home (`botHomeName`). */
 export function botHomeDir(agentDir: string, botId: string): string {
 	return join(botsDir(agentDir), botHomeName(botId));
-}
-
-/** `<agentDir>/bots/<id>/profile.json` -- what defines the bot, written from its store record. */
-export function botProfileFile(agentDir: string, botId: string): string {
-	return botHomeProfileFile(botHomeDir(agentDir, botId));
 }
 
 /** `<home>/profile.json` -- the profile of the bot whose home is `homeDir`; a home without one is no bot's. */
@@ -724,10 +718,3 @@ export {
 	pruneWorkTenant,
 	removeWorkRun,
 };
-
-/**
- * `work/reload-coordination` -- cross-process reload/live-op coordination state. Already correctly
- * work-scoped (defined in `reload-blockers.ts`, its natural home given the surrounding reload-gate
- * logic there); re-exported here under the taxonomy's canonical name for SSOT discoverability.
- */
-export const reloadCoordinationDir = getReloadCoordinationDir;

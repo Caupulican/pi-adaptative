@@ -84,8 +84,6 @@ export const TaskAutomationParameterSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
-export type TaskAutomationParameterContract = Static<typeof TaskAutomationParameterSchema>;
-
 export const TaskAutomationOutputContractSchema = Type.Object(
 	{
 		format: Type.Union([Type.Literal("text"), Type.Literal("json"), Type.Literal("lines")]),
@@ -110,8 +108,6 @@ export const TaskAutomationNegativeControlSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
-export type TaskAutomationNegativeControl = Static<typeof TaskAutomationNegativeControlSchema>;
-
 export const TaskAutomationVerifierContractSchema = Type.Object(
 	{
 		args: Type.Optional(Type.Array(Type.String({ maxLength: MAX_ARG_LENGTH }), { maxItems: MAX_ARGS_COUNT })),
@@ -126,8 +122,6 @@ export const TaskAutomationVerifierContractSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-
-export type TaskAutomationVerifierContract = Static<typeof TaskAutomationVerifierContractSchema>;
 
 export const TaskAutomationOperationContractSchema = Type.Object(
 	{

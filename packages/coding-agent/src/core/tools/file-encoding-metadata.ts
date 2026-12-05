@@ -403,8 +403,3 @@ export function rememberDetectedFileEncoding(absolutePath: string, mtimeMs: numb
 export function recallDetectedFileEncoding(absolutePath: string, mtimeMs: number): string | undefined {
 	return detectedEncodings.get(detectionKey(absolutePath, mtimeMs));
 }
-
-/** Test seam: the cache is session state, not a cross-test fixture. */
-export function forgetDetectedFileEncodings(): void {
-	detectedEncodings.clear();
-}

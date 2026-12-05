@@ -8,13 +8,17 @@
  * from the pure carrier functions, not from the animator.
  */
 
+import { isReducedMotion } from "@caupulican/pi-tui";
+
 /** Frame interval of a running animation: at most 20 frames per second. */
 export const FLOW_FRAME_MS = 50;
 
-/** `PI_REDUCE_MOTION` set to anything but empty or 0 collapses every carrier to the settled state. */
+/** Horizontal offset of the one active accent on a border of `length` columns. */
+export type FlowCarrierColumn = (length: number) => number | undefined;
+
+/** Collapses every carrier to the settled state when reduced motion is active. */
 export function reducedMotionFromEnv(): boolean {
-	const value = process.env.PI_REDUCE_MOTION;
-	return value !== undefined && value !== "" && value !== "0";
+	return isReducedMotion();
 }
 
 export interface FlowAnimatorOptions {

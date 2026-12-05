@@ -27,35 +27,3 @@ export interface MemoryIndexStore {
 	markStale(providerId: string, itemId: string): void;
 	remove(providerId: string, itemId: string): void;
 }
-
-function indexKey(providerId: string, itemId: string): string {
-	return `${providerId}\0${itemId}`;
-}
-
-export function createInMemoryMemoryIndexStore(): MemoryIndexStore {
-	const records = new Map<string, MemoryIndexRecord>();
-
-	return {
-		upsert(record: MemoryIndexRecord): void {
-			records.set(indexKey(record.ref.providerId, record.ref.itemId), record);
-		},
-
-		get(providerId: string, itemId: string): MemoryIndexRecord | undefined {
-			return records.get(indexKey(providerId, itemId));
-		},
-
-		list(scope?: MemoryScope): MemoryIndexRecord[] {
-			const all = Array.from(records.values());
-			return scope === undefined ? all : all.filter((record) => record.ref.scope === scope);
-		},
-
-		markStale(providerId: string, itemId: string): void {
-			const record = records.get(indexKey(providerId, itemId));
-			if (record) record.stale = true;
-		},
-
-		remove(providerId: string, itemId: string): void {
-			records.delete(indexKey(providerId, itemId));
-		},
-	};
-}

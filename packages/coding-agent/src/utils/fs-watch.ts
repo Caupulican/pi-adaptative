@@ -32,13 +32,25 @@ export function canonicalizeWatchDir(path: string): string {
 	}
 }
 
+function watchPathImpl(
+	path: string,
+	options: { persistent?: boolean; recursive?: boolean },
+	listener: WatchListener<string>,
+): FSWatcher {
+	return watch(canonicalizeWatchDir(path), options, listener);
+}
+
+export const fsWatchSeam = {
+	watchPath: watchPathImpl,
+};
+
 /** Open a native watcher with a canonical target while leaving its lifetime to the caller. */
 export function watchPath(
 	path: string,
 	options: { persistent?: boolean; recursive?: boolean },
 	listener: WatchListener<string>,
 ): FSWatcher {
-	return watch(canonicalizeWatchDir(path), options, listener);
+	return fsWatchSeam.watchPath(path, options, listener);
 }
 
 export function watchWithErrorHandler(

@@ -16,7 +16,6 @@ import { describeWatchCondition, type WatchCondition } from "../routines/watch-c
 import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
 
 export const GITHUB_WATCH_SOURCE_TYPES = ["github_run", "ci", "release"] as const;
-export type GithubWatchSourceType = (typeof GITHUB_WATCH_SOURCE_TYPES)[number];
 
 /** `repo` absent: the repository of the session's checkout. */
 export type GithubWatchSource =

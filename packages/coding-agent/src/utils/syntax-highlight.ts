@@ -1,5 +1,9 @@
 import hljs from "highlight.js/lib/core";
-import { HIGHLIGHT_LANGUAGE_ALIASES, HIGHLIGHT_LANGUAGE_MODULES } from "./highlight-js-languages.ts";
+import {
+	HIGHLIGHT_LANGUAGE_ALIASES,
+	HIGHLIGHT_LANGUAGE_MODULES,
+	loadHighlightLanguage,
+} from "./highlight-js-languages.ts";
 import { decodeHtmlEntityAt } from "./html.ts";
 
 export type HighlightFormatter = (text: string) => string;
@@ -157,8 +161,8 @@ function ensureLanguageRegistered(name: string): void {
 	if (hljs.getLanguage(lower)) {
 		return;
 	}
-	const canonicalName = HIGHLIGHT_LANGUAGE_MODULES[lower] ? lower : HIGHLIGHT_LANGUAGE_ALIASES[lower];
-	const languageModule = canonicalName ? HIGHLIGHT_LANGUAGE_MODULES[canonicalName] : undefined;
+	const canonicalName = Object.hasOwn(HIGHLIGHT_LANGUAGE_MODULES, lower) ? lower : HIGHLIGHT_LANGUAGE_ALIASES[lower];
+	const languageModule = canonicalName ? loadHighlightLanguage(canonicalName) : undefined;
 	if (canonicalName && languageModule) {
 		hljs.registerLanguage(canonicalName, languageModule);
 	}
@@ -200,8 +204,12 @@ export function highlight(code: string, options: HighlightOptions = {}): string 
 }
 
 export function supportsLanguage(name: string): boolean {
-	ensureLanguageRegistered(name);
-	return hljs.getLanguage(name) !== undefined;
+	try {
+		ensureLanguageRegistered(name);
+		return hljs.getLanguage(name) !== undefined;
+	} catch {
+		return false;
+	}
 }
 
 const SHEBANG_LANGUAGES: ReadonlyArray<readonly [RegExp, string]> = [

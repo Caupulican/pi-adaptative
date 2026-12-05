@@ -593,6 +593,10 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	setProgress(active: boolean): void {
+		if (!process.stdout.isTTY) {
+			this.clearProgressInterval();
+			return;
+		}
 		if (active) {
 			// OSC 9;4;3 - indeterminate progress
 			process.stdout.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
@@ -600,6 +604,7 @@ export class ProcessTerminal implements Terminal {
 				this.progressInterval = setInterval(() => {
 					process.stdout.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
 				}, TERMINAL_PROGRESS_KEEPALIVE_MS);
+				this.progressInterval.unref?.();
 			}
 		} else {
 			this.clearProgressInterval();

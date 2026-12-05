@@ -6,13 +6,28 @@
 import type { Api, AssistantMessage, Model } from "@caupulican/pi-ai";
 import { assistantAnswerTextParts, isAssistantCommentary } from "../../kernel/assistant-answer.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
+import type { MeteredMoveGate } from "../agent-session-model-access.ts";
 import { isMeteredSpend, type ModelBilling } from "../orchestration/risk-budget.ts";
-import { isUnenrolledOwnerChannelApproval } from "../ordinary-work-late-answer.ts";
+import { governingOrdinaryWorkOrigin, isUnenrolledOwnerChannelApproval } from "../ordinary-work-late-answer.ts";
 import { ORDINARY_WORK_CONTINUATION_TYPE, ordinaryWorkContinuationRef } from "../ordinary-work-policy.ts";
 import { isOwnerSpokenInputId } from "../owner-input-ledger.ts";
-import { entryTurnOrigin, isDecisiveOrigin, isHostContextEntry, isOutsideInputKind } from "../turn-origin.ts";
+import {
+	entryTurnOrigin,
+	isDecisiveOrigin,
+	isHostContextEntry,
+	isOutsideInputKind,
+	ownerChannelTurnOrigin,
+} from "../turn-origin.ts";
 import { type ChannelBatchRecord, DAY_MS } from "./channel-journal.ts";
-import { isOwnerChannelRevocationEntry, type OwnerChannelDelivery } from "./owner-channel-types.ts";
+import { ownerDollarsApply } from "./owner-channel.ts";
+import {
+	isOwnerChannelMeteredEntry,
+	isOwnerChannelRevocationEntry,
+	OWNER_CHANNEL_METERED_TYPE,
+	type OwnerChannelDelivery,
+	type OwnerQuotaAllowance,
+} from "./owner-channel-types.ts";
 
 /** The branches a batch's turn can run on: this session's, and the owner's when an owner batch runs in another session. */
 type BatchSession = Pick<SessionManager, "getBranch"> & Partial<Pick<SessionManager, "getSessionId">>;
@@ -30,6 +45,7 @@ export interface BatchBranchSource {
 		| "hasPendingReplyReview"
 		| "hasPendingUsageResetForEntry"
 		| "hasInFlightOpeningAppend"
+		| "isInProcessSubmittedBatch"
 	>;
 	getOwnerSessionManager?(): BatchSession;
 	/**
@@ -71,6 +87,262 @@ function meteredUsd(
 	return isMeteredSpend(billing.find(provider, modelId), billing) ? usd : 0;
 }
 
+/** Settles an owner batch's billable USD: preserves historic/mixed metered spend, zeroing only purely quota-covered turns. */
+export function settleOwnerReplyUsd(
+	batch: Pick<ChannelBatchRecord, "quota">,
+	quotaCoveredNow: boolean,
+	runMetered: boolean | undefined,
+	outcome: Pick<BatchOutcome, "usd"> & { readonly meteredEvidence?: "recorded" | "mixed" | "snapshot" },
+): number {
+	return batch.quota === true && quotaCoveredNow && !runMetered && outcome.meteredEvidence === undefined
+		? 0
+		: outcome.usd;
+}
+
+/** Wraps `moves` to persist fallback branch provenance for metered runs whose journal `quota` mark could not be cleared. */
+export function createOwnerMeteredMoveGate(
+	moves: MeteredMoveGate,
+	ownerRuns: ReadonlyMap<string, { readonly name: string; readonly metered?: true }>,
+	readJournal: (channel: string) => {
+		read(): { readonly result: { readonly batches: readonly ChannelBatchRecord[] } };
+	},
+	getSession: () =>
+		| (Pick<SessionManager, "getBranch"> & Partial<Pick<SessionManager, "appendCustomEntry">>)
+		| undefined,
+): MeteredMoveGate {
+	return {
+		fits: () => moves.fits(),
+		reserve: (mode) => {
+			if (!(mode ? moves.reserve(mode) : moves.reserve())) return false;
+			const session = getSession();
+			if (!session?.appendCustomEntry) return true;
+			for (const [ref, run] of ownerRuns) {
+				if (!run.metered) continue;
+				let quotaPresent = false;
+				try {
+					quotaPresent =
+						readJournal(run.name)
+							.read()
+							.result.batches.find((b) => b.id === ref)?.quota === true;
+				} catch {
+					quotaPresent = true;
+				}
+				if (!quotaPresent) continue;
+				try {
+					if (!session.getBranch().some((entry) => isOwnerChannelMeteredEntry(entry, run.name, ref)))
+						session.appendCustomEntry(OWNER_CHANNEL_METERED_TYPE, { channel: run.name, ref });
+				} catch {}
+			}
+			return true;
+		},
+	};
+}
+
+/** Builds the owner notice for an unanswered batch outcome, omitting aborted/joined turns already suppressed at origin. */
+export function ownerUnansweredNotice(
+	batchId: string,
+	reason: UnansweredReason,
+): { readonly key: string; readonly text: string } | undefined {
+	return reason === "aborted" || reason === "owner_channel_joined"
+		? undefined
+		: { key: `unanswered:${batchId}`, text: `Your message got no answer (${reason.replaceAll("_", " ")}).` };
+}
+
+/** Resolves the governing origin of a restored refusal on `branch` from correlated snapshots or branch history. */
+export function resolveRestoredRefusalOrigin(
+	branch: ReturnType<BatchSession["getBranch"]>,
+	refusalEntryId: string | undefined,
+): TurnOriginRecord | undefined {
+	const isTranscript = (entry: (typeof branch)[number]): boolean =>
+		entry.type === "message" ||
+		(entry.type === "custom_message" && !isHostContextEntry(entry)) ||
+		entry.type === "compaction" ||
+		entry.type === "branch_summary";
+	let refusalIdx = refusalEntryId ? branch.findLastIndex((entry) => entry.id === refusalEntryId) : -1;
+	if (refusalIdx === -1) {
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (!entry || !isTranscript(entry)) continue;
+			if (entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "error") {
+				refusalIdx = i;
+			}
+			break;
+		}
+	}
+	if (refusalIdx === -1) return undefined;
+	const refusalEntry = branch[refusalIdx];
+	let correlatedTerminal: (typeof branch)[number] | undefined;
+	if (refusalEntry) {
+		for (let i = branch.length - 1; i > refusalIdx; i--) {
+			const entry = branch[i];
+			if (entry?.type === "provider_request_terminal" && entry.assistantMessageEntryId === refusalEntry.id) {
+				correlatedTerminal = entry;
+				break;
+			}
+		}
+	}
+	let correlatedSnapshot: Extract<(typeof branch)[number], { type: "request_snapshot" }> | undefined;
+	if (correlatedTerminal?.type === "provider_request_terminal") {
+		for (let i = refusalIdx - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (entry?.type === "request_snapshot" && entry.requestId === correlatedTerminal.requestId) {
+				correlatedSnapshot = entry;
+				break;
+			}
+		}
+	} else {
+		const terminatedRequestIds = new Set<string>();
+		for (let i = refusalIdx - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (!entry) continue;
+			if (entry.type === "provider_request_terminal") {
+				terminatedRequestIds.add(entry.requestId);
+				continue;
+			}
+			if (entry.type === "request_snapshot") {
+				if (terminatedRequestIds.has(entry.requestId)) continue;
+				correlatedSnapshot = entry;
+				break;
+			}
+			if (isTranscript(entry)) break;
+		}
+	}
+	const noOwnerChannel = correlatedSnapshot?.requestOwnerChannel === "none";
+	if (correlatedSnapshot?.requestOwnerChannel !== undefined && correlatedSnapshot.requestOwnerChannel !== "none") {
+		return ownerChannelTurnOrigin(correlatedSnapshot.requestOwnerChannel);
+	}
+	if (correlatedSnapshot?.requestGoverningOrigin === "owner-typed") return { v: 1, k: "owner-typed" };
+	if (correlatedSnapshot?.requestGoverningOrigin === "none") return undefined;
+	const isSameRunNonDecisive = (customOrigin: TurnOriginRecord | undefined): boolean =>
+		customOrigin !== undefined &&
+		!isDecisiveOrigin(customOrigin) &&
+		(customOrigin.k === "extension-message" || customOrigin.k === "worker-result");
+	const continuationOrigin = (index: number, details: unknown): TurnOriginRecord | undefined => {
+		const ref = ordinaryWorkContinuationRef(details);
+		if (!ref) return undefined;
+		const openIdx = branch.findIndex((item) => item.id === ref.openingEntryId);
+		if (openIdx === -1 || openIdx >= index) return undefined;
+		return governingOrdinaryWorkOrigin(branch.slice(0, index), {
+			openingEntryId: ref.openingEntryId,
+			frontierEntryId: branch[index - 1]?.id ?? ref.openingEntryId,
+		});
+	};
+	const isRetriedInterruptedRequest = (
+		terminalIdx: number,
+		requestId: string,
+		retriedIds: ReadonlySet<string>,
+	): boolean => {
+		for (let k = terminalIdx - 1; k >= 0; k--) {
+			const prev = branch[k];
+			if (!prev) continue;
+			if (prev.type === "request_snapshot" && prev.requestId === requestId) return false;
+			if (
+				prev.type === "message" &&
+				prev.message.role === "assistant" &&
+				prev.message.stopReason === "error" &&
+				retriedIds.has(prev.id)
+			)
+				return true;
+		}
+		return false;
+	};
+	const trackRetryLink = (
+		entryIdx: number,
+		entry: (typeof branch)[number],
+		interruptedIds: Set<string>,
+		retriedIds: Set<string>,
+		crossedExtensionContext: boolean,
+	): "stop" | "skip" | "none" => {
+		if (entry.type === "provider_request_terminal" && entry.outcome === "interrupted") {
+			const retried = isRetriedInterruptedRequest(entryIdx, entry.requestId, retriedIds);
+			if (!retried) interruptedIds.add(entry.requestId);
+			if (crossedExtensionContext && !retried) return "stop";
+			return "skip";
+		}
+		if (entry.type === "request_snapshot") {
+			if (!interruptedIds.has(entry.requestId) && entry.retryOfAssistantEntryId)
+				retriedIds.add(entry.retryOfAssistantEntryId);
+			return "skip";
+		}
+		return "none";
+	};
+	const claimOrigin = (index: number): TurnOriginRecord | undefined => {
+		let sawExtensionContext = false;
+		const interruptedIds = new Set<string>();
+		const retriedIds = new Set<string>();
+		for (let j = index - 1; j >= 0; j--) {
+			const entry = branch[j];
+			if (!entry || isHostContextEntry(entry)) continue;
+			const linkState = trackRetryLink(j, entry, interruptedIds, retriedIds, sawExtensionContext);
+			if (linkState === "stop") return undefined;
+			if (linkState === "skip") continue;
+			if (entry.type === "custom_message") {
+				if (entry.customType === "claim_delivery") {
+					if (sawExtensionContext) return undefined;
+					continue;
+				}
+				if (entry.customType === ORDINARY_WORK_CONTINUATION_TYPE) return continuationOrigin(j, entry.details);
+				const customOrigin = entryTurnOrigin(entry);
+				if (isSameRunNonDecisive(customOrigin)) {
+					sawExtensionContext = true;
+					continue;
+				}
+				return customOrigin;
+			}
+			if (entry.type !== "message") continue;
+			if (
+				entry.message.role === "toolResult" ||
+				(entry.message.role === "assistant" && entry.message.stopReason === "toolUse")
+			)
+				continue;
+			if (entry.message.role === "assistant") {
+				if (sawExtensionContext && !(entry.message.stopReason === "error" && retriedIds.has(entry.id)))
+					return undefined;
+				continue;
+			}
+			return entryTurnOrigin(entry);
+		}
+		return undefined;
+	};
+	let sawExtensionContext = false;
+	const interruptedIds = new Set<string>();
+	const retriedIds = new Set<string>();
+	for (let i = refusalIdx; i >= 0; i--) {
+		const entry = branch[i];
+		if (!entry) continue;
+		const linkState = trackRetryLink(i, entry, interruptedIds, retriedIds, sawExtensionContext);
+		if (linkState === "stop") return undefined;
+		if (linkState === "skip") continue;
+		if (entry.type !== "message" && entry.type !== "custom_message") continue;
+		if (isHostContextEntry(entry)) continue;
+		let origin: TurnOriginRecord | undefined;
+		if (entry.type === "custom_message") {
+			if (entry.customType === ORDINARY_WORK_CONTINUATION_TYPE) origin = continuationOrigin(i, entry.details);
+			else if (entry.customType === "claim_delivery") origin = claimOrigin(i);
+			else {
+				const customOrigin = entryTurnOrigin(entry);
+				if (isSameRunNonDecisive(customOrigin)) {
+					sawExtensionContext = true;
+					continue;
+				}
+				origin = customOrigin;
+			}
+		} else {
+			const role = entry.message.role;
+			if (role === "toolResult" || (role === "assistant" && entry.message.stopReason === "toolUse")) continue;
+			if (role === "assistant" && entry.message.stopReason === "error") {
+				if (sawExtensionContext && !retriedIds.has(entry.id)) return undefined;
+				continue;
+			}
+			origin = entryTurnOrigin(entry);
+		}
+		if (!origin) return undefined;
+		if (origin.k === "owner-channel") return noOwnerChannel ? undefined : origin;
+		return isDecisiveOrigin(origin) ? origin : undefined;
+	}
+	return undefined;
+}
+
 /** Why a delivered conversation got no reply: never delivered, a decisive turn of someone else came first, or no answer. */
 export type UnansweredReason =
 	| "not_delivered"
@@ -94,8 +366,126 @@ export type BatchOutcome =
 			 * request may owe its chat a later answer, and the spend of its later turns, after it.
 			 */
 			readonly entryId?: string;
+			/** Explicit metered provenance (a recorded metered move, mixed billing, or a positively matched paid snapshot). */
+			readonly meteredEvidence?: "recorded" | "mixed" | "snapshot";
 	  }
-	| { readonly kind: "unanswered"; readonly reason: UnansweredReason; readonly usd: number };
+	| {
+			readonly kind: "unanswered";
+			readonly reason: UnansweredReason;
+			readonly usd: number;
+			readonly meteredEvidence?: "recorded" | "mixed" | "snapshot";
+	  };
+
+/** Widened owner-channel delivery contract supporting deferred usage-reset custody checks without changing shared types. */
+export type DeferredUsageResetDelivery = OwnerChannelDelivery & {
+	hasPendingUsageResetForBatch?(channel: string, ref: string): boolean;
+	resumeRecoverableBatch?(
+		origin: import("./owner-channel-types.ts").OwnerChannelOrigin,
+		live: () => boolean,
+		options?: { readonly authorityEnded?: boolean; readonly deferResume?: boolean; readonly canWake?: () => boolean },
+	): boolean;
+};
+
+/** Evaluates whether a blocked recoverable batch may defer dispatch under a verified usage-reset wait and builds its wake gate. */
+export function resolveDeferredUsageWait(options: {
+	readonly name: string;
+	readonly batch: ChannelBatchRecord;
+	readonly delivery: OwnerChannelDelivery;
+	readonly roomOk: boolean;
+	readonly perTurnLimitUsd: number | undefined;
+	readonly ownerMaxUsdPerTurn: number;
+	readonly ownerMaxUsdPerDay: number;
+	readonly readQuota?: () => OwnerQuotaAllowance;
+	readonly isLateOwed: boolean;
+	readonly isLive: (at: number) => boolean;
+	readonly isStopped: () => boolean;
+	readonly onStop: (why: "authority" | "bound" | "quota") => void;
+	readonly readNow: () => number;
+	readonly readBaseUsd: (at: number) => number;
+	readonly canAdmit: (at: number, limit: number | undefined) => boolean;
+}): {
+	readonly deferResume: boolean;
+	readonly resumeOptions:
+		| { readonly authorityEnded?: boolean; readonly deferResume?: boolean; readonly canWake?: () => boolean }
+		| undefined;
+} {
+	const allowUsageResetWait =
+		!options.roomOk &&
+		options.perTurnLimitUsd === undefined &&
+		options.ownerMaxUsdPerDay !== 0 &&
+		options.readQuota?.().kind === "exhausted";
+	const deferResume =
+		allowUsageResetWait &&
+		(options.delivery as DeferredUsageResetDelivery).hasPendingUsageResetForBatch?.(
+			options.name,
+			options.batch.id,
+		) === true;
+	const readLimitUsd = (): number | undefined => {
+		const q = options.readQuota?.();
+		return q ? (ownerDollarsApply(q) ? options.ownerMaxUsdPerTurn : undefined) : options.perTurnLimitUsd;
+	};
+	const canWake = deferResume
+		? createDeferredUsageWakeCheck({
+				isLive: options.isLive,
+				isStopped: options.isStopped,
+				onStop: options.onStop,
+				readNow: options.readNow,
+				readBaseUsd: options.readBaseUsd,
+				readLimitUsd,
+				canAdmit: (at) => options.canAdmit(at, readLimitUsd()),
+			})
+		: undefined;
+	const resumeOptions =
+		options.isLateOwed || deferResume
+			? {
+					...(options.isLateOwed ? { authorityEnded: true } : {}),
+					...(deferResume ? { deferResume: true, canWake } : {}),
+				}
+			: undefined;
+	return { deferResume, resumeOptions };
+}
+
+/** Builds the wake-time admission gate for a deferred recoverable usage-reset batch. */
+export function createDeferredUsageWakeCheck(options: {
+	readonly isLive: (at: number) => boolean;
+	readonly isStopped: () => boolean;
+	readonly onStop: (why: "authority" | "bound" | "quota") => void;
+	readonly readNow: () => number;
+	readonly readBaseUsd: (at: number) => number;
+	readonly readLimitUsd: () => number | undefined;
+	readonly canAdmit: (at: number) => boolean;
+}): () => boolean {
+	return () => {
+		const at = options.readNow();
+		if (!options.isLive(at)) {
+			if (!options.isStopped()) options.onStop("authority");
+			return false;
+		}
+		const limit = options.readLimitUsd();
+		if (limit !== undefined && options.readBaseUsd(at) >= limit) {
+			options.onStop("bound");
+			return false;
+		}
+		if (!options.canAdmit(at)) {
+			options.onStop("quota");
+			return false;
+		}
+		return true;
+	};
+}
+
+/** Replaces the displayed text of an answered outcome while preserving non-enumerable billing provenance. */
+export function withBatchOutcomeText<T extends Extract<BatchOutcome, { readonly kind: "answered" }>>(
+	outcome: T,
+	text: string,
+): T {
+	const next = { ...outcome, text };
+	const descriptor = Object.getOwnPropertyDescriptor(outcome, "meteredEvidence");
+	if (descriptor && !Object.hasOwn(next, "meteredEvidence")) {
+		Object.defineProperty(next, "meteredEvidence", descriptor);
+	}
+	return next;
+}
 
 /**
  * Whether the loaded transcript manager in `source` corresponds to `batch`'s own session (`ownerSessionId` for owner
@@ -228,6 +618,11 @@ export function readBatchOutcome(
 		opening.ownerInputId !== undefined &&
 		!isOwnerSpokenInputId(opening.ownerInputId);
 	let requestMetered: { readonly provider: string; readonly modelId: string; readonly metered: boolean } | undefined;
+	const sawRecordedMeteredMove =
+		batch.owner === true &&
+		branch.some((entry) => Boolean(entry && isOwnerChannelMeteredEntry(entry, name, batch.id)));
+	let sawMeteredSnapshot = false;
+	let sawSubscriptionSnapshot = false;
 	const retrySteerState = (fromIdx: number, targetFailedId: string): "linked" | "pending" | "unlinked" => {
 		for (let j = fromIdx + 1; j < branch.length; j++) {
 			const next = branch[j];
@@ -262,10 +657,26 @@ export function readBatchOutcome(
 			(contOpening.ownerInputId === undefined || isOwnerSpokenInputId(contOpening.ownerInputId))
 		);
 	};
+	const attachMeteredEvidence = <T extends BatchOutcome>(result: T): T => {
+		if (sawRecordedMeteredMove) return { ...result, meteredEvidence: "recorded" as const };
+		if (sawMeteredSnapshot && sawSubscriptionSnapshot) return { ...result, meteredEvidence: "mixed" as const };
+		const liveUnrecoveredSubmit =
+			batch.recovering !== true && source.ownerDelivery?.isInProcessSubmittedBatch?.(batch.id) === true;
+		if (sawMeteredSnapshot && !liveUnrecoveredSubmit) {
+			Object.defineProperty(result, "meteredEvidence", {
+				value: "snapshot" as const,
+				enumerable: false,
+				configurable: true,
+			});
+		}
+		return result;
+	};
 	const finish = (reason: UnansweredReason): BatchOutcome =>
-		candidate
-			? { kind: "answered", ...candidate, ...(spentThrough ? { entryId: spentThrough } : {}), usd }
-			: { kind: "unanswered", reason, usd };
+		attachMeteredEvidence(
+			candidate
+				? { kind: "answered", ...candidate, ...(spentThrough ? { entryId: spentThrough } : {}), usd }
+				: { kind: "unanswered", reason, usd },
+		);
 	for (let i = index + 1; i < branch.length; i++) {
 		const entry = branch[i];
 		if (!entry || isHostContextEntry(entry)) continue;
@@ -465,7 +876,10 @@ export function readBatchOutcome(
 				? requestMetered.metered
 				: undefined;
 		requestMetered = undefined;
-		usd += meteredUsd(message.usage?.cost?.total ?? 0, message.provider, message.model, billing, snapshotMetered);
+		const messageUsd = message.usage?.cost?.total ?? 0;
+		if (snapshotMetered === true && messageUsd > 0) sawMeteredSnapshot = true;
+		else if (snapshotMetered === false) sawSubscriptionSnapshot = true;
+		usd += meteredUsd(messageUsd, message.provider, message.model, billing, snapshotMetered);
 		if (entry.id) spentThrough = entry.id;
 		if (message.stopReason === "aborted") {
 			if (!batch.owner) return finish("aborted");
@@ -532,5 +946,5 @@ export function readBatchOutcome(
 			return finish("empty_answer");
 	}
 	if (batch.recovering === true && !held) return finish("no_answer");
-	return expired ? { kind: "unanswered", reason: "no_answer", usd } : { kind: "waiting", usd };
+	return expired ? attachMeteredEvidence({ kind: "unanswered", reason: "no_answer", usd }) : { kind: "waiting", usd };
 }

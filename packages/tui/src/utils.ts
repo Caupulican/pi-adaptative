@@ -1,4 +1,5 @@
 import { eastAsianWidth } from "get-east-asian-width";
+import { AnsiCodeTracker, scanAnsiLength, tryAnsiAsciiWidth, updateTrackerFromText } from "./ansi-tracker.ts";
 import {
 	CURSOR_MARKER_SEQUENCE,
 	extractAnsiCode,
@@ -95,7 +96,59 @@ interface PrefixScanResult {
 	overflowed: boolean;
 }
 
+function tryScanAnsiAsciiPrefix(text: string, keepWidth: number, stopAfterWidth: number): PrefixScanResult | null {
+	let width = 0;
+	let totalWidth = 0;
+	let keepEnd = 0;
+	let keeping = true;
+	let i = 0;
+
+	while (i < text.length) {
+		const code = text.charCodeAt(i);
+		if (code >= 0x20 && code <= 0x7e) {
+			if (keeping && width + 1 <= keepWidth) {
+				width++;
+				keepEnd = i + 1;
+			} else {
+				keeping = false;
+			}
+			totalWidth++;
+			i++;
+			if (totalWidth > stopAfterWidth) {
+				return { text: text.slice(0, keepEnd), width, totalWidth, overflowed: true };
+			}
+			continue;
+		}
+		if (code === 0x1b) {
+			const ansiLen = scanAnsiLength(text, i);
+			if (ansiLen === 0) return null;
+			i += ansiLen;
+			continue;
+		}
+		if (code === 0x09) {
+			if (keeping && width + 3 <= keepWidth) {
+				width += 3;
+				keepEnd = i + 1;
+			} else {
+				keeping = false;
+			}
+			totalWidth += 3;
+			i++;
+			if (totalWidth > stopAfterWidth) {
+				return { text: text.slice(0, keepEnd), width, totalWidth, overflowed: true };
+			}
+			continue;
+		}
+		return null;
+	}
+
+	return { text: text.slice(0, keepEnd), width, totalWidth, overflowed: false };
+}
+
 function scanTerminalPrefix(text: string, keepWidth: number, stopAfterWidth: number): PrefixScanResult {
+	const asciiFast = tryScanAnsiAsciiPrefix(text, keepWidth, stopAfterWidth);
+	if (asciiFast) return asciiFast;
+
 	const parts: string[] = [];
 	let width = 0;
 	let totalWidth = 0;
@@ -268,9 +321,9 @@ export function visibleWidth(str: string): number {
 		return 0;
 	}
 
-	// Fast path: pure ASCII printable
-	if (isPrintableAscii(str)) {
-		return str.length;
+	const asciiWidth = tryAnsiAsciiWidth(str);
+	if (asciiWidth !== -1) {
+		return asciiWidth;
 	}
 
 	const cached = widthCache.get(str);
@@ -319,285 +372,6 @@ export function visibleWidth(str: string): number {
 	widthCache.set(str, width);
 
 	return width;
-}
-
-type Osc8Terminator = "\x07" | "\x1b\\";
-
-interface ActiveHyperlink {
-	params: string;
-	url: string;
-	terminator: Osc8Terminator;
-}
-
-function parseOsc8Hyperlink(ansiCode: string): ActiveHyperlink | null | undefined {
-	if (!ansiCode.startsWith("\x1b]8;")) {
-		return undefined;
-	}
-
-	const terminator: Osc8Terminator = ansiCode.endsWith("\x07") ? "\x07" : "\x1b\\";
-	const body = ansiCode.slice(4, terminator === "\x07" ? -1 : -2);
-	const separatorIndex = body.indexOf(";");
-	if (separatorIndex === -1) {
-		return undefined;
-	}
-
-	const params = body.slice(0, separatorIndex);
-	const url = body.slice(separatorIndex + 1);
-	if (!url) {
-		return null;
-	}
-	return { params, url, terminator };
-}
-
-function formatOsc8Hyperlink(hyperlink: ActiveHyperlink): string {
-	return `\x1b]8;${hyperlink.params};${hyperlink.url}${hyperlink.terminator}`;
-}
-
-function formatOsc8Close(terminator: Osc8Terminator): string {
-	return `\x1b]8;;${terminator}`;
-}
-
-/**
- * Track active ANSI SGR codes to preserve styling across line breaks.
- */
-class AnsiCodeTracker {
-	// Track individual attributes separately so we can reset them specifically
-	private bold = false;
-	private dim = false;
-	private italic = false;
-	private underline = false;
-	private blink = false;
-	private inverse = false;
-	private hidden = false;
-	private strikethrough = false;
-	private fgColor: string | null = null; // Stores the full code like "31" or "38;5;240"
-	private bgColor: string | null = null; // Stores the full code like "41" or "48;5;240"
-	private activeHyperlink: ActiveHyperlink | null = null;
-
-	process(ansiCode: string): void {
-		// OSC 8 hyperlink: \x1b]8;;<url>\x1b\\ (open) or \x1b]8;;\x1b\\ (close).
-		// Preserve the original terminator because some terminals only make BEL-terminated
-		// links clickable. OAuth login URLs use BEL, so reopening wrapped lines with ST
-		// made only the first physical line clickable in those terminals.
-		const hyperlink = parseOsc8Hyperlink(ansiCode);
-		if (hyperlink !== undefined) {
-			this.activeHyperlink = hyperlink;
-			return;
-		}
-
-		if (!ansiCode.endsWith("m")) {
-			return;
-		}
-
-		// Extract the parameters between \x1b[ and m
-		const match = ansiCode.match(/\x1b\[([\d;]*)m/);
-		if (!match) return;
-
-		const params = match[1];
-		if (params === "" || params === "0") {
-			// Full reset
-			this.reset();
-			return;
-		}
-
-		// Parse parameters (can be semicolon-separated)
-		const parts = params.split(";");
-		let i = 0;
-		while (i < parts.length) {
-			const code = Number.parseInt(parts[i], 10);
-
-			// Handle 256-color and RGB codes which consume multiple parameters
-			if (code === 38 || code === 48) {
-				// 38;5;N (256 color fg) or 38;2;R;G;B (RGB fg)
-				// 48;5;N (256 color bg) or 48;2;R;G;B (RGB bg)
-				if (parts[i + 1] === "5" && parts[i + 2] !== undefined) {
-					// 256 color: 38;5;N or 48;5;N
-					const colorCode = `${parts[i]};${parts[i + 1]};${parts[i + 2]}`;
-					if (code === 38) {
-						this.fgColor = colorCode;
-					} else {
-						this.bgColor = colorCode;
-					}
-					i += 3;
-					continue;
-				} else if (parts[i + 1] === "2" && parts[i + 4] !== undefined) {
-					// RGB color: 38;2;R;G;B or 48;2;R;G;B
-					const colorCode = `${parts[i]};${parts[i + 1]};${parts[i + 2]};${parts[i + 3]};${parts[i + 4]}`;
-					if (code === 38) {
-						this.fgColor = colorCode;
-					} else {
-						this.bgColor = colorCode;
-					}
-					i += 5;
-					continue;
-				}
-			}
-
-			// Standard SGR codes
-			switch (code) {
-				case 0:
-					this.reset();
-					break;
-				case 1:
-					this.bold = true;
-					break;
-				case 2:
-					this.dim = true;
-					break;
-				case 3:
-					this.italic = true;
-					break;
-				case 4:
-					this.underline = true;
-					break;
-				case 5:
-					this.blink = true;
-					break;
-				case 7:
-					this.inverse = true;
-					break;
-				case 8:
-					this.hidden = true;
-					break;
-				case 9:
-					this.strikethrough = true;
-					break;
-				case 21:
-					this.bold = false;
-					break; // Some terminals
-				case 22:
-					this.bold = false;
-					this.dim = false;
-					break;
-				case 23:
-					this.italic = false;
-					break;
-				case 24:
-					this.underline = false;
-					break;
-				case 25:
-					this.blink = false;
-					break;
-				case 27:
-					this.inverse = false;
-					break;
-				case 28:
-					this.hidden = false;
-					break;
-				case 29:
-					this.strikethrough = false;
-					break;
-				case 39:
-					this.fgColor = null;
-					break; // Default fg
-				case 49:
-					this.bgColor = null;
-					break; // Default bg
-				default:
-					// Standard foreground colors 30-37, 90-97
-					if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
-						this.fgColor = String(code);
-					}
-					// Standard background colors 40-47, 100-107
-					else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
-						this.bgColor = String(code);
-					}
-					break;
-			}
-			i++;
-		}
-	}
-
-	private reset(): void {
-		this.bold = false;
-		this.dim = false;
-		this.italic = false;
-		this.underline = false;
-		this.blink = false;
-		this.inverse = false;
-		this.hidden = false;
-		this.strikethrough = false;
-		this.fgColor = null;
-		this.bgColor = null;
-		// SGR reset does not affect OSC 8 hyperlink state
-	}
-
-	/** Clear all state for reuse. */
-	clear(): void {
-		this.reset();
-		this.activeHyperlink = null;
-	}
-
-	getActiveCodes(): string {
-		let result = this.getActiveSgr();
-		if (this.activeHyperlink) {
-			result += formatOsc8Hyperlink(this.activeHyperlink);
-		}
-		return result;
-	}
-
-	/** The SGR attributes currently active, without any hyperlink state. */
-	getActiveSgr(): string {
-		const codes: string[] = [];
-		if (this.bold) codes.push("1");
-		if (this.dim) codes.push("2");
-		if (this.italic) codes.push("3");
-		if (this.underline) codes.push("4");
-		if (this.blink) codes.push("5");
-		if (this.inverse) codes.push("7");
-		if (this.hidden) codes.push("8");
-		if (this.strikethrough) codes.push("9");
-		if (this.fgColor) codes.push(this.fgColor);
-		if (this.bgColor) codes.push(this.bgColor);
-
-		return codes.length > 0 ? `\x1b[${codes.join(";")}m` : "";
-	}
-
-	hasActiveCodes(): boolean {
-		return (
-			this.bold ||
-			this.dim ||
-			this.italic ||
-			this.underline ||
-			this.blink ||
-			this.inverse ||
-			this.hidden ||
-			this.strikethrough ||
-			this.fgColor !== null ||
-			this.bgColor !== null ||
-			this.activeHyperlink !== null
-		);
-	}
-
-	/**
-	 * Get reset codes for attributes that need to be turned off at line end.
-	 * Underline must be closed to prevent bleeding into padding.
-	 * Active OSC 8 hyperlinks must be closed and re-opened on the next line.
-	 * Returns empty string if no attributes need closing.
-	 */
-	getLineEndReset(): string {
-		let result = "";
-		if (this.underline) {
-			result += "\x1b[24m"; // Underline off only
-		}
-		if (this.activeHyperlink) {
-			result += formatOsc8Close(this.activeHyperlink.terminator); // Re-opened at line start via getActiveCodes()
-		}
-		return result;
-	}
-}
-
-function updateTrackerFromText(text: string, tracker: AnsiCodeTracker): void {
-	let i = 0;
-	while (i < text.length) {
-		const ansiResult = extractAnsiCode(text, i);
-		if (ansiResult) {
-			tracker.process(ansiResult.code);
-			i += ansiResult.length;
-		} else {
-			i++;
-		}
-	}
 }
 
 /**
@@ -658,6 +432,11 @@ function splitIntoTokensWithAnsi(text: string): string[] {
  * @param width - Maximum visible width per line
  * @returns Array of wrapped lines (NOT padded to width)
  */
+const pooledWrapTracker = new AnsiCodeTracker();
+let pooledWrapTrackerBusy = false;
+const pooledWrapLineTracker = new AnsiCodeTracker();
+let pooledWrapLineTrackerBusy = false;
+
 export function wrapTextWithAnsi(text: string, width: number): string[] {
 	if (!text) {
 		return [""];
@@ -667,17 +446,29 @@ export function wrapTextWithAnsi(text: string, width: number): string[] {
 	// Track ANSI state across lines so styles carry over after literal newlines
 	const inputLines = text.split(/\r\n|\r|\n/);
 	const result: string[] = [];
-	const tracker = new AnsiCodeTracker();
+	const ownTracker = pooledWrapTrackerBusy;
+	const tracker = ownTracker ? new AnsiCodeTracker() : pooledWrapTracker;
+	if (!ownTracker) {
+		pooledWrapTrackerBusy = true;
+		tracker.clear();
+	}
 
-	for (const inputLine of inputLines) {
-		// Prepend active ANSI codes from previous lines (except for first line)
-		const prefix = result.length > 0 ? tracker.getActiveCodes() : "";
-		const wrappedLines = wrapSingleLine(prefix + inputLine, width);
-		for (const wrappedLine of wrappedLines) {
-			result.push(wrappedLine);
+	try {
+		for (const inputLine of inputLines) {
+			// Prepend active ANSI codes from previous lines (except for first line)
+			const prefix = result.length > 0 ? tracker.getActiveCodes() : "";
+			const wrappedLines = wrapSingleLine(prefix + inputLine, width);
+			for (const wrappedLine of wrappedLines) {
+				result.push(wrappedLine);
+			}
+			// Update tracker with codes from this line for next iteration
+			updateTrackerFromText(inputLine, tracker);
 		}
-		// Update tracker with codes from this line for next iteration
-		updateTrackerFromText(inputLine, tracker);
+	} finally {
+		if (!ownTracker) {
+			tracker.clear();
+			pooledWrapTrackerBusy = false;
+		}
 	}
 
 	return result.length > 0 ? result : [""];
@@ -706,78 +497,90 @@ function wrapSingleLine(line: string, width: number): string[] {
 	}
 
 	const wrapped: string[] = [];
-	const tracker = new AnsiCodeTracker();
-	const tokens = splitIntoTokensWithAnsi(line);
+	const ownTracker = pooledWrapLineTrackerBusy;
+	const tracker = ownTracker ? new AnsiCodeTracker() : pooledWrapLineTracker;
+	if (!ownTracker) {
+		pooledWrapLineTrackerBusy = true;
+		tracker.clear();
+	}
+	try {
+		const tokens = splitIntoTokensWithAnsi(line);
 
-	const currentParts: string[] = [];
-	let currentVisibleLength = 0;
+		const currentParts: string[] = [];
+		let currentVisibleLength = 0;
 
-	for (const token of tokens) {
-		const tokenVisibleLength = visibleWidth(token);
-		const isWhitespace = token.trim() === "";
+		for (const token of tokens) {
+			const tokenVisibleLength = visibleWidth(token);
+			const isWhitespace = token.trim() === "";
 
-		// Token itself is too long - break it character by character
-		if (tokenVisibleLength > width && !isWhitespace) {
-			if (currentParts.length > 0) {
-				// Add specific reset for underline only (preserves background)
+			// Token itself is too long - break it character by character
+			if (tokenVisibleLength > width && !isWhitespace) {
+				if (currentParts.length > 0) {
+					// Add specific reset for underline only (preserves background)
+					const lineEndReset = tracker.getLineEndReset();
+					if (lineEndReset) currentParts.push(lineEndReset);
+					wrapped.push(currentParts.join(""));
+					currentParts.length = 0;
+					currentVisibleLength = 0;
+				}
+
+				// Break long token - breakLongWord handles its own resets
+				const broken = breakLongWord(token, width, tracker);
+				for (let i = 0; i < broken.length - 1; i++) {
+					wrapped.push(broken[i]!);
+				}
+				const finalBrokenLine = broken[broken.length - 1] ?? "";
+				currentParts.push(finalBrokenLine);
+				currentVisibleLength = visibleWidth(finalBrokenLine);
+				continue;
+			}
+
+			// Check if adding this token would exceed width
+			const totalNeeded = currentVisibleLength + tokenVisibleLength;
+
+			if (totalNeeded > width && currentVisibleLength > 0) {
+				// Trim trailing whitespace, then add underline reset (not full reset, to preserve background)
+				let lineToWrap = currentParts.join("").trimEnd();
 				const lineEndReset = tracker.getLineEndReset();
-				if (lineEndReset) currentParts.push(lineEndReset);
-				wrapped.push(currentParts.join(""));
+				if (lineEndReset) {
+					lineToWrap += lineEndReset;
+				}
+				wrapped.push(lineToWrap);
 				currentParts.length = 0;
-				currentVisibleLength = 0;
-			}
-
-			// Break long token - breakLongWord handles its own resets
-			const broken = breakLongWord(token, width, tracker);
-			for (let i = 0; i < broken.length - 1; i++) {
-				wrapped.push(broken[i]!);
-			}
-			const finalBrokenLine = broken[broken.length - 1] ?? "";
-			currentParts.push(finalBrokenLine);
-			currentVisibleLength = visibleWidth(finalBrokenLine);
-			continue;
-		}
-
-		// Check if adding this token would exceed width
-		const totalNeeded = currentVisibleLength + tokenVisibleLength;
-
-		if (totalNeeded > width && currentVisibleLength > 0) {
-			// Trim trailing whitespace, then add underline reset (not full reset, to preserve background)
-			let lineToWrap = currentParts.join("").trimEnd();
-			const lineEndReset = tracker.getLineEndReset();
-			if (lineEndReset) {
-				lineToWrap += lineEndReset;
-			}
-			wrapped.push(lineToWrap);
-			currentParts.length = 0;
-			if (isWhitespace) {
-				// Don't start new line with whitespace
-				const activeCodes = tracker.getActiveCodes();
-				if (activeCodes) currentParts.push(activeCodes);
-				currentVisibleLength = 0;
+				if (isWhitespace) {
+					// Don't start new line with whitespace
+					const activeCodes = tracker.getActiveCodes();
+					if (activeCodes) currentParts.push(activeCodes);
+					currentVisibleLength = 0;
+				} else {
+					const activeCodes = tracker.getActiveCodes();
+					if (activeCodes) currentParts.push(activeCodes);
+					currentParts.push(token);
+					currentVisibleLength = tokenVisibleLength;
+				}
 			} else {
-				const activeCodes = tracker.getActiveCodes();
-				if (activeCodes) currentParts.push(activeCodes);
+				// Add to current line
 				currentParts.push(token);
-				currentVisibleLength = tokenVisibleLength;
+				currentVisibleLength += tokenVisibleLength;
 			}
-		} else {
-			// Add to current line
-			currentParts.push(token);
-			currentVisibleLength += tokenVisibleLength;
+
+			updateTrackerFromText(token, tracker);
 		}
 
-		updateTrackerFromText(token, tracker);
-	}
+		const currentLine = currentParts.join("");
+		if (currentLine) {
+			// No reset at end of final line - let caller handle it
+			wrapped.push(currentLine);
+		}
 
-	const currentLine = currentParts.join("");
-	if (currentLine) {
-		// No reset at end of final line - let caller handle it
-		wrapped.push(currentLine);
+		// Trailing whitespace can cause lines to exceed the requested width
+		return wrapped.length > 0 ? wrapped.map((line) => line.trimEnd()) : [""];
+	} finally {
+		if (!ownTracker) {
+			tracker.clear();
+			pooledWrapLineTrackerBusy = false;
+		}
 	}
-
-	// Trailing whitespace can cause lines to exceed the requested width
-	return wrapped.length > 0 ? wrapped.map((line) => line.trimEnd()) : [""];
 }
 
 export const PUNCTUATION_REGEX = /[(){}[\]<>.,;:'"!?+\-=*/\\|&%^$#@~`]/;
@@ -789,11 +592,18 @@ export function isWhitespaceChar(char: string): boolean {
 	return /\s/.test(char);
 }
 
-/**
- * Check if a character is punctuation.
- */
-export function isPunctuationChar(char: string): boolean {
-	return PUNCTUATION_REGEX.test(char);
+function flushBrokenWordLine(lines: string[], currentParts: string[], tracker: AnsiCodeTracker): string[] {
+	const lineEndReset = tracker.getLineEndReset();
+	if (lineEndReset) currentParts.push(lineEndReset);
+	lines.push(currentParts.join(""));
+	const activeCodes = tracker.getActiveCodes();
+	return activeCodes ? [activeCodes] : [];
+}
+
+function finishBrokenWordLines(lines: string[], currentParts: string[]): string[] {
+	const finalLine = currentParts.join("");
+	if (finalLine) lines.push(finalLine);
+	return lines.length > 0 ? lines : [""];
 }
 
 function breakLongWord(word: string, width: number, tracker: AnsiCodeTracker): string[] {
@@ -808,10 +618,48 @@ function breakLongWord(word: string, width: number, tracker: AnsiCodeTracker): s
 		return lines.length > 0 ? lines : [activeCodes];
 	}
 
-	const lines: string[] = [];
 	const initialCodes = tracker.getActiveCodes();
+	const lines: string[] = [];
 	let currentParts = initialCodes ? [initialCodes] : [];
 	let currentWidth = 0;
+
+	if (width > 0 && tryAnsiAsciiWidth(word) >= 0) {
+		let i = 0;
+		while (i < word.length) {
+			const code = word.charCodeAt(i);
+			if (code === 0x1b) {
+				const ansiLen = scanAnsiLength(word, i);
+				if (ansiLen > 0) {
+					currentParts.push(word.slice(i, i + ansiLen));
+					tracker.processSlice(word, i, i + ansiLen);
+					i += ansiLen;
+					continue;
+				}
+			}
+			const charWidth = code === 0x09 ? 3 : 1;
+			if (currentWidth + charWidth > width) {
+				currentParts = flushBrokenWordLine(lines, currentParts, tracker);
+				currentWidth = 0;
+			}
+			if (code === 0x09) {
+				currentParts.push("\t");
+				currentWidth += 3;
+				i++;
+				continue;
+			}
+			let runEnd = i;
+			const maxRun = width - currentWidth;
+			while (runEnd < word.length && runEnd - i < maxRun) {
+				const c = word.charCodeAt(runEnd);
+				if (c < 0x20 || c > 0x7e) break;
+				runEnd++;
+			}
+			currentParts.push(word.slice(i, runEnd));
+			currentWidth += runEnd - i;
+			i = runEnd;
+		}
+		return finishBrokenWordLines(lines, currentParts);
+	}
 
 	// First, separate ANSI codes from visible content
 	// We need to handle ANSI codes specially since they're not graphemes
@@ -849,12 +697,7 @@ function breakLongWord(word: string, width: number, tracker: AnsiCodeTracker): s
 		const graphemeWidth = visibleWidth(grapheme);
 
 		if (currentWidth + graphemeWidth > width) {
-			// Add specific reset for underline only (preserves background)
-			const lineEndReset = tracker.getLineEndReset();
-			if (lineEndReset) currentParts.push(lineEndReset);
-			lines.push(currentParts.join(""));
-			const activeCodes = tracker.getActiveCodes();
-			currentParts = activeCodes ? [activeCodes] : [];
+			currentParts = flushBrokenWordLine(lines, currentParts, tracker);
 			currentWidth = 0;
 		}
 
@@ -862,13 +705,7 @@ function breakLongWord(word: string, width: number, tracker: AnsiCodeTracker): s
 		currentWidth += graphemeWidth;
 	}
 
-	const currentLine = currentParts.join("");
-	if (currentLine) {
-		// No reset at end of final segment - caller handles continuation
-		lines.push(currentLine);
-	}
-
-	return lines.length > 0 ? lines : [""];
+	return finishBrokenWordLines(lines, currentParts);
 }
 
 /**
@@ -951,6 +788,36 @@ export function truncateToWidth(
 	return finalizeTruncatedResult(scanned.text, scanned.width, ellipsis, ellipsisWidth, maxWidth, pad);
 }
 
+/** Clip or pad one terminal row to `width` cells and return both text and visible width. */
+export function fitToWidthWithWidth(
+	text: string,
+	width: number,
+	pad: boolean = false,
+	preserveCursorMarker: boolean = false,
+): { text: string; width: number } {
+	if (width <= 0) return { text: "", width: 0 };
+	if (isPrintableAscii(text)) {
+		if (text.length === width) return { text, width };
+		if (text.length < width) {
+			return pad ? { text: text + " ".repeat(width - text.length), width } : { text, width: text.length };
+		}
+		return { text: text.slice(0, width), width };
+	}
+	const safe = preserveCursorMarker
+		? sanitizeTerminalLine(text, { preserveCursorMarker: true })
+		: sanitizeTerminalLine(text);
+	const visible = visibleWidth(safe);
+	if (visible === width) return { text: safe, width };
+	if (visible < width) {
+		return pad ? { text: safe + " ".repeat(width - visible), width } : { text: safe, width: visible };
+	}
+	const sliced = sliceWithWidth(safe, 0, width, true);
+	// The slice may omit closing SGR codes; contain styles before padding or the next pane.
+	const clipped = sliced.text.includes("\x1b") ? `${sliced.text}\x1b[0m` : sliced.text;
+	if (!pad || sliced.width >= width) return { text: clipped, width: sliced.width };
+	return { text: clipped + " ".repeat(width - sliced.width), width };
+}
+
 /** Clip or pad one terminal row to `width` cells, closing clipped styles without an ellipsis. */
 export function fitToWidth(
 	text: string,
@@ -958,19 +825,7 @@ export function fitToWidth(
 	pad: boolean = false,
 	preserveCursorMarker: boolean = false,
 ): string {
-	if (width <= 0) return "";
-	const safe = preserveCursorMarker
-		? sanitizeTerminalLine(text, { preserveCursorMarker: true })
-		: sanitizeTerminalLine(text);
-	const visible = visibleWidth(safe);
-	if (visible === width) return safe;
-	if (visible < width) return pad ? safe + " ".repeat(width - visible) : safe;
-	let clipped = sliceByColumn(safe, 0, width, true);
-	// The slice may omit closing SGR codes; contain styles before padding or the next pane.
-	if (clipped.includes("\x1b")) clipped += "\x1b[0m";
-	if (!pad) return clipped;
-	const clippedWidth = visibleWidth(clipped);
-	return clippedWidth >= width ? clipped : clipped + " ".repeat(width - clippedWidth);
+	return fitToWidthWithWidth(text, width, pad, preserveCursorMarker).text;
 }
 
 /**
@@ -989,6 +844,12 @@ export function sliceWithWidth(
 	strict = false,
 ): { text: string; width: number } {
 	if (length <= 0) return { text: "", width: 0 };
+	if (isPrintableAscii(line)) {
+		const start = Math.max(0, startCol);
+		const end = Math.max(start, startCol + length);
+		const text = line.slice(start, end);
+		return { text, width: text.length };
+	}
 	const endCol = startCol + length;
 	const resultParts: string[] = [];
 	const pendingAnsi: string[] = [];
@@ -1028,6 +889,32 @@ function walkStyledLine(
 ): void {
 	let i = 0;
 	while (i < line.length) {
+		const code = line.charCodeAt(i);
+		if (code === 0x1b) {
+			const ansiLen = scanAnsiLength(line, i);
+			if (ansiLen > 0) {
+				onAnsi(line.slice(i, i + ansiLen));
+				i += ansiLen;
+				continue;
+			}
+		}
+		if (code >= 0x20 && code <= 0x7e) {
+			let runEnd = i + 1;
+			while (runEnd < line.length) {
+				const c = line.charCodeAt(runEnd);
+				if (c < 0x20 || c > 0x7e) break;
+				runEnd++;
+			}
+			const nextAfter = runEnd < line.length ? line.charCodeAt(runEnd) : -1;
+			const safeEnd = nextAfter === -1 || nextAfter === 0x1b || nextAfter === 0x09 ? runEnd : runEnd - 1;
+			if (safeEnd > i) {
+				for (let k = i; k < safeEnd; k++) {
+					if (onGrapheme(line[k]!, 1)) return;
+				}
+				i = safeEnd;
+				continue;
+			}
+		}
 		const ansi = extractAnsiCode(line, i);
 		if (ansi) {
 			onAnsi(ansi.code);

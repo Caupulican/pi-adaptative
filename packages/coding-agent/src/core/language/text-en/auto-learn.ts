@@ -23,8 +23,9 @@ export const AUTO_LEARN = {
 	otherProjects: (count: number) => `Learners of other projects: ${count}`,
 	artifactFolder: (dir: string) => `Artifact folder: ${dir}`,
 	reloadBlockers: (value: string) => `Pi auto-reload blockers: ${value}`,
-	reloadBlockerCount: (count: number) => `${count} other session(s)`,
-	inFlight: (count: number) => `In-process reload-gate work: ${count > 0 ? `${count} unit(s)` : "none"}`,
+	reloadBlockerCount: (count: number) => `${count} other ${count === 1 ? "session" : "sessions"}`,
+	inFlight: (count: number) =>
+		`Pending reload checks: ${count > 0 ? `${count} ${count === 1 ? "task" : "tasks"}` : "none"}`,
 	runs: "Runs:",
 	noRuns: "- none",
 	runLine: (kind: string, model: string, status: string, logPath: string) =>
@@ -50,7 +51,8 @@ export const AUTO_LEARN = {
 	reoffered: (outcome: string, applied: number, findings: number) =>
 		`Auto Learn: re-offered proposals, ${outcome}; ${applied} applied, ${findings} recorded as findings`,
 	usageRecordsLost: "Auto Learn: could not recover its usage records.",
-	needsAttention: (count: number) => `Auto Learn: ${count} saved learning result(s) need attention.`,
+	needsAttention: (count: number) =>
+		`Auto Learn: ${count} saved learning ${count === 1 ? "result needs" : "results need"} attention.`,
 	reofferUnconfirmed: "Auto Learn: could not confirm a re-offered result.",
 	noticePending: "Auto Learn: a notice was delivered; some saved copies are still pending cleanup.",
 	deferred: (count: number, nearRetention: number) =>

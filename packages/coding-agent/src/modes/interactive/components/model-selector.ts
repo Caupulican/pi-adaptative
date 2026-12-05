@@ -17,6 +17,7 @@ import type { ModelFavorite } from "../../../core/settings/settings-schema.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import { formatSelectorActionHints, keyHint, keyText } from "../../../presentation/keybinding-hints.ts";
 import { theme } from "../../../presentation/theme-model.ts";
+import { isOfflineModeEnabled } from "../../../utils/managed-tool-policy.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import {
 	advanceSelectorIndex,
@@ -203,6 +204,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	private expandedGroupKey: string | null = null;
 	/** Set by the expand-all key: every header stays open until it is pressed again. */
 	private allGroupsExpanded = false;
+	private loading = true;
 	private lastQuery = "";
 
 	constructor(
@@ -306,6 +308,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 				error: error instanceof Error ? error.message : String(error),
 			}));
 			this.errorMessage = interfaceText().selectors.model.listFailed;
+			this.loading = false;
 			return;
 		}
 
@@ -327,6 +330,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		this.filteredModels = this.activeModels;
 		// Only the provider holding the current model starts open; the others start retracted.
 		this.expandedGroupKey = this.currentModel?.provider ?? this.filteredModels[0]?.provider ?? null;
+		this.loading = false;
 		this.rebuildRows({ modelKey: this.currentModelKey() });
 	}
 
@@ -426,6 +430,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	}
 
 	private getScopeHintText(): string {
+		const offlineBadge = isOfflineModeEnabled() ? `  ${theme.fg("warning", interfaceText().common.offline)}` : "";
 		return (
 			keyHint("app.models.toggleFavoritesTab", interfaceText().selectors.model.tabsHint) +
 			theme.fg(
@@ -433,7 +438,8 @@ export class ModelSelectorComponent extends Container implements Focusable {
 				` (${this.availableScopes()
 					.map((scope) => scopeLabel(scope))
 					.join("/")})`,
-			)
+			) +
+			offlineBadge
 		);
 	}
 
@@ -611,8 +617,11 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		const scrollText = getSelectorScrollText(this.selectedIndex, this.rows.length, range);
 		if (scrollText) this.listContainer.addChild(new Text(theme.fg("muted", scrollText), 0, 0));
 
-		// Show error message or "no results" if empty
-		if (this.errorMessage) {
+		// Show loading skeleton, error message, or "no results" if empty
+		if (this.loading && this.rows.length === 0) {
+			this.listContainer.addChild(new Text(theme.fg("dim", "  ░░░░░░░░░░░░░░░░░░░░░░░░  ···"), 0, 0));
+			this.listContainer.addChild(new Text(theme.fg("dim", "  ░░░░░░░░░░░░░░░░░░  ···"), 0, 0));
+		} else if (this.errorMessage) {
 			// Show error in red
 			const errorLines = this.errorMessage.split("\n");
 			for (const line of errorLines) {

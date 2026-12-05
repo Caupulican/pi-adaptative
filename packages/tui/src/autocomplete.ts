@@ -286,11 +286,28 @@ export interface AutocompleteProvider {
 	shouldTriggerFileCompletion?(lines: string[], cursorLine: number, cursorCol: number): boolean;
 }
 
+const DIR_CACHE_TTL_MS = 2_000;
+const DIR_CACHE_MAX_ENTRIES = 64;
+const SYMLINK_CACHE_MAX_ENTRIES = 256;
+
+interface CachedDirEntry {
+	name: string;
+	lowerName: string;
+	kind: "dir" | "file" | "symlink";
+}
+
+interface CachedDirListing {
+	expiresAt: number;
+	entries: CachedDirEntry[];
+	resolvedSymlinks: Map<string, boolean>;
+}
+
 // Combined provider that handles both slash commands and file paths
 export class CombinedAutocompleteProvider implements AutocompleteProvider {
 	private commands: (SlashCommand | AutocompleteItem)[];
 	private basePath: string;
 	private fdPath: string | null;
+	private dirCache = new Map<string, CachedDirListing>();
 
 	constructor(commands: (SlashCommand | AutocompleteItem)[] = [], basePath: string, fdPath: string | null = null) {
 		this.commands = commands;
@@ -580,6 +597,74 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		return `${toDisplayPath(displayBase)}${normalizedRelativePath}`;
 	}
 
+	private async readDirectoryEntries(searchDir: string, signal: AbortSignal): Promise<CachedDirListing | null> {
+		const now = Date.now();
+		const cached = this.dirCache.get(searchDir);
+		if (cached && now < cached.expiresAt) {
+			return cached;
+		}
+
+		const dir = await opendir(searchDir);
+		const entries: CachedDirEntry[] = [];
+		for await (const entry of dir) {
+			if (signal.aborted) {
+				return null;
+			}
+			const kind = entry.isDirectory() ? "dir" : entry.isSymbolicLink() ? "symlink" : "file";
+			entries.push({
+				name: entry.name,
+				lowerName: entry.name.toLowerCase(),
+				kind,
+			});
+		}
+
+		if (this.dirCache.size >= DIR_CACHE_MAX_ENTRIES) {
+			for (const [key, value] of this.dirCache) {
+				if (now >= value.expiresAt) {
+					this.dirCache.delete(key);
+				}
+			}
+			if (this.dirCache.size >= DIR_CACHE_MAX_ENTRIES) {
+				const oldestKey = this.dirCache.keys().next().value;
+				if (oldestKey !== undefined) {
+					this.dirCache.delete(oldestKey);
+				}
+			}
+		}
+		const listing: CachedDirListing = {
+			expiresAt: now + DIR_CACHE_TTL_MS,
+			entries,
+			resolvedSymlinks: new Map(),
+		};
+		this.dirCache.set(searchDir, listing);
+		return listing;
+	}
+
+	private async resolveSymlinkDirectory(
+		listing: CachedDirListing,
+		searchDir: string,
+		entryName: string,
+	): Promise<boolean> {
+		const cached = listing.resolvedSymlinks.get(entryName);
+		if (cached !== undefined) {
+			return cached;
+		}
+		let isDirectory = false;
+		try {
+			isDirectory = (await stat(join(searchDir, entryName))).isDirectory();
+		} catch {
+			// Broken symlink or permission error - treat as file
+		}
+		if (listing.resolvedSymlinks.size >= SYMLINK_CACHE_MAX_ENTRIES) {
+			const oldest = listing.resolvedSymlinks.keys().next().value;
+			if (oldest !== undefined) {
+				listing.resolvedSymlinks.delete(oldest);
+			}
+		}
+		listing.resolvedSymlinks.set(entryName, isDirectory);
+		return isDirectory;
+	}
+
 	// Get file/directory suggestions for a given path prefix
 	private async getFileSuggestions(prefix: string, signal: AbortSignal): Promise<AutocompleteItem[]> {
 		if (signal.aborted) return [];
@@ -633,29 +718,26 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 				searchPrefix = file;
 			}
 
-			const entries = await opendir(searchDir);
+			const listing = await this.readDirectoryEntries(searchDir, signal);
+			if (!listing) return [];
 			const suggestions: AutocompleteItem[] = [];
 			const lowerPrefix = searchPrefix.toLowerCase();
 
-			for await (const entry of entries) {
+			for (const entry of listing.entries) {
 				if (signal.aborted) return [];
-				if (!entry.name.toLowerCase().startsWith(lowerPrefix)) {
+				if (!entry.lowerName.startsWith(lowerPrefix)) {
 					continue;
 				}
 
-				// Check if entry is a directory (or a symlink pointing to a directory)
-				let isDirectory = entry.isDirectory();
-				if (!isDirectory && entry.isSymbolicLink()) {
-					try {
-						const fullPath = join(searchDir, entry.name);
-						isDirectory = (await stat(fullPath)).isDirectory();
-					} catch {
-						// Broken symlink or permission error - treat as file
-					}
-				}
-
-				let relativePath: string;
+				const isDirectory =
+					entry.kind === "dir"
+						? true
+						: entry.kind === "symlink"
+							? await this.resolveSymlinkDirectory(listing, searchDir, entry.name)
+							: false;
+				if (signal.aborted) return [];
 				const name = entry.name;
+				let relativePath: string;
 				const displayPrefix = rawPrefix;
 
 				if (hasTrailingSeparator) {

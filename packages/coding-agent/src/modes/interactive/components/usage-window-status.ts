@@ -288,7 +288,7 @@ function formatSingleWindow(
 	}
 	const filled = Math.max(0, Math.min(QUOTA_BAR_CELLS, Math.round((pct / 100) * QUOTA_BAR_CELLS)));
 	const bar = `${theme.fg(tone, "█".repeat(filled))}${theme.fg("dim", "░".repeat(QUOTA_BAR_CELLS - filled))}`;
-	return `${theme.fg(labelTone, window.label)} ${bar} ${theme.fg(tone, `${pct}%`)}${reset}`;
+	return `${theme.fg(labelTone, window.label)} ${bar} ${theme.fg(tone, `${pct}%`.padStart(4))}${reset}`;
 }
 
 export function formatQuotaStatus(

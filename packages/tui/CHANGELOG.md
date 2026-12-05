@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### Improved
+
+- Sped up ANSI width calculation, wrapping, and differential terminal redraws, deferred symlink inspection to matching prefixes during file autocomplete, and unified reduced-motion spinner behavior when requested.
+
+### Fixed
+
+- Bounded long styled-line wrapping to linear time and prevented narrow wide-character blockquotes from clipping content.
+
 ## [0.105.17] - 2026-12-05
 
 ## [0.105.16] - 2026-12-03

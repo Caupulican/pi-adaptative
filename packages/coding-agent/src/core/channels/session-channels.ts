@@ -22,7 +22,14 @@ import { hasMaskableSecretText } from "../security/secret-text.ts";
 import { branchHoldsTurnRef } from "../turn-origin.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { type AwayChannelServing, awayHostUnmetered } from "./away-channels.ts";
-import { type BatchBranchSource, type BatchOutcome, meteredSpendUsd } from "./batch-outcome.ts";
+import {
+	type BatchBranchSource,
+	type BatchOutcome,
+	createOwnerMeteredMoveGate,
+	meteredSpendUsd,
+	ownerUnansweredNotice,
+	settleOwnerReplyUsd,
+} from "./batch-outcome.ts";
 import { settleChannelDraft } from "./channel-draft-send.ts";
 import {
 	type ChannelBatchRecord,
@@ -579,7 +586,7 @@ export class SessionChannels {
 		// Engaged, the pass stops the owner runs (the kill switches); lifted, it offers the owner messages that waited.
 		if (this.deps.subscribeEmergencyStop)
 			this.unsubscribes.push(this.deps.subscribeEmergencyStop(() => this.onActivity()));
-		const releaseMoves = this.deps.ownerDelivery?.holdMeteredMoves(this.ownerMoves);
+		const releaseMoves = this.deps.ownerDelivery?.holdMeteredMoves(this.ownerMoveGate());
 		if (releaseMoves) this.unsubscribes.push(releaseMoves);
 		this.syncOwnerSubscription();
 		this.syncBuiltIns();
@@ -1287,9 +1294,7 @@ export class SessionChannels {
 								this.ownerTurnRefusal(name, policy, this.journal(name).read().result, at, true) === undefined,
 							readNow: () => this.now(),
 							hasRoom: (current, now) => this.ownerTurnRefusal(name, policy, current, now) === undefined,
-							perTurnLimitUsd: ownerDollarsApply(this.ownerQuota(policy))
-								? policy.ownerMaxUsdPerTurn
-								: undefined,
+							readQuota: () => this.ownerQuota(policy),
 							onUsage: (ref, usd) => this.onOwnerUsage(ref, usd),
 							onStarted: () => this.onOwnerStarted(name),
 							onStop: (ref, run, why) => this.stopOwnerRun(ref, run as OwnerRun, why),
@@ -1799,7 +1804,12 @@ export class SessionChannels {
 	/** An owner turn started: on a metered model its subscription batch is charged to its pool (`OwnerMeteredMoves`). */
 	private onOwnerStarted(name: string): void {
 		const policy = this.policy(name);
-		if (!policy || ownerDollarsApply(this.ownerQuota(policy))) this.ownerMoves.reserve("charge");
+		if (!policy || ownerDollarsApply(this.ownerQuota(policy))) this.ownerMoveGate().reserve("charge");
+	}
+
+	private ownerMoveGate() {
+		const session = () => this.deps.getOwnerSessionManager?.() ?? this.deps.getSessionManager();
+		return createOwnerMeteredMoveGate(this.ownerMoves, this.ownerRuns, (c) => this.journal(c), session);
 	}
 
 	private abortOwnerRun(ref: string, name: string, stop: OwnerChannelStop): void {
@@ -1959,33 +1969,19 @@ export class SessionChannels {
 		batch: ChannelBatchRecord,
 		outcome: Exclude<BatchOutcome, { readonly kind: "waiting" }>,
 	): Promise<void> {
-		const lateAfter =
-			outcome.kind === "answered" &&
-			outcome.entryId &&
-			hasOwedLateAnswer(this.latePass(name), batch.id, outcome.entryId)
-				? outcome.entryId
-				: undefined;
+		const entryId = outcome.kind === "answered" ? outcome.entryId : undefined;
+		const lateAfter = entryId && hasOwedLateAnswer(this.latePass(name), batch.id, entryId) ? entryId : undefined;
+		const quotaCovered = Boolean(policy && !ownerDollarsApply(this.ownerQuota(policy)));
+		const usd = settleOwnerReplyUsd(batch, quotaCovered, this.ownerRuns.get(batch.id)?.metered, outcome);
 		this.endOwnerRun(batch.id, lateAfter !== undefined || outcome.kind === "unanswered");
 		if (outcome.kind === "unanswered") {
-			const ownerNotice =
-				outcome.reason !== "aborted" && outcome.reason !== "owner_channel_joined"
-					? {
-							key: `unanswered:${batch.id}`,
-							text: `Your message got no answer (${outcome.reason.replaceAll("_", " ")}).`,
-						}
-					: undefined;
-			if (!this.settleBatch(name, batch, "unanswered", outcome.usd, undefined, "accepted", undefined, ownerNotice))
-				return;
-			observeOwnerUnansweredNotice(
-				this.deps.observeNotice,
-				(c) => void this.ownerPush.drain(c),
-				name,
-				batch.id,
-				outcome.reason,
-			);
+			const ownerNotice = ownerUnansweredNotice(batch.id, outcome.reason);
+			if (!this.settleBatch(name, batch, "unanswered", usd, undefined, "accepted", undefined, ownerNotice)) return;
+			const drain = (c: string) => void this.ownerPush.drain(c);
+			observeOwnerUnansweredNotice(this.deps.observeNotice, drain, name, batch.id, outcome.reason);
 			return;
 		}
-		await this.sendOwnerAnswer(name, policy, batch, outcome.text, outcome.usd, "accepted", lateAfter);
+		await this.sendOwnerAnswer(name, policy, batch, outcome.text, usd, "accepted", lateAfter);
 	}
 
 	/** Routes one owner answer to private chat while live, or saves it as a draft when policy/authority/secret blocks sending. */

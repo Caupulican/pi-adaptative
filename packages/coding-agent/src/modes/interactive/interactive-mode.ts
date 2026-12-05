@@ -86,7 +86,7 @@ import { AutoLearnController, type AutoLearnState } from "./auto-learn-controlle
 import * as autocompleteProvider from "./autocomplete-provider.ts";
 import * as autonomyCommands from "./autonomy-commands.ts";
 import { bindBotChatEscape } from "./bot-chat-escape.ts";
-import { BotTeamChatController } from "./bot-team-chat-controller.ts";
+import { BotTeamChatController, captureEditorDraft, restoreEditorDraft } from "./bot-team-chat-controller.ts";
 import type * as compactionQueue from "./compaction-queue.ts";
 import { ActionTranscriptComponent } from "./components/action-transcript.ts";
 import { ActiveToolCallRegistry } from "./components/active-tool-call-registry.ts";
@@ -582,6 +582,8 @@ export class InteractiveMode {
 			promptForEdit: (title, prefill) =>
 				this.extensionUiHost.showExtensionEditor(title, prefill, { exactText: true }),
 			openSelectorModal: () => this.showBotTeamSelector(),
+			getEditorDraft: () => captureEditorDraft(this.editor),
+			setEditorDraft: (draft) => restoreEditorDraft(this.editor, draft),
 			onActiveTargetChanged: () => {
 				this.lastEscapeTime = 0;
 				this.activityLane?.setRootChatActive(this.botTeamChat.isRootChatActive());
@@ -820,15 +822,9 @@ export class InteractiveMode {
 		// Load changelog (only show new entries, skip for resumed sessions)
 		this.changelogMarkdown = this.getChangelogForDisplay();
 
-		// Ensure shared discovery/projection binaries and the owner credential provider are available.
-		// fd feeds autocomplete; rg and jq keep source/JSON filtering outside V8; bw stays dormant until /secrets.
-		const [fdPath] = await Promise.all([
-			ensureTool("fd"),
-			ensureTool("rg"),
-			ensureTool("jq"),
-			ensureTool("jscpd"),
-			ensureTool("bw"),
-		]);
+		// Ensure required discovery tools now; optional helpers warm up in the background.
+		const [fdPath] = await Promise.all([ensureTool("fd"), ensureTool("rg")]);
+		for (const tool of ["jq", "jscpd", "bw"] as const) void ensureTool(tool).catch(() => {});
 		this.fdPath = fdPath;
 
 		if (this.session.scopedModels.length > 0 && (this.options.verbose || !this.settingsManager.getQuietStartup())) {
@@ -967,97 +963,78 @@ export class InteractiveMode {
 			}
 		}
 
+		let readinessChecked = false;
 		while (true) {
 			const userInput = await this.getUserInput();
+			this.activityLane?.start({
+				id: "runtime:turn",
+				kind: "runtime",
+				label: interfaceText().frame.activity.preparing,
+			});
+			this.ui.requestRender();
 			try {
 				await this.session.prompt(userInput.text, { images: userInput.images, pasted: userInput.pasted });
 			} catch (error: unknown) {
-				const errorMessage = error instanceof Error ? error.message : notices.unknownErrorOccurred;
-				this.showError(errorMessage);
+				this.showError(error instanceof Error ? error.message : notices.unknownErrorOccurred);
 			} finally {
+				this.activityLane?.syncForegroundActivity(this.session.getForegroundActivity());
 				this.reportCacheMissNoticeIfEvidenced();
 				this.refreshAutonomyFooterStatus();
+				if (!readinessChecked && this.hasHumanAudience) {
+					readinessChecked = true;
+					this.checkHarnessReadiness();
+				}
 			}
 		}
 	}
 
-	/** The harness-ready check, off the start-up path: it prompts only when the owner has something to fix. */
+	/** Post-first-turn readiness check; never steals focus over active overlays or typed drafts. */
 	private checkHarnessReadiness(): void {
-		setTimeout(() => {
-			void promptHarnessReadiness({
-				probe: () => this.session.backgroundLanes.probeWorkerReadiness(),
-				availableModels: () => this.modelRegistry.getAvailable(),
-				currentModel: () => this.session.model ?? undefined,
-				subscriptionProviders: () =>
-					this.modelRegistry.authStorage
-						.list()
-						.filter((provider) => this.modelRegistry.authStorage.get(provider)?.type === "oauth"),
-				currentWorkerDelegation: () => this.settingsManager.getGlobalSettings().workerDelegation ?? {},
-				saveWorkerDelegation: (settings) => this.settingsManager.setWorkerDelegationSettings(settings),
-				select: (title, options) => this.extensionUiHost.showExtensionSelector(title, options),
-				showStatus: (text) => this.showStatus(text),
-			});
-		}, 2000).unref();
+		const { authStorage } = this.modelRegistry;
+		void promptHarnessReadiness({
+			probe: () => this.session.backgroundLanes.probeWorkerReadiness(),
+			availableModels: () => this.modelRegistry.getAvailable(),
+			currentModel: () => this.session.model ?? undefined,
+			subscriptionProviders: () => authStorage.list().filter((p) => authStorage.get(p)?.type === "oauth"),
+			currentWorkerDelegation: () => this.settingsManager.getGlobalSettings().workerDelegation ?? {},
+			saveWorkerDelegation: (settings) => this.settingsManager.setWorkerDelegationSettings(settings),
+			select: (title, options) =>
+				this.ui.hasOverlay() || this.editor.getText()
+					? Promise.resolve(undefined)
+					: this.extensionUiHost.showExtensionSelector(title, options),
+			showStatus: (text) => this.showStatus(text),
+		});
 	}
 
 	private startAudienceChecks(): void {
-		this.checkHarnessReadiness();
-		// Start version check asynchronously
 		void startupChecks.applyManagedPiRelease(
 			this.version,
 			(release) => this.showNewVersionNotification(release),
 			(version) => this.showStatus(interfaceText().commandController.startup.selfUpdated(version)),
 		);
-
-		// Start package update check asynchronously
 		this.checkForPackageUpdates()
 			.then((updates) => {
-				if (updates.length > 0) {
-					this.showPackageUpdateNotification(updates);
-				}
+				if (updates.length > 0) this.showPackageUpdateNotification(updates);
 			})
 			.finally(() => {
-				// npm can overwrite the shared Windows console title while checking extension versions.
-				if (process.platform === "win32" && this.isInitialized) {
-					this.updateTerminalTitle();
-				}
+				if (process.platform === "win32" && this.isInitialized) this.updateTerminalTitle();
 			});
-
-		// Check tmux keyboard setup asynchronously
 		this.checkTmuxKeyboardSetup().then((warning) => {
-			if (warning) {
-				this.showWarning(warning);
-			}
+			if (warning) this.showWarning(warning);
 		});
-
-		// Skill curator (#32): auto-archive stale reflection-promoted skills at startup, and ANNOUNCE it
-		// (never silent — the user can restore any of them with `/curate restore <name>`).
 		this.session
 			.runStartupSkillCuration()
 			.then((archived) => {
-				if (archived.length > 0) {
+				if (archived.length > 0)
 					this.showStatus(interfaceText().notices.curatorArchived(archived.length, archived.join(", ")));
-				}
 			})
-			.catch(() => {
-				// curation is best-effort; never disrupt startup
-			});
-
+			.catch(() => {});
 		const { migratedProviders, modelFallbackMessage } = this.options;
-
-		if (migratedProviders && migratedProviders.length > 0) {
+		if (migratedProviders?.length)
 			this.showWarning(interfaceText().notices.migratedCredentials(migratedProviders.join(", ")));
-		}
-
 		const modelsJsonError = this.modelRegistry.getError();
-		if (modelsJsonError) {
-			this.showError(interfaceText().notices.modelsJsonError(modelsJsonError));
-		}
-
-		if (modelFallbackMessage) {
-			this.showWarning(modelFallbackMessage);
-		}
-
+		if (modelsJsonError) this.showError(interfaceText().notices.modelsJsonError(modelsJsonError));
+		if (modelFallbackMessage) this.showWarning(modelFallbackMessage);
 		void this.maybeWarnAboutAnthropicSubscriptionAuth();
 	}
 
@@ -2257,6 +2234,17 @@ export class InteractiveMode {
 	private handleCtrlC(): void {
 		const now = Date.now();
 		if (now - this.lastSigintTime < 500) {
+			if (
+				this.session.isStreaming ||
+				this.session.isCompacting ||
+				this.session.isRetrying ||
+				this.session.isBashRunning
+			) {
+				const key = this.keybindings.getKeys("app.interrupt")[0] ?? "Esc";
+				this.showWarning(interfaceText().interactive.foregroundBusy("exit", key));
+				this.lastSigintTime = now;
+				return;
+			}
 			void this.shutdown();
 		} else {
 			this.clearEditor();
@@ -2265,15 +2253,10 @@ export class InteractiveMode {
 	}
 
 	private handleCtrlD(): void {
-		// Only called when editor is empty (enforced by CustomEditor)
 		void this.shutdown();
 	}
 
-	/**
-	 * Gracefully shutdown the agent.
-	 * Stops the TUI before emitting shutdown events so extension UI cleanup cannot
-	 * repaint the final frame while the process is exiting.
-	 */
+	/** Gracefully shut down after stopping TUI so extension cleanup cannot repaint over exit. */
 	private shutdown(options?: { fromSignal?: boolean }): Promise<void> {
 		return this.signals.shutdown(options);
 	}
@@ -2332,6 +2315,10 @@ export class InteractiveMode {
 			const images = this.takeClipboardImagesForText(text);
 			this.editor.addToHistory?.(text, pasted);
 			this.editor.setText("");
+			queueMicrotask(() => {
+				this.queuedMessages.updatePendingMessagesDisplay();
+				this.ui.requestRender();
+			});
 			try {
 				await this.session.prompt(text, { streamingBehavior: "followUp", images, pasted });
 			} finally {

@@ -5,13 +5,10 @@ import {
 	getLatestSessionSnapshot,
 	getSessionSnapshots,
 	type SessionSnapshotCodec,
-	type SessionSnapshotPayload,
 } from "../session-snapshot.ts";
 import { cloneEvidenceBundleForStorage, isEvidenceBundle } from "./evidence-bundle.ts";
 
 export const EVIDENCE_BUNDLE_CUSTOM_TYPE = "evidence_bundle";
-
-export type EvidenceBundleSnapshotPayload = SessionSnapshotPayload<"bundle", EvidenceBundle>;
 
 const EVIDENCE_BUNDLE_SNAPSHOT_CODEC: SessionSnapshotCodec<EvidenceBundle, "bundle"> = {
 	customType: EVIDENCE_BUNDLE_CUSTOM_TYPE,

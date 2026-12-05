@@ -100,16 +100,6 @@ export interface GateOutcome {
 	details?: JsonObject;
 }
 
-export interface ApprovalRequest {
-	id: string;
-	operation: string;
-	target: string;
-	reversible: boolean;
-	capabilities: readonly HarnessCapability[];
-	reasonCode: string;
-	createdAt?: string;
-}
-
 export type EvidenceSourceKind = "workspace" | "transcript" | "automata" | "web" | "user" | "tool";
 
 export interface EvidenceRef {

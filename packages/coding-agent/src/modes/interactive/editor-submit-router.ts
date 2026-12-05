@@ -211,10 +211,38 @@ export class EditorSubmitRouter {
 			return;
 		}
 		if (!text.startsWith("/") && !text.startsWith("!")) {
-			const intercepted = await this.host.botTeamChat.tryInterceptSubmission(text);
-			if (intercepted) {
+			const originatingTarget = this.host.botTeamChat.getActiveTarget();
+			const editorText = () => this.host.editor.getExpandedText?.() ?? this.host.editor.getText();
+			const editorUndoLen = () =>
+				(Reflect.get(this.host.editor, "undoStack") as { length?: number } | undefined)?.length ?? 0;
+			let preCleared = false;
+			if (
+				!this.host.botTeamChat.isRootChatActive() &&
+				this.host.botTeamChat.rootAddressBodyStart(text) === 0 &&
+				editorText() === text
+			) {
 				this.host.editor.addToHistory?.(text);
 				this.host.editor.setText("");
+				preCleared = true;
+			}
+			const beforeText = editorText();
+			const beforeUndoLen = editorUndoLen();
+			const intercepted = await this.host.botTeamChat.tryInterceptSubmission(text);
+			if (intercepted) {
+				const currentTarget = this.host.botTeamChat.getActiveTarget();
+				const sameTarget =
+					originatingTarget.kind === currentTarget.kind &&
+					(originatingTarget.kind === "root" ||
+						(originatingTarget.kind === "bot" &&
+							currentTarget.kind === "bot" &&
+							originatingTarget.agentId === currentTarget.agentId) ||
+						(originatingTarget.kind === "team" &&
+							currentTarget.kind === "team" &&
+							originatingTarget.teamId === currentTarget.teamId));
+				if (!preCleared && sameTarget && editorText() === beforeText && editorUndoLen() === beforeUndoLen) {
+					this.host.editor.addToHistory?.(text);
+					this.host.editor.setText("");
+				}
 				return;
 			}
 			({ text, pasted } = trimOwnerWords({ text, pasted }, this.host.botTeamChat.rootAddressBodyStart(text)));
@@ -251,6 +279,10 @@ export class EditorSubmitRouter {
 				this.host.ui.requestRender();
 				return;
 			}
+			queueMicrotask(() => {
+				this.queue.updatePendingMessagesDisplay();
+				this.host.ui.requestRender();
+			});
 			try {
 				await this.host.session.prompt(text, {
 					streamingBehavior: queueAsFollowUp ? "followUp" : "steer",

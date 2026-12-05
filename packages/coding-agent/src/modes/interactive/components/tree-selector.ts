@@ -6,7 +6,6 @@ import {
 	Input,
 	Spacer,
 	Text,
-	TruncatedText,
 	truncateToWidth,
 	visibleWidth,
 } from "@caupulican/pi-tui";
@@ -377,8 +376,13 @@ class TreeList implements Component {
 		const lines: string[] = [];
 
 		if (this.filteredNodes.length === 0) {
-			lines.push(truncateToWidth(theme.fg("muted", interfaceText().selectors.tree.empty), width));
-			lines.push(truncateToWidth(theme.fg("muted", `  (0/0)${this.getStatusLabels()}`), width));
+			const words = interfaceText().selectors.tree;
+			const clearSearchKey = keyText("tui.editor.deleteCharBackward");
+			const resetKey = keyText("app.tree.filter.all");
+			lines.push(truncateToWidth(theme.fg("muted", words.empty), width));
+			lines.push(
+				truncateToWidth(theme.fg("dim", words.emptyHints(clearSearchKey, resetKey, this.getStatusLabels())), width),
+			);
 			return lines;
 		}
 
@@ -870,7 +874,7 @@ export class TreeSelectorComponent extends Container implements Focusable {
 		const cycleKeys = `${keyText("app.tree.filter.cycleForward")}/${keyText("app.tree.filter.cycleBackward")}`;
 		const branchKeys = `${keyText("app.tree.foldOrUp")}/${keyText("app.tree.unfoldOrDown")}`;
 		this.addChild(
-			new TruncatedText(
+			new Text(
 				theme.fg(
 					"muted",
 					words.hints(

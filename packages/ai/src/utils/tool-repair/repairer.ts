@@ -466,11 +466,3 @@ export function repairToolArguments(
 
 	return undefined;
 }
-
-export function formatRepairSummary(repairsApplied: readonly ToolRepairModeName[]): string {
-	return repairsApplied.length === 0 ? "none" : repairsApplied.join(", ");
-}
-
-export function getRepairPathText(path: readonly string[]): string {
-	return formatRepairPath(path);
-}

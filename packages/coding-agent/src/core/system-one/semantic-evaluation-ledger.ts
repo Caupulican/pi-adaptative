@@ -423,13 +423,6 @@ export function doubtReason(text: string): string {
 	return bounded(`${DOUBT_REASON_PREFIX}${text}`, REASON_LIMIT);
 }
 
-/** The open doubts in a set of reason lines, with the prefix stripped. */
-export function doubtsFromReasons(reasons: readonly string[] | undefined): string[] {
-	return (reasons ?? [])
-		.filter((line) => line.startsWith(DOUBT_REASON_PREFIX))
-		.map((line) => line.slice(DOUBT_REASON_PREFIX.length));
-}
-
 export const PROGRAM_SETTLED_REASON = "settled: every predicate passed";
 
 /** How each band reads to an operator. `soft pass` and `unsure` are deliberately not "true". */

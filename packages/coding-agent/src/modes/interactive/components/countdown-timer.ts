@@ -28,6 +28,7 @@ export class CountdownTimer {
 				this.onExpire();
 			}
 		}, 1000);
+		this.intervalId.unref?.();
 	}
 
 	dispose(): void {

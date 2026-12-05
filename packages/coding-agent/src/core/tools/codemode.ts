@@ -3,6 +3,7 @@
  */
 
 import { Text } from "@caupulican/pi-tui";
+import { type Static, Type } from "typebox";
 import {
 	type AgentTool,
 	type AgentToolErrorKind,
@@ -26,6 +27,7 @@ import {
 	MAX_CODEMODE_CALLS,
 	MAX_CODEMODE_TIMEOUT_SECONDS,
 	MAX_OUTPUT_BYTES,
+	MAX_SCRIPT_BYTES,
 	ToolError,
 } from "../codemode/limits.ts";
 import {
@@ -40,14 +42,78 @@ import {
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { NestedCallHost } from "./nested-tool-call.ts";
 import { renderTextComponent } from "./render-utils.ts";
-import {
-	type CodeModeExecuteInput,
-	type CodeModeSearchInput,
-	type CodeModeToolDetails,
-	codeModeExecuteSchema,
-	codeModeSearchSchema,
-} from "./schemas/codemode.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
+
+const codeModeSearchSchema = Type.Object(
+	{
+		query: Type.Optional(
+			Type.String({
+				description: 'Capability keywords, or "select:name1,name2" for exact tool names.',
+				maxLength: 500,
+			}),
+		),
+		category: Type.Optional(
+			Type.String({
+				description: "Filter by tool category (e.g. files, git, shell, web, mcp, orchestration).",
+				maxLength: 100,
+			}),
+		),
+		namespace: Type.Optional(
+			Type.String({
+				description: "Filter by tool namespace (e.g. core, mcp_github).",
+				maxLength: 100,
+			}),
+		),
+		limit: Type.Optional(
+			Type.Integer({
+				minimum: 1,
+				maximum: 50,
+				description: "Maximum matching tools to return (default 20, max 50).",
+			}),
+		),
+		detail: Type.Optional(
+			Type.Union([Type.Literal("compact"), Type.Literal("full")], {
+				description: "Output detail level: compact (signatures + summaries) or full (includes JSON schemas).",
+			}),
+		),
+	},
+	{ additionalProperties: false },
+);
+
+type CodeModeSearchInput = Static<typeof codeModeSearchSchema>;
+
+const codeModeExecuteSchema = Type.Object(
+	{
+		code: Type.String({
+			minLength: 1,
+			maxLength: MAX_SCRIPT_BYTES,
+			description:
+				"JavaScript script run in a confined VM with `tools` and `search`. Supports async/await, top-level await, and top-level `return <value>`. Every `tools.<name>(args)` returns `Promise<string>` (or rejects with ToolRefused / ToolFailed / ToolLimit / ToolCancelled).",
+		}),
+		timeout: Type.Optional(
+			Type.Number({
+				description: `Wall-clock timeout in seconds (default ${DEFAULT_CODEMODE_TIMEOUT_SECONDS}, max ${MAX_CODEMODE_TIMEOUT_SECONDS}).`,
+			}),
+		),
+		maxCalls: Type.Optional(
+			Type.Number({
+				description: `Maximum nested tool calls allowed in this run (default ${DEFAULT_CODEMODE_MAX_CALLS}, max ${MAX_CODEMODE_CALLS}).`,
+			}),
+		),
+	},
+	{ additionalProperties: false },
+);
+
+type CodeModeExecuteInput = Static<typeof codeModeExecuteSchema>;
+
+export interface CodeModeToolDetails {
+	readonly kind: "codemode_execute" | "codemode_search";
+	readonly codeMode?: CodeModeReport;
+	readonly steps?: number;
+	readonly durationMs?: number;
+	readonly logs?: readonly string[];
+	readonly valuePreview?: string;
+}
 
 /**
  * Marker attached to `execute` when Pure Code Mode is active so `projectToolsForProvider`

@@ -7,7 +7,7 @@
 import { statSync } from "node:fs";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { EffectFailureDisposition } from "../../kernel/outbox-machine.ts";
-import type { ChannelInboundHandler, ChannelStatusReporter } from "../gateways/channel-provider.ts";
+import type { ChannelInboundHandler, ChannelMessage, ChannelStatusReporter } from "../gateways/channel-provider.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
@@ -310,6 +310,22 @@ export function assertChannelSendAuthorized(service: string, authorize?: () => b
 		throw new ChannelAuthorizationError(service, { cause });
 	}
 	if (!ok) throw new ChannelAuthorizationError(service);
+}
+
+/**
+ * Attach `authorize` as a non-enumerable property so `structuredClone(message)` in transports or harnesses
+ * clones the data payload cleanly while providers still read `message.authorize` mid-flight.
+ */
+export function attachChannelSendAuthorize(message: ChannelMessage, authorize?: () => boolean): ChannelMessage {
+	if (authorize) {
+		Object.defineProperty(message, "authorize", {
+			value: authorize,
+			enumerable: false,
+			configurable: true,
+			writable: true,
+		});
+	}
+	return message;
 }
 
 /** True only when a failed channel send is proved not to have left the host (`certainty === "unsent"`). */

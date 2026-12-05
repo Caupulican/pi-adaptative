@@ -11,7 +11,10 @@ import type { SettlementJudges } from "./system-one/settlement-judges.ts";
 
 export interface OrdinaryWorkResumeHost {
 	readonly manager?: SessionManager;
-	readonly ownerChannel?: { isOwnerChannelLive(origin: TurnOriginRecord): boolean };
+	readonly ownerChannel?: {
+		isOwnerChannelLive(origin: TurnOriginRecord): boolean;
+		isOwnerChannelRecoverable?(origin: TurnOriginRecord): boolean;
+	};
 	warn?(message: string): void;
 	emitHostWarning?(message: string): void;
 }
@@ -141,16 +144,18 @@ export function resumeRecoveredOrdinaryWork(
 	const manager = host.manager ?? work.manager();
 	const current = work.current();
 	const origin = current ? governingOrdinaryWorkOrigin(manager.getBranch(), current) : undefined;
-	const ownerChannelLive = (): boolean =>
-		origin?.k !== "owner-channel" || !host.ownerChannel || host.ownerChannel.isOwnerChannelLive(origin);
-	if (!ownerChannelLive()) return;
+	const ownerChannelRecoverable = (): boolean =>
+		origin?.k !== "owner-channel" ||
+		!host.ownerChannel ||
+		(host.ownerChannel.isOwnerChannelRecoverable?.(origin) ?? host.ownerChannel.isOwnerChannelLive(origin));
+	if (!ownerChannelRecoverable()) return;
 	const recovered = work.recover();
 	if (recovered)
 		scheduleOrdinaryWorkResume(work, foreground, judges, {
 			expected: recovered.record,
 			manager,
 			inheritedOrigin: origin,
-			mayDispatch: () => work.mayReview() && ownerChannelLive(),
+			mayDispatch: () => work.mayReview() && ownerChannelRecoverable(),
 			warn: (message) => (host.warn ?? host.emitHostWarning)?.(message),
 		});
 }

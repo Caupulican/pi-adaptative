@@ -451,5 +451,3 @@ export function decodeRpcExtensionUIResponse(value: unknown): RpcExtensionUIResp
 // ============================================================================
 // Helper type for extracting command types
 // ============================================================================
-
-export type RpcCommandType = RpcCommand["type"];

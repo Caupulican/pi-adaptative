@@ -107,40 +107,29 @@ const sentPrefixFallback = new WeakMap<
 	{ sentPrefixCount: number; sanitizerSentPrefixCount: number }
 >();
 
-function readFallbackEntry(config: AgentLoopConfig): { sentPrefixCount: number; sanitizerSentPrefixCount: number } {
-	return sentPrefixFallback.get(config) ?? { sentPrefixCount: 0, sanitizerSentPrefixCount: 0 };
+function readPrefixMark(config: AgentLoopConfig, key: "sentPrefixCount" | "sanitizerSentPrefixCount"): number {
+	return config.providerRequestPrefixState?.[key] ?? sentPrefixFallback.get(config)?.[key] ?? 0;
 }
 
-/** Read the RUN-scoped pack-freeze mark (see {@link ProviderRequestPrefixState}). */
-function readSentPrefixCount(config: AgentLoopConfig): number {
-	return config.providerRequestPrefixState?.sentPrefixCount ?? readFallbackEntry(config).sentPrefixCount;
-}
-
-/** Write the RUN-scoped pack-freeze mark (see {@link ProviderRequestPrefixState}). */
-function writeSentPrefixCount(config: AgentLoopConfig, count: number): void {
-	const state: ProviderRequestPrefixState | undefined = config.providerRequestPrefixState;
-	if (state) {
-		state.sentPrefixCount = count;
-		return;
+function writePrefixMark(
+	config: AgentLoopConfig,
+	key: "sentPrefixCount" | "sanitizerSentPrefixCount",
+	count: number,
+): void {
+	if (config.providerRequestPrefixState) config.providerRequestPrefixState[key] = count;
+	else {
+		const prev = sentPrefixFallback.get(config) ?? { sentPrefixCount: 0, sanitizerSentPrefixCount: 0 };
+		sentPrefixFallback.set(config, { ...prev, [key]: count });
 	}
-	sentPrefixFallback.set(config, { ...readFallbackEntry(config), sentPrefixCount: count });
 }
 
-/** Read the SESSION-scoped sanitizer mark (see {@link ProviderRequestPrefixState}). */
-function readSanitizerSentPrefixCount(config: AgentLoopConfig): number {
-	return (
-		config.providerRequestPrefixState?.sanitizerSentPrefixCount ?? readFallbackEntry(config).sanitizerSentPrefixCount
+function advancePrefixMarks(config: AgentLoopConfig, count: number): void {
+	writePrefixMark(config, "sentPrefixCount", Math.max(readPrefixMark(config, "sentPrefixCount"), count));
+	writePrefixMark(
+		config,
+		"sanitizerSentPrefixCount",
+		Math.max(readPrefixMark(config, "sanitizerSentPrefixCount"), count),
 	);
-}
-
-/** Write the SESSION-scoped sanitizer mark (see {@link ProviderRequestPrefixState}). */
-function writeSanitizerSentPrefixCount(config: AgentLoopConfig, count: number): void {
-	const state: ProviderRequestPrefixState | undefined = config.providerRequestPrefixState;
-	if (state) {
-		state.sanitizerSentPrefixCount = count;
-		return;
-	}
-	sentPrefixFallback.set(config, { ...readFallbackEntry(config), sanitizerSentPrefixCount: count });
 }
 
 function sharedMessagePrefix(
@@ -171,12 +160,12 @@ function lowerPrefixMarksToSharedPrefix(
 	const limit = Math.min(
 		previous.length,
 		next.length,
-		Math.max(readSentPrefixCount(config), readSanitizerSentPrefixCount(config)),
+		Math.max(readPrefixMark(config, "sentPrefixCount"), readPrefixMark(config, "sanitizerSentPrefixCount")),
 	);
 	const shared = sharedMessagePrefix(previous, next, limit);
-	if (readSentPrefixCount(config) > shared) writeSentPrefixCount(config, shared);
-	if (readSanitizerSentPrefixCount(config) > shared) {
-		writeSanitizerSentPrefixCount(config, shared);
+	if (readPrefixMark(config, "sentPrefixCount") > shared) writePrefixMark(config, "sentPrefixCount", shared);
+	if (readPrefixMark(config, "sanitizerSentPrefixCount") > shared) {
+		writePrefixMark(config, "sanitizerSentPrefixCount", shared);
 		const state = config.providerRequestPrefixState;
 		if (state) state.sanitizerMemory = createToolFailureContextMemory();
 	}
@@ -519,8 +508,11 @@ async function materializeContextPlan(
 	// unchanged, so `pendingTransientRecords` is typically empty FOR THEM; the trailing pair is
 	// not typically empty while active (measured: every turn, not just content-changing ones -
 	// see `reconcileTransientRecords`'s doc comment in transient-records.ts for the numbers).
-	history?.trackDependencies?.(plan.messages);
-	if (plan.transientMessages) history?.trackDependencies?.(plan.transientMessages);
+	const trackDependency = (messages: readonly AgentMessage[]) => {
+		history?.trackDependencies?.(messages);
+	};
+	trackDependency(plan.messages);
+	if (plan.transientMessages) trackDependency(plan.transientMessages);
 	const hostTransients = adaptHostTransients(plan.transientMessages ?? []);
 	// Precedence order matters here (see TransientRecordSlot.trailing's doc comment): host
 	// transients are informational and carry no `trailing` flag, so their position among
@@ -564,7 +556,7 @@ async function materializeContextPlan(
 		plan.messages,
 	);
 	const pendingTransientRecords = reconciliation.records;
-	history?.trackDependencies?.(pendingTransientRecords);
+	trackDependency(pendingTransientRecords);
 	const nonCompactableHead = plan.nonCompactableHead ?? 0;
 	if (!Number.isInteger(nonCompactableHead) || nonCompactableHead < 0 || nonCompactableHead > plan.messages.length) {
 		throw new TypeError(
@@ -598,7 +590,7 @@ async function materializeContextPlan(
 			: undefined;
 	const compactableMessages = projected?.wire ?? (await config.convertToLlm(providerHistory.messages));
 	if (!projected) countHistoryWork(work, "providerRowsConverted", providerHistory.messages.length);
-	history?.trackDependencies?.(compactableMessages);
+	trackDependency(compactableMessages);
 	// A custom bulk converter cannot opt in to the row-local projection.
 	const headWireCount =
 		projected?.headWire ??
@@ -615,13 +607,13 @@ async function materializeContextPlan(
 	// has no safe durable identity for, appended fresh every request exactly as before this
 	// mechanism existed - see `adaptHostTransients`) form the new tail. Live request-only projections
 	// are separate: they lead compactable history and contribute to both wire boundaries below.
-	history?.trackDependencies?.(requestOnlyWireMessages);
+	trackDependency(requestOnlyWireMessages);
 	const newTransientMessages = [...pendingTransientRecords, ...hostTransients.passThrough];
 	const newTransientWireMessages = newTransientMessages.length > 0 ? await convertTail(newTransientMessages) : [];
 	// Live knowledge must remain replaceable and absent from durable history. Placing it after the
 	// fixed host head, before growing history, also keeps an unchanged projection at the same wire
 	// position on every tool-loop append. A real correction or withholding still replaces it now.
-	history?.trackDependencies?.(newTransientWireMessages);
+	trackDependency(newTransientWireMessages);
 	const compactableWireCount = compactableMessages.length;
 	const copyBorrowed =
 		projected?.borrowed &&
@@ -714,7 +706,7 @@ async function materializeContextPlan(
 			? protocolMaterialized
 			: { ...protocolMaterialized, context: budgeted.context };
 	inheritHistoryWork(work, materialized.context.messages);
-	history?.trackDependencies?.(materialized.context.messages);
+	trackDependency(materialized.context.messages);
 	const nonCompactableContext = nonCompactableProviderContext(
 		materialized.context,
 		historyWireCount + requestOnlyWireMessages.length,
@@ -810,8 +802,8 @@ export async function startPlannedAgentProviderRequestWithId(
 	}
 	let admissionAttempt = 0;
 	let stalePlanCount = 0;
-	const prefixState: ProviderRequestPrefixState =
-		baseConfig.providerRequestPrefixState ?? readFallbackEntry(baseConfig);
+	const prefixState: ProviderRequestPrefixState = baseConfig.providerRequestPrefixState ??
+		sentPrefixFallback.get(baseConfig) ?? { sentPrefixCount: 0, sanitizerSentPrefixCount: 0 };
 	if (!baseConfig.providerRequestPrefixState) sentPrefixFallback.set(baseConfig, prefixState);
 	while (true) {
 		signal?.throwIfAborted();
@@ -838,8 +830,11 @@ export async function startPlannedAgentProviderRequestWithId(
 		// appended - recomputed fresh on every iteration, so a replan that hands back a shorter
 		// `sourceContext` (compaction) is reflected immediately and a stale/larger-than-history value
 		// can never reach the sanitizer or `planContext`.
-		const sanitizerSentPrefixCount = Math.min(readSanitizerSentPrefixCount(config), sourceContext.messages.length);
-		const sentPrefixCount = Math.min(readSentPrefixCount(config), sourceContext.messages.length);
+		const sanitizerSentPrefixCount = Math.min(
+			readPrefixMark(config, "sanitizerSentPrefixCount"),
+			sourceContext.messages.length,
+		);
+		const sentPrefixCount = Math.min(readPrefixMark(config, "sentPrefixCount"), sourceContext.messages.length);
 		let activeFailureRecords: readonly ToolFailureMemoryRecord[] = [];
 		const sanitized = sanitizeToolFailureContext(
 			sourceContext.messages,
@@ -857,9 +852,10 @@ export async function startPlannedAgentProviderRequestWithId(
 		const trailingTexts = sourceContext.instructionTail
 			? []
 			: [sourceContext.trailingInstruction, ledgerView].filter((text): text is string => text !== undefined);
-		const planningSource = sourceContext;
 		if (sourceContext.committedToolReport)
 			admitCommittedReceiptSource(sourceContext.committedToolReport.receipt, sourceContext.messages);
+		const materializePlan = (targetPlan: AgentContextPlanPayload, history?: AgentContextPlan["providerHistory"]) =>
+			materializeContextPlan(sourceContext, sanitized, ledgerView, targetPlan, config, signal, history);
 		const plan = await buildContextPlan(
 			sanitized.messages,
 			sourceContext.requestOpening,
@@ -870,16 +866,9 @@ export async function startPlannedAgentProviderRequestWithId(
 			{ texts: trailingTexts },
 			async (candidate) => {
 				signal?.throwIfAborted();
-				const { materialized, projected, projectionFinal } = await materializeContextPlan(
-					planningSource,
-					sanitized,
-					ledgerView,
-					candidate,
-					config,
-					signal,
-				);
-				certifyProviderProjection(projected, projectionFinal);
-				return estimateProviderRequestTokens(materialized.context, config.model);
+				const result = await materializePlan(candidate);
+				certifyProviderProjection(result.projected, result.projectionFinal);
+				return estimateProviderRequestTokens(result.materialized.context, config.model);
 			},
 		);
 		// Checked on every admission attempt, including one later discarded as stale, so a host sees
@@ -898,15 +887,8 @@ export async function startPlannedAgentProviderRequestWithId(
 				continue;
 			}
 
-			const fresh = await materializeContextPlan(
-				sourceContext,
-				sanitized,
-				ledgerView,
-				plan,
-				config,
-				signal,
-				plan.providerHistory,
-			);
+			// Materialize the returned plan fresh at dispatch so post-measurement host refinements cannot dispatch stale payload fields.
+			const fresh = await materializePlan(plan, plan.providerHistory);
 			const { nonCompactableContext, pendingTransientRecords, transientDecisions } = fresh;
 			const historyCandidate = plan.providerHistory && {
 				model: config.model,
@@ -1056,11 +1038,7 @@ export async function startPlannedAgentProviderRequestWithId(
 			// already lowered both marks to the shared prefix (`lowerPrefixMarksToSharedPrefix`). Both marks
 			// are updated identically here - they diverge only in WHEN they get reset
 			// (see ProviderRequestPrefixState in types.ts), not in how they grow within a run/session.
-			writeSentPrefixCount(config, Math.max(readSentPrefixCount(config), sourceContext.messages.length));
-			writeSanitizerSentPrefixCount(
-				config,
-				Math.max(readSanitizerSentPrefixCount(config), sourceContext.messages.length),
-			);
+			advancePrefixMarks(config, sourceContext.messages.length);
 			requestAuth.requestGuard?.(config.model, signal);
 			plan.commit?.();
 			const lastSource = sourceContext.messages.at(-1);

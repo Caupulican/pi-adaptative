@@ -438,15 +438,6 @@ function decodeHumanInputSnapshotEntry(entry: SessionEntry): HumanInputSnapshot 
 	return decodeSnapshot(entry.data);
 }
 
-export function getHumanInputSnapshots(entries: readonly SessionEntry[]): HumanInputSnapshot[] {
-	const snapshots: HumanInputSnapshot[] = [];
-	for (const entry of entries) {
-		const snapshot = decodeHumanInputSnapshotEntry(entry);
-		if (snapshot) snapshots.push(snapshot);
-	}
-	return snapshots;
-}
-
 export interface HumanInputSnapshotEntry {
 	entryId: string;
 	snapshot: HumanInputSnapshot;
@@ -524,12 +515,6 @@ export class WorkerHumanInputProjection {
 	getRequiringDelivery(): HumanInputSnapshot[] {
 		return [...this.requiringDelivery.values()].sort((left, right) => left.updatedAt.localeCompare(right.updatedAt));
 	}
-}
-
-export function getWorkerHumanInputsRequiringDelivery(source: SessionBranchEntrySource): HumanInputSnapshot[] {
-	const projection = new WorkerHumanInputProjection();
-	projection.reset(getActiveSessionBranchEntries(source));
-	return projection.getRequiringDelivery();
 }
 
 export function getResumableHumanInputSnapshot(source: SessionBranchEntrySource): HumanInputSnapshot | undefined {

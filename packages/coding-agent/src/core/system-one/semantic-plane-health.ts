@@ -566,7 +566,3 @@ export function semanticPlaneHealthValue(health: SemanticPlaneHealth): string {
 	const count = health.unresolvedDoubts?.length ?? 0;
 	return count ? words.uncertain(value, count) : value;
 }
-
-export function semanticPlaneHealthLabel(health: SemanticPlaneHealth): string {
-	return `${SYSTEM_ONE_BAR_LABEL} ${semanticPlaneHealthValue(health)}`;
-}

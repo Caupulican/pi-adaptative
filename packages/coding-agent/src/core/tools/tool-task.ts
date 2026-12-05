@@ -2,7 +2,7 @@ import { type Static, Type } from "typebox";
 import type { BackgroundToolImageRead } from "../background-tool-images.ts";
 import type { BackgroundToolTaskRecord, BackgroundToolTaskWait } from "../background-tool-task-controller.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import type { WaitEndKind, WaitEndReason } from "../util/wait.ts";
+import type { WaitEndReason } from "../util/wait.ts";
 
 const MAX_TASK_ID_CHARS = 128;
 const MAX_LISTED_TASKS = 32;
@@ -41,19 +41,6 @@ export interface ToolTaskDependencies {
 	wait(taskId: string, signal?: AbortSignal, timeoutMs?: number): Promise<BackgroundToolTaskWait>;
 	readImage?(taskId: string, imageIndex: number): Promise<BackgroundToolImageRead>;
 	cancel(taskId: string): boolean;
-}
-
-export interface ToolTaskDetails {
-	kind: "list" | "wait" | "image" | "cancel" | "error";
-	count?: number;
-	taskId?: string;
-	status?: BackgroundToolTaskRecord["status"];
-	artifactId?: string;
-	imageIndex?: number;
-	reason?: string;
-	/** `wait` only: why the wait returned. A running task's wait ends `steered`, `aborted` or `timed_out`. */
-	waitEnd?: WaitEndKind;
-	piVerification?: NonNullable<BackgroundToolTaskRecord["piVerification"]>;
 }
 
 function validTaskId(value: string | undefined): string | undefined {

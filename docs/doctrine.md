@@ -70,7 +70,8 @@ batch's earliest index. A grid crossing requires a nonzero recent window and an 
 greater than one. Every verdict is recorded as a `gc_pack` cache decision. Without established
 positive re-prefill cost the sent prefix stays as sent. A declined batch stays as sent and is
 offered again, larger, at the next crossing; a message packed once
-stays packed while frozen. Rewrites therefore happen at most once per stride, never per turn and never
+stays packed while frozen (already-accepted packed bytes remain compacted across context-store retention
+epoch bumps while `retrievalAvailable` refreshes from current store availability). Rewrites therefore happen at most once per stride, never per turn and never
 because a run started; the long-session gate counts them against the number of crossings instead of a
 flat append share. Compaction summarizes the packed projection, and a deterministic checkpoint is
 recorded as `fallback` with its cause, never `success`.
@@ -1363,6 +1364,7 @@ Enforced by: packages/coding-agent/src/kernel/reliability/infra-degradation.ts; 
 
 | Date | Change |
 |---|---|
+| 2026-12-05 | Kept already-accepted frozen packed bytes compacted across context-store retention epoch bumps while refreshing `retrievalAvailable` from current store availability. |
 | 2026-12-03 | Consolidated live reload around cache custody, kept untrusted web output fenced through evidence storage and retrieval, and made the Brazilian Portuguese catalogue load on demand. |
 | 2026-12-03 | Added public web search and shared safe retrieval, scoped dependency linking to verified read-only mounts, and accounted for the expanded public web and worker schemas. |
 | 2026-12-03 | Added bounded parallel worker dispatch, 66 estimated schema tokens for slice scopes and dependencies, live queue and batch status, and bounded warm-up for shared provider prefixes. |

@@ -6,10 +6,9 @@ import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { formatArtifactNotice, packToolOutput } from "../context/tool-output-packer.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { utf8PrefixByBytes } from "../util/bounded-value.ts";
-import { MAX_WEB_TIMEOUT_SECONDS, PublicWebClient } from "../web/public-web-client.ts";
-import { convertWebContentDegrading } from "../web/web-content.ts";
-import { projectWebPage, SectionNotFoundError, validateWebPageOptions } from "../web/web-page.ts";
-import { extractWebPdf } from "../web/web-pdf.ts";
+import type { PublicWebClient } from "../web/public-web-client.ts";
+import type { projectWebPage as projectWebPageFn } from "../web/web-page.ts";
+import { MAX_WEBFETCH_TIMEOUT_SECONDS } from "../web/webfetch-limits.ts";
 import { createConcurrencyLimiter } from "./search-tool-runtime.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -21,7 +20,7 @@ const webFetchSchema = Type.Object({
 		Type.Number({
 			description: "Seconds",
 			exclusiveMinimum: 0,
-			maximum: MAX_WEB_TIMEOUT_SECONDS,
+			maximum: MAX_WEBFETCH_TIMEOUT_SECONDS,
 		}),
 	),
 	urls: Type.Optional(Type.Array(urlSchema, { minItems: 1, maxItems: 8 })),
@@ -58,7 +57,7 @@ export function createWebFetchToolDefinition(
 	_cwd: string,
 	options?: WebFetchOptions,
 ): ToolDefinition<typeof webFetchSchema, WebFetchToolDetails> {
-	const client = options?.client ?? new PublicWebClient();
+	let client = options?.client;
 	return markNativeParallelDispatch<ToolDefinition<typeof webFetchSchema, WebFetchToolDetails>>({
 		name: "webfetch",
 		label: "webfetch",
@@ -68,6 +67,19 @@ export function createWebFetchToolDefinition(
 		promptSnippet: "Fetch public pages/PDFs",
 		parameters: webFetchSchema,
 		async execute(toolCallId, input, signal) {
+			const [
+				{ PublicWebClient: PublicWebClientCtor },
+				{ convertWebContentDegrading },
+				{ projectWebPage, SectionNotFoundError, validateWebPageOptions },
+				{ extractWebPdf },
+			] = await Promise.all([
+				import("../web/public-web-client.ts"),
+				import("../web/web-content.ts"),
+				import("../web/web-page.ts"),
+				import("../web/web-pdf.ts"),
+			]);
+			if (!client) client = new PublicWebClientCtor();
+			const activeClient = client;
 			const { format = "markdown", timeout, outline, section, cursor, extractMain, query } = input;
 			if (!["markdown", "text", "html"].includes(format)) throw new Error("Invalid WebFetch format");
 			if ((input.url === undefined) === (input.urls === undefined)) throw new Error("Supply url or urls");
@@ -84,14 +96,14 @@ export function createWebFetchToolDefinition(
 			const maxBytes = Math.min(PAGE_BYTES, Math.floor(BATCH_BYTES / urls.length) - 1024);
 			const batchArtifacts = new Set<string>();
 			const fetchPage = async (url: string) => {
-				const result = await client.getCached(url, accept, timeout, signal, { allowPdf: true });
+				const result = await activeClient.getCached(url, accept, timeout, signal, { allowPdf: true });
 				const pdf = result.contentType === "application/pdf" ? extractWebPdf(result.rawBytes) : undefined;
 				const converted = pdf
 					? { content: pdf.content || "No supported PDF text found.", degraded: false }
 					: convertWebContentDegrading(result.text, result.contentType, format, result.url, { extractMain });
 				signal?.throwIfAborted();
 				const source = input.urls ? utf8PrefixByBytes(result.url, 512) : result.url;
-				let page: ReturnType<typeof projectWebPage> | undefined;
+				let page: ReturnType<typeof projectWebPageFn> | undefined;
 				try {
 					page =
 						navigating || Buffer.byteLength(converted.content) > maxBytes

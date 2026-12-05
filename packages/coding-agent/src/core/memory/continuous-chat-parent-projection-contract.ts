@@ -1,6 +1,5 @@
 import type { ContinuousChatRecord } from "./continuous-chat-contracts.ts";
 
-export const PARENT_INPUT_PROJECTION_REVISION = 1;
 export type ParentProjectionState = "unreviewed" | "unchanged" | "superseded" | "quarantined";
 
 export interface ParentProjectionGroup {

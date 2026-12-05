@@ -218,12 +218,25 @@ export class Markdown extends CachedTextComponent implements Component {
 		});
 	}
 
+	private getBlockquotePrefix(token: Tokens.Blockquote): { alertKind?: AlertKind; prefix: string; width: number } {
+		const alertKind = this.theme.alert ? this.alertKindOf(token) : undefined;
+		const barStyle = alertKind
+			? (text: string) => this.theme.alert!(alertKind, text)
+			: (text: string) => this.theme.quoteBorder(text);
+		const prefix = barStyle("│ ");
+		return { alertKind, prefix, width: visibleWidth(prefix) };
+	}
+
 	private renderTokenRows(tokens: readonly Token[], width: number, start = 0, end = tokens.length): string[] {
 		const wrapped: string[] = [];
 		for (let i = start; i < end; i++) {
+			const token = tokens[i]!;
 			const nextToken = tokens[i + 1];
-			for (const line of this.renderToken(tokens[i]!, width, nextToken?.type)) {
-				if (isImageLine(line)) {
+			const prewrapped =
+				(token.type === "code" && Boolean(this.theme.codeBlockSurface)) ||
+				(token.type === "blockquote" && width > this.getBlockquotePrefix(token as Tokens.Blockquote).width);
+			for (const line of this.renderToken(token, width, nextToken?.type)) {
+				if (line === "" || isImageLine(line) || (prewrapped && visibleWidth(line) <= width)) {
 					wrapped.push(line);
 					continue;
 				}
@@ -416,7 +429,11 @@ export class Markdown extends CachedTextComponent implements Component {
 			}
 
 			case "blockquote": {
-				const alertKind = this.theme.alert ? this.alertKindOf(token as Tokens.Blockquote) : undefined;
+				const {
+					alertKind,
+					prefix: quotePrefix,
+					width: quotePrefixWidth,
+				} = this.getBlockquotePrefix(token as Tokens.Blockquote);
 				const quoteStyle = alertKind
 					? (text: string) => text
 					: (text: string) => this.theme.quote(this.theme.italic(text));
@@ -429,8 +446,8 @@ export class Markdown extends CachedTextComponent implements Component {
 					return quoteStyle(lineWithReappliedStyle);
 				};
 
-				// Calculate available width for quote content (subtract border "│ " = 2 chars)
-				const quoteContentWidth = Math.max(1, width - 2);
+				// Calculate available width for quote content using actual measured border width (supports ambiguous-wide mode)
+				const quoteContentWidth = Math.max(1, width - quotePrefixWidth);
 
 				// Blockquotes contain block-level tokens (paragraph, list, code, etc.), so render
 				// children with renderToken() instead of renderInlineTokens().
@@ -441,9 +458,6 @@ export class Markdown extends CachedTextComponent implements Component {
 				};
 				const quoteTokens = alertKind ? this.withoutAlertMarker(token as Tokens.Blockquote) : token.tokens || [];
 				const renderedQuoteLines: string[] = [];
-				const barStyle = alertKind
-					? (text: string) => this.theme.alert!(alertKind, text)
-					: (text: string) => this.theme.quoteBorder(text);
 				if (alertKind)
 					renderedQuoteLines.push(this.theme.alert!(alertKind, this.theme.bold(libraryText().alert[alertKind])));
 				for (let i = 0; i < quoteTokens.length; i++) {
@@ -463,7 +477,7 @@ export class Markdown extends CachedTextComponent implements Component {
 					const styledLine = applyQuoteStyle(quoteLine);
 					const wrappedLines = wrapTextWithAnsi(styledLine, quoteContentWidth);
 					for (const wrappedLine of wrappedLines) {
-						lines.push(barStyle("│ ") + wrappedLine);
+						lines.push(quotePrefix + wrappedLine);
 					}
 				}
 				if (nextTokenType && nextTokenType !== "space") {
@@ -748,22 +762,29 @@ export class Markdown extends CachedTextComponent implements Component {
 		const maxUnbrokenWordWidth = 30;
 
 		// Calculate natural column widths (what each column needs without constraints)
+		const renderedHeaders: string[] = new Array(numCols);
+		const renderedRows: string[][] = new Array(token.rows.length);
 		const naturalWidths: number[] = [];
 		const minWordWidths: number[] = [];
 		for (let i = 0; i < numCols; i++) {
 			const headerText = this.renderInlineTokens(token.header[i].tokens || [], styleContext);
+			renderedHeaders[i] = headerText;
 			naturalWidths[i] = visibleWidth(headerText);
 			minWordWidths[i] = Math.max(1, this.getLongestWordWidth(headerText, maxUnbrokenWordWidth));
 		}
-		for (const row of token.rows) {
+		for (let rowIndex = 0; rowIndex < token.rows.length; rowIndex++) {
+			const row = token.rows[rowIndex]!;
+			const renderedRow: string[] = new Array(row.length);
 			for (let i = 0; i < row.length; i++) {
 				const cellText = this.renderInlineTokens(row[i].tokens || [], styleContext);
+				renderedRow[i] = cellText;
 				naturalWidths[i] = Math.max(naturalWidths[i] || 0, visibleWidth(cellText));
 				minWordWidths[i] = Math.max(
 					minWordWidths[i] || 1,
 					this.getLongestWordWidth(cellText, maxUnbrokenWordWidth),
 				);
 			}
+			renderedRows[rowIndex] = renderedRow;
 		}
 
 		let minColumnWidths = minWordWidths;
@@ -853,10 +874,7 @@ export class Markdown extends CachedTextComponent implements Component {
 		lines.push(border(`┌─${topBorderCells.join("─┬─")}─┐`));
 
 		// Render header with wrapping
-		const headerCellLines: string[][] = token.header.map((cell, i) => {
-			const text = this.renderInlineTokens(cell.tokens || [], styleContext);
-			return this.wrapCellText(text, columnWidths[i]);
-		});
+		const headerCellLines: string[][] = renderedHeaders.map((text, i) => this.wrapCellText(text, columnWidths[i]));
 		const headerLineCount = Math.max(...headerCellLines.map((c) => c.length));
 
 		for (let lineIdx = 0; lineIdx < headerLineCount; lineIdx++) {
@@ -872,11 +890,7 @@ export class Markdown extends CachedTextComponent implements Component {
 		lines.push(separatorLine);
 
 		// Render rows with wrapping; a row rule appears only when some cell wraps, so rows stay tellable apart.
-		const wrappedRows = token.rows.map((row) =>
-			row.map((cell, i) =>
-				this.wrapCellText(this.renderInlineTokens(cell.tokens || [], styleContext), columnWidths[i]),
-			),
-		);
+		const wrappedRows = renderedRows.map((row) => row.map((text, i) => this.wrapCellText(text, columnWidths[i])));
 		const anyWrapped = wrappedRows.some((cells) => cells.some((cell) => cell.length > 1));
 		for (let rowIndex = 0; rowIndex < wrappedRows.length; rowIndex++) {
 			const rowCellLines = wrappedRows[rowIndex];

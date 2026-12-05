@@ -858,11 +858,6 @@ function executionFloor(input: YoloBoundaryInput): YoloBoundaryDecision | undefi
 	return undefined;
 }
 
-/** Classify the first edge operation for display callers; undefined means ordinary work. */
-export function classifyEdgeOperation(input: ClassifyEdgeInput): EdgeOperation | undefined {
-	return classifyAllEdgeOperations(input)[0];
-}
-
 function classifyGh(argv: readonly string[], joined: string): EdgeOperation | undefined {
 	const group = lower(argv[1]);
 	const verb = lower(argv[2]);

@@ -17,6 +17,26 @@ import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
 /** Custom session entry recording terminal revocation of an owner-channel batch delivery. */
 export const OWNER_CHANNEL_REVOCATION_TYPE = "owner_channel_revocation";
 
+/** Custom session entry recording an accepted owner-channel batch's transition to metered billing when journal persistence fails. */
+export const OWNER_CHANNEL_METERED_TYPE = "owner_channel_metered_move";
+
+export interface OwnerChannelMeteredData {
+	readonly channel: string;
+	readonly ref: string;
+}
+
+/** Whether `entry` records a metered billing transition matching `channel` and `ref`. */
+export function isOwnerChannelMeteredEntry(
+	entry: { readonly type: string; readonly customType?: string; readonly data?: unknown },
+	channel: string,
+	ref: string,
+): boolean {
+	if (entry.type !== "custom" || entry.customType !== OWNER_CHANNEL_METERED_TYPE) return false;
+	if (entry.data === null || typeof entry.data !== "object") return false;
+	const data = entry.data as { readonly channel?: unknown; readonly ref?: unknown };
+	return data.channel === channel && data.ref === ref;
+}
+
 export interface OwnerChannelRevocationData {
 	readonly source: "host";
 	readonly channel: string;
@@ -110,6 +130,8 @@ export interface OwnerChannelDelivery {
 	 */
 	holdsForeground(ref: string): boolean;
 	isAnsweringBatch?(channel: string, ref: string): boolean;
+	/** Whether `origin` is registered for recoverable ordinary-work resume (even if reply authority ended). */
+	isOwnerChannelRecoverable?(origin: TurnOriginRecord): boolean;
 	/** Whether `channel:ref` has been explicitly revoked or its live callback now returns false. */
 	isBatchRevoked?(channel: string, ref: string): boolean;
 	/** Whether `channel:ref` has an active note on the current foreground run and remains live. */
@@ -122,9 +144,14 @@ export interface OwnerChannelDelivery {
 	hasPendingUsageResetForEntry?(entryId: string): boolean;
 	/**
 	 * Resume a recoverable ordinary-work turn for `origin` under live owner-channel supervision
-	 * (registering `origin` for remote-owner tool gates and invoking `restoreOrdinaryWorkAfterResume`).
+	 * (registering `origin` for remote-owner tool gates unless `authorityEnded` is true, and invoking
+	 * `restoreOrdinaryWorkAfterResume`).
 	 */
-	resumeRecoverableBatch?(origin: OwnerChannelOrigin, live: () => boolean): boolean;
+	resumeRecoverableBatch?(
+		origin: OwnerChannelOrigin,
+		live: () => boolean,
+		options?: { readonly authorityEnded?: boolean },
+	): boolean;
 	/**
 	 * Whether the subscription the session's model runs on has allowance: room while every usage window the account reports
 	 * is below `maxUsedPercent`. Unknown with `subscription: false` (also when this member is absent or throws) is a metered
@@ -146,6 +173,8 @@ export interface OwnerChannelDelivery {
 	isApprovalDeliveryPending?(ref: string): boolean;
 	/** Whether an owner-channel opening user message for `ref` has passed append admission and is committing to disk. */
 	hasInFlightOpeningAppend?(ref: string): boolean;
+	/** Whether `ref` was submitted in-process by this host (`submit`), distinct from crash/restart adoption. */
+	isInProcessSubmittedBatch?(ref: string): boolean;
 }
 
 /**

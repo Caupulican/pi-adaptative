@@ -4,11 +4,6 @@ export interface InstalledCli {
 	size: number;
 }
 
-export interface ReviewedCliInstallation {
-	readonly version: string;
-	readonly sha256: string;
-}
-
 export interface InstalledCliEnvironment {
 	readonly path: string;
 	readonly cwd: string;

@@ -335,32 +335,6 @@ export function createTool(toolName: ToolName, cwd: string, options?: ToolsOptio
 	}
 }
 
-export function createCodingToolDefinitions(
-	cwd: string,
-	options?: ToolsOptions,
-	platform: NodeJS.Platform = process.platform,
-): ToolDef[] {
-	const sharedOptions = withSharedFileMutationIntents(options);
-	const bashOptions: BashToolOptions = { ...options?.bash, platform };
-	return [
-		createReadToolDefinition(cwd, options?.read),
-		createBashToolDefinition(cwd, bashOptions),
-		createPythonToolDefinition(cwd, options?.python),
-		createEditToolDefinition(cwd, sharedOptions.edit),
-		createWriteToolDefinition(cwd, sharedOptions.write),
-	];
-}
-
-export function createReadOnlyToolDefinitions(cwd: string, options?: ToolsOptions): ToolDef[] {
-	return [
-		createReadToolDefinition(cwd, options?.read),
-		createGrepToolDefinition(cwd, options?.grep),
-		createFindToolDefinition(cwd, options?.find),
-		createLsToolDefinition(cwd, options?.ls),
-		createRepoReadToolDefinition(cwd, options?.repo_read),
-	];
-}
-
 export function createAllToolDefinitions(
 	cwd: string,
 	options?: ToolsOptions,
@@ -415,34 +389,4 @@ export function createReadOnlyTools(cwd: string, options?: ToolsOptions): Tool[]
 		createLsTool(cwd, options?.ls),
 		createRepoReadTool(cwd, options?.repo_read),
 	];
-}
-
-export function createAllTools(
-	cwd: string,
-	options?: ToolsOptions,
-	platform: NodeJS.Platform = process.platform,
-): Partial<Record<ToolName, Tool>> {
-	const sharedOptions = withSharedFileMutationIntents(options);
-	const bashOptions: BashToolOptions = { ...options?.bash, platform };
-	return {
-		search: createTool("search", cwd, options),
-		execute: createTool("execute", cwd, options),
-		read: createReadTool(cwd, options?.read),
-		bash: createBashTool(cwd, bashOptions),
-		python: createPythonTool(cwd, options?.python),
-		edit: createEditTool(cwd, sharedOptions.edit),
-		write: createWriteTool(cwd, sharedOptions.write),
-		grep: createGrepTool(cwd, options?.grep),
-		find: createFindTool(cwd, options?.find),
-		ls: createLsTool(cwd, options?.ls),
-		repo_read: createRepoReadTool(cwd, options?.repo_read),
-		skill_audit: createSkillAuditTool(cwd, options?.skill_audit),
-		skillify: createSkillifyTool(cwd, options?.skillify),
-		extensionify: createExtensionifyTool(cwd, options?.extensionify),
-		artifact_retrieve: createArtifactRetrieveTool(cwd, options?.artifact_retrieve),
-		decision_ledger_read: createDecisionLedgerReadTool(cwd, options?.decision_ledger_read),
-		tool_search: wrapToolDefinition(createToolSchemaSearchDefinition()),
-		webfetch: createWebFetchTool(cwd, options?.webfetch),
-		web_search: createWebSearchTool(options?.web_search),
-	};
 }

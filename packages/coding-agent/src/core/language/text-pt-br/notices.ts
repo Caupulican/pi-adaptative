@@ -48,7 +48,7 @@ const HOLD_WORDS: Readonly<Record<RetentionHold, string>> = {
 	pending_notice: "com um aviso ainda não entregue",
 	pending_approval: "com uma aprovação pendente",
 	open_plan: "sob um plano aberto",
-	receipt_outbox: "com um resultado ou cobrança ainda não recebido pela sessão principal",
+	receipt_outbox: "com um resultado ou cobrança ainda não entregue",
 	awaiting_parent: "cujo último resultado a sessão principal ainda não respondeu",
 	host_event_custody: "com eventos do host ainda em trânsito",
 	resume_basis: "a partir do qual um agente ativo retoma",

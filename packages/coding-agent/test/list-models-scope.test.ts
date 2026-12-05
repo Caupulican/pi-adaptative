@@ -1,0 +1,172 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { parseArgs } from "../src/cli/args.ts";
+import { listModels } from "../src/cli/list-models.ts";
+import { configFile } from "../src/core/agent-paths.ts";
+import { type AgentSessionServices, createAgentSessionServices } from "../src/core/agent-session-services.ts";
+import { AuthStorage } from "../src/core/auth-storage.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
+import { canUseFastListModelsPath, prepareFastListModelsRegistry } from "../src/main.ts";
+
+const BEDROCK_VERIFIED_MODEL = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
+const BEDROCK_UNVERIFIED_MODEL = "amazon.nova-lite-v1:0";
+
+const BEDROCK_ENV_KEYS = [
+	"AWS_BEARER_TOKEN_BEDROCK",
+	"AWS_ACCESS_KEY_ID",
+	"AWS_SECRET_ACCESS_KEY",
+	"AWS_SESSION_TOKEN",
+	"AWS_PROFILE",
+	"AWS_REGION",
+	"AWS_BEDROCK_SKIP_AUTH",
+	"AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+] as const;
+
+async function withIsolatedAwsEnv<T>(
+	overrides: Partial<Record<(typeof BEDROCK_ENV_KEYS)[number], string>>,
+	fn: () => Promise<T>,
+): Promise<T> {
+	const saved: Record<string, string | undefined> = {};
+	for (const key of BEDROCK_ENV_KEYS) {
+		saved[key] = process.env[key];
+		const value = overrides[key];
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+	try {
+		return await fn();
+	} finally {
+		for (const key of BEDROCK_ENV_KEYS) {
+			if (saved[key] === undefined) delete process.env[key];
+			else process.env[key] = saved[key];
+		}
+	}
+}
+
+async function captureListModelsOutput(
+	modelRegistry: Parameters<typeof listModels>[0],
+	searchPattern?: string,
+): Promise<string> {
+	const lines: string[] = [];
+	const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+		lines.push(args.map(String).join(" "));
+	});
+	try {
+		await listModels(modelRegistry, searchPattern);
+	} finally {
+		logSpy.mockRestore();
+	}
+	return lines.join("\n");
+}
+
+it("gates fast --list-models shortcut off when explicit -e paths or factories are provided", () => {
+	expect(canUseFastListModelsPath(parseArgs(["--list-models", "--no-extensions"]), [])).toBe(true);
+	expect(
+		canUseFastListModelsPath(parseArgs(["--list-models", "--no-extensions", "-e", "./ext.js"]), ["/abs/ext.js"]),
+	).toBe(false);
+	expect(canUseFastListModelsPath(parseArgs(["--list-models"]), [])).toBe(false);
+	expect(canUseFastListModelsPath(parseArgs(["--list-models", "--no-extensions"]), [], [() => {}])).toBe(false);
+});
+
+it("keeps explicit -e extension providers available when --no-extensions disables discovery", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-list-models-explicit-ext-"));
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	const discoveredPath = join(agentDir, "extensions", "discovered-provider.js");
+	const explicitPath = join(agentDir, "explicit-provider.js");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(join(agentDir, "extensions"), { recursive: true });
+	writeFileSync(
+		discoveredPath,
+		`export default function (pi) {
+ pi.registerProvider('list-models-discovered-provider', {
+  baseUrl:'https://zero-io.invalid',apiKey:'fixture',api:'list-models-test-api',
+  models:[{id:'discovered-witness',name:'Discovered',reasoning:false,input:['text'],contextWindow:32000,maxTokens:1024,cost:{input:0,output:0,cacheRead:0,cacheWrite:0}}],
+  streamSimple(){throw new Error('Must not invoke inference');}
+ });
+}`,
+	);
+	writeFileSync(
+		explicitPath,
+		`export default function (pi) {
+ pi.registerProvider('list-models-explicit-provider', {
+  baseUrl:'https://zero-io.invalid',apiKey:'fixture',api:'list-models-test-api',
+  models:[{id:'explicit-witness',name:'Explicit',reasoning:false,input:['text'],contextWindow:32000,maxTokens:1024,cost:{input:0,output:0,cacheRead:0,cacheWrite:0}}],
+  streamSimple(){throw new Error('Must not invoke inference');}
+ });
+}`,
+	);
+
+	let services: AgentSessionServices | undefined;
+	try {
+		services = await createAgentSessionServices({
+			cwd,
+			agentDir,
+			resourceLoaderOptions: {
+				noExtensions: true,
+				additionalExtensionPaths: [explicitPath],
+			},
+		});
+		const output = await captureListModelsOutput(services.modelRegistry);
+		expect(output).toContain("list-models-explicit-provider");
+		expect(output).toContain("explicit-witness");
+		expect(output).not.toContain("list-models-discovered-provider");
+		expect(output).not.toContain("discovered-witness");
+	} finally {
+		services?.modelRegistry.unregisterProvider("list-models-explicit-provider");
+		services?.modelRegistry.unregisterProvider("list-models-discovered-provider");
+		await services?.resourceLoader.dispose?.();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("applies absent and saved Bedrock allowlists on the fast --list-models preparation path", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-list-models-bedrock-scope-"));
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(agentDir, { recursive: true });
+
+	try {
+		await withIsolatedAwsEnv({ AWS_BEARER_TOKEN_BEDROCK: "test-bedrock-token" }, async () => {
+			const authStorage = AuthStorage.create(configFile(agentDir, "auth.json"));
+
+			// Absent Bedrock scope -> empty Bedrock allowlist even with AWS credentials present
+			const absentSettings = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const absentRegistry = await prepareFastListModelsRegistry({
+				authStorage,
+				settingsManager: absentSettings,
+				agentDir,
+			});
+			const absentOutput = await captureListModelsOutput(absentRegistry, "amazon-bedrock");
+			expect(absentOutput).not.toContain(BEDROCK_VERIFIED_MODEL);
+			expect(absentOutput).not.toContain(BEDROCK_UNVERIFIED_MODEL);
+
+			// Saved Bedrock scope -> lists only the verified Bedrock model subset
+			writeFileSync(
+				configFile(agentDir, "settings.json"),
+				JSON.stringify({
+					bedrock: {
+						region: "us-east-1",
+						modelIds: [BEDROCK_VERIFIED_MODEL],
+						verifiedAt: "2026-01-01T00:00:00.000Z",
+						verification: "runtime",
+					},
+				}),
+			);
+			const savedSettings = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const savedRegistry = await prepareFastListModelsRegistry({
+				authStorage,
+				settingsManager: savedSettings,
+				agentDir,
+			});
+			const savedOutput = await captureListModelsOutput(savedRegistry, "amazon-bedrock");
+			expect(savedOutput).toContain(BEDROCK_VERIFIED_MODEL);
+			expect(savedOutput).not.toContain(BEDROCK_UNVERIFIED_MODEL);
+		});
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

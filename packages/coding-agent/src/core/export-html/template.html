@@ -34,9 +34,10 @@
       <div id="header-container"></div>
       <div id="messages"></div>
     </main>
-    <div id="image-modal" class="image-modal">
-      <img id="modal-image" src="" alt="">
-    </div>
+  </div>
+  <div id="image-modal" class="image-modal" role="dialog" aria-modal="true" aria-label="Image preview" tabindex="-1" hidden>
+    <button type="button" id="modal-close" class="modal-close" aria-label="Close image preview">✕</button>
+    <img id="modal-image" src="" alt="">
   </div>
 
   <script id="session-data" type="application/json">{{SESSION_DATA}}</script>

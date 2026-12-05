@@ -1,0 +1,274 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { TUI } from "@caupulican/pi-tui";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-team-store.ts";
+import { KeybindingsManager } from "../src/core/keybindings.ts";
+import {
+	BotTeamChatController,
+	type BotTeamChatHost,
+	captureEditorDraft,
+	restoreEditorDraft,
+} from "../src/modes/interactive/bot-team-chat-controller.ts";
+import { CustomEditor } from "../src/modes/interactive/components/custom-editor.ts";
+import { type EditorSubmitHost, EditorSubmitRouter } from "../src/modes/interactive/editor-submit-router.ts";
+import type { QueuedMessageController } from "../src/modes/interactive/queued-message-controller.ts";
+import type { SlashCommandController } from "../src/modes/interactive/slash-command-controller.ts";
+import { initTheme } from "../src/presentation/theme/theme.ts";
+import { getEditorTheme } from "../src/presentation/theme-model.ts";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		rmSync(tempDirs.pop()!, { recursive: true, force: true });
+	}
+});
+
+function setupHarness(
+	overrides: Partial<Pick<BotTeamChatHost, "renderRootConversation">> & {
+		sendBot?: () => Promise<{ delivered: boolean; incarnation: number }>;
+	} = {},
+) {
+	initTheme("dark");
+	const dir = mkdtempSync(join(tmpdir(), "pi-chat-draft-"));
+	tempDirs.push(dir);
+	const store = new PersistentBotTeamStore(dir);
+	store.upsertBot({ agentId: "bot-a" });
+	store.upsertBot({ agentId: "bot-b" });
+	const keybindings = KeybindingsManager.create(dir);
+	const tui = { requestRender: vi.fn() } as unknown as TUI;
+	const editor = new CustomEditor(tui, getEditorTheme(), keybindings);
+
+	const controller = new BotTeamChatController({
+		ui: tui,
+		getSessionPort: () =>
+			({
+				listPersistentBots: () =>
+					store.listBots().map((bot) => ({
+						...bot,
+						modelRef: `${bot.provider}/${bot.modelId}`,
+						state: bot.retired ? ("retired" as const) : ("idle" as const),
+						teamIds: [],
+						persistent: true,
+						controllable: true,
+					})),
+				listPersistentTeams: () => store.listTeams(),
+				getPersistentTeam: (id: string) => store.getTeam(id),
+				upsertPersistentTeam: (input: Parameters<PersistentBotTeamStore["upsertTeam"]>[0]) =>
+					store.upsertTeam(input),
+				deletePersistentTeam: (id: string) => store.deleteTeam(id),
+				readBotChatMessages: () => [],
+				readTeamChatMessages: () => [],
+				subscribeBotTeamUpdates: () => () => {},
+				getBotTeamStore: () => store,
+				sendOperatorMessageToBot: overrides.sendBot ?? vi.fn(async () => ({ delivered: true, incarnation: 1 })),
+				sendOperatorMessageToTeam: vi.fn(async () => ({ deliveries: [] })),
+			}) as never,
+		renderRootConversation: overrides.renderRootConversation ?? (async () => {}),
+		appendRenderedMessageToTarget() {},
+		showStatus() {},
+		showWarning() {},
+		showError() {},
+		promptForEdit: async () => undefined,
+		openSelectorModal() {},
+		getEditorDraft: () => captureEditorDraft(editor),
+		setEditorDraft: (draft) => restoreEditorDraft(editor, draft),
+	});
+
+	return { store, editor, controller };
+}
+
+describe("BotTeamChatController per-target draft preservation (M7)", () => {
+	it("preserves large compressed pastes, pasted ranges, and per-target undo history without leaking undo across targets", async () => {
+		const { editor, controller } = setupHarness();
+
+		// Large paste (>10 lines) collapses inside getText() as [paste #1 +N lines] and records pasted provenance.
+		const largePaste = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`).join("\n");
+		editor.pasteText(largePaste);
+		editor.insertTextAtCursor(" tail");
+		expect(editor.getText()).toContain("[paste #1");
+		const expectedRootText = `${largePaste} tail`;
+		expect(editor.getExpandedText()).toBe(expectedRootText);
+		expect(editor.getPastedRanges()).toEqual([{ start: 0, end: largePaste.length }]);
+
+		// Switch to bot-a: editor clears and Undo must NOT resurrect Root's draft inside bot-a.
+		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
+		expect(editor.getExpandedText()).toBe("");
+		editor.handleInput("\x1f");
+		expect(editor.getExpandedText()).toBe("");
+
+		// Small paste + edit in bot-a stays isolated to bot-a.
+		editor.pasteText("tiny");
+		editor.insertTextAtCursor(" check");
+		expect(editor.getPastedRanges()).toEqual([{ start: 0, end: 4 }]);
+
+		// Switching back to Root restores full expanded large paste, pasted ranges, AND Root's own undo stack.
+		await controller.switchTarget({ kind: "root" });
+		expect(editor.getExpandedText()).toBe(expectedRootText);
+		expect(editor.getPastedRanges()).toEqual([{ start: 0, end: largePaste.length }]);
+		editor.handleInput("\x1f");
+		expect(editor.getExpandedText()).not.toBe(expectedRootText);
+
+		// Switching back to bot-a keeps bot-a's draft and pasted ranges intact.
+		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
+		expect(editor.getExpandedText()).toBe("tiny check");
+		expect(editor.getPastedRanges()).toEqual([{ start: 0, end: 4 }]);
+	});
+
+	it("preserves a saved Root draft across an addressed @root return and subsequent ordinary switches", async () => {
+		const { editor, controller } = setupHarness();
+
+		editor.setText("unsent root work");
+		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
+		expect(editor.getText()).toBe("");
+
+		// User sends an @root message from bot-a: switches to Root with preserveDraft: false so caller can submit & clear.
+		editor.setText("@root deploy check");
+		const consumed = await controller.tryInterceptSubmission("@root deploy check");
+		expect(consumed).toBe(false);
+		expect(controller.getActiveTarget()).toEqual({ kind: "root" });
+
+		// InteractiveMode submits the @root prompt and clears the editor afterwards.
+		editor.setText("");
+
+		// Switching away from Root while editor is still untouched after @root must NOT delete the earlier saved Root draft.
+		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
+		expect(editor.getText()).toBe("");
+
+		// Returning normally to Root restores the saved draft.
+		await controller.switchTarget({ kind: "root" });
+		expect(editor.getExpandedText()).toBe("unsent root work");
+
+		// If the user explicitly edits Root after an @root return, the new draft supersedes the old one.
+		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
+		editor.setText("@root second check");
+		await controller.tryInterceptSubmission("@root second check");
+		editor.setText("replacement root work");
+		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
+		await controller.switchTarget({ kind: "root" });
+		expect(editor.getExpandedText()).toBe("replacement root work");
+	});
+
+	it("clones undoStack on capture/restore and preserves mid-switch edits and pastes made during a delayed Root history load", async () => {
+		let blockNextRootRender = true;
+		let resolveRootHistory: (() => void) | undefined;
+		const { editor, controller } = setupHarness({
+			renderRootConversation: async () => {
+				if (!blockNextRootRender) return;
+				blockNextRootRender = false;
+				await new Promise<void>((resolve) => {
+					resolveRootHistory = resolve;
+				});
+			},
+		});
+
+		// Verify undoStack snapshot isolation (mutating live editor does not mutate a captured draft's undoState).
+		editor.setText("root base");
+		const snapshot = captureEditorDraft(editor);
+		editor.insertTextAtCursor(" extra");
+		const snapshotAfterExtra = captureEditorDraft(editor);
+		expect((snapshot.undoState as { length: number }).length).toBeLessThan(
+			(snapshotAfterExtra.undoState as { length: number }).length,
+		);
+		editor.setText("root base");
+
+		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
+		editor.setText("bot unsent");
+
+		// Start async switch back to Root; custody swaps synchronously before renderRootConversation resolves.
+		const switchPromise = controller.switchTarget({ kind: "root" });
+		expect(controller.getActiveTarget()).toEqual({ kind: "root" });
+		expect(editor.getExpandedText()).toBe("root base");
+
+		// User edits and pastes into Root BEFORE delayed history render finishes.
+		editor.insertTextAtCursor(" ");
+		editor.pasteText("pasted-token");
+		editor.insertTextAtCursor(" done");
+		const midSwitchText = editor.getExpandedText();
+		expect(midSwitchText).toBe("root base pasted-token done");
+
+		// Pressing Enter while history is pending routes to Root (not bot-a).
+		await expect(controller.tryInterceptSubmission(midSwitchText)).resolves.toBe(false);
+
+		await vi.waitFor(() => expect(resolveRootHistory).toBeTypeOf("function"));
+		resolveRootHistory?.();
+		await switchPromise;
+
+		// Resolving history MUST NOT discard or overwrite edits/pastes made during the await.
+		expect(editor.getExpandedText()).toBe("root base pasted-token done");
+		expect(editor.getPastedRanges()).toEqual([{ start: "root base ".length, end: "root base pasted-token".length }]);
+
+		// Switching away and back preserves both targets' buffers independently.
+		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
+		expect(editor.getExpandedText()).toBe("bot unsent");
+		await controller.switchTarget({ kind: "root" });
+		expect(editor.getExpandedText()).toBe("root base pasted-token done");
+	});
+
+	it("does not overwrite restored Root draft or post-switch edits when a deferred bot send completes (M5)", async () => {
+		let resolveBotSend!: (value: { delivered: boolean; incarnation: number }) => void;
+		const { editor, controller } = setupHarness({
+			sendBot: () =>
+				new Promise((resolve) => {
+					resolveBotSend = resolve;
+				}),
+		});
+		const router = new EditorSubmitRouter(
+			{ botTeamChat: controller, editor } as unknown as EditorSubmitHost,
+			{} as SlashCommandController,
+			{ hasQueuedMessages: () => false } as unknown as QueuedMessageController,
+		);
+
+		editor.setText("root unsent");
+		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
+
+		// Simulate Editor Enter clearing the originating buffer before router.route runs, then start deferred bot send.
+		editor.setText("");
+		const routePromise = router.route("ping bot");
+		await vi.waitFor(() => expect(resolveBotSend).toBeTypeOf("function"));
+
+		// Switch back to Root while the bot send is still pending, then edit & paste into Root.
+		await controller.switchTarget({ kind: "root" });
+		expect(editor.getExpandedText()).toBe("root unsent");
+		editor.insertTextAtCursor(" ");
+		editor.pasteText("after-switch");
+		const expectedText = "root unsent after-switch";
+
+		// Resolving the deferred bot send must NOT clear or overwrite Root's restored draft + post-switch paste.
+		resolveBotSend({ delivered: true, incarnation: 1 });
+		await routePromise;
+		expect(editor.getExpandedText()).toBe(expectedText);
+		expect(editor.getPastedRanges()).toEqual([{ start: "root unsent ".length, end: expectedText.length }]);
+	});
+
+	it("scopes draft custody to persistent chat incarnation so recreated team handles start empty (M6)", async () => {
+		const { store, editor, controller } = setupHarness();
+		store.upsertTeam({ teamId: "squad", memberAgentIds: ["bot-a"] });
+
+		// Leave unsent text + paste in squad incarnation #1 and switch back to Root.
+		await controller.switchTarget({ kind: "team", teamId: "squad" });
+		editor.setText("old team draft");
+		await controller.switchTarget({ kind: "root" });
+
+		// Live same-incarnation switch still restores the saved team draft.
+		await controller.switchTarget({ kind: "team", teamId: "squad" });
+		expect(editor.getExpandedText()).toBe("old team draft");
+		await controller.switchTarget({ kind: "root" });
+
+		// Delete squad and recreate it under the same handle with new members.
+		await controller.handleTeamCommand("/team delete squad");
+		store.upsertTeam({ teamId: "squad", memberAgentIds: ["bot-b"] });
+
+		// Recreated team starts empty instead of restoring incarnation #1's stale draft.
+		await controller.switchTarget({ kind: "team", teamId: "squad" });
+		expect(editor.getExpandedText()).toBe("");
+
+		// New incarnation preserves its own draft normally.
+		editor.setText("new team draft");
+		await controller.switchTarget({ kind: "root" });
+		await controller.switchTarget({ kind: "team", teamId: "squad" });
+		expect(editor.getExpandedText()).toBe("new team draft");
+	});
+});

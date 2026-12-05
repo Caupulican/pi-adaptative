@@ -1,8 +1,6 @@
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { ACTIVE_WORKER_ATTEMPT_STATUSES, isManagedWorkerAttempt } from "./worker-lane-projection.ts";
 
-/** Above this, two instruction texts are the same task; the second dispatch is absorbed, not started. */
-export const DUPLICATE_WORKER_TASK_THRESHOLD = 0.9;
 /** Above this, the second lane starts but the reply names the similar one so the parent can cancel a copy. */
 export const SIMILAR_WORKER_TASK_THRESHOLD = 0.6;
 

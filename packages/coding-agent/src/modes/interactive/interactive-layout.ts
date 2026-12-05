@@ -837,6 +837,7 @@ export class InteractiveLayout {
 			conversationTitle: () => port.getConversationTitle?.() ?? interfaceText().panes.conversation,
 			switchChatChip: () => port.getSwitchChatChip?.(),
 			chatRoster: () => this.rosterProjection?.read(),
+			autoFoldEmptyChats: true,
 			branch: () => port.footerDataProvider.getGitBranch(),
 			contextView: () => port.getSession().getSelfCompactionView(),
 			quotaWindows: () => this.readActiveQuotaWindows(),

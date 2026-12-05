@@ -2,7 +2,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import type { Api, Model } from "@caupulican/pi-ai";
+import { type Api, getModels, type Model } from "@caupulican/pi-ai";
+import { type OAuthProviderInterface, registerOAuthProvider, unregisterOAuthProviders } from "@caupulican/pi-ai/oauth";
 import { providerResponseAccountFor } from "@caupulican/pi-ai/stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
@@ -648,4 +649,266 @@ describe("account checks keep the resolved request model and authority", () => {
 			expect(catalog.hasListing(model.provider)).toBe(model.provider === codex.provider);
 		},
 	);
+});
+
+it("resyncs restored reload snapshots when OAuth credentials changed during an async reload", async () => {
+	const providerId = "synthetic-oauth-rollback";
+	const authStorage = AuthStorage.inMemory();
+	authStorage.set(providerId, {
+		type: "oauth",
+		access: "acct-a",
+		refresh: "refresh-a",
+		expires: Date.now() + 60_000,
+	});
+	const registry = ModelRegistry.inMemory(authStorage);
+	registry.registerProvider(providerId, {
+		baseUrl: "https://default.invalid/v1",
+		api: "openai-completions",
+		models: [
+			{
+				id: "rollback-model",
+				name: "Rollback Model",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 8192,
+				maxTokens: 1024,
+			},
+		],
+		oauth: {
+			name: "Synthetic Rollback Provider",
+			login: async () => {
+				throw new Error("unused");
+			},
+			refreshToken: async (cred) => cred,
+			getApiKey: (cred) => cred.access,
+			modifyModels: (models, cred) =>
+				models.map((m) =>
+					m.provider === providerId
+						? { ...m, baseUrl: `https://${cred.access}.invalid/v1`, headers: { "x-account": cred.access } }
+						: m,
+				),
+		},
+	});
+	try {
+		expect(registry.find(providerId, "rollback-model")?.baseUrl).toBe("https://acct-a.invalid/v1");
+
+		const snapshot = registry.createReloadSnapshot();
+		authStorage.set(providerId, {
+			type: "oauth",
+			access: "acct-b",
+			refresh: "refresh-b",
+			expires: Date.now() + 60_000,
+		});
+		registry.restoreReloadSnapshot(snapshot);
+
+		const displayed = registry.find(providerId, "rollback-model");
+		expect(displayed?.baseUrl).toBe("https://acct-b.invalid/v1");
+		expect(displayed?.headers).toEqual({ "x-account": "acct-b" });
+
+		const resolved = await registry.getApiKeyAndHeaders(displayed!);
+		expect(resolved.ok).toBe(true);
+		if (resolved.ok) {
+			expect(resolved.apiKey).toBe("acct-b");
+			expect(resolved.model.baseUrl).toBe("https://acct-b.invalid/v1");
+			expect(resolved.headers?.["x-account"]).toBe("acct-b");
+		}
+	} finally {
+		registry.unregisterProvider(providerId);
+	}
+});
+
+it("isolates mutable model objects returned by find and getAll across registries and refreshes", async () => {
+	const r1 = ModelRegistry.inMemory(AuthStorage.inMemory());
+	const r2 = ModelRegistry.inMemory(AuthStorage.inMemory());
+	const target = r1.getAll()[0]!;
+	const originalCostInput = target.cost.input;
+	const originalInputLen = target.input.length;
+
+	const fromFind = r1.find(target.provider, target.id)!;
+	expect(fromFind).toBe(target);
+	fromFind.cost.input = 9999;
+	fromFind.input.push("image");
+	target.cost.output = 8888;
+
+	expect(r2.find(target.provider, target.id)?.cost.input).toBe(originalCostInput);
+	expect(r2.find(target.provider, target.id)?.input).toHaveLength(originalInputLen);
+	expect(r2.getAll().find((m) => m.provider === target.provider && m.id === target.id)?.cost.output).not.toBe(8888);
+	expect(getModels(target.provider as never).find((m) => m.id === target.id)?.cost.input).toBe(originalCostInput);
+
+	r1.refresh();
+	expect(r1.find(target.provider, target.id)?.cost.input).toBe(originalCostInput);
+	expect(r1.find(target.provider, target.id)?.input).toHaveLength(originalInputLen);
+
+	r1.authStorage.setRuntimeApiKey(target.provider, "synthetic-l3-key");
+	const auth = await r1.getApiKeyAndHeaders(fromFind);
+	expect(auth).toMatchObject({
+		ok: true,
+		apiKey: "synthetic-l3-key",
+		model: { provider: target.provider, id: target.id, cost: { input: originalCostInput } },
+	});
+});
+
+it("recomputes OAuth-modified models on restoreReloadSnapshot when a global OAuth provider is replaced with equal credentials", async () => {
+	const sourceV1 = "test-m3-oauth-v1";
+	const sourceV2 = "test-m3-oauth-v2";
+	const cred = { refresh: "r-m3", access: "a-m3", expires: Date.now() + 60_000 };
+	registerOAuthProvider(
+		{
+			id: "openrouter",
+			name: "OpenRouter V1",
+			login: async () => cred,
+			refreshToken: async (c) => c,
+			getApiKey: (c) => `v1:${c.access}`,
+			modifyModels: (models) =>
+				models.map((m) =>
+					m.provider === "openrouter"
+						? { ...m, baseUrl: "https://v1.openrouter.example/v1", headers: { ...m.headers, "x-route": "v1" } }
+						: m,
+				),
+		},
+		sourceV1,
+	);
+	try {
+		const auth = AuthStorage.inMemory();
+		auth.set("openrouter", { type: "oauth", ...cred });
+		const registry = ModelRegistry.inMemory(auth);
+		const sample = registry.getAll().find((m) => m.provider === "openrouter")!;
+		expect(sample.baseUrl).toBe("https://v1.openrouter.example/v1");
+		expect(sample.headers).toMatchObject({ "x-route": "v1" });
+
+		const snapshot = registry.createReloadSnapshot();
+
+		registerOAuthProvider(
+			{
+				id: "openrouter",
+				name: "OpenRouter V2",
+				login: async () => cred,
+				refreshToken: async (c) => c,
+				getApiKey: (c) => `v2:${c.access}`,
+				modifyModels: (models) =>
+					models.map((m) =>
+						m.provider === "openrouter"
+							? { ...m, baseUrl: "https://v2.openrouter.example/v1", headers: { ...m.headers, "x-route": "v2" } }
+							: m,
+					),
+			},
+			sourceV2,
+		);
+
+		registry.restoreReloadSnapshot(snapshot);
+
+		const restored = registry.find("openrouter", sample.id)!;
+		expect(restored.baseUrl).toBe("https://v2.openrouter.example/v1");
+		expect(restored.headers).toMatchObject({ "x-route": "v2" });
+
+		const resolved = await registry.getApiKeyAndHeaders(restored);
+		expect(resolved).toMatchObject({
+			ok: true,
+			apiKey: `v2:${cred.access}`,
+			model: {
+				provider: "openrouter",
+				id: sample.id,
+				baseUrl: "https://v2.openrouter.example/v1",
+			},
+			headers: { "x-route": "v2" },
+		});
+	} finally {
+		unregisterOAuthProviders(sourceV1);
+		unregisterOAuthProviders(sourceV2);
+	}
+});
+
+it("invalidates live catalog and request auth when modifyModels is replaced on the same registered OAuth provider object", async () => {
+	const source = "test-m3-same-ref";
+	const cred = { refresh: "r-same", access: "a-same", expires: Date.now() + 60_000 };
+	const sharedProvider: OAuthProviderInterface = {
+		id: "openrouter",
+		name: "OpenRouter Mutable",
+		login: async () => cred,
+		refreshToken: async (c) => c,
+		getApiKey: (c) => c.access,
+		modifyModels: (models) =>
+			models.map((m) =>
+				m.provider === "openrouter"
+					? { ...m, baseUrl: "https://same-v1.openrouter.example/v1", headers: { ...m.headers, "x-same": "v1" } }
+					: m,
+			),
+	};
+	registerOAuthProvider(sharedProvider, source);
+	try {
+		const auth = AuthStorage.inMemory();
+		auth.set("openrouter", { type: "oauth", ...cred });
+		const registry = ModelRegistry.inMemory(auth);
+		const sample = registry.getAll().find((m) => m.provider === "openrouter")!;
+		expect(registry.find("openrouter", sample.id)?.baseUrl).toBe("https://same-v1.openrouter.example/v1");
+
+		const snapshot = registry.createReloadSnapshot();
+
+		sharedProvider.modifyModels = (models) =>
+			models.map((m) =>
+				m.provider === "openrouter"
+					? { ...m, baseUrl: "https://same-v2.openrouter.example/v1", headers: { ...m.headers, "x-same": "v2" } }
+					: m,
+			);
+		registerOAuthProvider(sharedProvider, source);
+
+		const liveUpdated = registry.find("openrouter", sample.id)!;
+		expect(liveUpdated.baseUrl).toBe("https://same-v2.openrouter.example/v1");
+		expect(liveUpdated.headers).toMatchObject({ "x-same": "v2" });
+
+		const liveAuth = await registry.getApiKeyAndHeaders(sample);
+		expect(liveAuth).toMatchObject({
+			ok: true,
+			apiKey: cred.access,
+			model: { provider: "openrouter", id: sample.id, baseUrl: "https://same-v2.openrouter.example/v1" },
+			headers: { "x-same": "v2" },
+		});
+
+		registry.restoreReloadSnapshot(snapshot);
+		const restored = registry.find("openrouter", sample.id)!;
+		expect(restored.baseUrl).toBe("https://same-v2.openrouter.example/v1");
+		expect(restored.headers).toMatchObject({ "x-same": "v2" });
+	} finally {
+		unregisterOAuthProviders(source);
+	}
+});
+
+it("keeps provider catalog generations monotonic across nonempty -> empty -> nonempty transitions", async () => {
+	const source = "test-m4-monotonic-gen";
+	const cred = { refresh: "r-m4", access: "a-m4", expires: Date.now() + 60_000 };
+	const sharedProvider: OAuthProviderInterface = {
+		id: "openrouter",
+		name: "OpenRouter Generation",
+		login: async () => cred,
+		refreshToken: async (c) => c,
+		getApiKey: (c) => c.access,
+		modifyModels: (models) =>
+			models.map((m) => (m.provider === "openrouter" ? { ...m, baseUrl: "https://gen1.openrouter.example/v1" } : m)),
+	};
+	registerOAuthProvider(sharedProvider, source);
+	try {
+		const auth = AuthStorage.inMemory();
+		auth.set("openrouter", { type: "oauth", ...cred });
+		const registry = ModelRegistry.inMemory(auth);
+		const sample = registry.getAll().find((m) => m.provider === "openrouter")!;
+
+		const guardAuth = await registry.getApiKeyAndHeaders(sample);
+		expect(guardAuth.ok).toBe(true);
+		if (!guardAuth.ok) throw new Error("expected ok auth");
+		const staleGuard = guardAuth.requestGuard!;
+		expect(() => staleGuard(sample, undefined)).not.toThrow();
+
+		sharedProvider.modifyModels = () => [];
+		expect(registry.getAll()).toHaveLength(0);
+		expect(() => staleGuard(sample, undefined)).toThrow(/Model or credentials changed/);
+
+		sharedProvider.modifyModels = (models) =>
+			models.map((m) => (m.provider === "openrouter" ? { ...m, baseUrl: "https://gen3.openrouter.example/v1" } : m));
+		const restored = registry.find("openrouter", sample.id)!;
+		expect(restored.baseUrl).toBe("https://gen3.openrouter.example/v1");
+		expect(() => staleGuard(sample, undefined)).toThrow(/Model or credentials changed/);
+	} finally {
+		unregisterOAuthProviders(source);
+	}
 });

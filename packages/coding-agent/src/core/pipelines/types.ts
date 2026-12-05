@@ -114,17 +114,6 @@ export interface AssembledStageContext {
 export const PIPELINE_RUN_CUSTOM_TYPE = "pipeline_run";
 export const PIPELINE_CONTEXT_MARKER = "<pipeline_context";
 
-export function isPipelineForm(value: unknown): value is PipelineForm {
-	return (
-		value === "pipeline" ||
-		value === "umbrella" ||
-		value === "record-library" ||
-		value === "knowledge-bundle" ||
-		value === "context-map" ||
-		value === "system-map"
-	);
-}
-
 export function isPipelineRun(value: unknown): value is PipelineRun {
 	if (typeof value !== "object" || value === null) return false;
 	const record = value as Record<string, unknown>;

@@ -18,13 +18,10 @@ import { createRequire } from "module";
 import * as path from "path";
 import { fileURLToPath } from "url";
 
-const require = createRequire(import.meta.url);
-const fs = require("fs") as typeof import("fs");
-
 // Re-export types from the main package
 export type { PhotonImage as PhotonImageType } from "@silvia-odwyer/photon-node";
 
-type ReadFileSync = typeof fs.readFileSync;
+type ReadFileSync = typeof import("fs").readFileSync;
 
 const WASM_FILENAME = "photon_rs_bg.wasm";
 
@@ -52,6 +49,7 @@ function getFallbackWasmPaths(): string[] {
 }
 
 function patchPhotonWasmRead(): () => void {
+	const fs = createRequire(import.meta.url)("fs") as typeof import("fs");
 	const originalReadFileSync: ReadFileSync = fs.readFileSync.bind(fs);
 	const fallbackPaths = getFallbackWasmPaths();
 	const mutableFs = fs as { readFileSync: ReadFileSync };

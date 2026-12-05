@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+### Improved
+
+- Sped up CLI startup, model registry initialization, session listing and history paging, and syntax-highlighted terminal and HTML export rendering (including standalone releases).
+- Clarified interactive interface copy to remove internal technical jargon, added localized English and Brazilian Portuguese empty-search and scroll-boundary hints, and improved keyboard navigation, focus containment, and non-overlapping mobile copy controls in exported HTML transcripts.
+
+### Fixed
+
+- Preserved unsent chat drafts (including large pastes and per-chat undo history) safely across root, bot, and team chat switches, async history loads, deferred submissions, and deleted-then-recreated team handles.
+- Fixed standalone syntax-highlighting grammar loading, session picker root isolation and bounded cache eviction across overlapping or deleting pickers, confirmed usage-reset settlement across loader dismissals and superseded lookups, bot stop-drain ordering, and owner-channel and usage-reset recovery across restarts.
+
 ## [0.105.17] - 2026-12-05
 
 ### Fixed

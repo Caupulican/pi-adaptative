@@ -640,8 +640,11 @@ function renderActivityLaneLine(
 				theme.fg("muted", text.slice(animatedLabel.length))
 			: theme.fg("muted", text);
 		turnPart = text ? `${pulse} ${renderedText}` : pulse;
-		if (mode && slots.plan && !slots.queue && safeWidth >= ANIMATED_TURN_TEXT_MAX + PLAN_TEXT_MIN + 4)
-			turnPart += " ".repeat(Math.max(0, turnTextMax + 2 - visibleWidth(turnPart)));
+		if (slots.plan && !slots.queue && safeWidth >= TURN_TEXT_MAX + PLAN_TEXT_MIN + 4) {
+			const padTarget =
+				safeWidth >= ANIMATED_TURN_TEXT_MAX + PLAN_TEXT_MIN + 4 ? ANIMATED_TURN_TEXT_MAX + 2 : turnTextMax + 2;
+			turnPart += " ".repeat(Math.max(0, padTarget - visibleWidth(turnPart)));
+		}
 	}
 
 	// Plan slot: task/goal only. With no timed activity, its label leads.
@@ -830,11 +833,13 @@ export class ActivityLaneComponent {
 		}
 		const id = `${item.id}:${++this.transientSequence}`;
 		this.transient.set(id, { ...item, id });
+		const holdMs = item.status === "failure" ? Math.max(4_000, this.terminalHoldMs) : this.terminalHoldMs;
 		const timer = setTimeout(() => {
 			this.transient.delete(id);
 			this.transientTimers.delete(id);
 			this.requestRender();
-		}, this.terminalHoldMs);
+		}, holdMs);
+		timer.unref?.();
 		this.transientTimers.set(id, timer);
 	}
 

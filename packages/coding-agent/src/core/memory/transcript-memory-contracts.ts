@@ -184,13 +184,6 @@ export function sameTranscriptSource(left: TranscriptSourceRef, right: Transcrip
 /** The host record carrying the current session's history frontier (and its cleared form). */
 export const TRANSCRIPT_FRONTIER_CUSTOM_TYPE = "transcript_frontier";
 
-/** Custom message types the harness generates from memory itself; they are never captured as history. */
-export const TRANSCRIPT_EXCLUDED_CUSTOM_TYPES: ReadonlySet<string> = new Set([
-	"memory_context",
-	"memory_evidence",
-	TRANSCRIPT_FRONTIER_CUSTOM_TYPE,
-]);
-
 /** Marker that identifies recall pages; a message containing it is generated memory, not history. */
 export const TRANSCRIPT_RECALL_PAGE_MARKER = "<memory_context";
 

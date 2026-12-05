@@ -9,7 +9,6 @@
 
 import { createHash, type Hash } from "node:crypto";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
-import type { FileEntry } from "../../kernel/session/session-manager.ts";
 import { collectSessionBranch } from "../../kernel/session/session-tree.ts";
 import { hasSecretLikeText } from "../security/secret-text.ts";
 import {
@@ -480,29 +479,4 @@ export class SessionCaptureState {
 		if (capture.uncapturedReason !== undefined) result.uncapturedReason = capture.uncapturedReason;
 		return result;
 	}
-}
-
-/** Capture a whole session from its entries. The header supplies the session identity. */
-export function captureSessionSpans(entries: readonly FileEntry[], projectId: string): SessionSpanCapture {
-	let header: Extract<FileEntry, { type: "session" }> | undefined;
-	for (const entry of entries) {
-		if (entry.type === "session") {
-			header = entry;
-			break;
-		}
-	}
-	if (!header) throw new Error("Session entries have no session header.");
-	const state = new SessionCaptureState(projectId, header.id);
-	for (const entry of entries) {
-		if (entry.type !== "session") state.add(entry);
-	}
-	state.finalize();
-	const capture: SessionSpanCapture = {
-		sessionId: header.id,
-		spans: state.spans(),
-		uncaptured: { ...state.uncaptured },
-	};
-	if (typeof header.timestamp === "string") capture.timestamp = header.timestamp;
-	if (typeof header.cwd === "string") capture.cwd = header.cwd;
-	return capture;
 }

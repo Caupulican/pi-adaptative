@@ -7,7 +7,7 @@
 import { assertOutboxClaim, type OutboxClaim } from "../../kernel/outbox.ts";
 import type { ChannelProvider } from "../gateways/channel-provider.ts";
 import { digest } from "./channel-journal.ts";
-import { ChannelSendError, channelSendDisposition } from "./channel-transport.ts";
+import { attachChannelSendAuthorize, ChannelSendError, channelSendDisposition } from "./channel-transport.ts";
 
 /** The conversation a reply's parts go to, and the id that names them to the transport. */
 export interface ReplyPartsTarget {
@@ -44,15 +44,19 @@ export async function sendReplyParts(
 	for (const [index, text] of parts.entries()) {
 		if (index < skip) continue;
 		try {
-			await provider.send({
-				conversationKey: target.conversationKey,
-				address: target.address,
-				text,
-				kind: "message",
-				eventId: `reply:${target.id}:${index + 1}/${parts.length}`,
-				final: index === parts.length - 1,
-				...(authorize ? { authorize } : {}),
-			});
+			await provider.send(
+				attachChannelSendAuthorize(
+					{
+						conversationKey: target.conversationKey,
+						address: target.address,
+						text,
+						kind: "message",
+						eventId: `reply:${target.id}:${index + 1}/${parts.length}`,
+						final: index === parts.length - 1,
+					},
+					authorize,
+				),
+			);
 		} catch (error) {
 			if (recorded.length === 0) throw error;
 			const cause = error instanceof Error ? error.message : String(error);

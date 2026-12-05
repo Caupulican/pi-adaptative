@@ -1,7 +1,6 @@
 import * as os from "node:os";
 import { relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { ImageContent, TextContent } from "@caupulican/pi-ai";
 import { getCapabilities, getImageDimensions, hyperlink, imageFallback, Text } from "@caupulican/pi-tui";
 import { sanitizeBinaryOutput } from "../../kernel/utils/shell-output.ts";
 import { keyHint } from "../../presentation/keybinding-hints.ts";
@@ -98,11 +97,6 @@ export function getTextOutput(
 export function formatCollapsedToolOutputHint(currentTheme: Theme): string {
 	return `\n${currentTheme.fg("muted", "...")} ${keyHint("app.tools.expand", interfaceText().conversation.toExpand)}`;
 }
-
-export type ToolRenderResultLike<TDetails> = {
-	content: (TextContent | ImageContent)[];
-	details: TDetails;
-};
 
 export function formatCollapsibleToolResult<TDetails>(args: {
 	result: {

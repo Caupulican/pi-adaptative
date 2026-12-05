@@ -1008,9 +1008,6 @@ export type ToolResultEvent =
 export function isBashToolResult(e: ToolResultEvent): e is BashToolResultEvent {
 	return e.toolName === "bash";
 }
-export function isPythonToolResult(e: ToolResultEvent): e is PythonToolResultEvent {
-	return e.toolName === "python";
-}
 export function isReadToolResult(e: ToolResultEvent): e is ReadToolResultEvent {
 	return e.toolName === "read";
 }

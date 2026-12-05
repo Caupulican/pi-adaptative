@@ -210,24 +210,6 @@ function resolvedToolArtifacts(
 	return refs ? row.artifactIds.flatMap((id) => refs.get(id) ?? []) : [];
 }
 
-/** Build the ContextItem for a single toolResult message, for direct unit testing. */
-export function buildToolResultContextItem(
-	message: ToolResultMessage,
-	messageIndex: number,
-	options: ContextAuditOptions,
-): ContextItem {
-	const row = measureToolResult(message, messageIndex);
-	return buildToolOutputItem(
-		row,
-		options.turnIndex,
-		resolvedToolArtifacts(
-			row,
-			options.artifactStore ? readArtifactRefs(options.artifactStore, new Set(row.artifactIds)) : undefined,
-		),
-		options.sessionEntryIdForToolCallId?.(row.toolCallId),
-	).item;
-}
-
 function evaluateRow(
 	row: ToolRow,
 	built: BuiltToolOutputItem,

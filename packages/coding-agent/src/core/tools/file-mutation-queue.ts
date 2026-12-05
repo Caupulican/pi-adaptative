@@ -616,16 +616,6 @@ export function retireToolCall(callId: string, scope?: string, announcer?: strin
 	getMutationLockScope(scope).retire(callId, announcer);
 }
 
-/** Wait until no mutation announced EARLIER than `callId` is still pending. */
-export function waitForAnnouncedMutations(
-	callId: string | undefined,
-	signal?: AbortSignal,
-	scope?: string,
-	announcer?: string,
-): Promise<void> {
-	return getMutationLockScope(scope).waitForEarlierAnnouncedCalls(callId, "mutation", signal, announcer);
-}
-
 /**
  * Run fn against the shell-group lock: it waits for all in-flight (running or queued) file mutations
  * to drain, then blocks new ones until fn settles. An ANNOUNCED run joins the shell group, so the

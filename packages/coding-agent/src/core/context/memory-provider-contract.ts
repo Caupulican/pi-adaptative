@@ -224,19 +224,6 @@ export function previewMemoryWrite(
 	return { request, requiresApproval, rejectionReasons };
 }
 
-export function validateApprovedMemoryWrite(
-	provider: Pick<MemoryProvider, "source" | "capabilities" | "id">,
-	policy: MemoryEgressPolicy,
-	approved: ApprovedMemoryWrite,
-): MemoryPolicyRejectionReason[] {
-	const preview = previewMemoryWrite(provider, policy, approved.request);
-	const reasons = preview.rejectionReasons.filter(
-		(reason) => reason !== "durable_write_requires_approval" && reason !== "external_write_requires_approval",
-	);
-	if (preview.requiresApproval && approved.approvalId.trim().length === 0) reasons.push("missing_approval");
-	return reasons;
-}
-
 export function sourceLabelForMemoryItem(item: MemoryItem): string {
 	const freshness = item.stale ? "/stale" : item.conflict ? "/conflict" : "";
 	return `${item.providerId}/${item.scope}/${item.kind}${freshness}`;

@@ -1,7 +1,7 @@
 /** Computes and paints differential terminal rows. */
 
 import { isTrustedImageRow } from "./terminal-image.ts";
-import { fitToWidth, visibleWidth } from "./utils.ts";
+import { fitToWidthWithWidth, visibleWidth } from "./utils.ts";
 
 /** Finds the logical row range a terminal repaint needs to consider. */
 export function changedTerminalRows(previous: readonly string[], next: readonly string[]): [number, number] {
@@ -46,6 +46,8 @@ export function paintChangedTerminalRows(
 	end: number,
 	width: number,
 	insidePreviousViewport: boolean,
+	previousRowWidths?: readonly number[],
+	nextRowWidths?: number[],
 ): string {
 	const hasAnyImage = (rows: readonly string[]) => rows.some((line, index) => isTrustedImageRow(rows, index, line));
 	const canSkip =
@@ -68,12 +70,20 @@ export function paintChangedTerminalRows(
 
 		const line = next[row]!;
 		if (isTrustedImageRow(next, row, line)) {
+			if (nextRowWidths) nextRowWidths[row] = -1;
 			buffer += `\x1b[2K${line}`;
 			continue;
 		}
 		// Paint over the old row before clearing the tail, so terminals never flash a blank row.
-		buffer += fitToWidth(line, width);
-		if (Math.min(visibleWidth(line), width) < Math.min(visibleWidth(previous[row] ?? ""), width)) {
+		const cachedPrevWidth = previousRowWidths?.[row];
+		const fitted = fitToWidthWithWidth(line, width);
+		buffer += fitted.text;
+		if (nextRowWidths) nextRowWidths[row] = fitted.width;
+		const prevWidth =
+			cachedPrevWidth !== undefined && cachedPrevWidth >= 0
+				? Math.min(cachedPrevWidth, width)
+				: Math.min(visibleWidth(previous[row] ?? ""), width);
+		if (fitted.width < prevWidth) {
 			buffer += "\x1b[K";
 		}
 	}

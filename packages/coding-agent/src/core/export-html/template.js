@@ -5,13 +5,30 @@
       // DATA LOADING
       // ============================================================
 
-      const base64 = document.getElementById('session-data').textContent;
-      const binary = atob(base64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
+      let data;
+      try {
+        const base64 = document.getElementById('session-data').textContent;
+        const binary = atob(base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        data = JSON.parse(new TextDecoder('utf-8').decode(bytes));
+      } catch (err) {
+        const messagesEl = document.getElementById('messages');
+        if (messagesEl) {
+          const card = document.createElement('div');
+          card.className = 'export-error-card';
+          const title = document.createElement('strong');
+          title.textContent = 'Could not load exported session data.';
+          const detail = document.createElement('p');
+          detail.textContent = err instanceof Error ? err.message : String(err);
+          card.appendChild(title);
+          card.appendChild(detail);
+          messagesEl.appendChild(card);
+        }
+        return;
       }
-      const data = JSON.parse(new TextDecoder('utf-8').decode(bytes));
       const { header, entries, leafId: defaultLeafId, systemPrompt, tools, renderedTools } = data;
 
       // ============================================================
@@ -319,6 +336,13 @@
         if (!treeRendered) {
           container.innerHTML = '';
 
+          if (filtered.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'empty-state';
+            empty.textContent = 'No entries match this filter or search.';
+            container.appendChild(empty);
+          }
+
           for (const flatNode of filtered) {
             const entry = flatNode.node.entry;
             const isOnPath = activePathIds.has(entry.id);
@@ -520,7 +544,7 @@
           const images = getResultImages();
           if (images.length === 0) return '';
           return '<div class="tool-images">' +
-            images.map(img => `<img src="data:${escapeHtml(img.mimeType || 'image/png')};base64,${escapeHtml(img.data || '')}" class="tool-image" />`).join('') +
+            images.map(img => `<button type="button" class="image-preview-btn" aria-label="Preview image"><img src="data:${escapeHtml(img.mimeType || 'image/png')};base64,${escapeHtml(img.data || '')}" class="tool-image" /></button>`).join('') +
             '</div>';
         };
 
@@ -716,11 +740,31 @@
         return url.toString();
       }
 
+      const copyButtonState = new WeakMap();
+      let clipboardWriteSeq = 0;
+
       /**
        * Copy text to clipboard with visual feedback.
        * Uses navigator.clipboard with fallback to execCommand for HTTP contexts.
        */
       async function copyToClipboard(text, button) {
+        const docSeq = ++clipboardWriteSeq;
+        let state;
+        let seq = 0;
+        if (button) {
+          state = copyButtonState.get(button);
+          if (!state) {
+            state = {
+              idleHtml: button.innerHTML,
+              idleTitle: button.title,
+              seq: 0,
+              timerId: null,
+            };
+            copyButtonState.set(button, state);
+          }
+          seq = ++state.seq;
+        }
+
         let success = false;
         try {
           if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -731,30 +775,63 @@
           // Clipboard API failed, try fallback
         }
 
-        // Fallback for HTTP or when Clipboard API is unavailable
-        if (!success) {
+        // Fence stale async attempts before performing fallback selection/copy I/O across the document.
+        if (!success && docSeq === clipboardWriteSeq) {
+          const modalHost = document.getElementById('image-modal');
+          const mountParent = modalHost?.classList.contains('open') ? modalHost : document.body;
+          const prevFocus = document.activeElement;
+          const selection = typeof window !== 'undefined' ? window.getSelection?.() : null;
+          const savedRanges = [];
+          if (selection) {
+            for (let i = 0; i < selection.rangeCount; i++) {
+              savedRanges.push(selection.getRangeAt(i));
+            }
+          }
+          let textarea = null;
           try {
-            const textarea = document.createElement('textarea');
+            textarea = document.createElement('textarea');
             textarea.value = text;
             textarea.style.position = 'fixed';
             textarea.style.opacity = '0';
-            document.body.appendChild(textarea);
+            mountParent.appendChild(textarea);
             textarea.select();
-            success = document.execCommand('copy');
-            document.body.removeChild(textarea);
+            success = Boolean(document.execCommand('copy'));
           } catch (err) {
             console.error('Failed to copy:', err);
+          } finally {
+            if (textarea) {
+              if (typeof textarea.remove === 'function') textarea.remove();
+              else if (textarea.parentElement) textarea.parentElement.removeChild(textarea);
+            }
+            if (selection && typeof selection.removeAllRanges === 'function') {
+              selection.removeAllRanges();
+              for (const range of savedRanges) selection.addRange?.(range);
+            }
+            if (prevFocus && prevFocus !== document.activeElement && typeof prevFocus.focus === 'function' && prevFocus.isConnected !== false) {
+              prevFocus.focus();
+            }
           }
         }
 
-        if (success && button) {
-          const originalHtml = button.innerHTML;
-          button.innerHTML = '✓';
-          button.classList.add('copied');
-          setTimeout(() => {
-            button.innerHTML = originalHtml;
-            button.classList.remove('copied');
-          }, 1500);
+        if (button && state) {
+          if (seq !== state.seq) return;
+          if (state.timerId !== null) {
+            clearTimeout(state.timerId);
+            state.timerId = null;
+          }
+          const className = success ? 'copied' : 'copy-failed';
+          const delayMs = success ? 1500 : 2200;
+          button.classList.remove('copied', 'copy-failed');
+          button.innerHTML = success ? '✓' : '!';
+          button.title = success ? state.idleTitle : 'Copy failed — select and copy manually';
+          button.classList.add(className);
+          state.timerId = setTimeout(() => {
+            if (seq !== state.seq) return;
+            state.timerId = null;
+            button.innerHTML = state.idleHtml;
+            button.title = state.idleTitle;
+            button.classList.remove(className);
+          }, delayMs);
         }
       }
 
@@ -775,7 +852,7 @@
         const images = [];
         for (const image of content) {
           if (image.type !== 'image') continue;
-          images.push(`<img src="data:${escapeHtml(image.mimeType || 'image/png')};base64,${escapeHtml(image.data || '')}" class="message-image" />`);
+          images.push(`<button type="button" class="image-preview-btn" aria-label="Preview image"><img src="data:${escapeHtml(image.mimeType || 'image/png')};base64,${escapeHtml(image.data || '')}" class="message-image" /></button>`);
         }
         return images.length === 0 ? '' : `<div class="message-images">${images.join('')}</div>`;
       }
@@ -1106,7 +1183,14 @@
         }
 
         messagesEl.innerHTML = '';
-        messagesEl.appendChild(fragment);
+        if (fragment.childNodes.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'empty-state';
+          empty.textContent = 'No messages in this conversation branch.';
+          messagesEl.appendChild(empty);
+        } else {
+          messagesEl.appendChild(fragment);
+        }
 
         // Attach click handlers for copy-link buttons
         messagesEl.querySelectorAll('.copy-link-btn').forEach(btn => {
@@ -1116,6 +1200,23 @@
             const shareUrl = buildShareUrl(entryId);
             copyToClipboard(shareUrl, btn);
           });
+        });
+
+        messagesEl.querySelectorAll('.copy-code-btn').forEach(btn => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const codeEl = btn.parentElement?.querySelector('code');
+            copyToClipboard(codeEl?.textContent || '', btn);
+          });
+        });
+
+        messagesEl.querySelectorAll('img.message-image, img.tool-image, .markdown-content img').forEach(img => {
+          if (img.closest('.image-preview-btn') || img.closest('a[href]')) return;
+          img.tabIndex = 0;
+          img.setAttribute('role', 'button');
+          if (!img.getAttribute('aria-label')) {
+            img.setAttribute('aria-label', img.alt || 'Preview image');
+          }
         });
 
         // Use setTimeout(0) to ensure DOM is fully laid out before scrolling
@@ -1148,6 +1249,7 @@
 
       // Configure marked with syntax highlighting and TUI-compatible HTML handling
       const strictStrikethroughRegex = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
+      let insideMarkdownLink = 0;
 
       marked.use({
         breaks: true,
@@ -1184,7 +1286,12 @@
             if (token.title) {
               out += ' title="' + escapeHtml(token.title) + '"';
             }
-            out += '>' + this.parser.parseInline(token.tokens) + '</a>';
+            insideMarkdownLink++;
+            try {
+              out += '>' + this.parser.parseInline(token.tokens) + '</a>';
+            } finally {
+              insideMarkdownLink--;
+            }
             return out;
           },
           // Sanitize image src URLs with the same scheme allow-list.
@@ -1193,12 +1300,16 @@
             if (href === null) {
               return escapeHtml(token.text || '');
             }
-            let out = '<img src="' + escapeHtml(href) + '" alt="' + escapeHtml(token.text || '') + '"';
+            const altText = token.text || '';
+            let img = '<img src="' + escapeHtml(href) + '" alt="' + escapeHtml(altText) + '"';
             if (token.title) {
-              out += ' title="' + escapeHtml(token.title) + '"';
+              img += ' title="' + escapeHtml(token.title) + '"';
             }
-            out += '>';
-            return out;
+            img += '>';
+            if (insideMarkdownLink > 0) {
+              return img;
+            }
+            return '<button type="button" class="image-preview-btn" aria-label="Preview ' + escapeHtml(altText || 'image') + '">' + img + '</button>';
           },
           // Code blocks: syntax highlight, no HTML escaping
           code(token) {
@@ -1219,7 +1330,7 @@
                 highlighted = escapeHtml(code);
               }
             }
-            return `<pre><code class="hljs">${highlighted}</code></pre>`;
+            return `<div class="code-block-wrap"><button type="button" class="copy-code-btn" title="Copy code" aria-label="Copy code">Copy</button><pre><code class="hljs">${highlighted}</code></pre></div>`;
           },
           // Inline code: escape HTML
           codespan(token) {
@@ -1418,12 +1529,123 @@
         return element.isContentEditable || Boolean(element.closest?.('[contenteditable="true"]'));
       };
 
+      const appRoot = document.getElementById('app');
+      const hamburgerBtn = document.getElementById('hamburger');
+      const imageModal = document.getElementById('image-modal');
+      const modalImage = document.getElementById('modal-image');
+      const modalClose = document.getElementById('modal-close');
+      let lastModalOpener = null;
+
+      const getModalFocusables = () => {
+        if (!imageModal) return [];
+        return Array.from(
+          imageModal.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+        ).filter((el) => !el.hidden && el.getAttribute('aria-hidden') !== 'true');
+      };
+
+      const openImageModal = (img, opener) => {
+        if (!img || !imageModal || !modalImage) return;
+        lastModalOpener = opener || document.activeElement;
+        modalImage.src = img.src;
+        modalImage.alt = img.alt || 'Image preview';
+        if (appRoot) {
+          appRoot.inert = true;
+          appRoot.setAttribute('aria-hidden', 'true');
+        }
+        if (hamburgerBtn) {
+          hamburgerBtn.inert = true;
+          hamburgerBtn.setAttribute('aria-hidden', 'true');
+        }
+        imageModal.hidden = false;
+        imageModal.classList.add('open');
+        const focusTarget = modalClose || imageModal;
+        focusTarget.focus();
+      };
+
+      const closeImageModal = () => {
+        if (!imageModal) return;
+        imageModal.classList.remove('open');
+        imageModal.hidden = true;
+        if (modalImage) modalImage.src = '';
+        if (appRoot) {
+          appRoot.inert = false;
+          appRoot.removeAttribute('aria-hidden');
+        }
+        if (hamburgerBtn) {
+          hamburgerBtn.inert = false;
+          hamburgerBtn.removeAttribute('aria-hidden');
+        }
+        if (lastModalOpener && typeof lastModalOpener.focus === 'function' && lastModalOpener.isConnected !== false) {
+          lastModalOpener.focus();
+        }
+        lastModalOpener = null;
+      };
+
+      const messagesContainer = document.getElementById('messages');
+      messagesContainer?.addEventListener('click', (e) => {
+        const opener = e.target.closest?.('.image-preview-btn');
+        if (!opener && e.target.closest?.('a[href]')) return;
+        const img = opener
+          ? opener.querySelector('img')
+          : e.target.closest?.('img.message-image, img.tool-image, .markdown-content img');
+        if (!img) return;
+        openImageModal(img, opener || img);
+      });
+      messagesContainer?.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        if (e.target.closest?.('.image-preview-btn') || e.target.closest?.('a[href]')) return;
+        const img = e.target.closest?.('img.message-image, img.tool-image, .markdown-content img');
+        if (!img) return;
+        e.preventDefault();
+        openImageModal(img, img);
+      });
+
+      imageModal?.addEventListener('click', (e) => {
+        if (e.target === imageModal) closeImageModal();
+      });
+      modalClose?.addEventListener('click', closeImageModal);
+
       // Keyboard shortcuts
       document.addEventListener('keydown', (e) => {
+        if (imageModal?.classList.contains('open')) {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            closeImageModal();
+          } else if (e.key === 'Tab') {
+            const focusables = getModalFocusables();
+            if (focusables.length === 0) {
+              e.preventDefault();
+              imageModal.focus();
+            } else {
+              const first = focusables[0];
+              const last = focusables[focusables.length - 1];
+              const active = document.activeElement;
+              if (e.shiftKey) {
+                if (active === first || active === imageModal || !imageModal.contains(active)) {
+                  e.preventDefault();
+                  last.focus();
+                }
+              } else if (active === last || active === imageModal || !imageModal.contains(active)) {
+                e.preventDefault();
+                first.focus();
+              }
+            }
+          }
+          return;
+        }
+
         if (e.key === 'Escape') {
-          searchInput.value = '';
-          searchQuery = '';
-          navigateTo(leafId, 'bottom');
+          if (sidebar.classList.contains('open')) {
+            closeSidebar();
+            return;
+          }
+          if (searchInput.value || searchQuery) {
+            searchInput.value = '';
+            searchQuery = '';
+            forceTreeRerender();
+            return;
+          }
+          return;
         }
 
         if (isEditableTarget(document.activeElement)) {

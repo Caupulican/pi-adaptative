@@ -104,16 +104,6 @@ const MIN_COMMAND_TIMEOUT_SECONDS = 0.1;
 let commandSilenceMsOverride: number | undefined;
 let commandTimeoutMsOverride: number | undefined;
 
-/** Test hook: override the low-level silence threshold. Pass undefined to restore the default. */
-export function setCommandSilenceMsForTests(ms: number | undefined): void {
-	commandSilenceMsOverride = ms;
-}
-
-/** Test hook: override the agent tool's default wall-clock bound. Pass undefined to restore it. */
-export function setCommandTimeoutMsForTests(ms: number | undefined): void {
-	commandTimeoutMsOverride = ms;
-}
-
 /**
  * The command's wall-clock bound. The default bounds a call the agent waits on; a background run blocks
  * nothing, so without an explicit timeout it gets the ceiling instead: long builds and suites finish,

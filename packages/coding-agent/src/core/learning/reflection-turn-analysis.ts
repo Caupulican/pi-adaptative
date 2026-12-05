@@ -160,18 +160,3 @@ export function analyzeReflectionTurn(messages: AgentMessage[], complexTaskThres
 		digest,
 	};
 }
-
-export function reflectionTriggerPriority(trigger: DemandSignals["trigger"]): number {
-	switch (trigger) {
-		case "corrective":
-			return 4;
-		case "durable":
-			return 3;
-		case "complex":
-			return 2;
-		case "session-end":
-			return 1;
-		default:
-			return 0;
-	}
-}

@@ -1466,6 +1466,53 @@ async function loadModelsDevData(): Promise<Model<any>[]> {
 	}
 }
 
+function formatCatalogModelLine(model: Model<Api>): string {
+	const parts: string[] = [
+		`id: ${JSON.stringify(model.id)}`,
+		`name: ${JSON.stringify(model.name)}`,
+		`api: ${JSON.stringify(model.api)}`,
+		`provider: ${JSON.stringify(model.provider)}`,
+	];
+	if (model.baseUrl !== undefined) parts.push(`baseUrl: ${JSON.stringify(model.baseUrl)}`);
+	if (model.headers) parts.push(`headers: ${JSON.stringify(model.headers)}`);
+	if (model.compat) parts.push(`compat: ${JSON.stringify(model.compat)}`);
+	if (model.kind) parts.push(`kind: ${JSON.stringify(model.kind)}`);
+	if (model.upstream) parts.push(`upstream: ${JSON.stringify(model.upstream)}`);
+	parts.push(`reasoning: ${model.reasoning}`);
+	if (model.defaultThinkingLevel) parts.push(`defaultThinkingLevel: ${JSON.stringify(model.defaultThinkingLevel)}`);
+	if (model.thinkingLevelMap) parts.push(`thinkingLevelMap: ${JSON.stringify(model.thinkingLevelMap)}`);
+	if (model.textToolCallProtocol) parts.push(`textToolCallProtocol: true`);
+	if (model.openaiResponsesLite) parts.push(`openaiResponsesLite: true`);
+	if (model.openaiCodexAccessProgram) {
+		parts.push(`openaiCodexAccessProgram: ${JSON.stringify(model.openaiCodexAccessProgram)}`);
+	}
+	if (model.serviceTiers !== undefined) parts.push(`serviceTiers: ${JSON.stringify(model.serviceTiers)}`);
+	if (model.defaultServiceTier !== undefined) {
+		parts.push(`defaultServiceTier: ${JSON.stringify(model.defaultServiceTier)}`);
+	}
+	if (model.longContextPricing) parts.push(`longContextPricing: ${JSON.stringify(model.longContextPricing)}`);
+	parts.push(`input: ${JSON.stringify(model.input)}`);
+	if (model.supportedImageMimeTypes) {
+		parts.push(`supportedImageMimeTypes: ${JSON.stringify(model.supportedImageMimeTypes)}`);
+	}
+	const costParts = [
+		`input: ${model.cost.input}`,
+		`output: ${model.cost.output}`,
+		`cacheRead: ${model.cost.cacheRead}`,
+		`cacheWrite: ${model.cost.cacheWrite}`,
+	];
+	if (model.cost.tiers && model.cost.tiers.length > 0) {
+		costParts.push(`tiers: ${JSON.stringify(model.cost.tiers)}`);
+	}
+	parts.push(`cost: { ${costParts.join(", ")} }`);
+	parts.push(`contextWindow: ${model.contextWindow}`);
+	if (model.autoCompactionTriggerTokens !== undefined) {
+		parts.push(`autoCompactionTriggerTokens: ${model.autoCompactionTriggerTokens}`);
+	}
+	parts.push(`maxTokens: ${model.maxTokens}`);
+	return `\t\t${JSON.stringify(model.id)}: { ${parts.join(", ")} } satisfies Model<${JSON.stringify(model.api)}>,\n`;
+}
+
 async function generateModels() {
 	const staticOnlyProviders = new Set(["deepseek", "fugu", "google-vertex", "llama-cpp", "typesafe"]);
 	const needOpenRouter =
@@ -2501,81 +2548,7 @@ export const MODELS: Readonly<Record<string, Readonly<Record<string, Model<Api>>
 
 		const sortedModelIds = Object.keys(models).sort();
 		for (const modelId of sortedModelIds) {
-			const model = models[modelId];
-			outputChunks.push(
-				`\t\t"${model.id}": {\n`,
-				`\t\t\tid: "${model.id}",\n`,
-				`\t\t\tname: "${model.name}",\n`,
-				`\t\t\tapi: "${model.api}",\n`,
-				`\t\t\tprovider: "${model.provider}",\n`,
-			);
-			if (model.baseUrl !== undefined) {
-				outputChunks.push(`\t\t\tbaseUrl: "${model.baseUrl}",\n`);
-			}
-			if (model.headers) {
-				outputChunks.push(`\t\t\theaders: ${JSON.stringify(model.headers)},\n`);
-			}
-			if (model.compat) {
-				outputChunks.push(`\t\t\tcompat: ${JSON.stringify(model.compat)},\n`);
-			}
-			if (model.kind) {
-				outputChunks.push(`\t\t\tkind: "${model.kind}",\n`);
-			}
-			if (model.upstream) {
-				outputChunks.push(`\t\t\tupstream: "${model.upstream}",\n`);
-			}
-			outputChunks.push(`\t\t\treasoning: ${model.reasoning},\n`);
-			if (model.defaultThinkingLevel) {
-				outputChunks.push(`\t\t\tdefaultThinkingLevel: "${model.defaultThinkingLevel}",\n`);
-			}
-			if (model.thinkingLevelMap) {
-				outputChunks.push(`\t\t\tthinkingLevelMap: ${JSON.stringify(model.thinkingLevelMap)},\n`);
-			}
-			if (model.textToolCallProtocol) {
-				outputChunks.push(`\t\t\ttextToolCallProtocol: true,\n`);
-			}
-			if (model.openaiResponsesLite) {
-				outputChunks.push(`\t\t\topenaiResponsesLite: true,\n`);
-			}
-			if (model.openaiCodexAccessProgram) {
-				outputChunks.push(`\t\t\topenaiCodexAccessProgram: "${model.openaiCodexAccessProgram}",\n`);
-			}
-			if (model.serviceTiers !== undefined) {
-				outputChunks.push(`\t\t\tserviceTiers: ${JSON.stringify(model.serviceTiers)},\n`);
-			}
-			if (model.defaultServiceTier !== undefined) {
-				outputChunks.push(`\t\t\tdefaultServiceTier: ${JSON.stringify(model.defaultServiceTier)},\n`);
-			}
-			if (model.longContextPricing) {
-				outputChunks.push(`\t\t\tlongContextPricing: ${JSON.stringify(model.longContextPricing)},\n`);
-			}
-			outputChunks.push(`\t\t\tinput: [${model.input.map((i: string) => `"${i}"`).join(", ")}],\n`);
-			if (model.supportedImageMimeTypes) {
-				outputChunks.push(
-					`\t\t\tsupportedImageMimeTypes: [${model.supportedImageMimeTypes.map((mimeType: string) => `"${mimeType}"`).join(", ")}],\n`,
-				);
-			}
-			outputChunks.push(
-				`\t\t\tcost: {\n`,
-				`\t\t\t\tinput: ${model.cost.input},\n`,
-				`\t\t\t\toutput: ${model.cost.output},\n`,
-				`\t\t\t\tcacheRead: ${model.cost.cacheRead},\n`,
-				`\t\t\t\tcacheWrite: ${model.cost.cacheWrite},\n`,
-			);
-			if (model.cost.tiers && model.cost.tiers.length > 0) {
-				outputChunks.push(`\t\t\t\ttiers: ${JSON.stringify(model.cost.tiers)},\n`);
-			}
-			outputChunks.push(
-				`\t\t\t},\n`,
-				`\t\t\tcontextWindow: ${model.contextWindow},\n`,
-			);
-			if (model.autoCompactionTriggerTokens !== undefined) {
-				outputChunks.push(`\t\t\tautoCompactionTriggerTokens: ${model.autoCompactionTriggerTokens},\n`);
-			}
-			outputChunks.push(
-				`\t\t\tmaxTokens: ${model.maxTokens},\n`,
-				`\t\t} satisfies Model<"${model.api}">,\n`,
-			);
+			outputChunks.push(formatCatalogModelLine(models[modelId]));
 		}
 
 		outputChunks.push(`\t},\n`);

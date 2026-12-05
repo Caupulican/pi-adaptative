@@ -100,23 +100,6 @@ export interface ContextItem {
 	conflict?: string;
 }
 
-export interface InvalidatedAssumptionItem {
-	id: string;
-	kind: "invalidated_assumption";
-	retentionClass: "decision_bearing" | "useful";
-	summary: string;
-	reason: string;
-	evidenceRefs: ContextEvidenceRef[];
-	expiresAfterGoalId?: string;
-}
-
-export type ModelRetentionAction =
-	| { action: "keep"; itemId: string; reason: string }
-	| { action: "summarize"; itemId: string; summary: string; reason: string; evidenceRefs?: ContextEvidenceRef[] }
-	| { action: "drop_from_prompt"; itemId: string; reason: string }
-	| { action: "invalidate"; itemId: string; summary: string; reason: string; evidenceRefs: ContextEvidenceRef[] }
-	| { action: "pin_request"; itemId: string; reason: string };
-
 /**
  * Kinds that are hard-retained regardless of retentionClass: their semantics must remain
  * present in prompt context per the contracts-and-retention.md hard retention rules.

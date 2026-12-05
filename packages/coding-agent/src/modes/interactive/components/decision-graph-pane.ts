@@ -41,6 +41,7 @@ export class DecisionGraphPane extends WorkbenchPane {
 	private readonly springs = new SpringTable(SPRING_SNAPPY);
 	/** The model clock at the last draw; the workbench hides the pane without drawing, so a long gap means it was away. */
 	private lastDrawnAt?: number;
+	private lastWidth?: number;
 	/** The moment the last frame's motion is no longer needed; undefined when nothing moved. */
 	private motion?: number;
 	private settledRows?: {
@@ -118,6 +119,10 @@ export class DecisionGraphPane extends WorkbenchPane {
 		nowMs = model.nowMs,
 	): string[] {
 		const inner = Math.max(1, width - 2);
+		if (this.lastWidth !== undefined && this.lastWidth !== inner) {
+			this.springs.clear();
+		}
+		this.lastWidth = inner;
 		this.trackStage(model, nowMs);
 		// A stage that is no longer among the model's stages (evicted, or from another objective) shows no detail.
 		if (this.selectedStage !== undefined && !model.stages.some((row) => row.stage === this.selectedStage)) {

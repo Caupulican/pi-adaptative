@@ -26,7 +26,12 @@ import {
 	digest,
 } from "./channel-journal.ts";
 import type { ResolvedChannelPolicy } from "./channel-policy.ts";
-import { ChannelAuthorizationError, isChannelSendPermanentUnsent, isChannelSendUnsent } from "./channel-transport.ts";
+import {
+	attachChannelSendAuthorize,
+	ChannelAuthorizationError,
+	isChannelSendPermanentUnsent,
+	isChannelSendUnsent,
+} from "./channel-transport.ts";
 import { type ExpectedChannelHolder, matchesHolder, schedulePendingFenceClear } from "./control-fence-store.ts";
 import { listedOwnerDigests } from "./owner-channel.ts";
 
@@ -963,15 +968,21 @@ export class OwnerPush {
 			sawCustodyFault = false;
 			let kind: "delivered" | "ambiguous" | "permanent" | "transient" | "auth_skipped" | "custody_fault";
 			try {
-				await provider.send({
-					conversationKey: target.conversationKey,
-					address: target.address,
-					text: plan.text,
-					kind: "message",
-					eventId: `push:${digest(`${plan.k}:${target.conversationKey}`).slice(0, 16)}`,
-					authorize: () => authorizeTarget(target.senderDigest, target.conversationKey),
-					...(plan.own && options.choices && provider.capabilities?.choices ? { choices: options.choices } : {}),
-				});
+				await provider.send(
+					attachChannelSendAuthorize(
+						{
+							conversationKey: target.conversationKey,
+							address: target.address,
+							text: plan.text,
+							kind: "message",
+							eventId: `push:${digest(`${plan.k}:${target.conversationKey}`).slice(0, 16)}`,
+							...(plan.own && options.choices && provider.capabilities?.choices
+								? { choices: options.choices }
+								: {}),
+						},
+						() => authorizeTarget(target.senderDigest, target.conversationKey),
+					),
+				);
 				kind = "delivered";
 			} catch (error) {
 				if (error instanceof ChannelAuthorizationError) {

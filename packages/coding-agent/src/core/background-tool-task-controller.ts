@@ -745,6 +745,8 @@ export class BackgroundToolTaskController {
 	private readonly cancelGraceMs: number;
 	private nextTaskId = 1;
 	private disposed = false;
+	/** True once shutdown() has finished or timed out, fencing any late post-disposal settlement writes. */
+	private shutdownSettled = false;
 
 	constructor(deps: BackgroundToolTaskControllerDeps) {
 		this.deps = deps;
@@ -1124,6 +1126,8 @@ export class BackgroundToolTaskController {
 			await this.waitForNotifications();
 		} catch (error) {
 			failures.push(error);
+		} finally {
+			this.shutdownSettled = true;
 		}
 		failures.push(...this.executionFailures.map((message) => new Error(message)));
 		if (failures.length) {
@@ -1133,6 +1137,7 @@ export class BackgroundToolTaskController {
 	}
 
 	private settle(state: BackgroundToolTaskState, completion: BackgroundToolCallCompletion): void {
+		if (this.shutdownSettled) return;
 		const invocation =
 			completion.toolCall.id === state.record.toolCallId && completion.toolCall.name === state.record.toolName
 				? retainedToolInvocation(completion.result.details)
@@ -1198,6 +1203,7 @@ export class BackgroundToolTaskController {
 	}
 
 	private settleRejected(state: BackgroundToolTaskState, error: unknown): void {
+		if (this.shutdownSettled) return;
 		// Operation failures are fulfilled tool results with isError. A rejected physical completion
 		// instead carries finalization/cleanup failure, even after the record was fenced canceled.
 		this.retainExecutionFailure(error);
@@ -1348,6 +1354,7 @@ export class BackgroundToolTaskController {
 		images: readonly ImageContent[] = [],
 		failure?: ToolFailureTelemetry,
 	): void {
+		if (this.shutdownSettled) return;
 		if (state.terminalWatchdog !== undefined) this.deps.timers.clearTimeout(state.terminalWatchdog);
 		state.terminalWatchdog = undefined;
 		const admitted = state.record.piToolInvocation;

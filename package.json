@@ -82,6 +82,7 @@
 		"@types/node": "24.13.3",
 		"@vitest/coverage-v8": "5.0.1",
 		"esbuild": "0.28.2",
+		"fast-check": "3.23.2",
 		"husky": "9.1.7",
 		"jiti": "2.7.0",
 		"jscpd": "5.0.15",

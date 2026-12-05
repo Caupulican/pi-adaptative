@@ -190,14 +190,6 @@ export function formatOutputReductionNotice(details: OutputReductionDetails): st
 /** Reducers see the whole output; beyond this the raw path (caps and managed file) takes over. */
 export const MAX_BUFFERED_REDUCTION_BYTES = 8 * 1024 * 1024;
 
-/** Whether a family reducer (registered or extra) would consider this command; the generic stage always applies. */
-export function outputReductionApplies(command: string, options?: ReduceToolOutputOptions): boolean {
-	const classification = classifyCommandFamily(command);
-	if (classification.verbose) return false;
-	const probe: OutputReductionRequest = { tool: "bash", command, text: "", exitCode: 0, level: "standard" };
-	return [...reducers, ...(options?.extraReducers ?? [])].some((reducer) => reducer.applies(classification, probe));
-}
-
 /**
  * Streaming adapter over the pure reducers for process tools: buffers the output as it arrives and
  * reduces it once the command finished, in the same shape as the test projector so the tool's

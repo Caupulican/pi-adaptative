@@ -176,18 +176,3 @@ export const DEFAULT_MODEL_SUGGESTIONS: readonly ModelSuggestion[] = [
 		note: "Upstream weights (needle.pkl) are pickle-only — arbitrary code execution on load by construction, not something pi's pinned-sha256 verification makes safe in the abstract, only tamper-evident.",
 	},
 ];
-
-/** Bounded plain-text roster for `/models suggest` and the empty-store hint. */
-export function formatModelSuggestions(suggestions: readonly ModelSuggestion[] = DEFAULT_MODEL_SUGGESTIONS): string[] {
-	const lines = ["Suggested local models and candidates (probe on YOUR hardware with /fitness):"];
-	for (const suggestion of suggestions) {
-		lines.push(
-			`  - ${suggestion.name} → ${suggestion.role}${suggestion.toolCalling === false ? " [no tool-calling]" : suggestion.toolCalling === "unverified" ? " [tool-calling unverified]" : ""}`,
-			`      /models add ${suggestion.pullRef}`,
-			`      ${suggestion.rationale}`,
-		);
-		if (suggestion.note) lines.push(`      note: ${suggestion.note}`);
-	}
-	lines.push("Add one with /models add <ref> — pi pulls it, probes it, and offers a role in one step.");
-	return lines;
-}

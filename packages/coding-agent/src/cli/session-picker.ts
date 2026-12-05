@@ -8,6 +8,7 @@ import { KeybindingsManager } from "../core/keybindings.ts";
 import { exitProcess } from "../core/process-end-recorder.ts";
 import type { SessionInfo, SessionListProgress } from "../kernel/node.ts";
 import { SessionSelectorComponent } from "../modes/interactive/components/session-selector.ts";
+import type { AllScopeMode } from "../modes/interactive/components/session-selector-cache.ts";
 
 type SessionsLoader = (onProgress?: SessionListProgress) => Promise<SessionInfo[]>;
 
@@ -15,6 +16,13 @@ type SessionsLoader = (onProgress?: SessionListProgress) => Promise<SessionInfo[
 export async function selectSession(
 	currentSessionsLoader: SessionsLoader,
 	allSessionsLoader: SessionsLoader,
+	options?: {
+		agentDir?: string;
+		cwd?: string;
+		sessionDir?: string;
+		allSessionDir?: string;
+		allScopeMode?: AllScopeMode;
+	},
 ): Promise<string | null> {
 	return new Promise((resolve) => {
 		const ui = new TUI(new ProcessTerminal());
@@ -28,6 +36,7 @@ export async function selectSession(
 			(path: string) => {
 				if (!resolved) {
 					resolved = true;
+					selector.dispose();
 					ui.stop();
 					resolve(path);
 				}
@@ -35,16 +44,26 @@ export async function selectSession(
 			() => {
 				if (!resolved) {
 					resolved = true;
+					selector.dispose();
 					ui.stop();
 					resolve(null);
 				}
 			},
 			() => {
+				selector.dispose();
 				ui.stop();
 				exitProcess(0, "completed");
 			},
 			() => ui.requestRender(),
-			{ agentDir: getAgentDir(), showRenameHint: false, keybindings },
+			{
+				agentDir: options?.agentDir ?? getAgentDir(),
+				cwd: options?.cwd ?? process.cwd(),
+				sessionDir: options?.sessionDir,
+				allSessionDir: options?.allSessionDir,
+				allScopeMode: options?.allScopeMode,
+				showRenameHint: false,
+				keybindings,
+			},
 		);
 
 		ui.addChild(selector);

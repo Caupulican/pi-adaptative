@@ -112,15 +112,3 @@ export function evaluateRetentionEligibility(item: ContextItem): RetentionEligib
 			};
 	}
 }
-
-export function canDropFromPrompt(item: ContextItem): boolean {
-	return evaluateRetentionEligibility(item).allowedActions.includes("drop_from_prompt");
-}
-
-export function canSummarize(item: ContextItem): boolean {
-	return evaluateRetentionEligibility(item).allowedActions.includes("summarize");
-}
-
-export function canPackToArtifact(item: ContextItem): boolean {
-	return evaluateRetentionEligibility(item).allowedActions.includes("pack_to_artifact");
-}

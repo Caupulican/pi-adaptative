@@ -94,13 +94,6 @@ export interface RouteHardNeeds {
 	readonly contextTokens: number;
 }
 
-/** Why a card cannot take the turn, or undefined when it can. */
-export function hardFilterReason(card: ModelCapabilityCard, needs: RouteHardNeeds): string | undefined {
-	if (needs.image && !card.image) return "no_image_input";
-	if (card.contextWindow > 0 && needs.contextTokens > card.contextWindow) return "context_exceeds_window";
-	return undefined;
-}
-
 export interface RouteOption {
 	/** Stable option id sent to System One: `o<n>`. */
 	readonly id: string;
@@ -108,21 +101,8 @@ export interface RouteOption {
 	readonly thinking: ModelThinkingLevel;
 }
 
-/** Every eligible (model, thinking level) pair, in card order. */
-export function routeOptions(cards: readonly ModelCapabilityCard[]): RouteOption[] {
-	const options: RouteOption[] = [];
-	for (const card of cards)
-		for (const thinking of card.thinkingLevels) options.push({ id: `o${options.length}`, card, thinking });
-	return options;
-}
-
 function formatCount(value: number): string {
 	return value >= 1_000_000 ? `${(value / 1_000_000).toFixed(1)}M` : `${Math.round(value / 1_000)}k`;
-}
-
-/** One option as System One reads it: the facts only, in plain words. */
-export function describeRouteOption(option: RouteOption): string {
-	return `${option.card.ref} at thinking ${option.thinking}; ${describeModelCard(option.card)}`;
 }
 
 /** A model's facts in plain words, for the questions System One asks about it. */

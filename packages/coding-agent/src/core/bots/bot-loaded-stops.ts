@@ -28,6 +28,8 @@ export interface BotLoadedStopsPorts {
 	readonly refuseMail: BotStopPorts["refuseMail"];
 	/** Whether the loaded session works on a turn or input. */
 	busy(entry: BotSessionEntry): boolean;
+	/** Called when a stop matches scope/cutoff and fences a busy session or waiting delivery before aborting. */
+	onEndTurn?(entry: BotSessionEntry): void;
 }
 
 export class BotLoadedStops {
@@ -80,6 +82,7 @@ export class BotLoadedStops {
 	endTurn(entry: BotSessionEntry, stop: OwnerStop): void {
 		if (!this.ports.busy(entry)) return;
 		if (stop.scope.kind === "scoped" && (entry.turnSince === undefined || entry.turnSince > stop.at)) return;
+		this.ports.onEndTurn?.(entry);
 		entry.turnEnding = entry.session
 			.abort(interfaceText().botTeam.botTurnAbortReasons.ownerStopped)
 			.catch((error: unknown) =>

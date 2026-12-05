@@ -18,7 +18,13 @@ import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
-import { type BatchBranchSource, type BatchOutcome, readBatchOutcome, type UnansweredReason } from "./batch-outcome.ts";
+import {
+	type BatchBranchSource,
+	type BatchOutcome,
+	readBatchOutcome,
+	type UnansweredReason,
+	withBatchOutcomeText,
+} from "./batch-outcome.ts";
 import { createBuiltInChannelProvider, isBuiltInChannel, isShippedChannelProvider } from "./built-in-providers.ts";
 import {
 	type ChannelAwayUntold,
@@ -93,7 +99,7 @@ export function readChannelReply(
 ): BatchOutcome {
 	const outcome = readBatchOutcome(source, name, batch, now);
 	if (outcome.kind !== "answered" || !outcome.truncated) return outcome;
-	return { ...outcome, text: `${interfaceText().notices.channels.partialReply}\n\n${outcome.text}` };
+	return withBatchOutcomeText(outcome, `${interfaceText().notices.channels.partialReply}\n\n${outcome.text}`);
 }
 
 /** A validated inbound event, before admission decides whether it may wake. */

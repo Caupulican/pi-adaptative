@@ -8,6 +8,7 @@
  * per bot at a time; a change during a pass reads the inbox again when it ends. Passes start when the session is loaded,
  * when the home watch sees a message written and, while that watch does not run, on a timer.
  */
+import { existsSync } from "node:fs";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { TimerPort } from "../util/timer-port.ts";
@@ -52,6 +53,8 @@ export interface BotInboxDrainPorts {
 	refuseMail(agentId: string, origin: TurnOriginRecord | undefined, reason: string): void;
 	/** Whether the bot's loaded session runs a turn or holds input; undefined when none is loaded here. */
 	busy(agentId: string): boolean | undefined;
+	/** Monotonic stop epoch advanced whenever a stop cancels active/waiting work for `agentId`. */
+	stopEpoch?(agentId: string): number;
 	/**
 	 * Takes the owner's stops waiting for the bot (`bot-stop.ts`) in its loaded session: false when none is loaded here or
 	 * they could not be taken (the host tells the owner and tries again); the bot's messages wait then.
@@ -65,6 +68,50 @@ export interface BotInboxDrainPorts {
 
 /** What became of one message a pass gave (`BotInboxDrainPorts.give`). */
 export type BotInboxGiven = "take" | "given" | "keep" | "gone";
+
+/** Per-entry stop epoch and live submission counter shared with {@link BotSessionHost}. */
+export class BotEntryGates<T extends object> {
+	private readonly gates = new WeakMap<T, { stops: number; submitted: number }>();
+
+	for(entry: T): { stops: number; submitted: number } {
+		let gate = this.gates.get(entry);
+		if (!gate) {
+			gate = { stops: 0, submitted: 0 };
+			this.gates.set(entry, gate);
+		}
+		return gate;
+	}
+
+	stopEpoch(entry: T | undefined): number {
+		return entry ? this.for(entry).stops : 0;
+	}
+}
+
+/** Runs one bot prompt submission and resolves on preflight acceptance while keeping `settled` running until end. */
+export async function awaitBotPromptAcceptance(
+	submit: (preflight: (accepted: boolean, e?: { reason?: string }) => void) => Promise<void>,
+	onAcceptedFailure: (error: unknown) => void,
+	onSettled: () => void,
+): Promise<{ accepted: boolean; reason?: string }> {
+	let wasAccepted = false;
+	let accept: (accepted: boolean, reason?: string) => void = () => {};
+	const accepted = new Promise<{ accepted: boolean; reason?: string }>((resolve) => {
+		accept = (value, reason) => {
+			wasAccepted ||= value;
+			resolve({ accepted: value, ...(reason ? { reason } : {}) });
+		};
+	});
+	void submit((ok, e) => accept(ok, e?.reason))
+		.then(
+			() => accept(false),
+			(error: unknown) => {
+				if (wasAccepted) onAcceptedFailure(error);
+				else accept(false, errorText(error));
+			},
+		)
+		.finally(onSettled);
+	return accepted;
+}
 
 export class BotInboxDrain {
 	private readonly ports: BotInboxDrainPorts;
@@ -109,6 +156,7 @@ export class BotInboxDrain {
 		const agentDir = this.ports.agentDir();
 		const words = interfaceText().botTeam;
 		if (botInboxStopWaiting(agentDir, agentId) && !this.ports.takeStops(agentId)) return false;
+		const stopEpoch = this.ports.stopEpoch?.(agentId);
 		const busy = this.ports.busy(agentId);
 		if (busy === undefined) return false;
 		const unreadable = tellUnreadableInboxRecord(
@@ -121,28 +169,49 @@ export class BotInboxDrain {
 			for (const item of readBotInboxGiven(agentDir, agentId, unreadable))
 				if (this.ports.settleGiven(agentId, item.message)) takeBotInboxMessage(item);
 		const items = readBotInbox(agentDir, agentId, unreadable);
+		const stopIntervened = (): boolean =>
+			this.ports.stopEpoch?.(agentId) !== stopEpoch || botInboxStopWaiting(agentDir, agentId);
 		for (const item of items) {
 			if (this.stopped) return false;
+			if (stopIntervened() || !existsSync(item.file)) {
+				const active = this.passes.get(agentId);
+				if (active) active.again = true;
+				break;
+			}
 			let given: BotInboxGiven;
 			try {
 				given = await this.ports.give(agentId, item.message);
 			} catch (error) {
+				const intervened = stopIntervened();
+				if (intervened) {
+					const active = this.passes.get(agentId);
+					if (active) active.again = true;
+					if (!existsSync(item.file) || botInboxStopWaiting(agentDir, agentId)) break;
+				}
 				const reason = errorText(error);
 				// The sender of a mail (the orchestrator, a worker, a bot) is answered first, in English for its model.
 				this.ports.refuseMail(agentId, item.message.origin, errorText(botFailureForModel(error)));
 				refuseBotInboxMessage(agentDir, item, reason, this.ports.timers().now());
 				this.ports.warn(words.botInboxRefused(agentId, reason));
 				this.ports.changed(agentId);
+				if (intervened) break;
 				continue;
 			}
 			if (given === "gone") return false;
-			if (given === "keep") continue;
+			if (given === "keep") {
+				if (stopIntervened()) {
+					const active = this.passes.get(agentId);
+					if (active) active.again = true;
+					break;
+				}
+				continue;
+			}
 			if (given === "given") markBotInboxMailGiven(item);
 			else takeBotInboxMessage(item);
 			this.ports.changed(agentId);
-			if (item.message.phone?.action === "stop") {
+			if (item.message.phone?.action === "stop" || stopIntervened()) {
 				this.passes.get(agentId)!.again = true;
-				break; // The scoped stop may have removed other waiting records from this snapshot.
+				break; // The stop may have removed or superseded waiting records from this snapshot.
 			}
 		}
 		return true;

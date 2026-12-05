@@ -304,14 +304,6 @@ export function workerClaimSettlementLines(
 	return lines;
 }
 
-export function boundedWorkerClaimBlockers(values: readonly string[]): string[] {
-	return collectBoundedWorkerClaimBlockers(values).values;
-}
-
-export function boundedWorkerClaimChangedFiles(values: readonly string[]): string[] {
-	return collectBoundedWorkerClaimChangedFiles(values).values;
-}
-
 /**
  * Applies the one mandatory bounded claim contract before persistence, review, finalization, or
  * artifact inspection. Host-built/native reports have already bounded their model output; foreign
@@ -717,22 +709,6 @@ export function isWorkerClaim(value: unknown): value is WorkerClaim {
 	} catch {
 		return false;
 	}
-}
-
-export function requiresParentReview(claim: WorkerClaim): boolean {
-	if (claim.status !== "completed") {
-		return true;
-	}
-	if (claim.blockers && claim.blockers.length > 0) {
-		return true;
-	}
-	if (claim.inconclusive && claim.inconclusive.length > 0) {
-		return true;
-	}
-	if (claim.changedFiles.length > 0) {
-		return true;
-	}
-	return false;
 }
 
 /**

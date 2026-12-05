@@ -962,10 +962,6 @@ function branchParentInputs(entries: readonly SessionEntry[]): ParentInputIndex 
 	return index;
 }
 
-export function pendingParentInputs(entries: readonly SessionEntry[]): PersistedParentInput[] {
-	return [...branchParentInputs(entries).pendingInputs()];
-}
-
 /** The saved deliveries an ordinary provider request cannot read, except through its active manifest. */
 export function hiddenParentInputIds(
 	pending: ReadonlySet<string>,

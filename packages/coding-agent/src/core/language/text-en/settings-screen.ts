@@ -316,7 +316,7 @@ export const SETTINGS_SCREEN = {
 		contextCuration: {
 			label: "Context Curation",
 			description:
-				"Opt-in local brain curator: digests GC-packed context stubs and scores stale-chunk relevance in small local-model jobs",
+				"Optional local curator: summarizes compacted context and scores older chunks using small local models",
 		},
 		systemOneProvider: { label: "System One provider" },
 		peer: { label: "Peer" },
@@ -327,12 +327,12 @@ export const SETTINGS_SCREEN = {
 		},
 		autoLearn: {
 			label: "Auto Learn Advanced",
-			description: "Advanced overrides for autonomous background learning/scavenging",
+			description: "Advanced overrides for background history learning and extraction",
 		},
 		contextPolicy: {
 			label: "Context / Prompt Policy",
 			description:
-				"Opt-in artifact-stub prompt-policy enforcement: stubs stale artifact-backed tool output in the model-visible prompt only, never the transcript. Requires the artifact retrieval tool to be active.",
+				"Opt-in prompt pruning: compacts older tool output in the model prompt only, never the transcript. Requires the artifact retrieval tool to be active.",
 		},
 		contextMemory: {
 			label: "Context / Memory Retrieval",
@@ -676,7 +676,7 @@ export const SETTINGS_SCREEN = {
 		enabled: {
 			label: "Enabled",
 			description:
-				"Local brain curator: digests GC-packed stubs and scores stale-chunk relevance. Requires a digest-fit local model (run /fitness <model>).",
+				"Local curator: summarizes compacted context and scores older chunks. Requires a digest-fit local model (run /fitness <model>).",
 		},
 		model: {
 			label: "Curator model",
@@ -729,10 +729,10 @@ export const SETTINGS_SCREEN = {
 		},
 		enabled: {
 			label: "Enabled",
-			description: "Autonomously trigger background history scavenging for long sessions",
+			description: "Automatically extract learnings from longer sessions in the background",
 		},
 		model: {
-			label: "Scavenger model",
+			label: "Collector model",
 			description: (pattern?: string) =>
 				pattern
 					? `Model for explicit/background learning. "active" uses ${pattern}; configured subscription/API models are listed first. Automatic reflection uses the orchestrator's current session turn.`
@@ -766,7 +766,7 @@ export const SETTINGS_SCREEN = {
 		reflectionReview: {
 			label: "Reflection review",
 			description:
-				"Include one durable root-session reflection cue on eligible external turns; completed-turn signals coalesce into it",
+				"Include one durable root-session reflection cue on eligible external turns, combining signals from completed turns",
 		},
 		reflectionToolTrigger: {
 			label: "Reflection tool trigger",
@@ -820,7 +820,7 @@ export const SETTINGS_SCREEN = {
 		externalQueries: {
 			label: "Allow external queries",
 			description:
-				"Explicit consent to send bounded query text to eligible external memory providers. Default off; secret-like and oversized queries still fail closed, and returned recall is centrally fenced as untrusted data.",
+				"Explicit consent to send bounded query text to eligible external memory providers. Default off; secret-like and oversized queries stay blocked, and returned recall is marked as untrusted data.",
 		},
 	},
 	modelRouter: {
@@ -1077,7 +1077,7 @@ export const SETTINGS_SCREEN = {
 			customEmptyHint: "empty clears the default pin",
 		},
 		autoLearn: {
-			title: "Auto Learn Scavenger Model",
+			title: "Auto Learn Collector Model",
 			description:
 				"Choose active or a model from currently configured subscription/API accounts. Type to filter; choose manual for a custom pattern.",
 			customTitle: "Custom Auto Learn Model",

@@ -45,11 +45,13 @@ export const PANES = {
 	stacked: "Empilhado",
 	latest: "Mais recente ↓",
 	expand: "expandir",
-	modal: "Modal",
+	modal: "Alternar…",
 	newRows: "novo",
+	boundaryTop: "⇤ início",
+	boundaryEnd: "fim ⇥",
 	noAgents: "Nenhum agente",
 	noOpenSteps: "Nenhuma etapa em aberto",
-	terminalMouse: "mouse do terminal",
+	terminalMouse: "mouse: terminal",
 	pullRequestState: (state: string) => PULL_REQUEST_STATE[state] ?? state,
 	workspace: {
 		preview: "Prévia do workspace",
@@ -92,8 +94,9 @@ export const PANES = {
 		failed: (count: number) => `${count} ${count === 1 ? "falhou" : "falharam"}`,
 		unknownEffects: (count: number) => `${count} com efeitos desconhecidos`,
 		unclassified: (count: number) => `${count} sem classificação`,
-		postprocessingFaults: (count: number) => `${count} ${count === 1 ? "falha" : "falhas"} de pós-processamento`,
-		conflictingReceipts: (count: number) => `${count} ${count === 1 ? "recibo conflitante" : "recibos conflitantes"}`,
+		postprocessingFaults: (count: number) => `${count} ${count === 1 ? "erro" : "erros"} de finalização`,
+		conflictingReceipts: (count: number) =>
+			`${count} ${count === 1 ? "desfecho conflitante" : "desfechos conflitantes"}`,
 		otherToolErrorResults: (count: number) =>
 			`${count} ${count === 1 ? "resultado" : "resultados"} de ferramenta com erro fora deste turno`,
 		mouseUnavailable: "Este terminal não tem mouse para entregar",

@@ -70,9 +70,6 @@ export interface ProcessMatrixEntry extends ProcessOwner {
 	terminal?: ProcessTerminalHandoff;
 }
 
-/** What a master decides to do about one orphaned worker during the startup scan. */
-export type CleanupAction = "adopt" | "cleanup" | "leave";
-
 /**
  * What a worker learns by re-reading its OWN fresh matrix entry (a master may have written an
  * adoption or a cooperative-cleanup request into it -- see `docs/process-matrix.md`).

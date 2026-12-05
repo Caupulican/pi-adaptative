@@ -206,7 +206,13 @@ export class InteractiveEventController {
 				component.updateResult(partialResult, true, event);
 				workbench?.trackRunning(
 					id,
-					createRunningWorkbenchToolPreview(event.toolName, event.args, partialResult, workbench.attribution()),
+					createRunningWorkbenchToolPreview(
+						event.toolName,
+						event.args,
+						partialResult,
+						workbench.attribution(),
+						`tool:${id}`,
+					),
 				);
 				changed = true;
 			}

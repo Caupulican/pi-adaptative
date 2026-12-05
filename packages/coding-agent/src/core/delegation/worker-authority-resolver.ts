@@ -297,14 +297,6 @@ function appendForegroundFallback(
 }
 
 /**
- * Every model a fresh, unpinned worker may run on under `account: "other"`, in routing order: the
- * first is where it runs, the rest are where it moves when that account runs out of quota.
- */
-export function routedWorkerModels(input: Parameters<typeof selectRoutedWorkerModel>[0]): Model<Api>[] {
-	return appendForegroundFallback(collectRoutedWorkerModels(input, Number.POSITIVE_INFINITY), input);
-}
-
-/**
  * The model a fresh, unpinned worker runs on under `account: "other"`: the first routing candidate
  * (`provider` or `provider/modelId`, in the configured order, then every other authenticated
  * provider in catalog order) that is not the foreground's provider, has configured auth, and is not

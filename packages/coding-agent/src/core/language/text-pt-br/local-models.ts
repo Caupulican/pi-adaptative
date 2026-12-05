@@ -12,7 +12,7 @@ export const LOCAL_MODELS = {
 		thinkingInheritLabel: "(herdar)",
 		thinkingInheritDescription: "Usar o padrão da sessão atual neste nível.",
 		stopStopped: (sidecars: number, prismServer: boolean) =>
-			`Servidor de modelo local do pi parado${sidecars > 0 ? ` (${sidecars} ${sidecars === 1 ? "sidecar" : "sidecars"} do Transformers)` : ""}${prismServer ? " (servidor prism llama.cpp)" : ""}; os modelos continuam instalados.`,
+			`Servidor de modelo local do pi parado${sidecars > 0 ? ` (${sidecars} ${sidecars === 1 ? "worker" : "workers"} em segundo plano do Transformers)` : ""}${prismServer ? " (servidor prism llama.cpp)" : ""}; os modelos continuam instalados.`,
 		stopNone: "Nenhum servidor do pi em execução (um servidor do sistema, se houver, não cabe ao pi parar).",
 		imported: (args: {
 			sourceDir: string;
@@ -83,7 +83,7 @@ export const LOCAL_MODELS = {
 		transformersUnavailable: (venvDir: string) => `O runtime do Transformers continua indisponível em ${venvDir}.`,
 		downloadFailed: (error: string) => `O download do modelo falhou: ${error}`,
 		downloadFailedLabel: "O download do modelo falhou",
-		sidecarStartFailed: (reason: string) => `Não foi possível iniciar o sidecar do Transformers: ${reason}`,
+		sidecarStartFailed: (reason: string) => `Não foi possível iniciar o runtime do Transformers: ${reason}`,
 		notAutoRegistered: (reason: string) => `Instalado, mas não registrado automaticamente: ${reason}`,
 		addToModelsJson: (path: string, snippet: string) => `Adicione você mesmo em ${path}:\n${snippet}`,
 		registeredAs: (what: string, modelRef: string) =>
@@ -104,7 +104,7 @@ export const LOCAL_MODELS = {
 		removalRegistration: (entry: string) => `  - a entrada ${entry} em models.json`,
 		removalFitness: "  - o relatório de fitness em cache para este host",
 		removalRun: (command: string) => `Rode: ${command}`,
-		stoppedSidecarNote: "Isto para o sidecar do Transformers desta sessão, se estiver em execução.",
+		stoppedSidecarNote: "Isto para o runtime do Transformers desta sessão, se estiver em execução.",
 		weightsRemain: (cacheDir: string) => `Os pesos em cache continuam em ${cacheDir}.`,
 		weightsAt: (gigabytes: string, dir: string) => `  - os pesos do modelo baixados (${gigabytes} GB) em ${dir}`,
 		noWeights: (cacheDir: string) => `  - nenhum peso em cache encontrado em ${cacheDir}`,

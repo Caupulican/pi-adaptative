@@ -44,7 +44,9 @@ export function carrierIndex(length: number, timing: CarrierTiming, nowMs: numbe
 	}
 	const since = Math.max(0, nowMs - timing.endedAt);
 	if (since >= CARRIER_SETTLE_MS) return undefined;
-	return Math.min(length - 1, Math.floor((since / CARRIER_SETTLE_MS) * length));
+	const progress = since / CARRIER_SETTLE_MS;
+	const eased = 1 - (1 - progress) * (1 - progress);
+	return Math.min(length - 1, Math.floor(eased * length));
 }
 
 /**

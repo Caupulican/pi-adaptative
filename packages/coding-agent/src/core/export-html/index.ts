@@ -205,7 +205,7 @@ function loadExportPathAliasTable(sm: SessionManager, agentDir: string): PathAli
 	const databasePath = join(getContextStoreDir(agentDir, "index", sm.getSessionId()), "runtime.sqlite");
 	const table = loadPathAliasTableReadOnly(cwd, databasePath);
 	if (table) return table;
-	process.stderr.write(`path-alias table not found for session ${sm.getSessionId()}; aliased paths shown raw\n`);
+	process.stderr.write(`Saved path names were unavailable for session ${sm.getSessionId()}; showing raw paths.\n`);
 	return emptyPathAliasTable(cwd);
 }
 

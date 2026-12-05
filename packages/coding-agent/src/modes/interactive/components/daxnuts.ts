@@ -6,6 +6,7 @@
 
 import type { Component, TUI } from "@caupulican/pi-tui";
 import { theme } from "../../../presentation/theme-model.ts";
+import { reducedMotionFromEnv } from "./flow-animator.ts";
 
 // 32x32 RGB image of dax, hex encoded (3 bytes per pixel)
 const DAX_HEX =
@@ -67,11 +68,24 @@ export class DaxnutsComponent implements Component {
 	constructor(ui: TUI) {
 		this.ui = ui;
 		this.image = buildImage();
+		if (reducedMotionFromEnv()) {
+			this.tick = this.maxTicks;
+			return;
+		}
 		this.startAnimation();
 	}
 
 	invalidate(): void {
 		this.cachedWidth = 0;
+	}
+
+	handleInput(_data: string): void {
+		if (this.tick < this.maxTicks) {
+			this.tick = this.maxTicks;
+			this.stopAnimation();
+			this.cachedWidth = 0;
+			this.ui.requestRender();
+		}
 	}
 
 	private startAnimation(): void {
@@ -83,6 +97,7 @@ export class DaxnutsComponent implements Component {
 			this.cachedWidth = 0;
 			this.ui.requestRender();
 		}, 80);
+		this.interval.unref?.();
 	}
 
 	private stopAnimation(): void {

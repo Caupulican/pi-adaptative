@@ -222,6 +222,8 @@ interface PaneFrameCache {
 	headerBg: string;
 	fgSignature: string;
 	newRowsText: string;
+	boundary: "top" | "end" | undefined;
+	boundaryText: string;
 	actions: readonly WorkbenchPaneTitleButton[];
 	visibleLines: readonly string[];
 	titleActions: readonly { action: WorkbenchPaneTitleAction; start: number; end: number }[];
@@ -283,6 +285,7 @@ export class WorkbenchPane {
 	private newerProgress = false;
 	/** Last render used `{ row, key }` follow; wheel/page then pin even at the last page. */
 	private followByKey = false;
+	private boundary?: "top" | "end";
 	private titleActions: { action: WorkbenchPaneTitleAction; start: number; end: number }[] = [];
 	private frameCache?: PaneFrameCache;
 
@@ -293,6 +296,7 @@ export class WorkbenchPane {
 	unpin(): void {
 		this.pinned = false;
 		this.newerProgress = false;
+		this.boundary = undefined;
 		this.followedRow = undefined;
 		this.followedKey = undefined;
 	}
@@ -308,6 +312,7 @@ export class WorkbenchPane {
 	reset(): void {
 		this.offset = 0;
 		this.pinned = false;
+		this.boundary = undefined;
 		this.followedRow = undefined;
 		this.followedKey = undefined;
 		this.newerProgress = false;
@@ -326,6 +331,7 @@ export class WorkbenchPane {
 		this.height = 0;
 		this.pinnedCount = 0;
 		this.viewport = 0;
+		this.boundary = undefined;
 		this.titleActions = [];
 	}
 
@@ -366,10 +372,19 @@ export class WorkbenchPane {
 
 	/** Scroll without a pointer: the keyboard path for a terminal that keeps its mouse. */
 	scrollBy(delta: number): boolean {
-		if (this.viewport <= 0) return false;
+		if (this.viewport <= 0 || delta === 0) return false;
 		const step = Math.sign(delta) * Math.min(Math.abs(delta), this.viewport);
 		const end = Math.max(0, this.count - this.viewport);
-		this.offset = Math.max(0, Math.min(end, this.offset + step));
+		const nextOffset = Math.max(0, Math.min(end, this.offset + step));
+		this.boundary =
+			end > 0 && nextOffset === this.offset
+				? delta < 0 && nextOffset === 0
+					? "top"
+					: delta > 0 && nextOffset === end
+						? "end"
+						: undefined
+				: undefined;
+		this.offset = nextOffset;
 		// Tail-follow (`true`) unpins at the newest page so new rows keep landing in view.
 		// `{ row, key }` follow pins on any operator scroll, including landing on the last page:
 		// offset === end is not "resume auto-follow" when the followed node is not the tail.
@@ -438,7 +453,10 @@ export class WorkbenchPane {
 		const surfaceBg = theme.getBgAnsi("workbenchSurface");
 		const headerBg = theme.hasBg("codeBlockBg") ? theme.getBgAnsi("codeBlockBg") : surfaceBg;
 		const fgSignature = `${theme.fg("text", "t")}${theme.fg("accent", "a")}${theme.fg("muted", "m")}${theme.bold("b")}`;
-		const newRowsText = this.newerProgress ? interfaceText().panes.newRows : "";
+		const panesText = interfaceText().panes;
+		const newRowsText = this.newerProgress ? panesText.newRows : "";
+		const boundaryText =
+			this.boundary === "top" ? panesText.boundaryTop : this.boundary === "end" ? panesText.boundaryEnd : "";
 		const cached = this.frameCache;
 		if (
 			cached &&
@@ -457,6 +475,8 @@ export class WorkbenchPane {
 			cached.headerBg === headerBg &&
 			cached.fgSignature === fgSignature &&
 			cached.newRowsText === newRowsText &&
+			cached.boundary === this.boundary &&
+			cached.boundaryText === boundaryText &&
 			samePaneActions(cached.actions, actions) &&
 			sameVisibleLines(cached.visibleLines, lines, this.height, this.pinnedCount, this.offset)
 		) {
@@ -468,7 +488,7 @@ export class WorkbenchPane {
 			this.count > this.viewport && this.viewport > 0
 				? `${this.pinnedCount + this.offset + 1}-${this.pinnedCount + Math.min(this.count, this.offset + this.viewport)}/${lines.length} ↕`
 				: "";
-		const combinedMeta = [meta, range, newRowsText].filter(Boolean).join(" · ");
+		const combinedMeta = [meta, range, boundaryText, newRowsText].filter(Boolean).join(" · ");
 		const leading = actions.find((action) => action.leading);
 		// The chevron and the space after it; the title follows.
 		const leadingWidth = leading ? visibleWidth(leading.label) + 1 : 0;
@@ -525,6 +545,8 @@ export class WorkbenchPane {
 			headerBg,
 			fgSignature,
 			newRowsText,
+			boundary: this.boundary,
+			boundaryText,
 			actions: actions.map((action) => ({ ...action })),
 			visibleLines,
 			titleActions: this.titleActions.map((button) => ({ ...button })),

@@ -6,7 +6,6 @@
  * line ceiling only ever moves down).
  */
 
-import { execFileSync } from "node:child_process";
 import type { Api, Model } from "@caupulican/pi-ai";
 import type { AgentRunawayStopInfo, ToolValidationEscalationEvent } from "../kernel/index.ts";
 import {
@@ -143,29 +142,4 @@ export async function executeSystemOnePostflight(
 	controller.syncCanonicalTruth();
 	if (!controller.hasLiveObjective()) return;
 	await controller.validatePostflight(String(messageCount));
-}
-
-/**
- * Revalidate baseline/current repository revision and invalidate stale evidence upon session resume (R-062).
- */
-export function executeSystemOneResumeRevalidation(
-	controller: SystemOneController | undefined,
-	cwd: string,
-	currentRevision?: string,
-): { invalidatedObservations: number; invalidatedClaims: number; revisionChanged: boolean } | undefined {
-	if (!controller) return undefined;
-	let revision = currentRevision;
-	if (!revision) {
-		try {
-			revision = execFileSync("git", ["rev-parse", "HEAD"], {
-				cwd,
-				encoding: "utf-8",
-				stdio: ["ignore", "pipe", "ignore"],
-			}).trim();
-		} catch {
-			// Non-git directory or git error
-		}
-	}
-	if (!revision) return undefined;
-	return controller.store.revalidateOnResume(revision);
 }

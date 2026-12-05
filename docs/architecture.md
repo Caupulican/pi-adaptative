@@ -99,6 +99,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/session/session-append-order.ts` | Orders session append preparation, the disk receipt, and publication for both call styles. |
 | `kernel/session/session-append-receipt.ts` | (no header comment) |
 | `kernel/session/session-append-worker.ts` | Worker adapter for the admitted physical phase of a session append. |
+| `kernel/session/session-bundle-lifecycle-model.ts` | Finite model of session bundle lease admission, deletion tombstones, and retention sweep recovery (`session-bundle-lifecycle.ts` + `session-bundle-retention.ts`). |
 | `kernel/session/session-bundle-lifecycle.ts` | (no header comment) |
 | `kernel/session/session-bundle-paths.ts` | (no header comment) |
 | `kernel/session/session-cleanup-release.ts` | The record a session's bundle keeps of an unfinished cleanup of it that was cancelled over what is left of the bundle (`session-bundle-lifecycle.ts`): by the owner's open of the session (admission mode `open`), or by a write admitted into the session's bundle once the cleanup had removed all of it (admission mode `writ |
@@ -176,7 +177,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/wire-record.ts` | Exact data-only wire shape. |
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 
-142 kernel modules, 84 with a header comment.
+143 kernel modules, 85 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 

@@ -1,16 +1,12 @@
 import type { SessionManager } from "../../kernel/node.ts";
 import {
 	appendSessionSnapshot,
-	decodeSessionSnapshotPayload,
 	getLatestSessionSnapshotOnBranch,
 	type SessionSnapshotCodec,
-	type SessionSnapshotPayload,
 } from "../session-snapshot.ts";
 import { cloneTaskStepsState, isTaskStepsState, type TaskStepsState } from "./task-state.ts";
 
 export const TASK_STEPS_STATE_CUSTOM_TYPE = "task_steps_state";
-
-export type TaskStepsStateSnapshotPayload = SessionSnapshotPayload<"state", TaskStepsState>;
 
 const TASK_STEPS_STATE_SNAPSHOT_CODEC: SessionSnapshotCodec<TaskStepsState, "state"> = {
 	customType: TASK_STEPS_STATE_CUSTOM_TYPE,
@@ -24,12 +20,6 @@ export function appendTaskStepsStateSnapshot(
 	state: TaskStepsState,
 ): string {
 	return appendSessionSnapshot(sessionManager, TASK_STEPS_STATE_SNAPSHOT_CODEC, state);
-}
-
-/** Pure payload decode: validates + clones a task-steps snapshot payload. No SessionManager access,
- * so unit tests can exercise decoding directly against a constructed `data` value. */
-export function decodeTaskStepsStateSnapshotPayload(data: unknown): TaskStepsState | undefined {
-	return decodeSessionSnapshotPayload(data, TASK_STEPS_STATE_SNAPSHOT_CODEC);
 }
 
 /**

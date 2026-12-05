@@ -44,19 +44,25 @@ export interface TruncationOptions {
 	maxBytes?: number;
 }
 
-function splitLinesForCounting(content: string): string[] {
-	if (content.length === 0) {
-		return [];
+function countLinesInContent(content: string): number {
+	if (content.length === 0) return 0;
+	const end = content.endsWith("\n") ? content.length - 1 : content.length;
+	let count = 1;
+	let pos = 0;
+	while (pos < end) {
+		const nl = content.indexOf("\n", pos);
+		if (nl === -1 || nl >= end) break;
+		count++;
+		pos = nl + 1;
 	}
-	const lines = content.split("\n");
-	if (content.endsWith("\n")) {
-		lines.pop();
-	}
-	return lines;
+	return count;
+}
+
+function effectiveContentEnd(content: string): number {
+	return content.endsWith("\n") ? content.length - 1 : content.length;
 }
 
 interface TruncationMeasurement {
-	lines: string[];
 	maxLines: number;
 	maxBytes: number;
 	totalLines: number;
@@ -73,12 +79,10 @@ interface TruncationOutcome {
 }
 
 function measureTruncation(content: string, options: TruncationOptions): TruncationMeasurement {
-	const lines = splitLinesForCounting(content);
 	return {
-		lines,
 		maxLines: options.maxLines ?? DEFAULT_MAX_LINES,
 		maxBytes: options.maxBytes ?? DEFAULT_MAX_BYTES,
-		totalLines: lines.length,
+		totalLines: countLinesInContent(content),
 		totalBytes: Buffer.byteLength(content, "utf-8"),
 	};
 }
@@ -143,14 +147,16 @@ export function formatSize(bytes: number): string {
  */
 export function truncateHead(content: string, options: TruncationOptions = {}): TruncationResult {
 	const measurement = measureTruncation(content, options);
-	const { lines, maxBytes, maxLines } = measurement;
+	const { maxBytes, maxLines } = measurement;
 
 	const unchanged = unchangedTruncationResult(content, measurement);
 	if (unchanged) return unchanged;
 
-	// Check if first line alone exceeds byte limit
-	const firstLineBytes = Buffer.byteLength(lines[0], "utf-8");
-	if (firstLineBytes > maxBytes) {
+	const end = effectiveContentEnd(content);
+	const firstNewline = content.indexOf("\n");
+	const firstLineEnd = firstNewline === -1 || firstNewline > end ? end : firstNewline;
+	const firstLine = content.slice(0, firstLineEnd);
+	if (Buffer.byteLength(firstLine, "utf-8") > maxBytes) {
 		return buildTruncationResult(measurement, {
 			content: "",
 			truncated: true,
@@ -160,14 +166,16 @@ export function truncateHead(content: string, options: TruncationOptions = {}): 
 		});
 	}
 
-	// Collect complete lines that fit
 	const outputLinesArr: string[] = [];
 	let outputBytesCount = 0;
 	let truncatedBy: "lines" | "bytes" = "lines";
+	let pos = 0;
 
-	for (let i = 0; i < lines.length && i < maxLines; i++) {
-		const line = lines[i];
-		const lineBytes = Buffer.byteLength(line, "utf-8") + (i > 0 ? 1 : 0); // +1 for newline
+	while (pos <= end && outputLinesArr.length < maxLines) {
+		const nl = content.indexOf("\n", pos);
+		const lineEnd = nl === -1 || nl > end ? end : nl;
+		const line = content.slice(pos, lineEnd);
+		const lineBytes = Buffer.byteLength(line, "utf-8") + (outputLinesArr.length > 0 ? 1 : 0);
 
 		if (outputBytesCount + lineBytes > maxBytes) {
 			truncatedBy = "bytes";
@@ -176,9 +184,10 @@ export function truncateHead(content: string, options: TruncationOptions = {}): 
 
 		outputLinesArr.push(line);
 		outputBytesCount += lineBytes;
+		if (nl === -1 || nl >= end) break;
+		pos = nl + 1;
 	}
 
-	// If we exited due to line limit
 	if (outputLinesArr.length >= maxLines && outputBytesCount <= maxBytes) {
 		truncatedBy = "lines";
 	}
@@ -194,43 +203,45 @@ export function truncateHead(content: string, options: TruncationOptions = {}): 
  */
 export function truncateTail(content: string, options: TruncationOptions = {}): TruncationResult {
 	const measurement = measureTruncation(content, options);
-	const { lines, maxBytes, maxLines } = measurement;
+	const { maxBytes, maxLines } = measurement;
 
 	const unchanged = unchangedTruncationResult(content, measurement);
 	if (unchanged) return unchanged;
 
-	// Work backwards from the end
 	const outputLinesArr: string[] = [];
 	let outputBytesCount = 0;
 	let truncatedBy: "lines" | "bytes" = "lines";
 	let lastLinePartial = false;
+	let cursor = effectiveContentEnd(content);
 
-	for (let i = lines.length - 1; i >= 0 && outputLinesArr.length < maxLines; i--) {
-		const line = lines[i];
-		const lineBytes = Buffer.byteLength(line, "utf-8") + (outputLinesArr.length > 0 ? 1 : 0); // +1 for newline
+	while (cursor >= 0 && outputLinesArr.length < maxLines) {
+		const nl = cursor > 0 ? content.lastIndexOf("\n", cursor - 1) : -1;
+		const lineStart = nl + 1;
+		const line = content.slice(lineStart, cursor);
+		const lineBytes = Buffer.byteLength(line, "utf-8") + (outputLinesArr.length > 0 ? 1 : 0);
 
 		if (outputBytesCount + lineBytes > maxBytes) {
 			truncatedBy = "bytes";
-			// Edge case: if we haven't added ANY lines yet and this line exceeds maxBytes,
-			// take the end of the line (partial)
 			if (outputLinesArr.length === 0) {
 				const truncatedLine = truncateStringToBytesFromEnd(line, maxBytes);
-				outputLinesArr.unshift(truncatedLine);
+				outputLinesArr.push(truncatedLine);
 				outputBytesCount = Buffer.byteLength(truncatedLine, "utf-8");
 				lastLinePartial = true;
 			}
 			break;
 		}
 
-		outputLinesArr.unshift(line);
+		outputLinesArr.push(line);
 		outputBytesCount += lineBytes;
+		if (nl === -1) break;
+		cursor = nl;
 	}
 
-	// If we exited due to line limit
 	if (outputLinesArr.length >= maxLines && outputBytesCount <= maxBytes) {
 		truncatedBy = "lines";
 	}
 
+	outputLinesArr.reverse();
 	return completedTruncationResult(measurement, outputLinesArr, truncatedBy, lastLinePartial);
 }
 
@@ -265,28 +276,28 @@ function allocateHeadTailBudgets(
 	};
 }
 
-function takePrefixLines(lines: readonly string[], lineBudget: number, byteBudget: number): string[] {
+function takeBudgetedLines(
+	lines: readonly string[],
+	startIndex: number,
+	endIndex: number,
+	step: 1 | -1,
+	lineBudget: number,
+	byteBudget: number,
+): string[] {
 	const output: string[] = [];
 	let bytes = 0;
-	for (let index = 0; index < lines.length && output.length < lineBudget; index++) {
-		const lineBytes = Buffer.byteLength(lines[index], "utf-8") + (output.length > 0 ? 1 : 0);
+	for (
+		let index = startIndex;
+		(step > 0 ? index <= endIndex : index >= endIndex) && output.length < lineBudget;
+		index += step
+	) {
+		const line = lines[index]!;
+		const lineBytes = Buffer.byteLength(line, "utf-8") + (output.length > 0 ? 1 : 0);
 		if (bytes + lineBytes > byteBudget) break;
-		output.push(lines[index]);
+		output.push(line);
 		bytes += lineBytes;
 	}
-	return output;
-}
-
-function takeSuffixLines(lines: readonly string[], lineBudget: number, byteBudget: number, minIndex: number): string[] {
-	const output: string[] = [];
-	let bytes = 0;
-	for (let index = lines.length - 1; index >= minIndex && output.length < lineBudget; index--) {
-		const lineBytes = Buffer.byteLength(lines[index], "utf-8") + (output.length > 0 ? 1 : 0);
-		if (bytes + lineBytes > byteBudget) break;
-		output.unshift(lines[index]);
-		bytes += lineBytes;
-	}
-	return output;
+	return step < 0 ? output.reverse() : output;
 }
 
 function firstLineExceedsResult(measurement: TruncationMeasurement): TruncationResult {
@@ -327,22 +338,64 @@ export function truncateMiddle(content: string, options: TruncationOptions = {})
 	const unchanged = unchangedTruncationResult(content, measurement);
 	if (unchanged) return unchanged;
 
-	const { lines, maxBytes, maxLines } = measurement;
-	if (lines.length > 0 && Buffer.byteLength(lines[0], "utf-8") > maxBytes) {
+	const { maxBytes, maxLines } = measurement;
+	const end = effectiveContentEnd(content);
+	const firstNl = content.indexOf("\n");
+	const firstLineEnd = firstNl === -1 || firstNl > end ? end : firstNl;
+	if (measurement.totalLines > 0 && Buffer.byteLength(content.slice(0, firstLineEnd), "utf-8") > maxBytes) {
 		return firstLineExceedsResult(measurement);
 	}
 
 	const budgets = allocateHeadTailBudgets(maxLines, maxBytes, measurement.totalLines, measurement.totalBytes);
-	const head = takePrefixLines(lines, budgets.headLineBudget, budgets.headByteBudget);
-	const tail = takeSuffixLines(lines, budgets.tailLineBudget, budgets.tailByteBudget, head.length);
-	const omittedStart = head.length;
-	const omittedEnd = lines.length - tail.length;
-	if (omittedStart >= omittedEnd) {
+	const head: string[] = [];
+	let headBytes = 0;
+	let headCursor = 0;
+	while (headCursor <= end && head.length < budgets.headLineBudget) {
+		const nl = content.indexOf("\n", headCursor);
+		const lineEnd = nl === -1 || nl > end ? end : nl;
+		const line = content.slice(headCursor, lineEnd);
+		const lineBytes = Buffer.byteLength(line, "utf-8") + (head.length > 0 ? 1 : 0);
+		if (headBytes + lineBytes > budgets.headByteBudget) break;
+		head.push(line);
+		headBytes += lineBytes;
+		if (nl === -1 || nl >= end) {
+			headCursor = end + 1;
+			break;
+		}
+		headCursor = nl + 1;
+	}
+
+	const tail: string[] = [];
+	let tailBytes = 0;
+	let tailCursor = end;
+	while (tailCursor >= headCursor && tail.length < budgets.tailLineBudget) {
+		const nl = tailCursor > 0 ? content.lastIndexOf("\n", tailCursor - 1) : -1;
+		const lineStart = nl + 1;
+		if (lineStart < headCursor) break;
+		const line = content.slice(lineStart, tailCursor);
+		const lineBytes = Buffer.byteLength(line, "utf-8") + (tail.length > 0 ? 1 : 0);
+		if (tailBytes + lineBytes > budgets.tailByteBudget) break;
+		tail.push(line);
+		tailBytes += lineBytes;
+		if (nl === -1 || nl < headCursor) {
+			tailCursor = Math.max(headCursor - 1, 0);
+			break;
+		}
+		tailCursor = nl;
+	}
+	tail.reverse();
+
+	const omittedLines = measurement.totalLines - head.length - tail.length;
+	if (omittedLines <= 0) {
 		return truncateHead(content, options);
 	}
 
-	const omittedLines = omittedEnd - omittedStart;
-	const omittedBytes = Buffer.byteLength(lines.slice(omittedStart, omittedEnd).join("\n"), "utf-8");
+	const trailingNewlineBytes = content.endsWith("\n") ? 1 : 0;
+	const separatorBytes = (head.length > 0 ? 1 : 0) + (tail.length > 0 ? 1 : 0);
+	const omittedBytes = Math.max(
+		0,
+		measurement.totalBytes - headBytes - tailBytes - trailingNewlineBytes - separatorBytes,
+	);
 	return composeHeadTailResult(measurement, head, tail, omittedLines, omittedBytes) ?? truncateHead(content, options);
 }
 
@@ -360,7 +413,6 @@ export function truncateKnownHeadTail(
 	const maxLines = options.maxLines ?? DEFAULT_MAX_LINES;
 	const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
 	const measurement: TruncationMeasurement = {
-		lines: [],
 		maxLines,
 		maxBytes,
 		totalLines: totals.totalLines,
@@ -388,8 +440,22 @@ export function truncateKnownHeadTail(
 	}
 
 	const budgets = allocateHeadTailBudgets(maxLines, maxBytes, totals.totalLines, totals.totalBytes);
-	const head = takePrefixLines(headLines, budgets.headLineBudget, budgets.headByteBudget);
-	const tail = takeSuffixLines(tailLines, budgets.tailLineBudget, budgets.tailByteBudget, 0);
+	const head = takeBudgetedLines(
+		headLines,
+		0,
+		headLines.length - 1,
+		1,
+		budgets.headLineBudget,
+		budgets.headByteBudget,
+	);
+	const tail = takeBudgetedLines(
+		tailLines,
+		tailLines.length - 1,
+		0,
+		-1,
+		budgets.tailLineBudget,
+		budgets.tailByteBudget,
+	);
 	const omittedLines = Math.max(0, totals.totalLines - head.length - tail.length);
 	const omittedBytes = Math.max(
 		0,

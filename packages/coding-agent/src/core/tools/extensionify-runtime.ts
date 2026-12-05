@@ -2,10 +2,8 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Static, Type } from "typebox";
 import { getAgentDir } from "../../config.ts";
-import type { AgentTool } from "../../kernel/index.ts";
 import { acquireWorkRun, type WorkRunLease } from "../../utils/work-directory.ts";
 import type { Extension, ToolDefinition } from "../extensions/types.ts";
-import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const extensionifySchema = Type.Object({
 	name: Type.String({ description: "Extension name (lowercase, a-z 0-9 hyphens only)" }),
@@ -149,11 +147,4 @@ export function createExtensionifyToolDefinitionWithRuntime(
 			return { content: [{ type: "text", text: lines.join("\n") }], details: report };
 		},
 	};
-}
-
-export function createExtensionifyToolWithRuntime(
-	cwd: string,
-	options: ExtensionifyRuntimeOptions,
-): AgentTool<typeof extensionifySchema> {
-	return wrapToolDefinition(createExtensionifyToolDefinitionWithRuntime(cwd, options));
 }

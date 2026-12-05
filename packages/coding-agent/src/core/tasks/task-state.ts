@@ -686,19 +686,6 @@ export function formatTaskStepsContext(state: TaskStepsState, maxItems = 12): st
 	return `<task_steps_context revision=${state.revision}>\n${lines.join("\n")}\n</task_steps_context>`;
 }
 
-export function serializeTaskStepsState(state: TaskStepsState): string {
-	return JSON.stringify(cloneTaskStepsState(state), null, 2);
-}
-
-export function parseTaskStepsState(text: string): TaskStepsState | undefined {
-	try {
-		const parsed: unknown = JSON.parse(text);
-		return isTaskStepsState(parsed) ? cloneTaskStepsState(parsed) : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
 /** An active goal or an in-progress task step: work the operator is still waiting on. */
 export function hasOpenWork(session: {
 	getGoalStateSnapshot(): GoalState | undefined;

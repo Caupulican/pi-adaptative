@@ -219,14 +219,6 @@ async function releaseLaneFromRepository(
 	};
 }
 
-/** The registered lane whose worktree is `worktreePath`, looked up in the repository that worktree belongs to. */
-export async function findLaneByPath(
-	deps: WorktreeSyncEngineDeps,
-	worktreePath: string,
-): Promise<LaneRegistration | undefined> {
-	return (await resolveLaneAt(deps, worktreePath))?.lane;
-}
-
 /** The active lane whose registered worktree contains `directory`, resolved through its git checkout identity. */
 export async function findLaneByDirectory(
 	deps: WorktreeSyncEngineDeps,

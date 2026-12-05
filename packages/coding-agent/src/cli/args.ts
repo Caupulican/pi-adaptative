@@ -335,15 +335,8 @@ ${chalk.bold("Options:")}
                                  xAI priority processing uses premium token pricing
   --system-prompt <text>         System prompt (default: coding assistant prompt)
   --append-system-prompt <text>  Append text or file contents to the system prompt (can be used multiple times)
-  --worktree-lane <laneKey>      Bind this session to a worktree-sync lane (sets PI_WORKTREE_LANE; enables the lane gate + epoch watcher)
-  --parent-pid <pid>             Declare this session as a process-matrix worker of parent pid (sets PI_PARENT_PID)
-  --parent-session <id>          Declare the parent session id for a process-matrix worker (sets PI_PARENT_SESSION)
-  --task-ref <id>                Bind process recovery to a goal/task identity (sets PI_TASK_REF)
-  --session-mode <user|worker>   Declare whether a human is watching this terminal (default: user)
   --mode <mode>                  Output mode: text (default), json, or rpc
   --print, -p                    Non-interactive mode: process prompt and exit
-  --print-usage                  With -p: emit cumulative session usage (one JSON line,
-                                 "__PI_USAGE__" prefix) to stderr at exit, for cost roll-up
   --continue, -c                 Continue previous session
   --resume, -r                   Select a session to resume
   --session <path|id>            Use specific session file or partial UUID
@@ -360,9 +353,6 @@ ${chalk.bold("Options:")}
                                  Applies to built-in, extension, and custom tools
   --exclude-tools, -xt <tools>   Comma-separated denylist of tool names to disable
                                  Applies to built-in, extension, and custom tools
-  --resource-profile <names>     Comma-separated resource profile names for this session
-  --resource-profile-json <json>  One-shot profile definitions as JSON or <resource-profile> tag text
-  --orchestration-profile <id>   Pin this session to an owner-authored orchestration profile
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max, ultra
                                  Ultra requests the model's maximum available reasoning effort
   --extension, -e <path>         Load an extension file (can be used multiple times)
@@ -382,6 +372,17 @@ ${chalk.bold("Options:")}
   --offline                      Disable startup network operations (same as PI_OFFLINE=1)
   --help, -h                     Show this help
   --version, -v                  Show version number
+
+${chalk.bold("Orchestration / Internal Options:")}
+  --worktree-lane <laneKey>      Bind this session to a synchronized worktree lane (sets PI_WORKTREE_LANE)
+  --parent-pid <pid>             Declare parent PID for a spawned worker session (sets PI_PARENT_PID)
+  --parent-session <id>          Declare parent session ID for a spawned worker session (sets PI_PARENT_SESSION)
+  --task-ref <id>                Bind recovery to a goal/task ID (sets PI_TASK_REF)
+  --session-mode <user|worker>   Declare whether a human watches this terminal (default: user)
+  --print-usage                  With -p: emit cumulative session usage JSON to stderr at exit
+  --resource-profile <names>     Comma-separated resource profile names for this session
+  --resource-profile-json <json> One-shot profile definitions as JSON or <resource-profile> tag text
+  --orchestration-profile <id>   Pin this session to an authored orchestration profile
 
 Extensions can register additional flags (e.g., --plan from plan-mode extension).${extensionFlagsText}
 

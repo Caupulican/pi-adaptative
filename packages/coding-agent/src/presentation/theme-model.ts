@@ -644,23 +644,23 @@ export function highlightCodeLines(
 	plainColor?: ThemeColor,
 ): string[] {
 	const plainLines = () => code.split("\n").map((line) => theme.fg(plainColor ?? "mdCodeBlock", line));
-	// Validate language before highlighting to avoid stderr spam from cli-highlight
-	const language = lang || detectCodeLanguage(code);
-	const validLang = language && supportsLanguage(language) ? language : undefined;
-	// Skip highlighting when no valid language is specified or provable from the text (shebang, JSON
-	// shape). cli-highlight's free-form auto-detection is unreliable and can misidentify prose as
-	// AppleScript, LiveCodeServer, etc., coloring random English words as keywords.
-	if (!validLang) {
-		return plainLines();
-	}
-	const opts = {
-		language: validLang,
-		ignoreIllegals: true,
-		theme: plainColor
-			? { ...getCliHighlightTheme(theme), default: (s: string) => theme.fg(plainColor, s) }
-			: getCliHighlightTheme(theme),
-	};
 	try {
+		// Validate language before highlighting to avoid stderr spam from cli-highlight
+		const language = lang || detectCodeLanguage(code);
+		const validLang = language && supportsLanguage(language) ? language : undefined;
+		// Skip highlighting when no valid language is specified or provable from the text (shebang, JSON
+		// shape). cli-highlight's free-form auto-detection is unreliable and can misidentify prose as
+		// AppleScript, LiveCodeServer, etc., coloring random English words as keywords.
+		if (!validLang) {
+			return plainLines();
+		}
+		const opts = {
+			language: validLang,
+			ignoreIllegals: true,
+			theme: plainColor
+				? { ...getCliHighlightTheme(theme), default: (s: string) => theme.fg(plainColor, s) }
+				: getCliHighlightTheme(theme),
+		};
 		return highlight(code, opts).split("\n");
 	} catch {
 		return plainColor || failureFallback === "themed" ? plainLines() : code.split("\n");

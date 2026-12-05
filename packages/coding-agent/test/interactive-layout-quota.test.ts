@@ -707,7 +707,7 @@ it("refreshes the upper dock telemetry mid-turn and reserves the lower dock for 
 		expect(frame().at(-2)).toContain("Active lanes: 1");
 		const lower = frame(120).at(-1)!;
 		expect(lower).toContain("20.0%");
-		expect(lower).toMatch(/5h [█░]{6} 37%.*7d [█░]{6} 11%/);
+		expect(lower).toMatch(/5h [█░]{6}\s+37%.*7d [█░]{6}\s+11%/);
 		expect(lower).not.toMatch(/cache|◷/);
 	} finally {
 		layout.dispose();

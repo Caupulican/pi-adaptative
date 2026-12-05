@@ -104,11 +104,3 @@ export function handoffSpecialistContext(
 	assertSpecialistContextClaim(ownership, claim);
 	return { ...normalizeSpecialistContextOwnership(ownership), state: "handoff" };
 }
-
-export function retireSpecialistContext(
-	ownership: SpecialistContextOwnership,
-	claim: SpecialistContextClaim,
-): SpecialistContextOwnership {
-	assertSpecialistContextClaim(ownership, claim);
-	return { ...normalizeSpecialistContextOwnership(ownership), state: "retired" };
-}

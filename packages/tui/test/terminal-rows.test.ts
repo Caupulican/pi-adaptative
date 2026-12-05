@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { Box } from "../src/components/box.ts";
 import { Image } from "../src/components/image.ts";
+import { Markdown, type MarkdownTheme } from "../src/components/markdown.ts";
 import { Text } from "../src/components/text.ts";
 import type { Terminal } from "../src/terminal.ts";
 import {
@@ -609,5 +610,48 @@ it("normalizes base rows before cursor marker calculation and overlay compositin
 		expect(writes[1]).toContain("\x1b[5G");
 	} finally {
 		ui.stop();
+	}
+});
+
+it("measures blockquote prefix width under ambiguous-wide mode so content wraps instead of clipping", () => {
+	const previousWide = getAmbiguousWidthMode();
+	const identity = (text: string) => text;
+	const theme: MarkdownTheme = {
+		heading: identity,
+		link: identity,
+		linkUrl: identity,
+		code: identity,
+		codeBlock: identity,
+		codeBlockBorder: identity,
+		quote: identity,
+		quoteBorder: identity,
+		hr: identity,
+		listBullet: identity,
+		bold: identity,
+		italic: identity,
+		strikethrough: identity,
+		underline: identity,
+	};
+	setAmbiguousWidthMode(true);
+	try {
+		const width = 12;
+		const md = new Markdown("> alpha beta", 0, 0, theme);
+		const rows = md.render(width);
+		for (const row of rows) {
+			expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+		}
+		expect(rows.join(" ")).toContain("alpha");
+		expect(rows.join(" ")).toContain("beta");
+		expect(rows.length).toBeGreaterThanOrEqual(2);
+
+		const narrowWidth = 4;
+		const narrowQuote = new Markdown("> 漢", 0, 0, theme);
+		const narrowRows = narrowQuote.render(narrowWidth);
+		for (const row of narrowRows) {
+			expect(visibleWidth(row)).toBeLessThanOrEqual(narrowWidth);
+		}
+		expect(narrowRows.join("")).toContain("漢");
+	} finally {
+		setAmbiguousWidthMode(previousWide);
 	}
 });

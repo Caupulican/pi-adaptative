@@ -107,21 +107,6 @@ export function readWorkerClaimSnapshotForAttempt(
 	return getWorkerClaimSnapshotForAttempt(entries, requestId, attemptId);
 }
 
-/** Requests persisted alongside worker claims. */
-export function getWorkerRequestSnapshots(entries: readonly SessionEntry[]): WorkerRequest[] {
-	const requests: WorkerRequest[] = [];
-	for (const entry of entries) {
-		if (entry.type !== "custom" || entry.customType !== WORKER_CLAIM_CUSTOM_TYPE) continue;
-		const payload = entry.data;
-		if (!isVersionOneSessionSnapshotPayload(payload)) continue;
-		const request = payload.request;
-		if (isPlainRecord(request) && typeof request.id === "string") {
-			requests.push(structuredClone(request) as unknown as WorkerRequest);
-		}
-	}
-	return requests;
-}
-
 export function getWorkerClaimSnapshots(entries: readonly SessionEntry[]): WorkerClaim[] {
 	return getSessionSnapshots(entries, WORKER_CLAIM_SNAPSHOT_CODEC);
 }

@@ -5,12 +5,7 @@ import {
 	isOwnerPreferenceAttestation,
 	type OwnerPreferenceAttestation,
 } from "../memory/owner-preference-attestations.ts";
-import {
-	appendSessionSnapshot,
-	getSessionSnapshots,
-	type SessionSnapshotCodec,
-	type SessionSnapshotPayload,
-} from "../session-snapshot.ts";
+import { appendSessionSnapshot, getSessionSnapshots, type SessionSnapshotCodec } from "../session-snapshot.ts";
 import { type DurableChangeLayer, type DurableChangeProposal, isLearningDecision } from "./learning-gate.ts";
 import type { ReflectionWrite } from "./reflection-engine.ts";
 
@@ -250,8 +245,6 @@ export const LEARNING_AUDIT_CUSTOM_TYPE = "learning_audit";
 export function createLearningAuditId(): string {
 	return `audit-${randomUUID()}`;
 }
-
-export type LearningAuditSnapshotPayload = SessionSnapshotPayload<"record", LearningAuditRecord>;
 
 const LEARNING_AUDIT_SNAPSHOT_CODEC: SessionSnapshotCodec<LearningAuditRecord, "record"> = {
 	customType: LEARNING_AUDIT_CUSTOM_TYPE,

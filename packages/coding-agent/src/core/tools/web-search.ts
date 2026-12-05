@@ -5,9 +5,9 @@ import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { formatArtifactNotice, packToolOutput } from "../context/tool-output-packer.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { fencedUntrustedBlock, UNTRUSTED_WEB_OUTPUT } from "../security/untrusted-boundary.ts";
-import { WebCache } from "../web/web-cache.ts";
-import { searchWeb, type WebSearchResult } from "../web/web-search.ts";
-import { configuredWebSearchProviders, type WebSearchProvider } from "../web/web-search-providers.ts";
+import type { WebCache } from "../web/web-cache.ts";
+import type { WebSearchResult } from "../web/web-search.ts";
+import type { WebSearchProvider } from "../web/web-search-providers.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const query = Type.String({ minLength: 1, maxLength: 1024 });
@@ -56,7 +56,7 @@ function formatSearchEvidence(
 }
 
 export function createWebSearchToolDefinition(options?: WebSearchOptions) {
-	const injected = options?.providers && { providers: options.providers, key: "injected", cache: new WebCache() };
+	let injectedCache: WebCache | undefined;
 	const definition: ToolDefinition<typeof webSearchSchema> = {
 		name: "web_search",
 		label: "web_search",
@@ -65,7 +65,27 @@ export function createWebSearchToolDefinition(options?: WebSearchOptions) {
 		promptSnippet: "Search public sources by query or queries",
 		parameters: webSearchSchema,
 		async execute(toolCallId, input, signal) {
-			const { providers, key, cache } = injected ?? { ...configuredWebSearchProviders(), cache: undefined };
+			const [{ searchWeb }, { configuredWebSearchProviders }] = await Promise.all([
+				import("../web/web-search.ts"),
+				import("../web/web-search-providers.ts"),
+			]);
+			let providers: readonly WebSearchProvider[];
+			let key: string;
+			let cache: WebCache | undefined;
+			if (options?.providers) {
+				if (!injectedCache) {
+					const { WebCache: WebCacheCtor } = await import("../web/web-cache.ts");
+					injectedCache = new WebCacheCtor();
+				}
+				providers = options.providers;
+				key = "injected";
+				cache = injectedCache;
+			} else {
+				const configured = configuredWebSearchProviders();
+				providers = configured.providers;
+				key = configured.key;
+				cache = undefined;
+			}
 			const { results, failures, failedQueries, queryCount } = await searchWeb(input, providers, key, signal, cache);
 			signal?.throwIfAborted();
 			const serialized = formatSearchEvidence(results, failures);

@@ -1,34 +1,20 @@
 import { Value } from "typebox/value";
 import type { SessionManager } from "../../kernel/node.ts";
-import {
-	appendSessionSnapshot,
-	decodeSessionSnapshotPayload,
-	type SessionSnapshotCodec,
-	type SessionSnapshotPayload,
-} from "../session-snapshot.ts";
+import { appendSessionSnapshot, decodeSessionSnapshotPayload, type SessionSnapshotCodec } from "../session-snapshot.ts";
 import {
 	MAX_OUTPUT_EXCERPT_BYTES,
-	TASK_AUTOMATION_LIFECYCLE_STATES,
 	type TaskAutomationDefinition,
 	TaskAutomationDefinitionSchema,
 	type TaskAutomationExecutionResult,
-	type TaskAutomationLifecycleState,
 	type TaskAutomationOperationContract,
 	type TaskAutomationState,
 	TaskAutomationStateSchema,
-	type TaskAutomationStoragePort,
 	validateTaskAutomationContract,
 } from "./contracts.ts";
 
 export const TASK_AUTOMATION_STATE_CUSTOM_TYPE = "task_automation_state";
 
 export type { TaskAutomationState };
-
-export type TaskAutomationStateSnapshotPayload = SessionSnapshotPayload<"state", TaskAutomationState>;
-
-export function isTaskAutomationLifecycleState(value: unknown): value is TaskAutomationLifecycleState {
-	return typeof value === "string" && (TASK_AUTOMATION_LIFECYCLE_STATES as readonly string[]).includes(value);
-}
 
 export function isTaskAutomationDefinition(value: unknown): value is TaskAutomationDefinition {
 	if (!Value.Check(TaskAutomationDefinitionSchema, value)) return false;
@@ -192,27 +178,3 @@ export function getLatestTaskAutomationStateSnapshot(
 export type LiveSessionManagerResolver =
 	| Pick<SessionManager, "appendCustomEntry" | "getLatestCustomEntryOnBranch">
 	| (() => Pick<SessionManager, "appendCustomEntry" | "getLatestCustomEntryOnBranch">);
-
-/**
- * Creates storage port resolving a live SessionManager or getter on each operation.
- */
-export function createSessionTaskAutomationStoragePort(
-	sessionManagerOrGetter: LiveSessionManagerResolver,
-): TaskAutomationStoragePort {
-	const resolveManager = () => {
-		const manager = typeof sessionManagerOrGetter === "function" ? sessionManagerOrGetter() : sessionManagerOrGetter;
-		if (!manager) {
-			throw new Error("Live SessionManager resolver returned undefined or null");
-		}
-		return manager;
-	};
-
-	return {
-		appendSnapshot(state: TaskAutomationState): string {
-			return appendTaskAutomationStateSnapshot(resolveManager(), state);
-		},
-		getLatestSnapshot(): TaskAutomationState | undefined {
-			return getLatestTaskAutomationStateSnapshot(resolveManager());
-		},
-	};
-}

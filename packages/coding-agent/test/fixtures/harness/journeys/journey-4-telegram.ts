@@ -2161,6 +2161,11 @@ export async function runJourney4TelegramWaitingPhase(world: HarnessWorld): Prom
 			[toldFor(manager.getSessionId()), toldFor(otherManager.getSessionId())],
 			"each session's waiting call was told once, under its own key",
 		).toEqual([1, 1]);
+		await withDeadline(
+			trace,
+			"the delivered notice leaves the journal",
+			world.io.waitForMutation(() => journal().ownerNotices === undefined),
+		);
 		expect(journal().ownerNotices, "no notice is left waiting in the journal").toBeUndefined();
 		trace.mark("root", "telegram-waiting.second-session");
 

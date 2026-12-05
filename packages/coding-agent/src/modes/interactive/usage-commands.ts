@@ -8,7 +8,7 @@ import type {
 	OpenAICodexRateLimitResetCredits,
 } from "@caupulican/pi-ai";
 import { consumeOpenAICodexRateLimitResetCredit, listOpenAICodexRateLimitResetCredits } from "@caupulican/pi-ai";
-import type { Component } from "@caupulican/pi-tui";
+import type { Component, TUI } from "@caupulican/pi-tui";
 import type { AgentSessionEvent } from "../../core/agent-session-contracts.ts";
 import type { SessionCostSummary, SessionTaskAndModelSummary } from "../../core/cost/cost-summary.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
@@ -24,7 +24,9 @@ import {
 	type UsageOverview,
 	type UsageOverviewRegistry,
 } from "../../core/provider-admission/usage-overview.ts";
+import { theme } from "../../presentation/theme-model.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
+import { BorderedLoader } from "./components/bordered-loader.ts";
 import { UsageActionSelectorComponent } from "./components/usage-action-selector.ts";
 import { UsageDashboardComponent } from "./components/usage-dashboard.ts";
 
@@ -66,7 +68,10 @@ export interface UsageCommandHost {
 		getTaskAndModelMetrics?(): SessionTaskAndModelSummary;
 	};
 	readonly usageMonitor: AccountUsageMonitor;
-	showSelector(create: (done: () => void) => { component: Component; focus: Component }): void;
+	readonly ui?: TUI;
+	showSelector(
+		create: (done: () => void) => { component: Component; focus: Component; onSuperseded?: () => void },
+	): void;
 	showStatus(message: string): void;
 	showError(message: string): void;
 	requestRender(): void;
@@ -116,13 +121,114 @@ function formatError(error: unknown): string {
 	);
 }
 
-function accountRequestOptions(auth: UsageResetAuth): OpenAICodexAccountRequestOptions {
+function accountRequestOptions(auth: UsageResetAuth, signal?: AbortSignal): OpenAICodexAccountRequestOptions {
+	const timeoutSignal = AbortSignal.timeout(ACCOUNT_REQUEST_TIMEOUT_MS);
 	return {
 		accessToken: auth.accessToken,
 		baseUrl: auth.baseUrl,
 		credentialHeaders: auth.credentialHeaders,
-		signal: AbortSignal.timeout(ACCOUNT_REQUEST_TIMEOUT_MS),
+		signal: signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal,
 	};
+}
+
+function isAbortError(error: unknown): boolean {
+	return error instanceof Error && error.name === "AbortError";
+}
+
+type ResetLoaderResult<T> =
+	| { cancelled: true; dismissed: boolean; superseded: boolean }
+	| { cancelled: false; dismissed: boolean; superseded: boolean; value: T };
+
+const pendingResetRedemptions = new WeakMap<object, Map<string, string>>();
+
+function redemptionKey(option: ResetCreditOption): string {
+	return option.creditId ?? option.value;
+}
+
+function getPendingRedemptionId(host: UsageCommandHost, option: ResetCreditOption): string | undefined {
+	const key = redemptionKey(option);
+	return pendingResetRedemptions.get(host.session)?.get(key) ?? pendingResetRedemptions.get(host)?.get(key);
+}
+
+function setPendingRedemptionId(host: UsageCommandHost, option: ResetCreditOption, id: string): void {
+	const key = redemptionKey(option);
+	for (const owner of [host.session, host] as const) {
+		let store = pendingResetRedemptions.get(owner);
+		if (!store) {
+			store = new Map();
+			pendingResetRedemptions.set(owner, store);
+		}
+		store.set(key, id);
+	}
+}
+
+function clearPendingRedemptionId(host: UsageCommandHost, option: ResetCreditOption): void {
+	const key = redemptionKey(option);
+	pendingResetRedemptions.get(host.session)?.delete(key);
+	pendingResetRedemptions.get(host)?.delete(key);
+}
+
+async function runWithResetLoader<T>(
+	host: UsageCommandHost,
+	message: string,
+	work: (signal?: AbortSignal) => Promise<T>,
+	options?: { abortOnDismiss?: boolean },
+): Promise<ResetLoaderResult<T>> {
+	const abortOnDismiss = options?.abortOnDismiss !== false;
+	if (!host.ui) {
+		host.showStatus(message);
+		return { cancelled: false, dismissed: false, superseded: false, value: await work() };
+	}
+	const ui = host.ui;
+	let closeLoader = () => {};
+	let signal: AbortSignal | undefined;
+	let cancelled = false;
+	let dismissed = false;
+	let superseded = false;
+	const lookupAbort = abortOnDismiss ? new AbortController() : undefined;
+	host.showSelector((done) => {
+		const loader = new BorderedLoader(ui, theme, message, { cancellable: true });
+		signal = lookupAbort ? AbortSignal.any([loader.signal, lookupAbort.signal]) : undefined;
+		closeLoader = () => {
+			loader.dispose();
+			done();
+		};
+		loader.onAbort = () => {
+			dismissed = true;
+			if (abortOnDismiss) {
+				cancelled = true;
+				lookupAbort?.abort();
+			}
+			loader.dispose();
+			done();
+		};
+		return {
+			component: loader,
+			focus: loader,
+			onSuperseded: () => {
+				superseded = true;
+				if (abortOnDismiss) {
+					cancelled = true;
+					lookupAbort?.abort();
+				}
+				loader.dispose();
+			},
+		};
+	});
+	try {
+		const value = await work(signal);
+		if (abortOnDismiss && (cancelled || superseded || signal?.aborted)) {
+			return { cancelled: true, dismissed, superseded };
+		}
+		return { cancelled: false, dismissed, superseded, value };
+	} catch (error) {
+		if (abortOnDismiss && (cancelled || superseded || signal?.aborted || isAbortError(error))) {
+			return { cancelled: true, dismissed, superseded };
+		}
+		throw error;
+	} finally {
+		if (!dismissed && !superseded) closeLoader();
+	}
 }
 
 function normalizedCopy(value: string | undefined, fallback: string, maxChars = 500): string {
@@ -290,16 +396,20 @@ async function loadResetCredits(host: UsageCommandHost, client: OpenAICodexUsage
 		return;
 	}
 
-	host.showStatus(text.checking);
 	try {
-		const accessToken = await host.modelRegistry.getApiKeyForProvider(model.provider);
-		if (!accessToken) throw new Error(text.credentialsUnavailable);
-		const auth = {
-			accessToken,
-			baseUrl: model.baseUrl,
-			credentialHeaders: openAICodexCredentialHeaders(host.modelRegistry, accessToken),
-		};
-		const summary = await client.list(accountRequestOptions(auth));
+		const loaded = await runWithResetLoader(host, text.checking, async (signal) => {
+			const accessToken = await host.modelRegistry.getApiKeyForProvider(model.provider);
+			if (!accessToken) throw new Error(text.credentialsUnavailable);
+			const auth = {
+				accessToken,
+				baseUrl: model.baseUrl,
+				credentialHeaders: openAICodexCredentialHeaders(host.modelRegistry, accessToken),
+			};
+			const summary = await client.list(accountRequestOptions(auth, signal));
+			return { auth, summary };
+		});
+		if (loaded.cancelled || loaded.dismissed || loaded.superseded) return;
+		const { auth, summary } = loaded.value;
 		const options = resetCreditOptions(summary);
 		if (summary.availableCount === 0 || options.length === 0) {
 			host.showStatus(text.noneAvailable);
@@ -311,6 +421,51 @@ async function loadResetCredits(host: UsageCommandHost, client: OpenAICodexUsage
 	}
 }
 
+function mountResetActionSelector(
+	host: UsageCommandHost,
+	build: (
+		isCurrent: () => boolean,
+		close: () => void,
+	) => {
+		title: string;
+		subtitle?: string;
+		items: Array<{ value: string; label: string; description?: string }>;
+		initialSelectedIndex?: number;
+		onSelect: (value: string) => void;
+	},
+): void {
+	host.showSelector((done) => {
+		let current = true;
+		const close = () => {
+			if (!current) return false;
+			current = false;
+			done();
+			return true;
+		};
+		const spec = build(() => current, close);
+		const selector = new UsageActionSelectorComponent({
+			title: spec.title,
+			subtitle: spec.subtitle,
+			items: spec.items,
+			initialSelectedIndex: spec.initialSelectedIndex,
+			onSelect: (value) => {
+				if (!current) return;
+				spec.onSelect(value);
+			},
+			onCancel: () => {
+				close();
+			},
+		});
+		return {
+			component: selector,
+			focus: selector,
+			onSuperseded: () => {
+				current = false;
+			},
+		};
+	});
+}
+
 function showResetCreditPicker(
 	host: UsageCommandHost,
 	client: OpenAICodexUsageResetClient,
@@ -319,28 +474,24 @@ function showResetCreditPicker(
 	options: ResetCreditOption[],
 ): void {
 	const text = interfaceText().reports.usageMenu;
-	host.showSelector((done) => {
-		const selector = new UsageActionSelectorComponent({
-			title: text.pickerTitle,
-			subtitle: text.pickerSubtitle(availableCount),
-			items: [
-				...options.map((option) => ({ value: option.value, label: option.title, description: option.detail })),
-				{ value: "cancel", label: text.cancel, description: text.keepWindows },
-			],
-			onSelect: (value) => {
-				if (value === "cancel") {
-					done();
-					return;
-				}
-				const option = options.find((candidate) => candidate.value === value);
-				if (!option) return;
-				done();
-				showResetConfirmation(host, client, auth, availableCount, options, option);
-			},
-			onCancel: done,
-		});
-		return { component: selector, focus: selector };
-	});
+	mountResetActionSelector(host, (_isCurrent, close) => ({
+		title: text.pickerTitle,
+		subtitle: text.pickerSubtitle(availableCount),
+		items: [
+			...options.map((option) => ({ value: option.value, label: option.title, description: option.detail })),
+			{ value: "cancel", label: text.cancel, description: text.keepWindows },
+		],
+		onSelect: (value) => {
+			if (value === "cancel") {
+				close();
+				return;
+			}
+			const option = options.find((candidate) => candidate.value === value);
+			if (!option) return;
+			close();
+			showResetConfirmation(host, client, auth, availableCount, options, option);
+		},
+	}));
 }
 
 function showResetConfirmation(
@@ -352,28 +503,25 @@ function showResetConfirmation(
 	option: ResetCreditOption,
 ): void {
 	const text = interfaceText().reports.usageMenu;
-	const redeemRequestId = randomUUID();
-	host.showSelector((done) => {
-		const selector = new UsageActionSelectorComponent({
-			title: text.confirmTitle,
-			subtitle: text.confirmSubtitle(option.title, option.detail),
-			items: [
-				{ value: "confirm", label: text.confirmYes, description: option.description },
-				{ value: "cancel", label: text.confirmNo, description: text.chooseAnother },
-			],
-			initialSelectedIndex: 1,
-			onSelect: (value) => {
-				done();
-				if (value === "confirm") {
-					void consumeResetCredit(host, client, auth, option, redeemRequestId);
-				} else {
-					showResetCreditPicker(host, client, auth, availableCount, options);
-				}
-			},
-			onCancel: done,
-		});
-		return { component: selector, focus: selector };
-	});
+	const redeemRequestId = getPendingRedemptionId(host, option) ?? randomUUID();
+	mountResetActionSelector(host, (_isCurrent, close) => ({
+		title: text.confirmTitle,
+		subtitle: text.confirmSubtitle(option.title, option.detail),
+		items: [
+			{ value: "confirm", label: text.confirmYes, description: option.description },
+			{ value: "cancel", label: text.confirmNo, description: text.chooseAnother },
+		],
+		initialSelectedIndex: 1,
+		onSelect: (value) => {
+			close();
+			if (value === "confirm") {
+				setPendingRedemptionId(host, option, redeemRequestId);
+				void consumeResetCredit(host, client, auth, option, redeemRequestId);
+			} else {
+				showResetCreditPicker(host, client, auth, availableCount, options);
+			}
+		},
+	}));
 }
 
 async function consumeResetCredit(
@@ -384,9 +532,22 @@ async function consumeResetCredit(
 	redeemRequestId: string,
 ): Promise<void> {
 	const text = interfaceText().reports.usageMenu;
-	host.showStatus(text.resetting);
+	setPendingRedemptionId(host, option, redeemRequestId);
+	let dismissed = false;
+	let superseded = false;
 	try {
-		const result = await client.consume(accountRequestOptions(auth), redeemRequestId, option.creditId);
+		// Confirmation commits custody: Escape or supersession dismisses only the loader, never cancelling settlement.
+		const run = await runWithResetLoader(
+			host,
+			text.resetting,
+			() => client.consume(accountRequestOptions(auth), redeemRequestId, option.creditId),
+			{ abortOnDismiss: false },
+		);
+		dismissed = run.dismissed;
+		superseded = run.superseded;
+		if (run.cancelled) return;
+		const result = run.value;
+		clearPendingRedemptionId(host, option);
 		switch (result.outcome) {
 			case "reset":
 			case "already_redeemed":
@@ -402,7 +563,9 @@ async function consumeResetCredit(
 		}
 	} catch (error) {
 		host.showError(text.resetFailed(formatError(error)));
-		showResetRetry(host, client, auth, option, redeemRequestId);
+		if (!dismissed && !superseded) {
+			showResetRetry(host, client, auth, option, redeemRequestId);
+		}
 	}
 }
 
@@ -428,23 +591,19 @@ function showResetRetry(
 	redeemRequestId: string,
 ): void {
 	const text = interfaceText().reports.usageMenu;
-	host.showSelector((done) => {
-		const selector = new UsageActionSelectorComponent({
-			title: text.retryTitle,
-			subtitle: text.retrySubtitle,
-			items: [
-				{ value: "retry", label: text.retryYes, description: text.retryYesDescription },
-				{ value: "cancel", label: text.cancel, description: text.retryNoDescription },
-			],
-			initialSelectedIndex: 1,
-			onSelect: (value) => {
-				done();
-				if (value === "retry") void consumeResetCredit(host, client, auth, option, redeemRequestId);
-			},
-			onCancel: done,
-		});
-		return { component: selector, focus: selector };
-	});
+	mountResetActionSelector(host, (_isCurrent, close) => ({
+		title: text.retryTitle,
+		subtitle: text.retrySubtitle,
+		items: [
+			{ value: "retry", label: text.retryYes, description: text.retryYesDescription },
+			{ value: "cancel", label: text.cancel, description: text.retryNoDescription },
+		],
+		initialSelectedIndex: 1,
+		onSelect: (value) => {
+			close();
+			if (value === "retry") void consumeResetCredit(host, client, auth, option, redeemRequestId);
+		},
+	}));
 }
 
 export function handleUsageMenuCommand(

@@ -15,8 +15,8 @@
  *   otherwise the pinned level is kept.
  *
  * Every lane belongs to a conversation: the session's own (`conversation` omitted) or a worker's. A
- * token is good for its conversation's next request only, so that request consumes every token of the
- * conversation, and a token for a request that never happened cannot sanction a later one.
+ * token is good for its conversation's next request only, so that request consumes every matching-lane
+ * and conversation-wide token while preserving tokens explicitly scoped to sibling lanes.
  */
 
 export type CacheBreakClassification =
@@ -182,7 +182,9 @@ export class CacheCustody {
 		this.lastSentReasoning.set(key, facts.reasoning);
 		const conversation = facts.conversation ?? SESSION_CONVERSATION;
 		const pending = this.tokens.get(conversation) ?? [];
-		this.tokens.delete(conversation);
+		const retained = pending.filter((candidate) => candidate.lane !== undefined && candidate.lane !== facts.lane);
+		if (retained.length > 0) this.tokens.set(conversation, retained);
+		else this.tokens.delete(conversation);
 		const token =
 			pending.find((candidate) => candidate.lane === facts.lane) ??
 			pending.find((candidate) => candidate.lane === undefined);

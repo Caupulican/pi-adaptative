@@ -414,10 +414,6 @@ export function planNodeEdges(node: Pick<PlanNodeSpec, "inputs" | "after">): rea
 	return [...new Set([...node.inputs, ...node.after])];
 }
 
-export function isJoinNode(node: Pick<PlanNodeSpec, "kind">): boolean {
-	return node.kind !== "work";
-}
-
 export function planRecordBytes(record: PlanRecord): number {
 	return Buffer.byteLength(JSON.stringify(record), "utf8");
 }

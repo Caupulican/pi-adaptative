@@ -55,10 +55,6 @@ export function deriveLocalContextSizing(args: {
 	return f16Decision;
 }
 
-export function renderOllamaContextModelfile(args: { from: string; numCtx: number }): string {
-	return `FROM ${args.from}\nPARAMETER num_ctx ${args.numCtx}\n`;
-}
-
 export function sizedLocalModelRef(sourceRef: string, numCtx: number): string {
 	return derivedLocalModelRef(sourceRef, `ctx${numCtx}`);
 }

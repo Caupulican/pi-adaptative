@@ -266,30 +266,6 @@ export function readFileTailSync(filePath: string, maxBytes: number, label: stri
 	return readFileSliceSync(filePath, maxBytes, label, true);
 }
 
-/** Count text lines with constant memory and reject a file that changes during the scan. */
-export function countFileLinesSync(filePath: string, label: string): number {
-	return withStableFileDescriptorSync(filePath, label, (fileDescriptor, before) => {
-		const chunk = Buffer.allocUnsafe(READ_CHUNK_BYTES);
-		let bytesReadTotal = 0;
-		let lineCount = 1;
-		while (true) {
-			const bytesRead = readSync(fileDescriptor, chunk, 0, chunk.length, null);
-			if (bytesRead === 0) break;
-			bytesReadTotal += bytesRead;
-			for (let index = 0; index < bytesRead; index++) {
-				if (chunk[index] === 0x0a) lineCount++;
-			}
-			if (!Number.isSafeInteger(bytesReadTotal) || !Number.isSafeInteger(lineCount)) {
-				throw new Error(`${label} exceeds safe counting bounds.`);
-			}
-		}
-		if (bytesReadTotal !== before.size) {
-			throw new FileSnapshotChangedError(`${label} changed while it was being read.`);
-		}
-		return lineCount;
-	});
-}
-
 /**
  * Enumerate a managed directory incrementally. Unlike `readdirSync`, this never allocates an
  * unbounded entry array before the caller can reject a corrupt or hostile directory.

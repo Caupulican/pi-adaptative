@@ -12,7 +12,6 @@ import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { assertMemoryReadActive, type MemoryReadContext } from "./memory-read-context.ts";
 import {
 	formatTranscriptSourceHandle,
-	parseTranscriptNodeHandle,
 	parseTranscriptSourceHandle,
 	type TranscriptCoverage,
 	type TranscriptReadUnavailable,
@@ -434,14 +433,4 @@ export async function expandTranscriptNode(
 			sources: (expansion.sources ?? []).map((source) => source.handle),
 		},
 	};
-}
-
-/** Canonical `txn:` summary-node handles named in `text`; used to record which nodes a worker was shown. */
-export function extractTranscriptNodeHandles(text: string): string[] {
-	const found = new Set<string>();
-	for (const match of text.matchAll(/(?<![A-Za-z0-9._:-])txn:[a-f0-9]{16}(?![A-Za-z0-9_:-])/g)) {
-		const prefix = parseTranscriptNodeHandle(match[0]);
-		if (prefix !== undefined) found.add(`txn:${prefix}`);
-	}
-	return [...found];
 }

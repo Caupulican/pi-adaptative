@@ -147,8 +147,3 @@ export function summarizeModel<V>(spec: ModelSpec<V>, graph: ModelGraph<V>): Mod
 		fired: [...fired].sort(),
 	};
 }
-
-/** Explores a model and summarizes it. Callers that need the graph too call `exploreGraph` once and `summarizeModel` on it. */
-export function exploreModel<V>(spec: ModelSpec<V>): ModelReport {
-	return summarizeModel(spec, exploreGraph(spec));
-}

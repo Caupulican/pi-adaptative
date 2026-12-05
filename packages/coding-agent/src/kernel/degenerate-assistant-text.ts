@@ -114,10 +114,6 @@ export function collapseRepeatedLines(text: string): string {
 		.join("\n");
 }
 
-export function isDegenerateRepeatedText(text: string): boolean {
-	return collapseRepeatedLines(text) !== text;
-}
-
 export function shouldAbortDegenerateStream(text: string): boolean {
 	if (text.length < DEGENERATE_STREAM_MIN_CHARS) return false;
 	if (text.length % DEGENERATE_STREAM_ABORT_RUN === 0) {
@@ -234,9 +230,4 @@ function markCollapsedMessage(message: AssistantMessage, content: AssistantMessa
 	const next = { ...message, content };
 	collapsedDegenerateMessages.add(next);
 	return next;
-}
-
-/** True when this message is (or was collapsed from) a generation loop. */
-export function isCollapsedDegenerateAssistantMessage(message: AssistantMessage): boolean {
-	return collapsedDegenerateMessages.has(message);
 }

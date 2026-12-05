@@ -340,7 +340,3 @@ const pythonRuntimeManager = createPythonRuntimeManager(realPythonRuntimeDepende
 export function ensurePythonRuntime(options?: PythonRuntimeEnsureOptions): Promise<PythonRuntimeOutcome> {
 	return pythonRuntimeManager.ensure(options);
 }
-
-export function getLastPythonRuntimeOutcome(): PythonRuntimeOutcome | undefined {
-	return pythonRuntimeManager.getLastOutcome();
-}

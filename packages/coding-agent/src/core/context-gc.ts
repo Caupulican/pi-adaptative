@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { ToolResultMessage } from "@caupulican/pi-ai";
 import { countHistoryWork, historyWorkFallback } from "@caupulican/pi-ai/history-work";
@@ -380,13 +380,23 @@ function agentMessageText(message: AgentMessage): string | undefined {
  * for every marker -- the whole transcript's tool output, per request -- to answer a question whose
  * inputs (an immutable message, the configured markers) do not change between requests.
  */
+const markersKeyCache = new WeakMap<readonly string[], string>();
+function getMarkersKey(markers: readonly string[]): string {
+	let key = markersKeyCache.get(markers);
+	if (key === undefined) {
+		key = markers.join("\0");
+		markersKeyCache.set(markers, key);
+	}
+	return key;
+}
+
 const semanticMarkerScans = new WeakMap<AgentMessage, { readonly markersKey: string; readonly result: boolean }>();
 
 function semanticMessageHasMarker(message: AgentMessage, settings: Required<SemanticMemoryGcSettings>): boolean {
 	if (message.role !== "toolResult" && !isSemanticMemoryCustomMessage(message)) return false;
 	if (message.role === "custom" && parentInputMetadataOfMessage(message)) return false;
 	if (isTaskStepsContextMessage(message)) return true;
-	const markersKey = settings.markers.join("\0");
+	const markersKey = getMarkersKey(settings.markers);
 	const cached = semanticMarkerScans.get(message);
 	if (cached && cached.markersKey === markersKey) return cached.result;
 	let result = false;
@@ -427,8 +437,14 @@ interface GcPlanFold {
 
 const gcPlanFolds = new WeakMap<AgentMessage, GcPlanFold>();
 
+const semanticMarkerKeyCache = new WeakMap<readonly string[], string>();
 function semanticMarkerKey(semanticSettings: Required<SemanticMemoryGcSettings>): string {
-	return JSON.stringify([semanticSettings.enabled, semanticSettings.markers]);
+	let markersPart = semanticMarkerKeyCache.get(semanticSettings.markers);
+	if (markersPart === undefined) {
+		markersPart = JSON.stringify(semanticSettings.markers);
+		semanticMarkerKeyCache.set(semanticSettings.markers, markersPart);
+	}
+	return `[${semanticSettings.enabled},${markersPart}]`;
 }
 
 function createGcPlanFold(cwd: string, semanticSettings: Required<SemanticMemoryGcSettings>): GcPlanFold {
@@ -487,14 +503,27 @@ function storagePathFor(storageDir: string | undefined, key: string): string | u
 }
 
 /**
- * Originals this process has already stored, by path. A packed message is re-packed on every
- * request it stays packed for, and re-storing it meant a lock and a stat per record per request;
- * the file is content-addressed and never rewritten, so once written here it stays written.
+ * Originals this process has already stored, grouped by resolved storage dir so lease disposal or
+ * retention pruning can invalidate positive availability without statting active-lease hits.
  */
-const storedOriginalPaths = new Set<string>();
+const storedOriginalsByDir = new Map<string, { paths: Set<string>; epoch: number }>();
+
+/** Clear cached positive original-availability entries when a context lease is released or pruned. */
+export function invalidateStoredContextOriginals(targetDir: string): void {
+	const normalized = resolve(targetDir);
+	const prefix = normalized.endsWith(sep) ? normalized : `${normalized}${sep}`;
+	for (const [dir, entry] of storedOriginalsByDir) {
+		if (dir !== normalized && !dir.startsWith(prefix)) continue;
+		entry.paths.clear();
+		entry.epoch++;
+	}
+}
 
 function contextOriginalAvailable(storagePath: string | undefined): boolean {
-	return storagePath !== undefined && existsSync(storagePath);
+	return Boolean(
+		storagePath &&
+			(storedOriginalsByDir.get(dirname(storagePath))?.paths.has(storagePath) || existsSync(storagePath)),
+	);
 }
 
 function storeOriginal(options: ContextGcOptions, record: ContextGcPackedRecord, original: string): boolean {
@@ -503,7 +532,10 @@ function storeOriginal(options: ContextGcOptions, record: ContextGcPackedRecord,
 		const storageDir = options.acquireStorageDir?.() ?? options.storageDir;
 		const path = storagePathFor(storageDir, key);
 		if (!path || !storageDir) return false;
-		if (storedOriginalPaths.has(path)) return true;
+		const dir = dirname(path);
+		const entry = storedOriginalsByDir.get(dir) ?? { paths: new Set<string>(), epoch: 0 };
+		storedOriginalsByDir.set(dir, entry);
+		if (entry.paths.has(path)) return true;
 		// Content-addressed and immutable: a concurrent writer produces the same bytes and the atomic
 		// rename leaves whichever lands last, identical, so the write needs no lock around it.
 		if (!existsSync(path)) writeFileAtomicSync(path, original);
@@ -520,7 +552,7 @@ function storeOriginal(options: ContextGcOptions, record: ContextGcPackedRecord,
 			};
 			writeFileAtomicSync(sidecar, JSON.stringify(metadata));
 		}
-		storedOriginalPaths.add(path);
+		entry.paths.add(path);
 		return existsSync(path);
 	} catch {
 		// Best-effort: the packed message still names the planned path; a missing original reads as
@@ -549,6 +581,7 @@ interface PackedMemo {
 	readonly shape: string;
 	readonly packed: AgentMessage;
 	readonly packedTokens: number;
+	readonly availabilityEpoch: number;
 	/** The record the packed form was rendered from; re-emitted while the message stays frozen. */
 	readonly record: ContextGcPackedRecord;
 }
@@ -563,7 +596,37 @@ interface AcceptedGcProjection {
 	readonly packed: readonly (readonly [index: number, memo: PackedMemo])[];
 }
 
-const acceptedGcProjections = new WeakMap<AgentMessage[], AcceptedGcProjection>();
+const acceptedGcProjections = new WeakMap<AgentMessage, AcceptedGcProjection>();
+
+let cachedPolicy:
+	| {
+			settings: NormalizedContextGcSettings;
+			cwd: string;
+			storageDir: string | undefined;
+			hasDigest: boolean;
+			policy: string;
+	  }
+	| undefined;
+
+function getCompressionPolicy(
+	settings: NormalizedContextGcSettings,
+	cwd: string,
+	storageDir: string | undefined,
+	hasDigest: boolean,
+): string {
+	if (
+		cachedPolicy &&
+		cachedPolicy.cwd === cwd &&
+		cachedPolicy.storageDir === storageDir &&
+		cachedPolicy.hasDigest === hasDigest &&
+		isDeepStrictEqual(cachedPolicy.settings, settings)
+	) {
+		return cachedPolicy.policy;
+	}
+	const policy = JSON.stringify([settings, cwd, storageDir, hasDigest]);
+	cachedPolicy = { settings, cwd, storageDir, hasDigest, policy };
+	return policy;
+}
 
 function acceptedPack(message: AgentMessage, policy: string, work: object): PackedMemo | undefined {
 	const memo = packedMemos.get(message);
@@ -582,7 +645,11 @@ function acceptedPack(message: AgentMessage, policy: string, work: object): Pack
 function emitMemoizedPack(pass: PackingPass, messageIndex: number, memo: PackedMemo): void {
 	// An active session lease owns retained originals. `commit()` updates the memo's record after the
 	// one first write, so re-emitting it must not add a filesystem stat per packed item per request.
-	const record: ContextGcPackedRecord = { ...memo.record, messageIndex };
+	const p = memo.record.storagePath;
+	const epoch = p ? (storedOriginalsByDir.get(dirname(p))?.epoch ?? 0) : 0;
+	const retrievalAvailable =
+		memo.availabilityEpoch !== epoch ? contextOriginalAvailable(p) : memo.record.retrievalAvailable;
+	const record: ContextGcPackedRecord = { ...memo.record, messageIndex, retrievalAvailable };
 	writePacked(pass, messageIndex, memo);
 	recordPack(pass.report, record);
 	pass.report.originalTokens += record.originalTokens;
@@ -748,6 +815,9 @@ function commitPackedMessage(pass: PackingPass, decision: PackDecision & { sourc
 			shape,
 			packed,
 			packedTokens: record.packedTokens,
+			availabilityEpoch: record.storagePath
+				? (storedOriginalsByDir.get(dirname(record.storagePath))?.epoch ?? 0)
+				: 0,
 			record,
 		};
 		pass.published.set(message, accepted);
@@ -802,12 +872,12 @@ export function applyContextGc(
 		// Clamped defensively: a caller-supplied mark must never be trusted past the array it indexes.
 		frozenBelow: Math.min(Math.max(0, Math.floor(rawSettings.frozenBelow ?? 0)), messages.length),
 	};
-	const compressionPolicy = JSON.stringify([
+	const compressionPolicy = getCompressionPolicy(
 		settings,
 		options.cwd,
 		options.storageDir,
 		!!options.curation?.resolveDigest,
-	]);
+	);
 	const eligibleTools = new Set(options.tools);
 	const plan = collectContextGcPlan(messages, options.cwd, options.semanticMemory);
 	// Quantized so the boundary advances in strides, not one position per appended message:
@@ -846,7 +916,8 @@ export function applyContextGc(
 		pending: [],
 	};
 	const version = messageHistoryVersion(messages);
-	const previous = acceptedGcProjections.get(messages);
+	const firstMessage = messages[0];
+	const previous = firstMessage ? acceptedGcProjections.get(firstMessage) : undefined;
 	const unchangedFrozen =
 		!crossing && version && previous?.policy === compressionPolicy
 			? Math.min(options.frozenBelow, unchangedMessagePrefix(previous.version, version))
@@ -1078,11 +1149,11 @@ export function applyContextGc(
 	const acceptProviderHistory = () => {
 		if (!committed || accepted) return;
 		accepted = true;
-		if (version && acceptedGcProjections.get(messages) !== previous) return;
+		if (version && (!firstMessage || acceptedGcProjections.get(firstMessage) !== previous)) return;
 		for (const [message, memo] of pass.published) packedMemos.set(message, memo);
-		if (version) {
+		if (version && firstMessage) {
 			if (crossing) pass.retained.sort(([left], [right]) => left - right);
-			acceptedGcProjections.set(messages, {
+			acceptedGcProjections.set(firstMessage, {
 				messages: pass.nextMessages ?? messages,
 				version,
 				projectedVersion,

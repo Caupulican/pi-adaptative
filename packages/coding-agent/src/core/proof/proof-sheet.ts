@@ -14,7 +14,6 @@ import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.t
 import { isPlainRecord } from "../util/value-guards.ts";
 import { isCheckCommand, type ProofStakes, type ScriptStakes } from "./proof-stakes.ts";
 
-export const PROOF_SHEET_CUSTOM_TYPE = "proof-sheet";
 export const PROOF_SHEET_MAX_BYTES = 6 * 1024;
 /** The text bound one delivery's sheets share when it carries several (a batched worker handoff): each gets its share. */
 export const PROOF_SHEET_BATCH_MAX_BYTES = 24 * 1024;
@@ -443,18 +442,6 @@ export function readProofSheetRecords(details: unknown, carrier: ProofSheetCarri
 		const record = validProofSheetRecord(candidate);
 		return record ? [record] : [];
 	});
-}
-
-/** The last proof sheet a host delivery carries, or undefined when it carries none. */
-export function readProofSheetRecord(details: unknown, carrier: ProofSheetCarrier): ProofSheetRecord | undefined {
-	return readProofSheetRecords(details, carrier).at(-1);
-}
-
-/** The plain lines a host delivery carries for sheets it could not build (see {@link proofSheetUnavailableLine}). */
-export function readProofSheetFailures(details: unknown, carrier: ProofSheetCarrier): string[] {
-	const own = carrierHoldsSheets(carrier) ? ownDetailsOf(details) : undefined;
-	if (!own) return [];
-	return stringsOf(own[PROOF_SHEET_FAILURES_DETAILS_KEY]).map((line) => clip(line, MAX_LINE_CHARS));
 }
 
 /**

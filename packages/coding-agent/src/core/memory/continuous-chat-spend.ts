@@ -768,13 +768,20 @@ export class ContinuousChatSpendMeter {
 	private reconcile(only?: { readonly key: string; readonly token: string }): void {
 		const includes = (key: string, circuit: Circuit): boolean =>
 			only === undefined || (key === only.key && circuit.token === only.token);
-		const pendingCancels = this.locked((state) => ({
-			legacy: (state.pendingCancels ?? []).flatMap((entry) =>
-				only === undefined || entry.token === only.token ? [structuredClone(entry)] : [],
-			),
-			held: Object.entries(state.circuits).flatMap(([key, circuit]) =>
-				includes(key, circuit) && circuit.status === "held" && circuit.pendingCancel !== undefined
-					? [{ key, token: circuit.token, identity: structuredClone(circuit.pendingCancel) }]
+		const { pendingCancels, abandoned } = this.locked((state) => ({
+			pendingCancels: {
+				legacy: (state.pendingCancels ?? []).flatMap((entry) =>
+					only === undefined || entry.token === only.token ? [structuredClone(entry)] : [],
+				),
+				held: Object.entries(state.circuits).flatMap(([key, circuit]) =>
+					includes(key, circuit) && circuit.status === "held" && circuit.pendingCancel !== undefined
+						? [{ key, token: circuit.token, identity: structuredClone(circuit.pendingCancel) }]
+						: [],
+				),
+			},
+			abandoned: Object.entries(state.circuits).flatMap(([key, circuit]) =>
+				includes(key, circuit) && circuit.status === "reserved" && this.owners.judge(circuit.owner) === "dead"
+					? [{ key, circuit: structuredClone(circuit) }]
 					: [],
 			),
 		}));
@@ -807,13 +814,6 @@ export class ContinuousChatSpendMeter {
 			}
 		}
 		// First pass charges newly recovered receipts; the second can acknowledge those same records.
-		const abandoned = this.locked((state) =>
-			Object.entries(state.circuits).flatMap(([key, circuit]) =>
-				includes(key, circuit) && circuit.status === "reserved" && this.owners.judge(circuit.owner) === "dead"
-					? [{ key, circuit: structuredClone(circuit) }]
-					: [],
-			),
-		);
 		for (const { key, circuit } of abandoned) {
 			if (!circuit.identity) continue;
 			this.retireUnsettledCircuit(key, circuit.token, circuit.identity, true);
@@ -841,7 +841,11 @@ export class ContinuousChatSpendMeter {
 						this.retireUnsettledCircuit(key, circuit.token, circuit.identity, false);
 						continue;
 					}
-					if (circuit.status === "reserved") continue;
+					if (circuit.status === "reserved") {
+						if (this.owners.judge(circuit.owner) === "dead")
+							this.retireUnsettledCircuit(key, circuit.token, circuit.identity, true);
+						continue;
+					}
 					if (receipt.kind !== "known" || !receipt.summarySpendPending) {
 						if (
 							receipt.kind === "unresolved" &&

@@ -10,6 +10,7 @@ import {
 	pruneWorkTenant,
 	type WorkRetentionOptions,
 } from "../../utils/work-directory.ts";
+import { invalidateStoredContextOriginals } from "../context-gc.ts";
 
 const DEFAULT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_SESSION_DIRS = 64;
@@ -180,6 +181,7 @@ export function migrateLegacyContextStores(agentDir: string, onlySessionId?: str
 
 export function pruneContextStores(agentDir: string, options: ContextStoreRetentionOptions = {}): string[] {
 	const pruned = pruneWorkTenant(agentDir, "context", CONTEXT_WORK_TENANT, toWorkRetention(options));
+	for (const removedPath of pruned) invalidateStoredContextOriginals(removedPath);
 	if (pruned.length > 0) harnessLog.info("context", "old context stores were removed", { removed: pruned.length });
 	return pruned;
 }
@@ -201,6 +203,7 @@ export function acquireContextStoreRetention(
 		runId: sessionId,
 		retention: toWorkRetention(options),
 	});
+	invalidateStoredContextOriginals(lease.path);
 	let released = false;
 	return {
 		gcDir: join(lease.path, "gc"),
@@ -210,6 +213,7 @@ export function acquireContextStoreRetention(
 			if (released) return;
 			// Marked released only once the release succeeded: a release that throws can be retried by its caller.
 			lease.release();
+			invalidateStoredContextOriginals(lease.path);
 			released = true;
 		},
 	};

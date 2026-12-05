@@ -31,7 +31,6 @@ import {
 	DEFAULT_OWNER_WAIT_TIMEOUT_MS,
 	formatHumanInputAnswerText,
 	type HumanInputAnswer,
-	type HumanInputAnswerImage,
 	type HumanInputPresentationResult,
 	type HumanInputStopReason,
 	OWNER_UNAVAILABLE_REASON,
@@ -109,7 +108,6 @@ const ANSWER_EDITOR_VIEWPORT_LINES = 8;
 export type AskQuestionToolInput = Static<typeof askQuestionSchema>;
 export type AskQuestion = HumanInputQuestion;
 export type AskQuestionAnswer = HumanInputAnswer;
-export type AskQuestionAnswerImage = HumanInputAnswerImage;
 export type AskQuestionStopReason = HumanInputStopReason;
 
 export interface AskQuestionToolDetails {

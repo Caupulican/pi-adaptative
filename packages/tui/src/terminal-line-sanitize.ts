@@ -1,5 +1,7 @@
 /** Single-line terminal sanitization and ANSI/width run helpers for rendered terminal rows. */
 
+import { scanAnsiLength } from "./ansi-tracker.ts";
+
 const THAI_LAO_AM_REGEX = /[\u0e33\u0eb3]/;
 const THAI_LAO_AM_GLOBAL_REGEX = /[\u0e33\u0eb3]/g;
 
@@ -31,7 +33,7 @@ export function findTextRunEnd(text: string, start: number): number {
 			pos = esc + 2;
 			continue;
 		}
-		if (extractAnsiCode(text, esc)) return esc;
+		if (scanAnsiLength(text, esc) > 0) return esc;
 		if (next === "[") csiTerminatorMissing = true;
 		pos = esc + 1;
 	}
@@ -42,38 +44,8 @@ export function findTextRunEnd(text: string, start: number): number {
  * Extract ANSI escape sequences from a string at the given position.
  */
 export function extractAnsiCode(str: string, pos: number): { code: string; length: number } | null {
-	if (pos >= str.length || str[pos] !== "\x1b") return null;
-
-	const next = str[pos + 1];
-
-	// CSI sequence: ESC [ ... final-byte (0x40-0x7E). Non-SGR CSI sequences are zero-width too.
-	if (next === "[") {
-		let j = pos + 2;
-		while (j < str.length) {
-			const code = str.charCodeAt(j);
-			if (code >= 0x40 && code <= 0x7e) return { code: str.substring(pos, j + 1), length: j + 1 - pos };
-			j++;
-		}
-		return null;
-	}
-
-	// OSC and APC strings both terminate with BEL or ST (ESC \).
-	if (next === "]" || next === "_") return extractTerminatedAnsiString(str, pos);
-
-	return null;
-}
-
-function extractTerminatedAnsiString(str: string, pos: number): { code: string; length: number } | null {
-	let end = pos + 2;
-	while (end < str.length) {
-		if (str[end] === "\x07") return { code: str.substring(pos, end + 1), length: end + 1 - pos };
-		if (str[end] === "\x1b") {
-			if (str[end + 1] === "\\") return { code: str.substring(pos, end + 2), length: end + 2 - pos };
-			return null;
-		}
-		end++;
-	}
-	return null;
+	const length = scanAnsiLength(str, pos);
+	return length > 0 ? { code: str.slice(pos, pos + length), length } : null;
 }
 
 function sanitizePlainSegment(segment: string): string {

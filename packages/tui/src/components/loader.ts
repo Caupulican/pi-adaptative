@@ -1,4 +1,5 @@
 import { libraryText } from "../library-text.ts";
+import { isReducedMotion } from "../reduced-motion.ts";
 import type { TUI } from "../tui.ts";
 import { Text } from "./text.ts";
 
@@ -72,17 +73,19 @@ export class Loader extends Text {
 
 	private restartAnimation(): void {
 		this.stop();
-		if (this.frames.length <= 1) {
+		if (this.frames.length <= 1 || isReducedMotion()) {
 			return;
 		}
 		this.intervalId = setInterval(() => {
 			this.currentFrame = (this.currentFrame + 1) % this.frames.length;
 			this.updateDisplay();
 		}, this.intervalMs);
+		this.intervalId.unref?.();
 	}
 
 	private updateDisplay(): void {
-		const frame = this.frames[this.currentFrame] ?? "";
+		const rawFrame = this.frames[this.currentFrame] ?? "";
+		const frame = this.frames.length > 1 && isReducedMotion() ? "●" : rawFrame;
 		const renderedFrame = this.renderIndicatorVerbatim ? frame : this.spinnerColorFn(frame);
 		const indicator = frame.length > 0 ? `${renderedFrame} ` : "";
 		this.setText(`${indicator}${this.messageColorFn(this.message ?? libraryText().loading)}`);

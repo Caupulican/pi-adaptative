@@ -1,9 +1,5 @@
 import type { SessionManager } from "../../kernel/node.ts";
-import {
-	decodeSessionSnapshotPayload,
-	type SessionSnapshotCodec,
-	type SessionSnapshotPayload,
-} from "../session-snapshot.ts";
+import { decodeSessionSnapshotPayload, type SessionSnapshotCodec } from "../session-snapshot.ts";
 import { deepFreeze } from "../util/deep-freeze.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { assertGoalIdentityAvailable, GOAL_STATE_CUSTOM_TYPE, goalIdentityConflict } from "./goal-journal-identity.ts";
@@ -26,8 +22,6 @@ export {
 	GOAL_STATE_CUSTOM_TYPE,
 	goalIdentityConflict,
 } from "./goal-journal-identity.ts";
-
-export type GoalStateSnapshotPayload = SessionSnapshotPayload<"state", GoalState>;
 
 const GOAL_STATE_SNAPSHOT_CODEC: SessionSnapshotCodec<GoalState, "state"> = {
 	customType: GOAL_STATE_CUSTOM_TYPE,

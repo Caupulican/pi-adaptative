@@ -84,6 +84,8 @@ export const SELECTORS = {
 		statusAll: " [all]",
 		statusLabelTimestamps: " [+label time]",
 		empty: "  No entries found",
+		emptyHints: (clearSearchKey: string, resetKey: string, statusLabels: string) =>
+			`  ${clearSearchKey} to clear search · ${resetKey} for all · (0/0)${statusLabels}`,
 		search: "Type to search:",
 		labelPrompt: "Label (empty to remove):",
 		/** The badge that opens a message row by who wrote it. */

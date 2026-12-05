@@ -100,10 +100,6 @@ export function toggleFastModeTier(session: FastModeSession, tier: FastModeTier)
 	return setFastMode(session, inEffect ? false : tier === "ultrafast" ? "ultrafast" : true);
 }
 
-export function toggleFastMode(session: FastModeSession): FastModeStatus {
-	return toggleFastModeTier(session, "priority");
-}
-
 /**
  * The service tier a request carries. A saved choice wins; with none, the account catalog's default tier applies when the
  * model still advertises it, and otherwise the request names no tier (standard processing).

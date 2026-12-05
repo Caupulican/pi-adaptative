@@ -1,11 +1,10 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { Usage } from "@caupulican/pi-ai";
 import { parentInputOf, parentInputOriginalDetails } from "../../kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
-import { loadEntriesFromFile, visitSessionEntriesAsync } from "../../kernel/session/session-manager.ts";
+import { visitSessionEntriesAsync } from "../../kernel/session/session-manager.ts";
 import { getSessionEntryUsageComponents } from "../../kernel/usage.ts";
 import { HOST_EVENT_CUSTOM_TYPE } from "../events/host-event-delivery.ts";
 import { steeredDeliveryOf } from "../parent-input-steer.ts";
@@ -16,11 +15,7 @@ import { isMissingFileError } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { accountingProjectionPath } from "./accounting-evidence.ts";
 import { accountingFragmentPath } from "./accounting-fragments.ts";
-import {
-	readAccountingRevision,
-	readProjectedSessionEntries,
-	readProjectedSessionEntriesSync,
-} from "./accounting-history.ts";
+import { readAccountingRevision, readProjectedSessionEntries } from "./accounting-history.ts";
 import { type ChargedRange, sweepChargedRanges } from "./charged-ranges.ts";
 import { chargedRangeOf } from "./session-usage.ts";
 import { USAGE_RECEIPT_CUSTOM_TYPE, usageOfReceipt, usageReceiptOf } from "./usage-receipt.ts";
@@ -281,25 +276,6 @@ function finishTotals(totals: DailyUsageTotals): DailyUsageTotals {
 	return totals;
 }
 
-function shouldReadSessionFile(filePath: string, window: DailyUsageWindow): boolean {
-	try {
-		return (
-			Math.max(
-				...[filePath, accountingProjectionPath(filePath), accountingFragmentPath(filePath)].map((path) => {
-					try {
-						return statSync(path).mtimeMs;
-					} catch (error) {
-						if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
-						throw error;
-					}
-				}),
-			) >= window.startMs
-		);
-	} catch {
-		return false;
-	}
-}
-
 export function aggregateDailyUsageFromEntries(
 	entries: readonly SessionEntry[],
 	window: DailyUsageWindow,
@@ -316,17 +292,6 @@ export function aggregateDailyUsageFromEntries(
 export interface LiveSessionDailyUsageSource {
 	filePath: string;
 	entries: readonly SessionEntry[];
-}
-
-function getSessionEntries(
-	filePath: string,
-	liveSession: LiveSessionDailyUsageSource | undefined,
-): readonly SessionEntry[] {
-	if (liveSession && resolve(filePath) === resolve(liveSession.filePath)) return liveSession.entries;
-	return (
-		readProjectedSessionEntriesSync(filePath) ??
-		loadEntriesFromFile(filePath).filter((entry): entry is SessionEntry => entry.type !== "session")
-	);
 }
 
 interface DailyUsageSpendRecord {
@@ -624,52 +589,6 @@ async function liveUsageRecords(liveSession: LiveSessionDailyUsageSource): Promi
 		records.push(...usageRecords(liveSession.entries[index]!));
 	}
 	return records;
-}
-
-function addDailyUsageFile(
-	count: DailyUsageCount,
-	filePath: string,
-	window: DailyUsageWindow,
-	liveSession?: LiveSessionDailyUsageSource,
-): void {
-	if (!shouldReadSessionFile(filePath, window)) return;
-	for (const entry of getSessionEntries(filePath, liveSession))
-		for (const record of usageRecords(entry)) count.record(record);
-	count.sourceEnded(existsSync(accountingFragmentPath(filePath)) ? "fragment" : "session");
-}
-
-export function aggregateDailyUsageFromSessionFiles(
-	sessionDir: string,
-	window: DailyUsageWindow,
-	liveSession?: LiveSessionDailyUsageSource,
-): DailyUsageTotals {
-	const totals = createZeroTotals();
-	if (!sessionDir || !existsSync(sessionDir)) return totals;
-	const count = new DailyUsageCount(totals, window);
-	for (const name of readdirSync(sessionDir)) {
-		if (!name.endsWith(".jsonl")) continue;
-		addDailyUsageFile(count, join(sessionDir, name), window, liveSession);
-	}
-	return count.finish();
-}
-
-export function aggregateDailyUsageFromSessionRoot(
-	sessionRoot: string,
-	window: DailyUsageWindow,
-	liveSession?: LiveSessionDailyUsageSource,
-): DailyUsageTotals {
-	const totals = createZeroTotals();
-	if (!sessionRoot || !existsSync(sessionRoot)) return totals;
-	const count = new DailyUsageCount(totals, window);
-	for (const name of readdirSync(sessionRoot)) {
-		const dir = join(sessionRoot, name);
-		if (!existsSync(dir) || !statSync(dir).isDirectory()) continue;
-		for (const fileName of readdirSync(dir)) {
-			if (!fileName.endsWith(".jsonl")) continue;
-			addDailyUsageFile(count, join(dir, fileName), window, liveSession);
-		}
-	}
-	return count.finish();
 }
 
 export function formatDailyUsageBreakdown(

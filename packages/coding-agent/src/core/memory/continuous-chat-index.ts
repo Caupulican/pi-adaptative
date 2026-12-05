@@ -428,20 +428,6 @@ async function probeKeysDigest(
 	return ids;
 }
 
-/** Ids of every entry whose digest equals `digest`. Probing runs from the home slot to the first empty slot. */
-export async function findKeysIds(
-	filePath: string,
-	header: ContinuousChatKeysHeader,
-	digest: number,
-): Promise<number[]> {
-	const handle = await open(filePath, "r");
-	try {
-		return await probeKeysDigest(handle, filePath, header, digest);
-	} finally {
-		await handle.close();
-	}
-}
-
 export interface ContinuousChatBatchLookup {
 	findKeyIds(digest: number): Promise<number[]>;
 	readLocation(id: number): Promise<ContinuousChatMessageLocation>;

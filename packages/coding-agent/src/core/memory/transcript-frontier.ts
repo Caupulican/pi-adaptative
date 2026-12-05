@@ -376,20 +376,6 @@ export function renderFrontier(
 // Validation
 // ---------------------------------------------------------------------------------------------
 
-/**
- * Validate a persisted selection against the accepted nodes: known recipe, accepted nodes of this session,
- * chronological and non-overlapping from the omitted boundary to the covered-through cursor, with every gap
- * explicit at rendering, and within its own allowance. A failing selection is rebuilt, never trusted.
- */
-export function validateFrontierSelection(
-	selection: TranscriptFrontierSelection,
-	nodes: ReadonlyMap<string, TranscriptFrontierNode>,
-	sessionId: string,
-): TranscriptFrontierValidation {
-	// Foreign-session nodes stay indexed: a selection that names one fails validation rather than throwing.
-	return validateFrontierSelectionWithIndex(selection, indexOf([...nodes.values()]), sessionId);
-}
-
 function validateFrontierSelectionWithIndex(
 	selection: TranscriptFrontierSelection,
 	index: TranscriptFrontierNodeIndex,

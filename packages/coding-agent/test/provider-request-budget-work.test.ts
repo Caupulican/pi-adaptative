@@ -15,7 +15,7 @@ import { expect, it } from "vitest";
 import { applyContextGc } from "../src/core/context-gc.ts";
 import { buildWorkerHaltRequest, WorkerLaneHalts } from "../src/core/delegation/worker-halt.ts";
 import { createAgentLoopContinuationState, runAgentLoop } from "../src/kernel/agent-loop.ts";
-import type { AgentContext, AgentLoopConfig } from "../src/kernel/loop-config.ts";
+import type { AgentContext, AgentContextPlan, AgentLoopConfig, StreamFn } from "../src/kernel/loop-config.ts";
 import {
 	advanceMessageContentRevision,
 	createVersionedMessageHistory,
@@ -765,4 +765,81 @@ it("recomputes halt disclosure if a projected-out search changes in durable hist
 	const visible = report.tools?.map((tool) => tool.name);
 	expect(visible).toContain("command_11");
 	expect(visible).not.toContain("command_10");
+});
+
+it("materializes the final returned plan at dispatch after measurement so host refinements never send stale payloads", async () => {
+	const user: UserMessage = {
+		role: "user",
+		content: [{ type: "text", text: "Check plan refinement." }],
+		timestamp: 1,
+	};
+	const makeConfig = (mutateAfterMeasure: boolean) => {
+		let convertCalls = 0;
+		let admitted: Context | undefined;
+		let dispatched: Context | undefined;
+		const config: AgentLoopConfig = {
+			model: visionModel,
+			apiKey: "synthetic-key",
+			getApiKey: async () => "synthetic-key",
+			convertToLlm: (messages) => {
+				convertCalls++;
+				return convertToLlm(messages);
+			},
+			planContext: async ({ messages, measureRequest }) => {
+				const transientMessages = [
+					createCustomMessage(
+						"ephemeral-candidate-note",
+						"candidate transient note",
+						false,
+						HOST_REQUEST_ONLY_DETAILS,
+						new Date(0).toISOString(),
+					),
+				];
+				const candidate: AgentContextPlan = { messages, transientMessages };
+				await measureRequest?.(candidate);
+				if (mutateAfterMeasure) {
+					transientMessages.pop();
+					candidate.transientSystemPrompt = "refined transient prompt";
+				}
+				return candidate;
+			},
+			admitProviderRequest: ({ context }) => {
+				admitted = context;
+				return { action: "send" };
+			},
+		};
+		const streamFn: StreamFn = (_model, context) => {
+			dispatched = context;
+			const stream = new AssistantMessageEventStream();
+			stream.push({ type: "done", reason: "stop", message: assistantReply([], "stop") });
+			stream.end();
+			return stream;
+		};
+		return { config, streamFn, getState: () => ({ convertCalls, admitted, dispatched }) };
+	};
+
+	const refined = makeConfig(true);
+	await startPlannedAgentProviderRequestWithId(
+		{ systemPrompt: "Base prompt", messages: [user], tools: [] },
+		refined.config,
+		undefined,
+		refined.streamFn,
+	);
+	const refinedState = refined.getState();
+	expect(refinedState.convertCalls).toBe(3);
+	expect(JSON.stringify(refinedState.admitted?.messages)).not.toContain("candidate transient note");
+	expect(JSON.stringify(refinedState.dispatched?.messages)).not.toContain("candidate transient note");
+	expect(refinedState.dispatched?.systemPrompt).toContain("refined transient prompt");
+
+	const unchanged = makeConfig(false);
+	await startPlannedAgentProviderRequestWithId(
+		{ systemPrompt: "Base prompt", messages: [user], tools: [] },
+		unchanged.config,
+		undefined,
+		unchanged.streamFn,
+	);
+	const unchangedState = unchanged.getState();
+	expect(unchangedState.convertCalls).toBe(4);
+	expect(JSON.stringify(unchangedState.admitted?.messages)).toContain("candidate transient note");
+	expect(JSON.stringify(unchangedState.dispatched?.messages)).toContain("candidate transient note");
 });

@@ -100,7 +100,7 @@ export interface ContextPromptEnforcementSettings {
 }
 
 /**
- * Local memory retrieval (see context/memory-retrieval.ts, context/memory-prompt-block.ts):
+ * Local memory retrieval (see context/memory-retrieval.ts):
  * default-on for local, safe-auto sources. Prompt inclusion is still budget-gated per turn;
  * compact models get at most a 10-line/~200-token source-labeled block or no memory block.
  * External/non-local providers remain blocked unless explicitly allowed by policy.

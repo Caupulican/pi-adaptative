@@ -9,11 +9,9 @@ import {
 	type MemoryReadContext,
 } from "../memory/memory-read-context.ts";
 import { sameFileVersion } from "../util/bounded-file.ts";
-import type { MemoryScope } from "./context-item.ts";
 import { fetchLocalMemoryItem, searchLocalMemoryItems, tokenOverlapScore } from "./local-memory-search.ts";
 import type {
 	MemoryItem,
-	MemoryItemKind,
 	MemoryProvider,
 	MemoryProviderCapabilities,
 	MemoryRef,
@@ -254,16 +252,4 @@ export function createOkfMemoryProvider(options: OkfMemoryProviderOptions): Memo
 			return fetchLocalMemoryItem(items(context), options.providerId ?? PI_OKF_PROVIDER_ID, ref);
 		},
 	};
-}
-
-export function listOkfMemoryScopes(report: OkfMemoryLoadReport): MemoryScope[] {
-	return Array.from(
-		new Set(report.entries.flatMap((entry) => (entry.parsed.item ? [entry.parsed.item.scope] : []))),
-	).sort();
-}
-
-export function listOkfMemoryKinds(report: OkfMemoryLoadReport): MemoryItemKind[] {
-	return Array.from(
-		new Set(report.entries.flatMap((entry) => (entry.parsed.item ? [entry.parsed.item.kind] : []))),
-	).sort();
 }

@@ -87,16 +87,12 @@ export function renderExecutionEntry(
 	const [mark, markTone] = BAR_MARK[entry.state];
 	const hasOutput = Boolean(entry.body?.length);
 	const collapsed = hasOutput && view === "collapsed";
-	const chevron = hasOutput ? `${theme.fg("muted", collapsed ? "▸" : "▾")} ` : "";
+	const chevron = hasOutput ? `${theme.fg("muted", collapsed ? "▸" : "▾")} ` : "  ";
 	const left = `${chevron}${theme.fg(markTone, mark)} ${theme.bold(theme.fg(entry.state === "failed" ? "error" : "toolTitle", entry.name))}${
 		entry.subject ? `  ${theme.fg("text", entry.subject)}` : ""
 	}`;
 	const leftWidth =
-		(hasOutput ? 2 : 0) +
-		visibleWidth(mark) +
-		1 +
-		visibleWidth(entry.name) +
-		(entry.subject ? 2 + visibleWidth(entry.subject) : 0);
+		2 + visibleWidth(mark) + 1 + visibleWidth(entry.name) + (entry.subject ? 2 + visibleWidth(entry.subject) : 0);
 	const right = [
 		collapsed && entry.summary ? theme.fg("muted", entry.summary) : "",
 		entry.by ? theme.fg("text", entry.by) : "",
@@ -158,11 +154,11 @@ export function isExecutionPreview(preview: Component): preview is ExecutionPrev
 let previewSequence = 0;
 
 /** A preview that renders an entry at whatever width it is given; the entry is fixed when the receipt is made. */
-export function createExecutionPreview(entry: ExecutionEntry): ExecutionPreview {
+export function createExecutionPreview(entry: ExecutionEntry, entryId?: string): ExecutionPreview {
 	let view: EntryView = "expanded";
 	let roles: RowRole[] = [];
 	return {
-		entryId: `exec-${++previewSequence}`,
+		entryId: entryId || `exec-${++previewSequence}`,
 		failed: entry.state === "failed",
 		collapsible: Boolean(entry.body?.length),
 		setView(next) {
@@ -398,6 +394,7 @@ export function createRunningWorkbenchToolPreview(
 	args: unknown,
 	partialResult?: PreviewResult,
 	by?: PreviewAttribution,
+	entryId?: string,
 ): ExecutionPreview | undefined {
 	const parameters = isRecordObject(args) ? args : {};
 	if (!PREVIEW_TOOLS.has(name) && !isDelegateDispatch(name, parameters)) return undefined;
@@ -411,20 +408,23 @@ export function createRunningWorkbenchToolPreview(
 		? boundPreviewBody(collectTextBody(partialResult.content))
 		: { sourceLines: [], lineCount: 0 };
 	const styled = sourceLines.map((line) => theme.fg("text", line));
-	return createExecutionPreview({
-		state: "running",
-		name,
-		...(subject ? { subject } : {}),
-		...(attribution ? { by: attribution } : {}),
-		...(styled.length
-			? {
-					outputLabel: text.outputLabel(lineCount),
-					body: styled,
-					numbered: true,
-					summary: text.lineCount(lineCount),
-				}
-			: {}),
-	});
+	return createExecutionPreview(
+		{
+			state: "running",
+			name,
+			...(subject ? { subject } : {}),
+			...(attribution ? { by: attribution } : {}),
+			...(styled.length
+				? {
+						outputLabel: text.outputLabel(lineCount),
+						body: styled,
+						numbered: true,
+						summary: text.lineCount(lineCount),
+					}
+				: {}),
+		},
+		entryId,
+	);
 }
 
 /** Text-only effect projection; never expands the canonical action or hydrates routine read payloads. */
@@ -434,6 +434,7 @@ export function createWorkbenchToolPreview(
 	result: PreviewResult,
 	by?: PreviewAttribution,
 	cwd?: string,
+	entryId?: string,
 ): ExecutionPreview | undefined {
 	const text = interfaceText().conversation;
 	const parameters = isRecordObject(args) ? args : {};
@@ -490,13 +491,16 @@ export function createWorkbenchToolPreview(
 			? text.diffSummary(added, removed)
 			: text.lineCount(lineCount);
 	const outputLabel = failed ? text.errorLabel : diff ? text.diffLabel(added, removed) : text.outputLabel(lineCount);
-	return createExecutionPreview({
-		state: failed ? "failed" : "done",
-		name,
-		...(subject ? { subject } : {}),
-		...(attribution ? { by: attribution } : {}),
-		...(styled.length ? { outputLabel, body: styled, numbered: !diff, summary } : {}),
-	});
+	return createExecutionPreview(
+		{
+			state: failed ? "failed" : "done",
+			name,
+			...(subject ? { subject } : {}),
+			...(attribution ? { by: attribution } : {}),
+			...(styled.length ? { outputLabel, body: styled, numbered: !diff, summary } : {}),
+		},
+		entryId,
+	);
 }
 
 /** Whether tool details represent a background-handoff stub still running asynchronously. */

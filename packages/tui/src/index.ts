@@ -94,6 +94,7 @@ export {
 	parseMouseSequence,
 	type TerminalMouseEvent,
 } from "./mouse.ts";
+export { isReducedMotion } from "./reduced-motion.ts";
 // Input buffering for batch splitting
 export { StdinBuffer, type StdinBufferEventMap, type StdinBufferOptions } from "./stdin-buffer.ts";
 // Terminal interface and implementations

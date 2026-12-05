@@ -636,6 +636,7 @@ export class SlashCommandController {
 				modelRegistry: registry,
 				session: this.host.session,
 				usageMonitor: getSharedAccountUsageMonitor(registry),
+				ui: this.host.ui,
 				showSelector: (create) => this.host.showSelector(create),
 				showStatus: (message) => this.host.showStatus(message),
 				showError: (message) => this.host.showError(message),

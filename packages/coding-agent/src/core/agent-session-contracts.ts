@@ -665,9 +665,6 @@ export interface GoalContinuationLoopResult {
 	finalSnapshot: GoalRuntimeSnapshot;
 }
 
-/** Test-only stream watchdog override contract retained in the public session module. */
-export type StreamIdleOptionsOverride = Partial<StreamIdleOptions> | undefined;
-
 let streamIdleOptionsOverride: Partial<StreamIdleOptions> | undefined;
 
 /** Test hook: override stream-idle bounds. Pass undefined to restore user-locked defaults. */

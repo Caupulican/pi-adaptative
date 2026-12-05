@@ -6,11 +6,8 @@
  * Test with: npx tsx src/cli-new.ts [args...]
  */
 import type { Args } from "./cli/args.ts";
-import { DECISIONS_COMMAND } from "./cli/maintenance-command.ts";
+import { BOT_DAEMON_COMMAND, CI_STATUS_COMMAND, DECISIONS_COMMAND } from "./cli/fast-command-ids.ts";
 import { APP_NAME, VERSION } from "./config.ts";
-import { BOT_DAEMON_COMMAND } from "./core/delegation/bot-daemon-command.ts";
-import { CI_STATUS_COMMAND, runCiStatusCommand } from "./host/ci/ci-status-command.ts";
-import { warmHostIdentity } from "./kernel/reliability/host-identity.ts";
 
 process.title = APP_NAME;
 process.env.PI_CODING_AGENT = "true";
@@ -42,6 +39,7 @@ if ((firstArg === "--version" || firstArg === "-v") && cliArgs.length === 1) {
 }
 
 if (firstArg === CI_STATUS_COMMAND) {
+	const { runCiStatusCommand } = await import("./host/ci/ci-status-command.ts");
 	await runCiStatusCommand(cliArgs.slice(1));
 	process.exit(0);
 }
@@ -100,6 +98,7 @@ if ((cliArgs.includes("--help") || cliArgs.includes("-h")) && !commandArguments.
 
 const supervised = launchArgs !== undefined && (await superviseBeforeLoading(launchArgs));
 if (!supervised) {
+	const { warmHostIdentity } = await import("./kernel/reliability/host-identity.ts");
 	// Off Linux the machine id is read by a spawned process: it starts here, beside the program's loading, and is awaited
 	// before `main` writes anything (`host-identity.ts`).
 	void warmHostIdentity();

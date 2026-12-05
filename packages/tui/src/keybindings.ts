@@ -114,7 +114,7 @@ export const TUI_KEYBINDINGS = {
 	},
 	"tui.editor.yank": { defaultKeys: "ctrl+y", description: "Yank" },
 	"tui.editor.yankPop": { defaultKeys: "alt+y", description: "Yank pop" },
-	"tui.editor.undo": { defaultKeys: "ctrl+-", description: "Undo" },
+	"tui.editor.undo": { defaultKeys: ["ctrl+-", "ctrl+_", "alt+z"], description: "Undo" },
 	"tui.input.newLine": {
 		defaultKeys: ["shift+enter", "ctrl+j"],
 		description: "Insert newline",

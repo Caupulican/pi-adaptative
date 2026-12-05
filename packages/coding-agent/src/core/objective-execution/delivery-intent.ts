@@ -102,17 +102,6 @@ export interface DeliveryInitialReleaseGrant {
 	readonly deploy_adapters?: readonly DeployAdapterIntent[];
 }
 
-export function emptyDeliveryIntent(): DeliveryIntent {
-	return {
-		git: { commit: false, push: false, tag: false },
-		packagePublish: false,
-		deploy: [],
-		githubRelease: false,
-		unresolved: [],
-		baselineDirty: false,
-	};
-}
-
 /** One admission observation. A failed read is dirty and detached so delivery cannot assume a clean tree. */
 export function observeDeliveryAdmission(repoRoot: string, npmCommand?: readonly string[]): DeliveryAdmission {
 	const failed: DeliveryAdmission = { upstream: null, baselineDirty: true, detached: true };
