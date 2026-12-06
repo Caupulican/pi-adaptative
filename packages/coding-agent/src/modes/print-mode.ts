@@ -43,6 +43,8 @@ export interface PrintModeOptions {
 	 * - json mode: a terminal `{type:"result", usage, outcome}` event is always emitted regardless of this flag.
 	 */
 	printUsage?: boolean;
+	/** Pass prompts verbatim without slash-command or prompt-template expansion. */
+	literalPrompt?: boolean;
 }
 
 /**
@@ -50,7 +52,8 @@ export interface PrintModeOptions {
  * Sends prompts to the agent and outputs the result.
  */
 export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: PrintModeOptions): Promise<number> {
-	const { mode, messages = [], initialMessage, initialImages, printUsage } = options;
+	const { mode, messages = [], initialMessage, initialImages, printUsage, literalPrompt = false } = options;
+	const promptFlags = literalPrompt ? { expandPromptTemplates: false, processSlashCommands: false } : {};
 	// This mode draws no interface: its text is English, whatever language a screen before it was drawn in.
 	setInterfaceLanguage("en");
 	let exitCode = 0;
@@ -158,7 +161,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		}
 
 		if (initialMessage) {
-			await session.prompt(initialMessage, { images: initialImages });
+			await session.prompt(initialMessage, { images: initialImages, ...promptFlags });
 			await session.waitForSelfCompactionHandoff();
 		}
 
@@ -166,7 +169,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			// A prompt resolves when its run ends, but work the run left behind (System One checking the
 			// answer, an armed continuation) still holds the session; the next message waits for it.
 			if (initialMessage || index > 0) await session.waitForForegroundIdle();
-			await session.prompt(message);
+			await session.prompt(message, literalPrompt ? promptFlags : undefined);
 			await session.waitForSelfCompactionHandoff();
 		}
 

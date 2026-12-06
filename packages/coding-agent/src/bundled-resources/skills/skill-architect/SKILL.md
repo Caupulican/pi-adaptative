@@ -14,7 +14,7 @@ Before generating anything, state the chosen **Freedom Dial** and why:
 - **High Freedom**: judgment work with many valid answers. Use principles, mental models, examples, and decision criteria.
 - **Low Freedom**: precision work with one correct result. Use exact steps, checklists, and rigid validation.
 
-For a repository edit, update the owning file in place. When the user requests a copy-pasteable draft, return the complete skill or prompt in one Markdown code block.
+For a repository edit, update the owning file in place. For user-requested interactive skill creation, draft the ownership decision, skill classification, invocation posture, and routing Face first before writing files. When the user requests a copy-pasteable draft, return the complete skill or prompt in one Markdown code block.
 
 ## North Star
 
@@ -28,9 +28,12 @@ Every generated skill must stay under 500 lines, ideally under 350. If it grows 
 
 ### Face — Routing Logic
 
-The Face decides whether the skill runs. Keep it under 1,000 characters.
+Classify the skill before writing its Face:
 
-Include:
+- **Reference skill** (ambient rules/conventions): auto-loads when relevant; keep concise.
+- **Task / side-effect skill** (workflow, deploy, destructive/external step): consider `disable-model-invocation: true` for explicit `/skill:<name>` use, declare `effects` when workers must not load it, and add `argument-hint` on any companion prompt template.
+
+Front-load the decisive capability and trigger contexts in the **first ~150 characters** of `description` (keep total `< 1,000` characters). Include:
 
 - **Code Name**: punchy and clear.
 - **One-Sentence Description**: what the skill does.
@@ -65,11 +68,11 @@ For **Low Freedom** work:
 - Specify required inputs, outputs, and failure conditions.
 - Leave zero room for creative interpretation; variation is failure.
 
-### Memory — Reference Files
+### Memory — Reference Files and Scripts
 
-Do not cram heavy or rarely needed material into the Brain.
+Do not cram heavy or rarely needed material into the Brain (keep `SKILL.md` `< 350` lines, `500` hard max).
 
-Move bulk content into reference files, for example:
+Move bulk content into reference files and repeatable mechanical checks into zero-dependency Node.js `scripts/*.mjs`, for example:
 
 - `references/brand-guidelines.md`
 - `references/approved-examples.md`
@@ -111,7 +114,7 @@ When a skill or prompt orchestrates iterative/autonomous work, add a compact loo
 - **Intent over steps**: define the verifiable end state and roadmap phases; do not micromanage every action.
 - **State over steps**: dynamic placements, decisions, assets, and timings live in JSON/config/state artifacts, not hardcoded logic.
 - **Compound Knowledge**: reread project conventions and prior state on each pass; do not re-derive architecture from zero.
-- **Verification**. Name the artifact and the evidence that establish completion. A parent can check a worker's diff against the brief. Require a fresh independent reviewer when the owner or host requires one, or when a material claim needs a separate judgment. Give that reviewer the specific question to settle.
+- **Verification**. Name the artifact and the evidence that establish completion. Test routing with both natural user phrasing and `/skill:<name>`, plus adjacent negative prompts that must not match. Use `skill-eval` when tuning or comparing skill revisions blindly against baseline. A parent can check a worker's diff against the brief. Require a fresh independent reviewer when the owner or host requires one, or when a material claim needs a separate judgment. Give that reviewer the specific question to settle.
 - **Hard Stops**: stop for human review after 5 consecutive failed repair attempts on one blocker or 2 cycles with no output/check improvement.
 - **Definition of Done**: all declared schema validators, linters, and artifact checks pass (declared tests only when the owner asked for tests), or the skill reports BLOCKED with the exact missing evidence.
 

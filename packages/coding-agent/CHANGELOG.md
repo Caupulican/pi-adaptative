@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Added
+
+- Added the bundled `ambition` skill and `/ambition` prompt template, plus `--literal-prompt` for running non-interactive prompts without slash-command or template expansion.
+- Added the `frontend-craft` and `polish-loop` skills for structured frontend interface design, static craft verification gates, and visual polish passes.
+
+### Improved
+
+- Upgraded bundled `skill-creator`, `skill-architect`, `skill-eval`, `fan-out-and-review`, and `/skillify` workflows with stricter skill validation, paired blind A/B evaluation comparison, statistical verdict scoring, and bounded isolated trial execution.
+
+### Fixed
+
+- Hardened `skill-eval` concurrent run locking, output provenance verification, broken-symlink arm validation, interrupt and resume handling, and `--clear-stale-locks` recovery so interrupted or overlapping evaluation runs fail safely without mixing stale or cross-cohort results.
+
 ## [0.105.18] - 2026-12-05
 
 ### Improved

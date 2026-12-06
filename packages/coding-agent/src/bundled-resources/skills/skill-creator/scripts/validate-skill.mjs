@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import { existsSync, lstatSync, readFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { basename, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 
 const NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const REQUIRED_HEADERS = [
@@ -13,6 +13,8 @@ const REQUIRED_HEADERS = [
 	"## Self-Check",
 	"## Known Gaps",
 ];
+const PROVIDER_LEAK_PATTERN = /(\$\{CLAUDE_SKILL_DIR\}|\.claude\/skills|\.claude\/commands|\bAskUserQuestion\b|agents\/openai\.yaml)/;
+const NEGATION_PATTERN = /\b(?:never|not|no|avoid|forbid|ban|without|omit|forbids|bans)\b/i;
 
 function parseFrontmatter(content, errors) {
 	const normalized = content.replace(/\r\n/g, "\n");
@@ -29,6 +31,7 @@ function parseFrontmatter(content, errors) {
 
 	const fields = new Map();
 	for (const line of normalized.slice(4, end).split("\n")) {
+		if (!line || line.startsWith(" ") || line.startsWith("\t") || line.startsWith("-")) continue;
 		const separator = line.indexOf(":");
 		if (separator < 1) continue;
 		const key = line.slice(0, separator).trim();
@@ -37,7 +40,58 @@ function parseFrontmatter(content, errors) {
 		fields.set(key, value);
 	}
 
-	return { name: fields.get("name"), description: fields.get("description") };
+	return {
+		name: fields.get("name"),
+		description: fields.get("description"),
+		disableModelInvocation: fields.get("disable-model-invocation"),
+	};
+}
+
+function validateRequiredHeaders(content, errors) {
+	const normalized = content.replace(/\r\n/g, "\n");
+	let previous = -1;
+	for (const header of REQUIRED_HEADERS) {
+		const index = normalized.indexOf(header);
+		if (index < 0) {
+			errors.push(`required header is missing: ${header}`);
+			continue;
+		}
+		if (index <= previous) errors.push(`required header is out of order: ${header}`);
+		previous = Math.max(previous, index);
+
+		const lineEnd = normalized.indexOf("\n", index);
+		if (lineEnd < 0) {
+			errors.push(`required section has empty body: ${header}`);
+			continue;
+		}
+		const rest = normalized.slice(lineEnd + 1);
+		const nextSectionOffset = rest.search(/^##\s/m);
+		const body = (nextSectionOffset < 0 ? rest : rest.slice(0, nextSectionOffset)).trim();
+		if (body.length === 0) errors.push(`required section has empty body: ${header}`);
+	}
+}
+
+function validateProviderNeutralProse(skillDirectory, skillContent, errors) {
+	const files = [{ label: "SKILL.md", content: skillContent }];
+	const referencesDir = join(skillDirectory, "references");
+	if (existsSync(referencesDir) && lstatSync(referencesDir).isDirectory()) {
+		for (const name of readdirSync(referencesDir).sort()) {
+			if (!name.endsWith(".md")) continue;
+			const refPath = join(referencesDir, name);
+			if (lstatSync(refPath).isFile()) {
+				files.push({ label: `references/${name}`, content: readFileSync(refPath, "utf8") });
+			}
+		}
+	}
+	for (const file of files) {
+		const withoutFences = file.content.replace(/```[\s\S]*?```/g, "");
+		for (const line of withoutFences.split(/\r?\n/)) {
+			const match = line.match(PROVIDER_LEAK_PATTERN);
+			if (match && !NEGATION_PATTERN.test(line)) {
+				errors.push(`${file.label} contains provider-specific reference outside fenced examples: ${match[1]}`);
+			}
+		}
+	}
 }
 
 function validateResourceLinks(skillDirectory, content, errors) {
@@ -97,15 +151,17 @@ if (!argument || process.argv.length !== 3) {
 				}
 			}
 
-			let previous = -1;
-			for (const header of REQUIRED_HEADERS) {
-				const index = content.indexOf(header);
-				if (index < 0) errors.push(`required header is missing: ${header}`);
-				else if (index <= previous) errors.push(`required header is out of order: ${header}`);
-				previous = Math.max(previous, index);
+			if (
+				frontmatter.disableModelInvocation !== undefined &&
+				frontmatter.disableModelInvocation !== "true" &&
+				frontmatter.disableModelInvocation !== "false"
+			) {
+				errors.push("disable-model-invocation must be boolean true or false");
 			}
 
+			validateRequiredHeaders(content, errors);
 			validateResourceLinks(skillDirectory, content, errors);
+			validateProviderNeutralProse(skillDirectory, content, errors);
 		}
 
 		if (existsSync(join(skillDirectory, "agents", "openai.yaml"))) {

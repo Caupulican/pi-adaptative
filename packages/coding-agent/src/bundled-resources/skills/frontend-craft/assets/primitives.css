@@ -1,0 +1,205 @@
+/* Frontend Craft shared layout tokens and reusable UI primitives. */
+
+:root {
+	--font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+	--font-ui: var(--font-sans);
+	--font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+	--radius-lg: 10px;
+	--radius-md: 6px;
+	--radius-sm: 4px;
+	--dur-fast: 120ms;
+	--dur-base: 180ms;
+	--ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+
+body {
+	margin: 0;
+	background: var(--bg);
+	color: var(--text);
+	font-family: var(--font-sans);
+	line-height: 1.5;
+	-webkit-font-smoothing: antialiased;
+}
+
+.num {
+	font-family: var(--font-mono);
+	font-variant-numeric: tabular-nums;
+}
+
+:focus-visible {
+	outline: 2px solid var(--focus-ring);
+	outline-offset: 2px;
+}
+
+/* Explicit state panels */
+[data-state] > [data-view] {
+	display: none;
+}
+
+[data-state="idle"] > [data-view="idle"],
+[data-state="loading"] > [data-view="loading"],
+[data-state="empty"] > [data-view="empty"],
+[data-state="error"] > [data-view="error"],
+[data-state="ready"] > [data-view="ready"] {
+	display: block;
+}
+
+/* Concentric surfaces and interactive controls */
+.surface {
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-lg);
+	padding: 1rem;
+}
+
+.card {
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md);
+	padding: 0.75rem 1rem;
+}
+
+.btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 0.4rem;
+	min-height: 36px;
+	padding: 0.45rem 0.85rem;
+	font-family: var(--font-ui, var(--font-sans));
+	font-size: 0.875rem;
+	font-weight: 500;
+	color: var(--text);
+	background: var(--surface-2);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	cursor: pointer;
+	transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color
+		var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+
+.btn:hover {
+	border-color: var(--muted);
+}
+
+.btn:active {
+	transform: scale(0.98);
+}
+
+.btn-primary {
+	background: var(--accent);
+	border-color: var(--accent);
+	color: var(--accent-contrast);
+}
+
+.btn-ghost {
+	background: transparent;
+	border-color: transparent;
+}
+
+.menu,
+.toast {
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md);
+	animation: fc-enter var(--dur-fast) var(--ease-out);
+}
+
+.menu {
+	min-width: 11rem;
+	padding: 0.25rem;
+}
+
+.toast {
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+	padding: 0.65rem 0.9rem;
+}
+
+.dialog {
+	margin: auto;
+	max-width: 34rem;
+	width: calc(100% - 2rem);
+	padding: 1.25rem;
+	background: var(--surface);
+	color: var(--text);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-lg);
+	animation: fc-enter var(--dur-base) var(--ease-out);
+}
+
+.dialog::backdrop {
+	background: color-mix(in srgb, var(--bg) 60%, transparent);
+}
+
+.drawer {
+	background: var(--surface);
+	border-left: 1px solid var(--border);
+	transition: transform var(--dur-base) var(--ease-out), opacity var(--dur-base) var(--ease-out);
+}
+
+.switch {
+	position: relative;
+	display: inline-flex;
+	width: 2.25rem;
+	height: 1.25rem;
+	border-radius: 999px;
+	background: var(--border);
+	border: 1px solid var(--border);
+	transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.switch[aria-checked="true"] {
+	background: var(--accent);
+	border-color: var(--accent);
+}
+
+.skeleton {
+	min-height: 1rem;
+	border-radius: var(--radius-sm);
+	background: var(--surface-2);
+	opacity: 0.75;
+	animation: fc-pulse 1400ms var(--ease-out) infinite alternate;
+}
+
+@keyframes fc-enter {
+	from {
+		opacity: 0;
+		transform: scale(0.95) translateY(4px);
+	}
+	to {
+		opacity: 1;
+		transform: scale(1) translateY(0);
+	}
+}
+
+@keyframes fc-pulse {
+	from {
+		opacity: 0.5;
+	}
+	to {
+		opacity: 0.9;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	:root {
+		--dur-fast: 0ms;
+		--dur-base: 0ms;
+	}
+	*,
+	*::before,
+	*::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
+	}
+}

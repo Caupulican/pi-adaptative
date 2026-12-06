@@ -7,7 +7,7 @@ description: "Choose how to delegate a bounded task, partition independent work,
 
 ## How to use the skill
 
-Load this skill when independent work or an independent opinion is worth its coordination cost. The root or a bot with delegation tools can assign work. Workers complete their assignments and report back to their director.
+Load this skill when independent work or an independent opinion is worth its coordination cost. The root or a bot with delegation tools can assign work. Workers complete their assignments and report back to their director. For iterative product or codebase polish rounds from a friction backlog, pair with `polish-loop`; for orders-of-magnitude reframing of an existing approach, pair with `ambition`.
 
 Freedom Dial: Low Freedom for the shapes. High Freedom for briefs.
 

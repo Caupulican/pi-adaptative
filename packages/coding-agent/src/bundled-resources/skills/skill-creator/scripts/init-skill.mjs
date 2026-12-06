@@ -16,10 +16,15 @@ function parseArguments(argv) {
 	const [name, ...rest] = argv;
 	let outputPath;
 	let description;
+	let disableModelInvocation = false;
 	let resources = [];
 
 	for (let index = 0; index < rest.length; index++) {
 		const option = rest[index];
+		if (option === "--disable-model-invocation") {
+			disableModelInvocation = true;
+			continue;
+		}
 		const value = rest[index + 1];
 		if (option === "--path" || option === "--description" || option === "--resources") {
 			if (!value || value.startsWith("--")) throw new Error(`${option} requires a value`);
@@ -33,7 +38,7 @@ function parseArguments(argv) {
 		throw new Error(`unknown option: ${option}`);
 	}
 
-	return { name, outputPath, description, resources };
+	return { name, outputPath, description, disableModelInvocation, resources };
 }
 
 function titleFromName(name) {
@@ -43,14 +48,16 @@ function titleFromName(name) {
 		.join(" ");
 }
 
-function renderSkill(name, description) {
+function renderSkill(name, description, disableModelInvocation) {
 	const title = titleFromName(name);
 	const routedDescription =
-		description ?? `Use when working on ${title} tasks that need a reusable, evidence-gated Pi workflow.`;
+		description ??
+		`Front-load the capability and trigger contexts here. Use when working on ${title} tasks that need an evidence-gated Pi workflow.`;
+	const invocationLine = disableModelInvocation ? "\ndisable-model-invocation: true" : "";
 
 	return `---
 name: ${name}
-description: ${JSON.stringify(routedDescription)}
+description: ${JSON.stringify(routedDescription)}${invocationLine}
 ---
 
 # ${title}
@@ -100,7 +107,7 @@ try {
 }
 
 if (parsed) {
-	const { name, outputPath, description, resources } = parsed;
+	const { name, outputPath, description, disableModelInvocation, resources } = parsed;
 	if (!name || !NAME_PATTERN.test(name) || name.length > 64) {
 		fail("skill name must be 1-64 lowercase alphanumeric characters separated by single hyphens");
 	} else if (!outputPath) {
@@ -122,7 +129,7 @@ if (parsed) {
 				const stage = join(canonicalParent, `.pi-skill-${process.pid}-${randomUUID()}`);
 				try {
 					mkdirSync(stage, { mode: 0o700 });
-					writeFileSync(join(stage, "SKILL.md"), renderSkill(name, description), {
+					writeFileSync(join(stage, "SKILL.md"), renderSkill(name, description, disableModelInvocation), {
 						encoding: "utf8",
 						flag: "wx",
 						mode: 0o600,

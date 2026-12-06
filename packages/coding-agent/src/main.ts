@@ -1330,12 +1330,11 @@ export async function main(args: string[], options?: MainOptions) {
 			initialMessage,
 			initialImages,
 			printUsage: parsed.printUsage,
+			literalPrompt: parsed.literalPrompt,
 		});
 		stopThemeWatcher();
 		restoreStdout();
-		if (exitCode !== 0) {
-			process.exitCode = exitCode;
-		}
+		if (exitCode !== 0) process.exitCode = exitCode;
 		return;
 	}
 }

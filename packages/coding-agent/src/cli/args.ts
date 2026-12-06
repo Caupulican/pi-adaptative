@@ -59,6 +59,8 @@ export interface Args {
 	print?: boolean;
 	/** Emit cumulative session usage (one JSON line, `__PI_USAGE__` prefix) to stderr at exit (text print mode). */
 	printUsage?: boolean;
+	/** In print mode, pass prompts verbatim without slash-command or prompt-template expansion. */
+	literalPrompt?: boolean;
 	export?: string;
 	noSkills?: boolean;
 	skills?: string[];
@@ -251,6 +253,8 @@ export function parseArgs(args: string[]): Args {
 			result.noSkills = true;
 		} else if (arg === "--no-prompt-templates" || arg === "-np") {
 			result.noPromptTemplates = true;
+		} else if (arg === "--literal-prompt") {
+			result.literalPrompt = true;
 		} else if (arg === "--no-themes") {
 			result.noThemes = true;
 		} else if (arg === "--no-context-files" || arg === "-nc") {
@@ -361,6 +365,7 @@ ${chalk.bold("Options:")}
   --no-skills, -ns               Disable skills discovery and loading
   --prompt-template <path>       Load a prompt template file or directory (can be used multiple times)
   --no-prompt-templates, -np     Disable prompt template discovery and loading
+  --literal-prompt               With -p: pass prompts literally without slash-command or template expansion
   --theme <path>                 Load a theme file or directory (can be used multiple times)
   --no-themes                    Disable theme discovery and loading
   --no-context-files, -nc        Skip project AGENTS.md/CLAUDE.md/GEMINI.md; global ~/.pi/agent files still load

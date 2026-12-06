@@ -64,15 +64,17 @@ a user-only skill.
 
 ### 2. Scaffold safely
 
-Use `scripts/init-skill.mjs`; do not hand-create a parallel layout. The
-initializer:
+For interactive user-requested creation, propose the ownership decision,
+classification (**reference** vs **task**), invocation posture, and routing
+frontmatter draft before writing files. Use `scripts/init-skill.mjs`; do not
+hand-create a parallel layout. The initializer:
 
 - accepts only lowercase hyphen-case names;
 - creates exactly one direct child of the selected skills directory;
 - stages then atomically renames the package;
 - refuses an existing destination and never overwrites;
 - creates only requested `scripts`, `references`, or `assets` directories;
-- writes quoted YAML frontmatter and the required Markdown spine;
+- writes quoted YAML frontmatter (plus optional `disable-model-invocation` when explicit-only) and the required Markdown spine;
 - never creates `agents/openai.yaml` or other provider-specific metadata.
 
 Do not use a broad home/workspace path as the destination. Resolve the exact
@@ -80,10 +82,12 @@ skill root first and inspect worktree state when working in a repository.
 
 ### 3. Author one job
 
-Use `skill-architect` to set routing and content. Keep the main `SKILL.md` under
-500 lines and preferably under 350. Its frontmatter description is the routing
-face: name the action, trigger contexts, and concrete user intents without
-claiming unrelated domains.
+Use `skill-architect` to classify reference vs task posture and set routing.
+Keep the main `SKILL.md` under 500 lines and preferably under 350. Its
+frontmatter description is the routing face: front-load the decisive capability
+and trigger contexts in the first ~150 characters (1,000 max) without claiming
+unrelated domains. For explicit side-effect/task skills, set
+`disable-model-invocation: true` (and `argument-hint` on companion prompts).
 
 Use these exact level-two headers in order:
 
@@ -96,8 +100,9 @@ Use these exact level-two headers in order:
 7. `## Known Gaps`
 
 Move heavy or rarely needed knowledge into `references/`, deterministic
-automation into `scripts/`, and output ingredients into `assets/`. Link only
-resources the skill actually needs and state when to read or run them.
+checks/automation into zero-dependency Node.js `scripts/*.mjs`, and output
+ingredients into `assets/`. Link only resources the skill actually needs and
+state when to read or run them.
 
 ### 4. Preserve provider and authority neutrality
 
@@ -127,10 +132,11 @@ includes every linked resource.
 
 ### 6. Check discovery for the intended agent
 
-Read the description against an ordinary request that should find the skill, an
-adjacent request that belongs elsewhere and an ambiguous request. For a worker
-skill, check both visibility and access to its instructions. Structural
-validation alone cannot establish that the intended agent can use it.
+Test routing on natural user phrasing, explicit `/skill:<name>` invocation, an
+adjacent negative request that belongs elsewhere, and an ambiguous request. For
+a worker skill, check both visibility and access to its instructions. When
+tuning or competing on skill quality, run blind before/after evaluation with
+`skill-eval`.
 
 Use the validation layers in `references/pi-skill-contract.md` to distinguish
 source evidence from an observed session. Follow the owner's permissions for

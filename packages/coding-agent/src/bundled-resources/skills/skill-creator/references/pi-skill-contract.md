@@ -19,12 +19,18 @@ directory or `openai.yaml`.
 ```yaml
 ---
 name: narrow-skill-name
-description: "What it does and the concrete requests or contexts that load it."
+description: "Front-loaded action + trigger contexts in first ~150 chars; under 1000 chars total."
+disable-model-invocation: true # optional boolean: true for explicit task/side-effect skills
+effects: [] # optional worker-safety filter: non-empty excludes worker discovery
 ---
 ```
 
-Use one `name` and one quoted, non-empty `description`. Keep the description
-under 1,000 characters and focused enough that adjacent skills do not route.
+Use one `name`, one quoted, non-empty `description`, and no duplicate keys.
+Keep the decisive routing words in the first ~150 characters and the whole
+description under 1,000 characters so adjacent skills do not collide.
+- **Reference skill** (ambient conventions/standards): omit `disable-model-invocation`.
+- **Task / side-effect skill**: consider `disable-model-invocation: true` so it
+  triggers explicitly via `/skill:<name>` or a companion prompt with `argument-hint`.
 
 ## Required spine
 
@@ -38,8 +44,10 @@ Use these headers once and in order:
 6. `## Self-Check`
 7. `## Known Gaps`
 
-The main file must be under 500 lines. Prefer references over a large main file,
-but do not create empty documentation merely to satisfy a layout convention.
+The main file must be under 500 lines (preferably under 350), and every required
+header must have a non-empty body. Prefer `references/` over a large main file
+and push mechanical checks into zero-dependency Node.js `scripts/*.mjs`, without
+creating empty documentation merely to satisfy a layout convention.
 
 ## Resource rules
 
@@ -66,7 +74,8 @@ owner’s policy. Follow that policy separately when maintaining tests and fixtu
 3. Content contract: the critical behavior and linked resources are present.
 4. Script tests: success, malformed input, traversal, collision, and platform
    behavior.
-5. Forward routing: positive, adjacent negative, and ambiguous prompts.
+5. Forward and negative routing: natural phrasing, explicit `/skill:<name>`,
+   adjacent negative prompts, and ambiguous prompts (`skill-eval` for A/B proof).
 6. Package smoke: built/released Pi includes and loads the resources.
 
 ## Ownership boundary
