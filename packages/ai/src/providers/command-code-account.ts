@@ -84,7 +84,7 @@ export interface CommandCodeWindowLimits {
 
 export interface CommandCodeCredits {
 	planId?: string;
-	/** Remaining monthly included subscription credits (USD) reported by `/alpha/billing/credits`. */
+	/** Remaining monthly included subscription credits (USD) reported by `/v1/billing/credits`. */
 	monthlyCredits?: number;
 	purchasedCredits?: number;
 	freeCredits?: number;
@@ -251,7 +251,7 @@ export async function validateCommandCodeApiKey(
 		return { valid: false, error: "network_error", cause: new Error("Fetch is unavailable in this runtime") };
 	}
 	try {
-		const response = await fetchImpl(buildEndpointUrl(resolveBaseUrl(options?.baseUrl), "/alpha/whoami"), {
+		const response = await fetchImpl(buildEndpointUrl(resolveBaseUrl(options?.baseUrl), "/v1/whoami"), {
 			method: "GET",
 			headers: {
 				Authorization: `Bearer ${apiKey}`,
@@ -450,14 +450,14 @@ export async function fetchCommandCodeAccountUsage(
 			createError: (message, status, retryAfterMs) => new CommandCodeAccountError(message, status, retryAfterMs),
 		});
 
-	const whoamiJson = await getJson("/alpha/whoami", { limits: "1" });
+	const whoamiJson = await getJson("/v1/whoami", { limits: "1" });
 	signal.throwIfAborted();
 	const whoami = parseWhoami(whoamiJson);
 	const orgId = whoami.org?.id;
 
 	const [creditsSettled, subscriptionSettled] = await Promise.allSettled([
-		getJson("/alpha/billing/credits", { orgId }),
-		getJson("/alpha/billing/subscriptions", { orgId }),
+		getJson("/v1/billing/credits", { orgId }),
+		getJson("/v1/billing/subscriptions", { orgId }),
 	]);
 	signal.throwIfAborted();
 
@@ -467,7 +467,7 @@ export async function fetchCommandCodeAccountUsage(
 
 	let usageSummary: CommandCodeUsageSummary | undefined;
 	try {
-		const summaryJson = await getJson("/alpha/usage/summary", {
+		const summaryJson = await getJson("/v1/usage/summary", {
 			orgId,
 			since: subscription?.currentPeriodStart,
 		});

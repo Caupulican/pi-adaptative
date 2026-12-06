@@ -16,7 +16,7 @@ import type { AdaptiveCapabilityController } from "./adaptive/adaptive-capabilit
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
 import { continuousChatSpendFile, orchestrationEventStoreDir } from "./agent-paths.ts";
 import type { AgentSession } from "./agent-session.ts";
-import type { AgentSessionConfig, AgentSessionEvent } from "./agent-session-contracts.ts";
+import type { AgentSessionConfig, AgentSessionEvent, PromptOptions } from "./agent-session-contracts.ts";
 import type { CapabilityEnvelope, WorkerClaim } from "./autonomy/contracts.ts";
 import type { EdgeGrantView } from "./autonomy/edge-policy.ts";
 import type { ExecutionCharter } from "./autonomy/execution-charter.ts";
@@ -793,11 +793,59 @@ export interface SessionToolkitHitDeps {
 	emit(event: AgentSessionEvent): void;
 }
 
+/** Wrap a zero-arg notification callback so repeated invocation across dual commit/dispatch paths fires once. */
+export function onceCallback(callback: (() => void) | undefined): (() => void) | undefined {
+	if (!callback) return undefined;
+	let fired = false;
+	return () => {
+		if (fired) return;
+		fired = true;
+		callback();
+	};
+}
+
+/** Register single-shot dispatch/delivery and channel callbacks on an accepted owner input. */
+export function bindSubmissionInputOptions<TEnded>(
+	options: PromptOptions | undefined,
+	ownerInputs: {
+		whenDelivered(inputId: string, listener: () => void): void;
+		whenUndelivered(inputId: string, listener: (ended: TEnded) => void): void;
+	},
+	inputId: string | undefined,
+	answerInCurrentTurn: (answers: never) => void,
+): (() => void) | undefined {
+	const onDispatched = onceCallback(options?.onDispatched);
+	if (!inputId) return onDispatched;
+	const ch = options?.ownerChannel;
+	if (ch?.onDelivered) ownerInputs.whenDelivered(inputId, ch.onDelivered);
+	if (ch?.onUndelivered) ownerInputs.whenUndelivered(inputId, ch.onUndelivered as (ended: TEnded) => void);
+	if (ch?.approval === true) ownerInputs.whenDelivered(inputId, () => answerInCurrentTurn(ch.answers as never));
+	if (onDispatched) ownerInputs.whenDelivered(inputId, onDispatched);
+	if (options?.onEnded) ownerInputs.whenUndelivered(inputId, options.onEnded as (ended: TEnded) => void);
+	return onDispatched;
+}
+
+export async function dispatchToolkitHit(
+	run: (
+		scriptName: string,
+		messages: readonly AgentMessage[],
+		signal?: AbortSignal,
+		onDispatched?: () => void,
+	) => Promise<void>,
+	scriptName: string,
+	messages: readonly AgentMessage[],
+	signal: AbortSignal | undefined,
+	onDispatched: (() => void) | undefined,
+): Promise<void> {
+	await run(scriptName, messages, signal, onceCallback(onDispatched));
+}
+
 export async function runToolkitHit(
 	deps: SessionToolkitHitDeps,
 	scriptName: string,
 	turnMessages: readonly AgentMessage[],
 	signal?: AbortSignal,
+	onDispatched?: () => void,
 ): Promise<void> {
 	const tool = deps.agent.state.tools.find((candidate) => candidate.name === "run_toolkit_script");
 	if (!tool) return;
@@ -807,6 +855,7 @@ export async function runToolkitHit(
 		deps.persistMessage(message);
 		deps.emit({ type: "message_end", message });
 	}
+	onDispatched?.();
 	const command = `run_toolkit_script ${scriptName}`;
 	let output: string;
 	let exitCode: number | undefined;

@@ -10,7 +10,7 @@ export { assertAcceptanceCriteria, assertReferencedAcceptanceCriteriaRetained } 
 
 import { parseTurnOriginRecord, type TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { JsonObject, WorkerReportProgress } from "../autonomy/contracts.ts";
-import { parseTaskBrief, type TaskBrief } from "../comms/comms-records.ts";
+import { parseTaskBrief } from "../comms/comms-records.ts";
 import { storedOutcomeFromValue, taskEscalationsFromValue } from "../delegation/worker-outcome-codec.ts";
 import { parseWorkerReportProgress } from "../delegation/worker-report-progress.ts";
 import { parseHostEventProjection, validateHostEventGraph } from "../events/host-event-codecs.ts";
@@ -81,7 +81,6 @@ import {
 	MAX_WORKER_RESOURCE_PATH_LENGTH,
 	MAX_WORKER_RESOURCE_POINTERS,
 	type ManagedLaneLifetime,
-	type ManagedLanePlacement,
 	OBJECTIVE_STATUSES,
 	type ObjectiveContract,
 	type ObjectiveStatus,
@@ -96,11 +95,16 @@ import {
 	WORKER_MODEL_ROUTE_SOURCES,
 	WORKER_RESULT_STATUSES,
 	WORKER_ROLES,
-	type WorkerExecutionContract,
 	type WorkerModelRouteSource,
 	type WorkerResultContract,
 } from "./contracts.ts";
-import { DISPATCH_FIELDS, objectiveRouteOriginFields, ownerDirectDispatchField } from "./dispatch-request-fields.ts";
+import {
+	DISPATCH_FIELDS,
+	dispatchPlacement,
+	objectiveRouteOriginFields,
+	ownerDirectDispatchField,
+	reviewScopeDispatchField,
+} from "./dispatch-request-fields.ts";
 import { assertModelTransferSnapshotBinding, modelTransferAttemptFieldsFromValue } from "./model-transfer.ts";
 import { orchestrationModelBindingFromValue } from "./profile-registry.ts";
 import { retentionArchiveIdsField } from "./retention-event.ts";
@@ -326,24 +330,6 @@ export function validateTaskDependencyIds(
 	return dependencyIds;
 }
 
-/** A placed job's key on its lane's dispatch: bounded identifiers, and the plan step when a plan named it. */
-function dispatchPlacement(value: unknown, label: string): ManagedLanePlacement {
-	const placement = record(value, label);
-	const idempotencyKey = dispatchIdentifier(placement.idempotencyKey, `${label}.idempotencyKey`);
-	if (placement.plan === undefined) return { idempotencyKey };
-	const plan = record(placement.plan, `${label}.plan`);
-	if (!Number.isSafeInteger(plan.version) || Number(plan.version) < 1)
-		throw new DurableTaskRuntimeError(`${label}.plan.version is invalid.`);
-	return {
-		idempotencyKey,
-		plan: {
-			planId: dispatchIdentifier(plan.planId, `${label}.plan.planId`),
-			nodeId: dispatchIdentifier(plan.nodeId, `${label}.plan.nodeId`),
-			version: Number(plan.version),
-		},
-	};
-}
-
 export function dispatchFromValue(value: unknown, label: string): OrchestrationDispatchRequest {
 	const dispatch = record(value, label);
 	const unsupportedField = Object.keys(dispatch).find((field) => !DISPATCH_FIELDS.has(field));
@@ -383,13 +369,17 @@ export function dispatchFromValue(value: unknown, label: string): OrchestrationD
 	) {
 		throw new DurableTaskRuntimeError(`${label}.dispatchSequence is invalid.`);
 	}
-	let executionContract: WorkerExecutionContract | undefined;
-	let birthContextForkReference: OrchestrationDispatchRequest["birthContextForkReference"];
-	let brief: TaskBrief | undefined;
-	let knowledgeReferences: OrchestrationDispatchRequest["knowledgeReferences"];
-	let subscriptions: OrchestrationDispatchRequest["subscriptions"];
+	let attachments: Pick<
+		OrchestrationDispatchRequest,
+		| "executionContract"
+		| "birthContextForkReference"
+		| "brief"
+		| "knowledgeReferences"
+		| "subscriptions"
+		| "reviewScope"
+	>;
 	try {
-		subscriptions =
+		const subscriptions =
 			dispatch.subscriptions === undefined
 				? undefined
 				: hostEventArray(
@@ -398,30 +388,38 @@ export function dispatchFromValue(value: unknown, label: string): OrchestrationD
 						parseHostEventSubscriptionInput,
 						"dispatch subscriptions",
 					);
-		knowledgeReferences =
+		const knowledgeReferences =
 			dispatch.knowledgeReferences === undefined
 				? undefined
 				: parseKnowledgeGrantReferences(dispatch.knowledgeReferences);
-		brief = dispatch.brief === undefined ? undefined : parseTaskBrief(dispatch.brief);
-		executionContract =
+		const brief = dispatch.brief === undefined ? undefined : parseTaskBrief(dispatch.brief);
+		const executionContract =
 			dispatch.executionContract === undefined
 				? undefined
 				: parseWorkerExecutionContract(dispatch.executionContract);
-		birthContextForkReference =
+		const birthContextForkReference =
 			dispatch.birthContextForkReference === undefined
 				? undefined
 				: normalizeWorkerContextForkReference(dispatch.birthContextForkReference);
+		attachments = {
+			...(knowledgeReferences !== undefined ? { knowledgeReferences } : {}),
+			...(subscriptions !== undefined ? { subscriptions } : {}),
+			...(brief ? { brief } : {}),
+			...(executionContract ? { executionContract } : {}),
+			...(birthContextForkReference ? { birthContextForkReference } : {}),
+			...reviewScopeDispatchField(dispatch.reviewScope, label),
+		};
 	} catch (error) {
 		throw new DurableTaskRuntimeError(
 			`${label} is invalid: ${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
-	if (executionContract && executionKind === "managed-process") {
+	if (attachments.executionContract && executionKind === "managed-process") {
 		throw new DurableTaskRuntimeError(`${label} cannot combine a worker execution contract with managed execution.`);
 	}
 	const instructions = dispatchInstructions(dispatch.instructions, `${label}.instructions`);
 	// The text must state the brief as its renderer produces it (`dispatchTextStatesBrief`); without one it is free text.
-	if (brief && !dispatchTextStatesBrief(instructions, brief)) {
+	if (attachments.brief && !dispatchTextStatesBrief(instructions, attachments.brief)) {
 		throw new DurableTaskRuntimeError(`${label}.brief does not render its instructions.`);
 	}
 	const goalRequirementKeys =
@@ -431,11 +429,8 @@ export function dispatchFromValue(value: unknown, label: string): OrchestrationD
 	return {
 		...objectiveRouteOriginFields(dispatch.objectiveRouteOrigin),
 		taskId: dispatchIdentifier(dispatch.taskId, `${label}.taskId`),
-		...(knowledgeReferences !== undefined ? { knowledgeReferences } : {}),
-		...(subscriptions !== undefined ? { subscriptions } : {}),
 		profileId: dispatchIdentifier(dispatch.profileId, `${label}.profileId`),
 		instructions,
-		...(brief ? { brief } : {}),
 		resourcePointerIds: dispatchIdentifierArray(dispatch.resourcePointerIds, `${label}.resourcePointerIds`),
 		...(dispatch.receiptOrigin === undefined
 			? {}
@@ -460,8 +455,7 @@ export function dispatchFromValue(value: unknown, label: string): OrchestrationD
 		...(dispatch.placement === undefined
 			? {}
 			: { placement: dispatchPlacement(dispatch.placement, `${label}.placement`) }),
-		...(birthContextForkReference ? { birthContextForkReference } : {}),
-		...(executionContract ? { executionContract } : {}),
+		...attachments,
 		...(modelRouteSource ? { modelRouteSource: modelRouteSource as WorkerModelRouteSource } : {}),
 		...(modelPinSource ? { modelPinSource } : {}),
 		...(senderAgentId ? { senderAgentId } : {}),

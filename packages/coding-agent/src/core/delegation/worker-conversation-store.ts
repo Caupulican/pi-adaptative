@@ -1626,15 +1626,17 @@ export class WorkerConversation {
 			return { status: "within_limit", context: before, contextUsage: beforeUsage };
 		}
 
-		const preparation = prepareCompaction(this.sessionManager.getBranch(), {
-			enabled: true,
-			// The store does not choose a model or invoke a provider. This is only the shared cut-point
-			// input required by deterministic fallback; a controller-provided verified generator owns
-			// the model-specific reserve and retry policy.
-			reserveTokens: Math.max(1, Math.floor(policy.maxContextTokens / 4)),
-			keepRecentTokens: policy.keepRecentTokens,
-			triggerPercent: 0,
-		});
+		const preparation = prepareCompaction(
+			this.sessionManager.getBranch(),
+			{
+				enabled: true,
+				// Store-only cut-point fallback; controller-provided verified generator owns model reserve/retry policy.
+				reserveTokens: Math.max(1, Math.floor(policy.maxContextTokens / 4)),
+				keepRecentTokens: policy.keepRecentTokens,
+				triggerPercent: 0,
+			},
+			{ parentInputs: this.sessionManager.getParentCompactionInputs() },
+		);
 		if (!preparation) {
 			return { status: "cannot_compact", context: before, contextUsage: beforeUsage };
 		}
@@ -1657,8 +1659,7 @@ export class WorkerConversation {
 				};
 				status = "compacted_verified";
 			} catch {
-				// Cancellation/suspension transfers transcript ownership. The retiring owner must
-				// not append a fallback after its execution fence has been released.
+				// Retiring owner must not append a fallback after cancellation/suspension releases its fence.
 				signal?.throwIfAborted();
 				const failedUsage = policy.getFailedCompactionUsage?.();
 				result = {
@@ -1671,17 +1672,16 @@ export class WorkerConversation {
 		}
 
 		signal?.throwIfAborted();
-		this.appendSessionEntry((sessionManager) => {
-			if (sessionManager.getEntryCount() !== preparationEntryCount) {
+		this.appendSessionEntry((sm) => {
+			if (sm.getEntryCount() !== preparationEntryCount)
 				throw new WorkerConversationOwnershipError(
 					"Worker conversation changed while its compaction checkpoint was generated.",
 				);
-			}
-			return sessionManager.appendCompaction(
+			return sm.appendCompaction(
 				result.summary,
 				result.firstKeptEntryId,
 				result.tokensBefore,
-				compactionToolActivationDetails(sessionManager.getBranch(), result, policy.toolActivationSurface),
+				compactionToolActivationDetails(sm.getBranch(), result, policy.toolActivationSurface, sm.getSessionId()),
 				false,
 				result.usage,
 				result.retention,

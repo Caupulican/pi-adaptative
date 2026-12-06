@@ -75,26 +75,34 @@ export class PeerReviewJournal {
 		const manager = this.manager();
 		if (receipt.scope.sessionId !== manager.getSessionId()) throw new Error("Peer review session changed.");
 		if (!Value.Check(receiptSchema, receipt)) throw new Error("Invalid root peer review receipt.");
-		const reviews = this.read().filter((previous) => previous.key !== receipt.key);
-		if (reviews.length >= MAX_REVIEWS) {
-			const reusable = reviews.findIndex(
-				(previous) =>
-					!protectedKeys?.has(previous.key) &&
-					(previous.scope.sessionId !== receipt.scope.sessionId ||
-						previous.scope.objectiveId !== receipt.scope.objectiveId ||
-						previous.settled ||
-						previous.acknowledgement ||
-						(previous.outcome === "reviewed" &&
-							previous.verdict === "no_findings" &&
-							previous.limitations.length === 0)),
-			);
-			if (reusable < 0)
-				throw new Error(
-					"Peer receipt capacity reached; resolve reviewed findings or use peer dispose_attempt for a non-running failed attempt before adding another.",
+		const existing = this.read();
+		const previousIndex = existing.findIndex((previous) => previous.key === receipt.key);
+		let reviews: PeerReviewReceipt[];
+		if (previousIndex >= 0 && existing[previousIndex]?.outcome === "reviewed" && receipt.outcome === "reviewed") {
+			reviews = [...existing];
+			reviews[previousIndex] = receipt;
+		} else {
+			reviews = existing.filter((previous) => previous.key !== receipt.key);
+			if (reviews.length >= MAX_REVIEWS) {
+				const reusable = reviews.findIndex(
+					(previous) =>
+						!protectedKeys?.has(previous.key) &&
+						(previous.scope.sessionId !== receipt.scope.sessionId ||
+							previous.scope.objectiveId !== receipt.scope.objectiveId ||
+							previous.settled ||
+							previous.acknowledgement ||
+							(previous.outcome === "reviewed" &&
+								previous.verdict === "no_findings" &&
+								previous.limitations.length === 0)),
 				);
-			reviews.splice(reusable, 1);
+				if (reusable < 0)
+					throw new Error(
+						"Peer receipt capacity reached; resolve reviewed findings or use peer dispose_attempt for a non-running failed attempt before adding another.",
+					);
+				reviews.splice(reusable, 1);
+			}
+			reviews.push(receipt);
 		}
-		reviews.push(receipt);
 		return manager.appendCustomEntry(CUSTOM_TYPE, {
 			version: 1,
 			sessionId: manager.getSessionId(),

@@ -1,3 +1,4 @@
+import { normalizeImageDataUrl } from "../../image-support.ts";
 import type { AssistantImages, ImageContent, ImagesFunction, ImagesModel, ImagesOptions, Usage } from "../../types.ts";
 import { combineAbortSignals } from "../../utils/abort-signals.ts";
 import { buildOpenAICodexHeaders, DEFAULT_OPENAI_CODEX_BASE_URL } from "../openai-codex-auth.ts";
@@ -215,15 +216,18 @@ export const generateImagesOpenAICodex: ImagesFunction<"openai-codex-images", Op
 			if (!/^[A-Za-z0-9_.:-]{1,200}$/.test(options.turnId)) throw new Error("Invalid image-generation turn id.");
 			headers.set("x-codex-image-turn-id", options.turnId);
 		}
+		const referenceImages = references.map((image) => {
+			const imageUrl = normalizeImageDataUrl(image);
+			if (!imageUrl) throw new Error("Reference image must contain valid base64 data.");
+			return { image_url: imageUrl };
+		});
 		const body = {
 			prompt: text[0].text,
 			model: model.id,
 			background: "auto",
 			quality: "auto",
 			size: "auto",
-			...(references.length
-				? { images: references.map((image) => ({ image_url: `data:${image.mimeType};base64,${image.data}` })) }
-				: {}),
+			...(referenceImages.length ? { images: referenceImages } : {}),
 		};
 		let response: Response;
 		try {

@@ -3,16 +3,23 @@
  * demand) and its placement. Pure code over the plan record and the projection.
  */
 
+import { fileURLToPath } from "node:url";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { renderTaskBrief } from "../comms/comms-records.ts";
-import { type VerifierSubject, verifierBrief } from "../delegation/verifier-brief.ts";
+import { computeReviewDeltaFiles } from "../delegation/review-loop.ts";
+import { type VerifierSubject, verifierBrief, verifierBriefMinBytes } from "../delegation/verifier-brief.ts";
+import { isOutcomeFromNewerBuild } from "../delegation/worker-outcome-contract.ts";
 import { describeOutcomeForHandoff } from "../delegation/worker-outcome-words.ts";
 import { type FleetDispatch, laneSubtreeId } from "../fleet/fleet-types.ts";
 import { conversationTurnOrigin } from "../orchestration/attempt-agent-identity.ts";
 import { MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH } from "../orchestration/contracts.ts";
 import { planReviewSubjects, type ReviewSubject } from "../orchestration/plan-review-subjects.ts";
 import { planNodeRank } from "../orchestration/plan-step-rank.ts";
-import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import {
+	attemptModelBinding,
+	type TaskRuntimeProjection,
+	type TaskRuntimeState,
+} from "../orchestration/task-runtime-state.ts";
 import { currentTaskOf } from "../orchestration/task-successor.ts";
 import type { Placement } from "../placement/placement-types.ts";
 import {
@@ -206,6 +213,140 @@ export function planStepTurnOrigin(
 	return undefined;
 }
 
+function verifyTaskVerdictStatus(task: TaskRuntimeState | undefined): "succeeded" | "failed" | undefined {
+	if (!task) return undefined;
+	const outcome = task.outcome;
+	if (outcome && !isOutcomeFromNewerBuild(outcome)) {
+		if (outcome.status === "succeeded") return "succeeded";
+		if (outcome.status === "failed" || outcome.status === "partial" || outcome.status === "blocked") {
+			return "failed";
+		}
+		return undefined;
+	}
+	if (task.task.status === "completed") return "succeeded";
+	if (task.task.status === "failed") return "failed";
+	return undefined;
+}
+
+function attemptChangedFiles(attempt: DispatchProjection["attempts"][string] | undefined): string[] {
+	const artifacts = attempt?.result?.artifacts;
+	if (!artifacts?.length) return [];
+	return artifacts.flatMap((artifact) => {
+		if (!artifact.artifactId.startsWith("changed-file-") && artifact.kind !== "file") return [];
+		if (artifact.uri.startsWith("file:")) {
+			try {
+				return [fileURLToPath(artifact.uri)];
+			} catch {
+				return [];
+			}
+		}
+		return [artifact.uri];
+	});
+}
+
+function reviewedFilesForVerifyTask(projection: DispatchProjection, taskId: string): string[] {
+	const task = projection.tasks[taskId];
+	if (!task) return [];
+	// Prefer the frozen host-captured snapshot/scope when present; never overlay mutable subject outcomes onto it.
+	const snapshotFiles: string[] = [];
+	let hasSnapshot = false;
+	for (const attemptId of task.attemptIds) {
+		const attempt = projection.attempts[attemptId];
+		let fromAttemptEvidence = false;
+		for (const ev of attempt?.result?.evidence ?? []) {
+			if (!ev.trusted || ev.evidenceId !== "review-subjects-snapshot" || !ev.metadata) continue;
+			hasSnapshot = true;
+			fromAttemptEvidence = true;
+			if (Array.isArray(ev.metadata.reviewedFiles)) {
+				for (const item of ev.metadata.reviewedFiles) {
+					if (typeof item === "string" && item.length > 0) snapshotFiles.push(item);
+				}
+			}
+		}
+		if (!fromAttemptEvidence && attempt?.dispatch.reviewScope) {
+			hasSnapshot = true;
+			snapshotFiles.push(...attempt.dispatch.reviewScope.reviewedFiles);
+		}
+	}
+	if (hasSnapshot) return [...new Set(snapshotFiles)];
+
+	const files: string[] = [];
+	if (task.outcome && !isOutcomeFromNewerBuild(task.outcome)) {
+		files.push(...task.outcome.changedFiles);
+	}
+	const subjectTaskIds = new Set<string>([
+		...(task.task.verificationOfTaskId ? [task.task.verificationOfTaskId] : []),
+		...task.task.dependsOn,
+	]);
+	for (const attemptId of task.attemptIds) {
+		const attempt = projection.attempts[attemptId];
+		for (const ev of attempt?.result?.evidence ?? []) {
+			if (!ev.trusted || ev.evidenceId !== "independent-review" || !ev.metadata) continue;
+			if (typeof ev.metadata.subjectTaskId === "string") {
+				subjectTaskIds.add(ev.metadata.subjectTaskId);
+				if (typeof ev.metadata.subjectAttemptId === "string") {
+					files.push(...attemptChangedFiles(projection.attempts[ev.metadata.subjectAttemptId]));
+				}
+			}
+		}
+	}
+	for (const subjectTaskId of subjectTaskIds) {
+		const subject = projection.tasks[subjectTaskId];
+		if (subject?.outcome && !isOutcomeFromNewerBuild(subject.outcome)) {
+			files.push(...subject.outcome.changedFiles);
+			continue;
+		}
+		const latestAttemptId = subject?.attemptIds[subject.attemptIds.length - 1];
+		files.push(...attemptChangedFiles(latestAttemptId ? projection.attempts[latestAttemptId] : undefined));
+	}
+	if (task.task.verificationOfAttemptId) {
+		files.push(...attemptChangedFiles(projection.attempts[task.task.verificationOfAttemptId]));
+	}
+	return [...new Set(files)];
+}
+
+function verifyRoundHistory(
+	projection: DispatchProjection,
+	plan: PlanRuntimeState,
+	nodeId: string,
+): { readonly round: number; readonly failedRounds: number; readonly previousReviewedFiles: readonly string[] } {
+	const origins = [
+		...plan.retired.filter((entry) => entry.nodeId === nodeId).map((entry) => entry.taskId),
+		...(plan.nodes[nodeId]?.release ? [plan.nodes[nodeId].release.taskId] : []),
+	];
+	const seen = new Set<string>();
+	const settledTaskIds: string[] = [];
+	const settledStatuses: Array<"succeeded" | "failed"> = [];
+	for (const origin of origins) {
+		for (const taskId of planTaskChain(projection, origin)) {
+			if (seen.has(taskId)) continue;
+			seen.add(taskId);
+			const status = verifyTaskVerdictStatus(projection.tasks[taskId]);
+			if (status) {
+				settledTaskIds.push(taskId);
+				settledStatuses.push(status);
+			}
+		}
+	}
+	let failedRounds = 0;
+	for (let index = settledStatuses.length - 1; index >= 0; index -= 1) {
+		if (settledStatuses[index] === "failed") {
+			failedRounds += 1;
+			continue;
+		}
+		break;
+	}
+	let previousReviewedFiles: string[] = [];
+	for (let index = settledTaskIds.length - 1; index >= 0; index -= 1) {
+		const files = reviewedFilesForVerifyTask(projection, settledTaskIds[index]!);
+		if (files.length > 0) {
+			previousReviewedFiles = files;
+			break;
+		}
+	}
+	return { round: settledStatuses.length + 1, failedRounds, previousReviewedFiles };
+}
+
 /**
  * The dispatch of one released step. Its demand's subtree is the one the fleet queues the lane in
  * (`laneSubtreeId`): a plan step's lane carries no parent agent, so it is charged to the session root's subtree. A
@@ -239,15 +380,79 @@ export function buildPlanDispatch(
 		...(node.requirementIds.length > 0 ? [`Requirements this step proves: ${node.requirementIds.join(", ")}`] : []),
 		...planNodeEdges(node).flatMap((id) => openItemsOf(projection, plan, id, evidence.reportOf)),
 	];
+	const subjectBlocks = anchor ? reviewSubjectBlocks(projection, plan, subjects) : [];
+	const verifyLoop = anchor ? verifyRoundHistory(projection, plan, node.id) : undefined;
+	const currentSubjectArtifacts = [...new Set(subjectBlocks.flatMap((subject) => subject.artifacts))];
+	const newlyModifiedFiles =
+		verifyLoop && verifyLoop.round > 1
+			? computeReviewDeltaFiles(currentSubjectArtifacts, verifyLoop.previousReviewedFiles)
+			: undefined;
+	const verifyCriteria = node.join?.criterion ? [node.join.criterion] : undefined;
+	const verifyDirectiveContext = anchor
+		? {
+				round: verifyLoop?.round ?? 1,
+				failedRounds: verifyLoop?.failedRounds ?? 0,
+				...(newlyModifiedFiles && newlyModifiedFiles.length > 0 ? { newlyModifiedFiles } : {}),
+			}
+		: undefined;
+	const rawHeadBytes = Buffer.byteLength(`${head.join("\n\n")}\n\n`, "utf8");
+	let effectiveHead = head;
+	if (anchor) {
+		const minBodyBytes = verifierBriefMinBytes(subjectBlocks, verifyCriteria, verifyDirectiveContext);
+		if (rawHeadBytes + minBodyBytes > MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH) {
+			const header = planDispatchHeader(record.planId, node.since, node.id);
+			const briefSections = node.brief ? [renderTaskBrief(node.brief)] : [];
+			const reqSections =
+				node.requirementIds.length > 0 ? [`Requirements this step proves: ${node.requirementIds.join(", ")}`] : [];
+			const preservedBytes = Buffer.byteLength(
+				`${[header, ...briefSections, ...reqSections].join("\n\n")}\n\n`,
+				"utf8",
+			);
+			const maxHeadBytes = Math.max(0, MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH - minBodyBytes);
+			let budget = Math.max(0, maxHeadBytes - preservedBytes);
+			const optionalAfterHeader: string[] = [];
+			const addClipped = (section: string) => {
+				if (budget <= 5) return;
+				const clipped = clipBytes(section, budget - 2);
+				if (!clipped) return;
+				optionalAfterHeader.push(clipped);
+				budget -= Buffer.byteLength(`${clipped}\n\n`, "utf8");
+			};
+			addClipped(`Task: ${node.intent}`);
+			addClipped(`Plan: ${record.title}`);
+			if (isolation === "worktree") addClipped(LANE_COMMIT_WORDS);
+			if (words) addClipped(words);
+			for (const line of planNodeEdges(node).flatMap((id) => openItemsOf(projection, plan, id, evidence.reportOf))) {
+				addClipped(line);
+			}
+			effectiveHead = [header, ...optionalAfterHeader, ...briefSections, ...reqSections];
+		}
+	}
+	const headBytes = Buffer.byteLength(`${effectiveHead.join("\n\n")}\n\n`, "utf8");
 	const tail = anchor
 		? [
-				verifierBrief(
-					reviewSubjectBlocks(projection, plan, subjects),
-					node.join?.criterion ? [node.join.criterion] : undefined,
-				),
+				verifierBrief(subjectBlocks, verifyCriteria, verifyDirectiveContext, {
+					maxBytes: Math.max(0, MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH - headBytes),
+				}),
 			]
 		: planNodeEdges(node).map((id) => inputDigest(projection, plan, id));
-	const sections = [...head, ...tail];
+	const sections = [...effectiveHead, ...tail];
+	const subjectModels = [
+		...new Map(
+			subjects.flatMap((subject) => {
+				const attempt = projection.attempts[subject.attemptId];
+				const binding = attempt ? attemptModelBinding(attempt) : undefined;
+				return binding
+					? ([
+							[
+								`${binding.provider}/${binding.modelId}`,
+								{ provider: binding.provider, modelId: binding.modelId },
+							],
+						] as const)
+					: [];
+			}),
+		).values(),
+	];
 	const rank = planNodeRank(node, criticalPath);
 	const writeScope = node.kind === "verify" ? [] : node.writeScope;
 	const receiptOrigin = planNodeOrigin(record, node);
@@ -279,10 +484,38 @@ export function buildPlanDispatch(
 						subjectTaskId: anchor.taskId,
 						subjectAttemptId: anchor.attemptId,
 						...(subjectDirectory ? { directory: subjectDirectory } : {}),
+						reviewedSubjectTasks: subjects.map((subject) => ({
+							taskId: subject.taskId,
+							attemptId: subject.attemptId,
+						})),
+						reviewedFiles: currentSubjectArtifacts,
+						...(subjectModels.length > 0 ? { subjectModels } : {}),
 					},
 				}
 			: {}),
 	};
+}
+
+/** Build a plan step dispatch, translating RangeError over the 16 KiB floor into an actionable replan reason. */
+export function tryBuildPlanDispatch(
+	projection: DispatchProjection,
+	plan: PlanRuntimeState,
+	record: PlanRecord,
+	node: PlanNodeSpec,
+	criticalPath: ReadonlySet<string>,
+	evidence: PlanDispatchEvidence,
+): { readonly ok: true; readonly dispatch: FleetDispatch } | { readonly ok: false; readonly reason: string } {
+	try {
+		return { ok: true, dispatch: buildPlanDispatch(projection, plan, record, node, criticalPath, evidence) };
+	} catch (error) {
+		if (error instanceof RangeError) {
+			return {
+				ok: false,
+				reason: `step "${node.id}" verify dispatch exceeds ${MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH} UTF-8 bytes; split verification across fewer steps or shorten brief/question`,
+			};
+		}
+		throw error;
+	}
 }
 
 function messageText(message: unknown): string | undefined {

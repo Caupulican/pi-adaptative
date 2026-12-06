@@ -1,3 +1,4 @@
 {
+	"claude-sonnet-4-5-20250929": "Upstream models.dev no longer lists the dated claude-sonnet-4-5-20250929 snapshot for Anthropic (checked 2026-12-06; the claude-sonnet-4-5 alias remains in the catalog). The repo still names it only in a model-resolver.ts comment example and in the standalone custom-provider-gitlab-duo extension example. Neither reads the catalog.",
 	"o1": "No provider pi generates lists o1 any more (models.dev, OpenRouter and Vercel AI Gateway, checked 2026-11-27). The repo still names it only as the o-series family prefix in expert routing (custom deployments may still carry the id) and as a TypeScript variable in a tsc output fixture. Neither reads the catalog."
 }

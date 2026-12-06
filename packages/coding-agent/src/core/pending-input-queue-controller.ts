@@ -1012,26 +1012,29 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		}
 	}
 
-	/** Withdraws the entry's exact message from the agent's queue and returns the input to its submitted form; false when the agent no longer holds it. */
+	/** Withdraws the entry's exact message from the agent's queue and resets it to submitted form; false when gone. */
 	private _takeBackFromAgent(entry: PendingEntry): boolean {
-		if (this._isUncertain(entry)) return false;
-		if (!entry.message || !this.deps.agent.withdrawQueuedMessage(entry.message)) return false;
-		this._retractEcho(entry);
+		if (this._isUncertain(entry) || !entry.message || !this.deps.agent.withdrawQueuedMessage(entry.message))
+			return false;
+		this._resetEntry(entry);
+		return true;
+	}
+
+	/** Resets a handed entry to submitted form and retracts any unpersisted transcript echo; true when an echo left. */
+	private _resetEntry(entry: PendingEntry): boolean {
+		const withdrew = Boolean(entry.displayed && entry.message);
+		if (withdrew && entry.message) {
+			entry.displayed = false;
+			this.deps.onUndeliveredEchoWithdrawn?.(entry.message);
+		}
 		entry.message = undefined;
 		entry.text = entry.original.text;
 		entry.images = entry.original.images;
-		return true;
+		return withdrew;
 	}
 
 	private _contextCurrent(entry: PendingEntry): boolean {
 		return !entry.context || (this.deps.isInputContextCurrent?.(entry.context) ?? true);
-	}
-
-	/** An input whose message the transcript shows (a run read it, then dropped it unpersisted) leaves undelivered. */
-	private _retractEcho(entry: PendingEntry): void {
-		if (!entry.displayed || !entry.message) return;
-		entry.displayed = false;
-		this.deps.onUndeliveredEchoWithdrawn?.(entry.message);
 	}
 
 	/** The input as submitted, a framed third-party message shown as the owner sees it. */
@@ -1134,16 +1137,7 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			const decides = entryAuthority(entry);
 			return decides !== undefined && AUTHORITY_RANK[decides] < runRank;
 		};
-		for (const [entries, enqueue] of [
-			[
-				this._steering,
-				(message: AgentMessage) => {
-					this.deps.agent.steer(message);
-					this._notifySteerQueued();
-				},
-			],
-			[this._followUp, (message: AgentMessage) => this.deps.agent.followUp(message)],
-		] as const) {
+		for (const entries of [this._steering, this._followUp]) {
 			for (const entry of entries) {
 				if (entry.message || entry.held || this._isUncertain(entry)) continue;
 				const admission = entry.admission;
@@ -1172,7 +1166,10 @@ export class PendingInputQueueController implements ForegroundInputPort {
 				// Parent notes ride the owner's typed words only (`isParentNoteOwnerId`).
 				if (admission.ownerOriginalText !== undefined && !entry.ownerChannel)
 					this.deps.authorizeParentNoteOwner(entry.inputId);
-				enqueue(entry.message);
+				if (entries === this._steering) {
+					this.deps.agent.steer(entry.message);
+					this._notifySteerQueued();
+				} else this.deps.agent.followUp(entry.message);
 			}
 		}
 	}
@@ -1187,12 +1184,7 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		return this._closed ? undefined : this._queuedExtensionCommands.shift();
 	}
 
-	/**
-	 * A user message started: a run read it. The admitted input whose identity it carries (its stamp, never its text: a
-	 * same-text prompt or a host halt message reads no queued input) leaves the pending queue, so it is no longer displayed,
-	 * taken back or held, and waits for its user entry to be persisted, which delivers it. It stays in the durable record
-	 * until then; the record's content is unchanged by this move, so nothing is written. Returns whether the queue changed.
-	 */
+	/** Moves an admitted input from pending queues into `_awaitingPersistence` when a run starts reading it. */
 	noteRead(message: AgentMessage): boolean {
 		const inputId = ownerInputIdOf(message);
 		if (inputId === undefined) return false;
@@ -1208,37 +1200,44 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		return true;
 	}
 
-	/**
-	 * A routed turn dropped messages it never persisted (an escalation or a throw). Each input among them that a run read
-	 * returns to its queue at its submission position, still admitted, and to the agent's queue in submission order ahead of
-	 * every later input of its kind, so the next run (the escalation's retry) reads it again; with no run left it is held as
-	 * undelivered, like any input no round delivered. Returns whether the queue changed.
-	 */
-	returnUnpersisted(messages: readonly AgentMessage[]): boolean {
-		if (this._closed) return false;
-		const dropped = new Set(messages.flatMap((message) => ownerInputIdOf(message) ?? []));
-		const returned = this._awaitingPersistence.filter(
-			(entry) => dropped.has(entry.inputId) && !this._isUncertain(entry),
-		);
+	private _takeAwaiting(messages: readonly AgentMessage[]): PendingEntry[] {
+		if (this._closed) return [];
+		const dropped = new Set(messages.flatMap((m) => ownerInputIdOf(m) ?? []));
+		const returned = this._awaitingPersistence.filter((e) => dropped.has(e.inputId) && !this._isUncertain(e));
+		if (returned.length) this._awaitingPersistence = this._awaitingPersistence.filter((e) => !returned.includes(e));
+		return returned;
+	}
+
+	/** Hold dropped `_awaitingPersistence` entries undelivered, reporting queue update and echo withdrawal. */
+	holdUnpersisted(messages: readonly AgentMessage[], onHeld?: () => void): { held: boolean; withdrewEcho: boolean } {
+		const returned = this._takeAwaiting(messages);
+		if (returned.length === 0) return { held: false, withdrewEcho: false };
+		let withdrewEcho = false;
+		for (const entry of returned) {
+			if (this._resetEntry(entry)) withdrewEcho = true;
+			this._insertEntry(entry);
+			this._hold(entry, "undelivered");
+		}
+		this._changed();
+		onHeld?.();
+		return { held: true, withdrewEcho };
+	}
+
+	/** Return dropped `_awaitingPersistence` entries: requeue in submission order, or hold undelivered with echo retracted. */
+	returnUnpersisted(messages: readonly AgentMessage[], mode: "requeue" | "hold" = "requeue"): boolean {
+		if (mode === "hold") return this.holdUnpersisted(messages).held;
+		const returned = this._takeAwaiting(messages);
 		if (returned.length === 0) return false;
-		const returnedIds = new Set(returned.map((entry) => entry.inputId));
-		this._awaitingPersistence = this._awaitingPersistence.filter((entry) => !returnedIds.has(entry.inputId));
 		for (const kind of ["steer", "followUp"] as const) {
-			const back = returned.filter((entry) => entry.kind === kind);
+			const back = returned.filter((e) => e.kind === kind);
 			if (back.length === 0) continue;
 			const entries = kind === "steer" ? this._steering : this._followUp;
 			entries.push(...back);
-			entries.sort((left, right) => left.id - right.id);
-			// The agent's queue is rebuilt for this kind in submission order: every later input still queued there is taken out
-			// and handed back after the returned ones. Messages that are not pending input (host turns) keep their place.
-			const handed = entries.flatMap((entry) =>
-				entry.message !== undefined && !entry.held && !this._isUncertain(entry) ? [entry.message] : [],
-			);
-			for (const message of handed) this.deps.agent.withdrawQueuedMessage(message);
-			for (const message of handed) {
-				if (kind === "steer") this.deps.agent.steer(message);
-				else this.deps.agent.followUp(message);
-			}
+			entries.sort((l, r) => l.id - r.id);
+			// Rebuild this kind's agent queue in submission order ahead of later inputs; host turns keep their place.
+			const handed = entries.flatMap((e) => (e.message && !e.held && !this._isUncertain(e) ? [e.message] : []));
+			for (const m of handed) this.deps.agent.withdrawQueuedMessage(m);
+			for (const m of handed) kind === "steer" ? this.deps.agent.steer(m) : this.deps.agent.followUp(m);
 			if (kind === "steer") this._notifySteerQueued();
 		}
 		return true;

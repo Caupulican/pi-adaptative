@@ -52,6 +52,7 @@ import {
 } from "../tool-capability-policy.ts";
 import { LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
 import { BOT_MESSAGE_TOOL_NAME } from "./bot-message-contract.ts";
+import { selectReviewerSubagentModel } from "./review-loop.ts";
 import type { WorkerDelegationAuthorityRequest } from "./worker-delegation-request.ts";
 import { YOLO_WORKER_CAPABILITIES } from "./worker-execution-policy.ts";
 import { LEAF_WORKER_DELEGATION_LIMITS } from "./worker-fleet-limits.ts";
@@ -148,6 +149,8 @@ export interface WorkerAuthorityResolutionInput {
 	isModelAllowed?(model: Model<Api>): boolean;
 	/** The best model the policy allows, for a worker whose own binding it disallows. */
 	allocateAllowedModel?(): Model<Api> | undefined;
+	/** Verifier/review lead models to exclude when reallocating an owner-policy-disallowed verifier model. */
+	excludeLeadModels?: ReadonlyArray<{ readonly provider: string; readonly modelId: string }>;
 	/**
 	 * Orders the routed candidates by outcome evidence (see `models/outcome-ledger-store.ts`). Applies only to a fresh
 	 * worker nothing has bound; it must return exactly the candidates it was given.
@@ -774,9 +777,30 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 		}
 		fallbacks = [];
 		// The pool may offer none (a fresh setup has no router pool); the session's own model runs, so it is allowed to work.
-		const allowed =
+		const allocated =
 			input.allocateAllowedModel?.() ??
 			(input.foregroundModel && input.isModelAllowed(input.foregroundModel) ? input.foregroundModel : undefined);
+		let allowed = allocated;
+		if (input.excludeLeadModels?.length) {
+			const availableAllowed = input.modelRegistry
+				.getAvailable()
+				.filter(
+					(model) =>
+						input.modelRegistry.isModelInProviderScope(model) &&
+						input.isModelAllowed!(model) &&
+						input.modelUnusableCause(model) === undefined,
+				);
+			const excluded = input.excludeLeadModels.map((item) => ({ provider: item.provider, id: item.modelId }));
+			const choice = selectReviewerSubagentModel(
+				excluded[0]!,
+				availableAllowed.map((model) => ({ provider: model.provider, id: model.id, available: true })),
+				undefined,
+				excluded,
+			);
+			if (choice.mode === "distinct_subagent") {
+				allowed = availableAllowed.find((model) => `${model.provider}/${model.id}` === choice.modelRef) ?? allowed;
+			}
+		}
 		harnessLog.info("delegation", "the worker's model was outside the owner's policy", () => ({
 			wanted: `${boundModel.model.provider}/${boundModel.model.id}`,
 			reallocatedTo: allowed ? `${allowed.provider}/${allowed.id}` : null,

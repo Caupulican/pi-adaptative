@@ -16,7 +16,12 @@ export interface FinalizeWorkerClaimInput extends CreateWorkerResultContractInpu
 	/** Verification dispatch owns the next terminal signal until it reconciles the subject. */
 	notify?: boolean;
 	/** A review run's anchor: the worker result its review evidence names, when the run is not a verification of a subject. */
-	reviewOf?: { readonly taskId: string; readonly attemptId: string };
+	reviewOf?: {
+		readonly taskId: string;
+		readonly attemptId: string;
+		readonly reviewedFiles?: readonly string[];
+		readonly reviewedSubjectTaskIds?: readonly string[];
+	};
 }
 
 export interface FinalizedWorkerClaim {
@@ -36,6 +41,8 @@ export function finalizeWorkerClaim(lifecycle: WorkerLifecycle, input: FinalizeW
 	const result = createWorkerResultContract({
 		...resultInput,
 		verificationSubject: subject ? { taskId: subject.taskId, attemptId: subject.attemptId } : undefined,
+		...(reviewOf?.reviewedFiles ? { reviewedSubjectFiles: reviewOf.reviewedFiles } : {}),
+		...(reviewOf?.reviewedSubjectTaskIds ? { reviewedSubjectTaskIds: reviewOf.reviewedSubjectTaskIds } : {}),
 		claim,
 	});
 	const record = lifecycle.finish(result, { claim, ...(notify === false ? { notify: false } : {}) });

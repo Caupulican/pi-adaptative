@@ -16,6 +16,7 @@ import {
 	projectToolsForProvider,
 	toolActivationHistory,
 } from "../../kernel/provider-tool-projection.ts";
+import { proactiveAngleWakeEntryIds } from "../../kernel/session/parent-input-ledger.ts";
 import { checkpointActivationPrefix } from "../../kernel/session/session-context-builder.ts";
 import type { CompactionEntry, SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
@@ -52,13 +53,27 @@ export function compactionToolActivationDetails(
 		| "scopeStartEntryId"
 	>,
 	surface?: CompactionToolSurface,
+	sessionId?: string,
 ): unknown {
 	const { details } = checkpoint;
+	const angleEntryIds = proactiveAngleWakeEntryIds(path, sessionId);
+	let excludedMessages: Set<AgentMessage> | undefined;
+	if (angleEntryIds.size > 0) {
+		excludedMessages = new Set<AgentMessage>();
+		for (const entry of path) {
+			if (entry.type === "message" && angleEntryIds.has(entry.id)) {
+				excludedMessages.add(entry.message);
+			}
+		}
+	}
 	const activatedTools = surface?.model
 		? checkpointToolNames([
 				...collectToolActivationNames(
 					planToolSchemaDisclosure(surface.model, projectToolsForProvider(surface.tools)),
-					toolActivationHistory(checkpointActivationPrefix(path, checkpoint)),
+					toolActivationHistory(
+						checkpointActivationPrefix(path, checkpoint, sessionId),
+						excludedMessages ? (message) => excludedMessages.has(message) : undefined,
+					),
 				),
 			])
 		: [];

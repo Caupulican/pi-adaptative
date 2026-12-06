@@ -1,10 +1,10 @@
 {
 	"source": {
 		"repository": "openai/codex",
-		"tag": "rust-v0.174.0-alpha.8",
-		"clientTag": "rust-v0.174.0-alpha.8",
+		"tag": "rust-v0.176.0-alpha.25",
+		"clientTag": "rust-v0.176.0-alpha.25",
 		"path": "codex-rs/models-manager/models.json",
-		"clientVersion": "0.174.0-alpha.8"
+		"clientVersion": "0.176.0-alpha.25"
 	},
 	"models": [
 		{

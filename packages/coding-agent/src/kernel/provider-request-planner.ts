@@ -668,7 +668,7 @@ async function materializeContextPlan(
 		sourceProviderContext,
 		config,
 		config.model,
-		toolActivationHistory(sourceContext.messages),
+		toolActivationHistory(sourceContext.messages, plan.excludeToolActivation),
 		closingDisclosure ?? (projected && !sourceContext.instructionTail ? "capture" : undefined),
 	);
 	// Raw immutable history and the currently approved knowledge note have separate lifetimes.

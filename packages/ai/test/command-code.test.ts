@@ -414,7 +414,7 @@ describe("Command Code provider regressions", () => {
 				const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 				requestedUrls.push(url);
 				const parsed = new URL(url);
-				if (parsed.pathname === "/alpha/whoami") {
+				if (parsed.pathname === "/v1/whoami") {
 					return Response.json({
 						user: { id: "usr_1", name: "Ada", email: "ada@example.com" },
 						org: { id: "org_99", name: "Acme Eng", login: "acme" },
@@ -440,7 +440,7 @@ describe("Command Code provider regressions", () => {
 						],
 					});
 				}
-				if (parsed.pathname === "/alpha/billing/credits") {
+				if (parsed.pathname === "/v1/billing/credits") {
 					return Response.json({
 						credits: {
 							planId: "individual_pro_v1",
@@ -455,7 +455,7 @@ describe("Command Code provider regressions", () => {
 						},
 					});
 				}
-				if (parsed.pathname === "/alpha/billing/subscriptions") {
+				if (parsed.pathname === "/v1/billing/subscriptions") {
 					return Response.json({
 						data: {
 							planId: "individual_pro_v1",
@@ -465,7 +465,7 @@ describe("Command Code provider regressions", () => {
 						},
 					});
 				}
-				if (parsed.pathname === "/alpha/usage/summary") {
+				if (parsed.pathname === "/v1/usage/summary") {
 					return Response.json({
 						data: {
 							totalCost: 80,
@@ -483,10 +483,10 @@ describe("Command Code provider regressions", () => {
 			});
 
 			expect(requestedUrls).toEqual([
-				"https://api.commandcode.ai/alpha/whoami?limits=1",
-				"https://api.commandcode.ai/alpha/billing/credits?orgId=org_99",
-				"https://api.commandcode.ai/alpha/billing/subscriptions?orgId=org_99",
-				"https://api.commandcode.ai/alpha/usage/summary?orgId=org_99&since=2026-11-01T00%3A00%3A00.000Z",
+				"https://api.commandcode.ai/v1/whoami?limits=1",
+				"https://api.commandcode.ai/v1/billing/credits?orgId=org_99",
+				"https://api.commandcode.ai/v1/billing/subscriptions?orgId=org_99",
+				"https://api.commandcode.ai/v1/usage/summary?orgId=org_99&since=2026-11-01T00%3A00%3A00.000Z",
 			]);
 			expect(usage).toEqual({
 				whoami: {

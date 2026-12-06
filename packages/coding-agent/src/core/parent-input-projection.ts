@@ -7,8 +7,10 @@ import { VersionedMessageFilter } from "../kernel/prefix-fold.ts";
 import { isContextPlanDispatchCurrent } from "../kernel/provider-request-planner.ts";
 import {
 	hiddenParentInputIds,
+	PROACTIVE_ANGLE_CUSTOM_TYPE,
 	parentInputMetadataOfMessage,
 	parentNoteMarker,
+	proactiveAngleWakeEntryIds,
 } from "../kernel/session/parent-input-ledger.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 
@@ -39,7 +41,12 @@ export function projectParentInputs(
 		| "getActiveParentInputWake"
 		| "getSkippedParentInputIds"
 		| "getMessageEntryId"
-	> & { getEntry?: SessionManager["getEntry"] },
+	> & {
+		getEntry?: SessionManager["getEntry"];
+		getBranch?: SessionManager["getBranch"];
+		getSessionId?: SessionManager["getSessionId"];
+		getProactiveAngleWakeEntryIds?: SessionManager["getProactiveAngleWakeEntryIds"];
+	},
 	getSubmissionEpoch: () => number | undefined,
 ): AgentContextPlanFn {
 	let hidden: ReadonlySet<string> = new Set();
@@ -165,11 +172,30 @@ export function projectParentInputs(
 		} else {
 			requestMessages = projected;
 		}
+		const excludedEntryIds =
+			manager.getProactiveAngleWakeEntryIds?.() ??
+			(manager.getBranch ? proactiveAngleWakeEntryIds(manager.getBranch(), manager.getSessionId?.()) : undefined);
+		const activeAngleWake = Boolean(
+			wake?.inputs.some((item) => {
+				const entry = manager.getEntry?.(item.entryId);
+				return entry?.type === "custom_message" && entry.customType === PROACTIVE_ANGLE_CUSTOM_TYPE;
+			}),
+		);
 		inheritHistoryWork(projected, requestMessages);
 		return {
 			...plan,
 			...(resumeWake && !selection ? { hasRequestOnlySuffix: true } : {}),
 			...(transientMessages ? { transientMessages } : {}),
+			...((excludedEntryIds && excludedEntryIds.size > 0) || activeAngleWake
+				? {
+						excludeToolActivation: (message: AgentMessage) => {
+							const source = request.sourceMessage?.(message) ?? message;
+							const entryId = manager.getMessageEntryId(source);
+							if (entryId !== undefined) return excludedEntryIds?.has(entryId) === true;
+							return activeAngleWake;
+						},
+					}
+				: {}),
 			// A mid-history selection or a restricted window requires its own history. A tail wake can extend it.
 			...((selection || windowNarrowsHistory || (wake && !resumeWake)) && history
 				? {

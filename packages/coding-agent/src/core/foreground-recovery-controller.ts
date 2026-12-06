@@ -1014,29 +1014,29 @@ export class ForegroundRecoveryController {
 				return true;
 			};
 			chatTurn?.markStart(mode === "continue" ? this.continuationStartOf() : this.promptStartOf(messages));
+			const opening = mode === "continue" ? [] : [messages ?? []].flat();
 			const ownerOpening = ordinaryOpening(
 				mode === "continue"
 					? (this.deps.agent.peekQueuedStart() ?? this.deps.agent.state.messages.at(-1))
-					: [messages ?? []].flat().at(-1),
+					: opening.at(-1),
 			);
 			const available = () =>
 				!unauthorized() && !this.deps.agent.hasQueuedMessages() && !this.input?.hasHandableInput();
 			let goalLoopRounds = 1;
 			const atRoundCap = (): boolean => maxGoalLoopRounds !== 0 && goalLoopRounds >= maxGoalLoopRounds;
-			let stoppedForRuntimeUpdate = false;
-			let stoppedOnUsageLimit = false;
+			let stoppedReason: "runtime" | "usage" | undefined;
 			this.recoveryRoundSignal = atRoundCap() ? undefined : signal;
 			this.activeRunAuthorized = isAuthorized;
-			const opening = mode === "continue" ? [] : [messages ?? []].flat();
 			const inherited = inheritedOrigin ?? this.deps.getInheritedOrigin();
 			this.turnOrigin.begin(opening, inherited, inheritedOrigin !== undefined);
 			this.setConsumingRun(true);
 			this.toolManifests.beginRoot(lease?.epoch, this.turnOrigin.origin(), Date.now());
 			if (mode === "continue") await this.deps.agent.continue();
+			else if (!messages) throw new Error("Foreground prompt execution requires messages.");
 			else {
-				if (!messages) throw new Error("Foreground prompt execution requires messages.");
-				onDispatched?.();
+				if (mode === "committed") onDispatched?.();
 				await this.deps.agent.prompt(mode === "committed" ? [] : messages);
+				if (mode !== "committed" && !this.deps.agent.state.errorMessage) onDispatched?.();
 			}
 			while (!this.deps.hasPendingCompactionHandoff?.()) {
 				const failed = this.lastAssistantMessage?.stopReason === "error" && !signal?.aborted;
@@ -1053,7 +1053,7 @@ export class ForegroundRecoveryController {
 					}
 					const recovery = await this.handlePostAgentRun();
 					if (recovery !== "recover") {
-						if (recovery === "usage_limit_stop") stoppedOnUsageLimit = true;
+						if (recovery === "usage_limit_stop") stoppedReason = "usage";
 						await this.settleRuntimeUpdate(lease, signal);
 						break;
 					}
@@ -1061,7 +1061,7 @@ export class ForegroundRecoveryController {
 				} else {
 					const update = await this.settleRuntimeUpdate(lease, signal);
 					if (update === "stop") {
-						stoppedForRuntimeUpdate = true;
+						stoppedReason = "runtime";
 						break;
 					}
 					if (update !== "continue") {
@@ -1072,7 +1072,7 @@ export class ForegroundRecoveryController {
 						const answer = this.lastAssistantMessage;
 						const recovery = atRoundCap() ? "end" : await this.handlePostAgentRun();
 						if (recovery !== "recover") {
-							if (recovery === "usage_limit_stop") stoppedOnUsageLimit = true;
+							if (recovery === "usage_limit_stop") stoppedReason = "usage";
 							const next =
 								recovery === "end" &&
 								(await reviewForegroundStop(
@@ -1108,7 +1108,7 @@ export class ForegroundRecoveryController {
 			// Clear open retry windows before any stranded delivery round runs.
 			this.recoveryRoundSignal = undefined;
 			if (this.retry.attempt > 0) this.finishRetry(false, "The run ended before the retry recovered.");
-			if (!stoppedForRuntimeUpdate && !stoppedOnUsageLimit) {
+			if (!stoppedReason) {
 				await this.deliverStrandedInput(signal, () => !unauthorized());
 				deliveredStranded = true;
 			}

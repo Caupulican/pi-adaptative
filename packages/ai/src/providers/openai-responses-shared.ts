@@ -21,7 +21,7 @@ import {
 	providerMessagePrefix,
 	recordProviderInput,
 } from "../history-work.ts";
-import { modelImageProjection } from "../image-support.ts";
+import { INVALID_IMAGE_PLACEHOLDER, modelImageProjection, normalizeImageDataUrl } from "../image-support.ts";
 import { calculateCost } from "../models.ts";
 import {
 	isToolSchemaSearchDetails,
@@ -179,6 +179,16 @@ function createResponseInputImage(imageUrl: string, imageDetail: "auto" | null):
 	return inputImage;
 }
 
+function convertResponseImageBlock(
+	item: ImageContent,
+	imageDetail: "auto" | null,
+): ResponseInputImage | ResponseInputText {
+	const imageUrl = normalizeImageDataUrl(item);
+	return imageUrl
+		? createResponseInputImage(imageUrl, imageDetail)
+		: { type: "input_text", text: INVALID_IMAGE_PLACEHOLDER };
+}
+
 function applyFuguUltraPricing<TApi extends Api>(model: Model<TApi>, usage: Usage): void {
 	if (model.provider !== "fugu" || model.id !== "fugu-ultra") return;
 
@@ -332,15 +342,11 @@ export function convertResponsesMessages<TApi extends Api>(
 								},
 					);
 				} else {
-					const content: ResponseInputContent[] = msg.content.map((item): ResponseInputContent => {
-						if (item.type === "text") {
-							return {
-								type: "input_text",
-								text: sanitizeSurrogates(item.text),
-							} satisfies ResponseInputText;
-						}
-						return createResponseInputImage(`data:${item.mimeType};base64,${item.data}`, imageDetail);
-					});
+					const content: ResponseInputContent[] = msg.content.map((item) =>
+						item.type === "text"
+							? { type: "input_text" as const, text: sanitizeSurrogates(item.text) }
+							: convertResponseImageBlock(item, imageDetail),
+					);
 					if (content.length === 0) continue;
 					messages.push({
 						...(includeMessageType ? { type: "message" as const } : {}),
@@ -471,22 +477,10 @@ export function convertResponsesMessages<TApi extends Api>(
 				let output: string | ResponseFunctionCallOutputItemList;
 				if (hasImages && model.input.includes("image")) {
 					const contentParts: ResponseFunctionCallOutputItemList = [];
-
-					if (hasText) {
-						contentParts.push({
-							type: "input_text",
-							text: sanitizeSurrogates(textResult),
-						});
-					}
-
+					if (hasText) contentParts.push({ type: "input_text", text: sanitizeSurrogates(textResult) });
 					for (const block of msg.content) {
-						if (block.type === "image") {
-							contentParts.push(
-								createResponseInputImage(`data:${block.mimeType};base64,${block.data}`, imageDetail),
-							);
-						}
+						if (block.type === "image") contentParts.push(convertResponseImageBlock(block, imageDetail));
 					}
-
 					output = contentParts;
 				} else {
 					output = sanitizeSurrogates(hasText ? textResult : "(see attached image)");

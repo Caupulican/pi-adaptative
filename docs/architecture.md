@@ -53,6 +53,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/harness-log.ts` | The harness's own log: what it decided and why, so the harness can be improved from evidence. |
 | `kernel/host-event-stamp.ts` | (no header comment) |
 | `kernel/index.ts` | (no header comment) |
+| `kernel/legacy-path-alias-legend.ts` | Sanitizes retained legacy (pre-`excludesLocalShell`) `path_alias_legend` records across every model-facing transcript reader so alias entries backed solely by excluded local-only `!!` shell rows (`excludeFromContext: true`) or bare assistant alias echoes never leak onto the wire. |
 | `kernel/loop-config.ts` | (no header comment) |
 | `kernel/machine-model-explore.ts` | Bounded, exhaustive exploration of a model. |
 | `kernel/machine-model-liveness.ts` | Liveness over an explored model graph, for the kernel model checker. |
@@ -93,6 +94,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/session/lifecycle-ledger.ts` | (no header comment) |
 | `kernel/session/message-retention.ts` | Retention budget for tool result details kept in long-lived process memory. |
 | `kernel/session/parent-input-consumption.ts` | (no header comment) |
+| `kernel/session/parent-input-custom-types.ts` | Browser-safe custom message type constants shared between parent-input wake custody and provider tool projection. |
 | `kernel/session/parent-input-ledger.ts` | (no header comment) |
 | `kernel/session/parent-input-session-indexes.ts` | The indexes a session keeps over every entry it holds, on any branch, for its parent inputs: the saved input of each delivery (`ParentInputReceipts`), and the source its parent-input consumption reads, live and for historical imports alike (`ParentInputConsumptionSources`): its entries by id, durable for the session, a |
 | `kernel/session/session-append-disk.ts` | Executes the admitted physical phase of an ordered transcript append. |
@@ -177,7 +179,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/wire-record.ts` | Exact data-only wire shape. |
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 
-143 kernel modules, 85 with a header comment.
+145 kernel modules, 87 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 

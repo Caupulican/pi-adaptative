@@ -255,6 +255,8 @@ export interface PathAliasLegendRecord {
 	 * its request (none, when there are none). Absent otherwise.
 	 */
 	readonly resumed?: boolean;
+	/** Stamped on v0.105.20+ legends whose table excluded local-only `!!` (`excludeFromContext: true`) bash rows. */
+	readonly excludesLocalShell?: true;
 	readonly entries: readonly PathAliasLegendEntry[];
 }
 
@@ -314,6 +316,7 @@ export function readPathAliasLegendRecord(record: unknown): PathAliasLegendRecor
 		k: "path_alias_legend",
 		...(typeof candidate.paused === "boolean" ? { paused: candidate.paused } : {}),
 		...(typeof candidate.resumed === "boolean" ? { resumed: candidate.resumed } : {}),
+		...(candidate.excludesLocalShell === true ? { excludesLocalShell: true as const } : {}),
 		entries,
 	};
 }

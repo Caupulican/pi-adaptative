@@ -11,6 +11,7 @@ import { stampTurnOrigin } from "../kernel/turn-origin-stamp.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
 import { resourceDir } from "./agent-paths.ts";
+import { bindSubmissionInputOptions, dispatchToolkitHit } from "./agent-session-composition.ts";
 import type { AgentSessionEvent, PromptOptions } from "./agent-session-contracts.ts";
 import { executeSystemOnePostflight, executeSystemOnePreflight } from "./agent-session-guards.ts";
 import { stageNextTurnMessages } from "./agent-session-message-delivery.ts";
@@ -218,7 +219,12 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 	noteSystemOneTaskDirectoryUnavailable(error: unknown): void;
 	getSystemOneController(): SystemOneController | undefined;
 	announceOwnerFollowUpsWhenPresent(): void;
-	runToolkitHit(scriptName: string, messages: readonly AgentMessage[], signal?: AbortSignal): Promise<void>;
+	runToolkitHit(
+		scriptName: string,
+		messages: readonly AgentMessage[],
+		signal?: AbortSignal,
+		onDispatched?: () => void,
+	): Promise<void>;
 	/** The turn is found from its opening message: the first message its run sends. */
 	claimCorrection(turnOpening: AgentMessage): Promise<string | undefined> | undefined;
 	flushOwnerItems(lease?: ForegroundSubmissionLease): Promise<void>;
@@ -413,11 +419,9 @@ export class PromptSubmissionController {
 			options?.internalContextType || untrusted || (channelWords && !fullChannelWords)
 				? undefined
 				: ++this.ownerSubmissionOrder;
-		// Its identity, minted at acceptance for every source (an extension's message on its untrusted path): the message it
-		// becomes carries it, and its persistence delivers it. A hidden internal turn is no one's input and has none. Its
-		// words are judged only where their outcome is read (a fresh turn's at its first tool call), so a queued input judged
-		// before then carries them; until something judges, carries or releases them, they wait registered. Owner-channel
-		// words are the owner's text only, after the channel's header line.
+		// Its identity, minted at acceptance for every source: the message carries it, and persistence delivers it.
+		// A hidden internal turn has none. Its words are judged where their outcome is read (first tool call or queued),
+		// waiting registered until carried or released; owner-channel words are the owner's text after the header line.
 		const ownerWords: OwnerWords = channelWords
 			? { text: ownerChannel.ownerText }
 			: { text, ...(options?.pasted?.length ? { pasted: options.pasted } : {}) };
@@ -430,24 +434,15 @@ export class PromptSubmissionController {
 					fullChannelWords ? ownerChannel.full : undefined,
 				);
 		const inputId = input?.inputId;
-		if (input && ownerChannel?.onDelivered)
-			this.deps.ownerInputs.whenDelivered(input.inputId, ownerChannel.onDelivered);
-		if (input && ownerChannel?.onUndelivered)
-			this.deps.ownerInputs.whenUndelivered(input.inputId, ownerChannel.onUndelivered);
-		// An approval turn answers the owner request its approved call was held in, once its message persists.
-		const answers = ownerChannel?.approval === true ? ownerChannel.answers : undefined;
-		const evidence = this.deps.reflection.ownerEvidence;
-		if (input && answers)
-			this.deps.ownerInputs.whenDelivered(input.inputId, () => evidence.answerInCurrentTurn(answers));
+		const onDispatched = bindSubmissionInputOptions(options, this.deps.ownerInputs, inputId, (answers) =>
+			this.deps.reflection.ownerEvidence.answerInCurrentTurn(answers),
+		);
+		const runOptions = onDispatched ? { ...options, onDispatched } : options;
 		// What the queued record keeps of an owner-channel input: the owner's words, as the owner sees and takes them back.
 		const recordedText = channelWords ? ownerChannel.ownerText : text;
 		const busyAtSubmission = this.deps.getSessionWorkState().foregroundBusy;
 		const queuedBehavior = options?.internalContextType ? undefined : options?.streamingBehavior;
-		// A queued submission (the owner's, or an extension's such as a peer message) is pending from this
-		// moment, in submission order, before anything below can await: it is visible, takeable, and
-		// cancelled with the pending queue. Only the owner's words are classified as owner intent. Input kept
-		// for later (`PendingInputQueueController.keep`) is this submission's: pending again as this input when
-		// the submission queues, gone from the queue when it does not; one taken back meanwhile submits nothing.
+		// Queued submissions stay pending in order before awaiting; `keep` keeps held input pending until taken back.
 		const kept = options?.heldInput;
 		const queuedOwnerInput =
 			queuedBehavior && (kept !== undefined || busyAtSubmission)
@@ -548,7 +543,7 @@ export class PromptSubmissionController {
 			const start = () =>
 				this.runPromptSubmission(
 					text,
-					options,
+					runOptions,
 					undefined,
 					queuedOwnerClassification,
 					lateQueuedInput,
@@ -562,7 +557,7 @@ export class PromptSubmissionController {
 		}
 		return this.runPromptSubmission(
 			text,
-			options,
+			runOptions,
 			submissionLease,
 			queuedOwnerClassification,
 			queuedOwnerInput,
@@ -662,6 +657,10 @@ export class PromptSubmissionController {
 					() => prepared?.(),
 					// Every undelivered input ends visibly; a queued input its own turn took is held instead of lost.
 					() => this.endSubmissionInput(lifecycle, this.submissionEnd(signal.aborted, failure, lifecycle.handled)),
+					() => {
+						if (lifecycle.input && this.deps.ownerInputs.stateOf(lifecycle.input.inputId) === "uncertain")
+							options?.onUncertain?.();
+					},
 					() => {
 						if (this.submissionAbort === submissionAbort) this.submissionAbort = undefined;
 					},
@@ -795,6 +794,7 @@ export class PromptSubmissionController {
 					);
 				if (inputResult.action === "handled") {
 					lifecycle.handled = "handled by an extension";
+					options?.onDispatched?.();
 					preflightResult?.(true);
 					return;
 				}
@@ -818,9 +818,7 @@ export class PromptSubmissionController {
 			if (!options?.internalContextType && !options?.origin && !approvalTurn)
 				goalToolStartAuthority = parseExplicitGoalStartAuthority(ownerTypedText(userRequest));
 
-			// If streaming — or waiting out a retry backoff, which is still an active
-			// operation — queue via steer() or followUp() instead of starting a
-			// concurrent run that would race the pending retry continuation.
+			// If streaming or retrying, queue via steer() or followUp() rather than racing the active run.
 			if (!submission.lease) {
 				submission.lease = this.deps.foregroundRecovery.tryAcquireSubmission(runtimeLease);
 			}
@@ -936,14 +934,15 @@ export class PromptSubmissionController {
 					this.deps.emitQueueUpdate();
 				}
 				if (!ownTurn) {
-					// Accepted only once the pending queue holds it: a submitter is never told of an input that is gone. Every
-					// other exit ends the input where the submission ends (`runPromptSubmission`), and reports how.
-					if (admitted) preflightResult?.(true);
+					// Accepted only once the pending queue holds it; other exits end in `runPromptSubmission`.
+					if (admitted) {
+						options?.onDispatched?.();
+						preflightResult?.(true);
+					}
 					return;
 				}
 			}
-			// This submission runs as its own turn now; only an input still pending here may (one taken back, cleared or
-			// whose context changed never runs). Ownership moves to the turn uncancelled; an owner channel hears of it.
+			// Owned as its own turn only if still pending; an input taken back, cleared, or held never runs.
 			if (lifecycle.queued) {
 				const promoted = this.deps.pendingQueue.promote(lifecycle.queued);
 				this.deps.emitQueueUpdate();
@@ -1119,9 +1118,7 @@ export class PromptSubmissionController {
 
 			this.deps.checkContextWindowUsageWarning();
 
-			// Check if we need to compact before sending (catches aborted responses).
-			// Do not call agent.continue() here: the next model turn must include the
-			// user's pending prompt, not an empty continuation after compaction.
+			// Check if we need to compact before sending (catches aborted responses; next model turn keeps pending prompt).
 			const lastAssistant = this.deps.findLastAssistantMessage();
 			if (lastAssistant) {
 				await this.deps.checkCompaction(lastAssistant, false);
@@ -1294,20 +1291,11 @@ export class PromptSubmissionController {
 				this.deps.noteSystemOneTaskDirectoryUnavailable(error);
 			};
 			if (!options?.internalContextType) {
-				// Only the owner's words are the turn's request and owner policy. An extension's message (a peer agent's, say) is
-				// never classified and decides nothing: no grant, handoff, model pool, delivery binding or rule authority, and it
-				// replaces no request the operation, acquisition and plan-review gates judge a tool call against.
-				// The owner's words from an owner channel are the turn's request, and owner policy only under the channel's full
-				// authority (otherwise they have no submission order); an approval turn is neither.
+				// Only the owner's words are the turn's request and owner policy; extension/channel messages decide no authority.
 				if (ownerSpoke) {
 					this.lastUserRequestValue = fenceOwnerPaste(userRequest);
-					// The owner's words are classified where their outcome is read (see OwnerPolicyQueue): a turn that uses
-					// no tool never waits for, or pays for, the classification. A queued input that became this turn was
-					// judged before it ran: its judgment is applied, never asked again (one a newer request superseded has
-					// its owner policy judged alone where the queue settles). They join the owner-policy queue when this
-					// turn delivers them (its user entry is persisted), exactly once, and never when the turn ends before
-					// that. Delivered words stay registered until an optional-tool intent covers them: a queued input judged
-					// before this turn's first tool call reads them into its staged judgment.
+					// Owner words are classified at tool-read time (OwnerPolicyQueue) and join the queue once delivered;
+					// staged delivered words stay registered until an optional-tool intent reads them.
 					const input = lifecycle.input;
 					if (input?.acceptedOrder !== undefined)
 						this.deps.ownerInputs.whenDelivered(input.inputId, () => {
@@ -1324,10 +1312,15 @@ export class PromptSubmissionController {
 			}
 			if (toolkitHit !== undefined) {
 				try {
-					await this.deps.runToolkitHit(toolkitHit, messages, submissionSignal);
+					await dispatchToolkitHit(
+						this.deps.runToolkitHit,
+						toolkitHit,
+						messages,
+						submissionSignal,
+						options?.onDispatched,
+					);
 				} finally {
-					// The owner's words were answered without a run, so no run end closes their turn: close it here, or the
-					// next run a routine result or CI event opens would count them as its own.
+					// Answered without a run, so close the owner turn here before another run counts these words.
 					this.deps.reflection.ownerEvidence.endOwnerTurn();
 				}
 				return;

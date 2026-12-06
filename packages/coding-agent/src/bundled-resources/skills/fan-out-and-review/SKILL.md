@@ -36,6 +36,7 @@ When several workers can contribute independently, choose a shape.
 3. Give each worker its own output: its own path, directory or lane. Remove the sharing before you add a lock.
 4. After starting the workers, end the turn. Each worker's terminal handoff wakes you with a completion notification, so do not use the delegate actions `wait` or `wait_many` and do not poll their output. Use `delegate wait_many` only when the very next step of this same turn cannot proceed without the result.
 5. If a worker drops out, continue with the rest and record the drop.
+6. While delegated workers or background tools run and the foreground sits idle, the harness drives `[proactive-angle]` empirical ideation wakes (pushing out-of-the-box reframing and uncovered caller, boundary, or sibling-defect checks outside reserved worker write paths). Advance those angles with read-only empirical reads instead of polling workers or idling passively, and reply `no_additional_angle` once no high-leverage angle remains.
 
 ### Aggregate a partition or a race
 
@@ -70,6 +71,13 @@ Each settled join other than the final one wakes you with one plan update. Read 
 3. A finding from two reviewers has more weight than a lone finding. Read the lone finding anyway.
 4. Reproduce each candidate defect in your own lane. Fix the confirmed ones and recheck. Report the rejected ones with evidence.
 5. Never ask again with the same request to get a better answer. An unsettled finding stays open until you gather new evidence.
+
+### Two-model iterative review loop
+
+1. For any non-trivial approach or code change (skip pure Q&A and trivial 1-line typos), keep implementation and review in separate sessions using two models: run the implementer in its lane and dispatch an isolated `readOnly: true` reviewer subagent on a second distinct model (`delegate`, `plan` verify, or `peer` for bounded snapshots). Prefer the configured Peer Advisor or another authenticated model family; fall back to a fresh isolated subagent on the lead model only with an explicit warning when no second model is available.
+2. Flag similar bugs together: ask the reviewer to scan for sibling instances of the same defect pattern and report them grouped in one round so fixes close the class at once.
+3. Focus subsequent reviews on newly modified code: pass `newlyModifiedFiles` (or only the files changed since the prior round plus direct callers/regressions) on Round 2+ so follow-up rounds do not re-audit unchanged files from scratch.
+4. Reconsider the approach after 3 failed rounds: when 3 consecutive review rounds return findings without passing, stop patching symptoms, step back to re-evaluate the underlying design (or propose a clean alternative), reset the approach generation, and start fresh.
 
 ### Check the work you receive
 

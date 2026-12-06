@@ -3,8 +3,21 @@
  * refused on read, so a field a writer adds to the request must be added here and read by the dispatch codec in the same change.
  */
 
-import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "../../kernel/session/agent-identity.ts";
+import {
+	MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
+	MAX_WORKER_AUTHORITY_PATH_LENGTH,
+} from "../../kernel/session/agent-identity.ts";
 import { readWireRecord } from "../../kernel/wire-record.ts";
+import { isPlainRecord } from "../util/value-guards.ts";
+import { dispatchIdentifier } from "./codec-primitives.ts";
+import {
+	MAX_ORCHESTRATION_COLLECTION_LENGTH,
+	MAX_ORCHESTRATION_MODEL_ID_LENGTH,
+	MAX_ORCHESTRATION_MODEL_PROVIDER_LENGTH,
+	type ManagedLanePlacement,
+	type ReviewScopeSnapshot,
+} from "./contracts.ts";
+import { DurableTaskRuntimeError } from "./task-runtime-state.ts";
 
 /** Host-owned identity of the objective decision that submitted this one worker attempt. */
 export interface ObjectiveRouteOrigin {
@@ -63,6 +76,104 @@ export function ownerDirectDispatchField(value: unknown, label: string): { owner
 	return { ownerDirect: true };
 }
 
+export const MAX_REVIEW_SCOPE_FILES = 4096;
+
+const reviewScopeFields = new Set(["subjectTaskIds", "reviewedFiles", "subjectModels"]);
+const reviewSubjectModelFields = new Set(["provider", "modelId"]);
+
+function uniqueBoundedStrings(value: unknown, maxCount: number, maxLength: number, fieldLabel: string): string[] {
+	if (!Array.isArray(value) || value.length > maxCount) {
+		throw new TypeError(`${fieldLabel} must be a bounded string array.`);
+	}
+	const seen = new Set<string>();
+	for (const entry of value) {
+		if (
+			typeof entry !== "string" ||
+			entry.trim().length === 0 ||
+			entry.length > maxLength ||
+			entry.includes("\0") ||
+			seen.has(entry)
+		) {
+			throw new TypeError(`${fieldLabel} contains an invalid or duplicate entry.`);
+		}
+		seen.add(entry);
+	}
+	return [...seen];
+}
+
+/** Strictly decodes the optional host-only `reviewScope` snapshot allowed on persisted dispatches. */
+export function reviewScopeDispatchField(value: unknown, label: string): { reviewScope?: ReviewScopeSnapshot } {
+	if (value === undefined) return {};
+	const scope = readWireRecord(value, reviewScopeFields);
+	if (!scope) throw new TypeError(`${label}.reviewScope is invalid.`);
+	const subjectTaskIds = uniqueBoundedStrings(
+		scope.subjectTaskIds,
+		MAX_ORCHESTRATION_COLLECTION_LENGTH,
+		MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
+		`${label}.reviewScope.subjectTaskIds`,
+	);
+	const reviewedFiles = uniqueBoundedStrings(
+		scope.reviewedFiles,
+		MAX_REVIEW_SCOPE_FILES,
+		MAX_WORKER_AUTHORITY_PATH_LENGTH,
+		`${label}.reviewScope.reviewedFiles`,
+	);
+	let subjectModels: ReadonlyArray<{ readonly provider: string; readonly modelId: string }> | undefined;
+	if (scope.subjectModels !== undefined) {
+		if (!Array.isArray(scope.subjectModels) || scope.subjectModels.length > MAX_ORCHESTRATION_COLLECTION_LENGTH) {
+			throw new TypeError(`${label}.reviewScope.subjectModels must be a bounded array.`);
+		}
+		const seenModels = new Set<string>();
+		const parsedModels: Array<{ readonly provider: string; readonly modelId: string }> = [];
+		for (const item of scope.subjectModels) {
+			const model = readWireRecord(item, reviewSubjectModelFields);
+			if (
+				!model ||
+				typeof model.provider !== "string" ||
+				!model.provider.trim() ||
+				model.provider.length > MAX_ORCHESTRATION_MODEL_PROVIDER_LENGTH ||
+				model.provider.includes("\0") ||
+				typeof model.modelId !== "string" ||
+				!model.modelId.trim() ||
+				model.modelId.length > MAX_ORCHESTRATION_MODEL_ID_LENGTH ||
+				model.modelId.includes("\0")
+			) {
+				throw new TypeError(`${label}.reviewScope.subjectModels contains an invalid model.`);
+			}
+			const key = `${model.provider}\0${model.modelId}`;
+			if (seenModels.has(key)) throw new TypeError(`${label}.reviewScope.subjectModels contains a duplicate model.`);
+			seenModels.add(key);
+			parsedModels.push({ provider: model.provider, modelId: model.modelId });
+		}
+		subjectModels = parsedModels;
+	}
+	return {
+		reviewScope: {
+			subjectTaskIds,
+			reviewedFiles,
+			...(subjectModels !== undefined ? { subjectModels } : {}),
+		},
+	};
+}
+
+/** A placed job's key on its lane's dispatch: bounded identifiers, and the plan step when a plan named it. */
+export function dispatchPlacement(value: unknown, label: string): ManagedLanePlacement {
+	if (!isPlainRecord(value)) throw new DurableTaskRuntimeError(`${label} must be an object.`);
+	const idempotencyKey = dispatchIdentifier(value.idempotencyKey, `${label}.idempotencyKey`);
+	if (value.plan === undefined) return { idempotencyKey };
+	if (!isPlainRecord(value.plan)) throw new DurableTaskRuntimeError(`${label}.plan must be an object.`);
+	if (!Number.isSafeInteger(value.plan.version) || Number(value.plan.version) < 1)
+		throw new DurableTaskRuntimeError(`${label}.plan.version is invalid.`);
+	return {
+		idempotencyKey,
+		plan: {
+			planId: dispatchIdentifier(value.plan.planId, `${label}.plan.planId`),
+			nodeId: dispatchIdentifier(value.plan.nodeId, `${label}.plan.nodeId`),
+			version: Number(value.plan.version),
+		},
+	};
+}
+
 export const DISPATCH_FIELDS = new Set([
 	"objectiveRouteOrigin",
 	"knowledgeReferences",
@@ -70,6 +181,7 @@ export const DISPATCH_FIELDS = new Set([
 	"receiptOrigin",
 	"turnOrigin",
 	"ownerDirect",
+	"reviewScope",
 	"taskId",
 	"profileId",
 	"instructions",

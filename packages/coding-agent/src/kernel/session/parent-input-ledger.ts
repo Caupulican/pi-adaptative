@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { Message } from "@caupulican/pi-ai/types";
 import type { CustomMessage } from "../messages.ts";
 import { isPlainRecord } from "../utils/value-guards.ts";
+import { PARENT_INPUT_WAKE_CUSTOM_TYPE, PROACTIVE_ANGLE_CUSTOM_TYPE } from "./parent-input-custom-types.ts";
 import type { SessionAppendReceipt } from "./session-append-receipt.ts";
 import type { CustomEntry, SessionEntry } from "./session-entries.ts";
 
@@ -37,6 +38,7 @@ export function appendWithParentInputGuard(
 }
 
 export const PARENT_INPUT_SETTLED_CUSTOM_TYPE = "parent_input_wake_settled";
+export { PARENT_INPUT_WAKE_CUSTOM_TYPE, PROACTIVE_ANGLE_CUSTOM_TYPE };
 export const MAX_PENDING_PARENT_INPUTS = 256;
 export const MAX_PARENT_WAKE_CHARS = 64 * 1024;
 export const PARENT_NOTE_REQUEST_CUSTOM_TYPE = "parent_note_request";
@@ -213,7 +215,6 @@ function parseParentInput(entry: SessionEntry): PersistedParentInput | undefined
 	};
 }
 
-export const PARENT_INPUT_WAKE_CUSTOM_TYPE = "parent_input_wake";
 export const PARENT_INPUT_WAKE_REQUEST_CUSTOM_TYPE = "parent_input_wake_request";
 export const MAX_PARENT_WAKE_INPUTS = 32;
 
@@ -622,6 +623,52 @@ export class ParentInputIndex {
 	private readonly wakes = new Map<string, ParentInputWake>();
 	private readonly settled = new Set<string>();
 	private readonly foreignWakes = new Map<string, ParentInputWake>();
+	private readonly angleInputIds = new Set<string>();
+	private openAngleWakeId: string | undefined;
+	private activeAngleRequest = false;
+	private activeAngleRequestId: string | undefined;
+	private inAngleToolFollowup = false;
+	private readonly angleWakeEntryIds = new Set<string>();
+
+	private trackAngleWakeStart(entryId: string, wakeId: string, isAngleWake: boolean): void {
+		this.openAngleWakeId = isAngleWake ? wakeId : undefined;
+		this.activeAngleRequest = false;
+		this.activeAngleRequestId = undefined;
+		this.inAngleToolFollowup = false;
+		if (isAngleWake) this.angleWakeEntryIds.add(entryId);
+	}
+
+	private clearOpenAngleWake(wakeId: string): void {
+		if (wakeId !== this.openAngleWakeId) return;
+		this.openAngleWakeId = undefined;
+		this.activeAngleRequest = false;
+		this.activeAngleRequestId = undefined;
+		this.inAngleToolFollowup = false;
+	}
+
+	private trackAngleEntry(entry: SessionEntry): void {
+		if (entry.type === "message") {
+			if (entry.message.role === "assistant") {
+				if (this.openAngleWakeId !== undefined && this.activeAngleRequest) {
+					this.angleWakeEntryIds.add(entry.id);
+				} else if (!this.activeAngleRequest) {
+					this.inAngleToolFollowup = false;
+				}
+				return;
+			}
+			if (this.openAngleWakeId !== undefined && (this.activeAngleRequest || this.inAngleToolFollowup)) {
+				this.angleWakeEntryIds.add(entry.id);
+			}
+			return;
+		}
+		if (
+			entry.type === "custom_message" &&
+			this.openAngleWakeId !== undefined &&
+			(this.activeAngleRequest || this.inAngleToolFollowup)
+		) {
+			this.angleWakeEntryIds.add(entry.id);
+		}
+	}
 	private readonly foreignRequests = new Set<string>();
 
 	constructor(sessionId?: string) {
@@ -702,6 +749,9 @@ export class ParentInputIndex {
 	}
 
 	apply(entry: SessionEntry, lookup: (id: string) => SessionEntry | undefined): void {
+		if (entry.type === "custom_message" && entry.customType === PROACTIVE_ANGLE_CUSTOM_TYPE) {
+			this.angleInputIds.add(entry.id);
+		}
 		const consumption = parentInputConsumptionOf(entry);
 		if (this.awaitingImmediateConsumption) {
 			const { terminalId, mode } = this.awaitingImmediateConsumption;
@@ -752,11 +802,14 @@ export class ParentInputIndex {
 				return;
 			}
 			const held = this.pending.get(skip.deliveryId);
+			const inOpenWake = this.openWake()?.inputs.some((item) => item.deliveryId === skip.deliveryId) ?? false;
 			if (
-				held?.metadata.mode !== "next-owner-turn" ||
+				!held ||
+				(held.metadata.mode !== "next-owner-turn" && held.metadata.mode !== "turn") ||
 				held.entryId !== skip.entryId ||
 				held.metadata.payloadDigest !== skip.payloadDigest ||
-				this.bound(skip.deliveryId)
+				this.bound(skip.deliveryId) ||
+				inOpenWake
 			)
 				throw new Error("Parent input skip does not name an exact unselected held input.");
 			this.pending.delete(skip.deliveryId);
@@ -783,8 +836,10 @@ export class ParentInputIndex {
 				const accepted = this.accepted.get(item.deliveryId);
 				return accepted !== undefined && this.isForeignOrigin(accepted.metadata.origin.sessionId);
 			});
+			const isAngleWake = wake.inputs.some((item) => this.angleInputIds.has(item.entryId));
 			if (hasForeignInput) {
 				this.foreignWakes.set(wake.wakeId, wake);
+				this.trackAngleWakeStart(entry.id, wake.wakeId, isAngleWake);
 				return;
 			}
 			if (this.openWake() || this.wakes.has(wake.wakeId))
@@ -800,14 +855,24 @@ export class ParentInputIndex {
 			}
 			this.wakes.set(wake.wakeId, wake);
 			this.currentWakeId = wake.wakeId;
+			this.trackAngleWakeStart(entry.id, wake.wakeId, isAngleWake);
 			return;
 		}
+		this.trackAngleEntry(entry);
 		if (entry.type === "request_snapshot") {
 			this.currentRequestId = entry.requestId;
 			this.currentRequestEntryId = entry.id;
+			this.activeAngleRequest = false;
+			this.activeAngleRequestId = undefined;
+			this.inAngleToolFollowup = false;
 		}
 		const requestBinding = parentInputRequestBindingOf(entry);
 		if (requestBinding?.kind === "owner") {
+			if (requestBinding.requestId !== this.activeAngleRequestId) {
+				this.activeAngleRequest = false;
+				this.activeAngleRequestId = undefined;
+				this.inAngleToolFollowup = false;
+			}
 			if (
 				requestBinding.inputs.some((item) => {
 					const accepted = this.accepted.get(item.deliveryId);
@@ -848,6 +913,10 @@ export class ParentInputIndex {
 			});
 		}
 		if (requestBinding?.kind === "wake") {
+			const isOpenAngleWake = this.openAngleWakeId !== undefined && requestBinding.wakeId === this.openAngleWakeId;
+			this.activeAngleRequest = isOpenAngleWake;
+			this.activeAngleRequestId = isOpenAngleWake ? requestBinding.requestId : undefined;
+			this.inAngleToolFollowup = false;
 			if (this.foreignWakes.has(requestBinding.wakeId)) {
 				this.foreignRequests.add(requestBinding.requestId);
 				return;
@@ -899,6 +968,10 @@ export class ParentInputIndex {
 			}
 		}
 		if (entry.type === "provider_request_terminal") {
+			const wasAngleRequest = this.activeAngleRequest;
+			this.activeAngleRequest = false;
+			this.activeAngleRequestId = undefined;
+			this.inAngleToolFollowup = wasAngleRequest;
 			this.foreignRequests.delete(entry.requestId);
 			this.requestNotes.delete(entry.requestId);
 			this.requestOwnerBindings.delete(entry.requestId);
@@ -910,6 +983,7 @@ export class ParentInputIndex {
 			if (foreignWake) {
 				for (const item of foreignWake.inputs) this.foreignPending.delete(item.deliveryId);
 				this.foreignWakes.delete(settlement.wakeId);
+				this.clearOpenAngleWake(settlement.wakeId);
 				return;
 			}
 			const data = settlement;
@@ -925,6 +999,7 @@ export class ParentInputIndex {
 			this.awaitingImmediateConsumption = { terminalId: current.completed.terminalEntryId, mode: "turn" };
 			this.settled.add(current.wakeId);
 			this.currentWakeId = undefined;
+			this.clearOpenAngleWake(data.wakeId);
 			this.currentRequestId = undefined;
 			this.requestWakes.clear();
 		}
@@ -953,10 +1028,13 @@ export class ParentInputIndex {
 	openWake(): ParentInputWake | undefined {
 		return this.currentWakeId ? this.wakes.get(this.currentWakeId) : undefined;
 	}
+	getAngleWakeEntryIds(): ReadonlySet<string> {
+		return this.angleWakeEntryIds;
+	}
 }
 
-function branchParentInputs(entries: readonly SessionEntry[]): ParentInputIndex {
-	const index = new ParentInputIndex();
+function branchParentInputs(entries: readonly SessionEntry[], sessionId?: string): ParentInputIndex {
+	const index = new ParentInputIndex(sessionId);
 	const byId = new Map(entries.map((entry) => [entry.id, entry]));
 	for (const entry of entries) index.apply(entry, (id) => byId.get(id));
 	return index;
@@ -973,18 +1051,28 @@ export function hiddenParentInputIds(
 	return hidden;
 }
 
-export function parentInputContextIds(entries: readonly SessionEntry[]): ReadonlySet<string> {
-	return branchParentInputs(entries).contextIds();
+/** Entry IDs produced inside any `[proactive-angle]` wake span (`parent_input_wake` -> `parent_input_wake_settled`). */
+export function proactiveAngleWakeEntryIds(entries: readonly SessionEntry[], sessionId?: string): ReadonlySet<string> {
+	return branchParentInputs(entries, sessionId).getAngleWakeEntryIds();
+}
+
+export function parentInputContextIds(entries: readonly SessionEntry[], sessionId?: string): ReadonlySet<string> {
+	return branchParentInputs(entries, sessionId).contextIds();
 }
 
 /** A checkpoint outlives request-local wake authorization. Pending inputs stay pinned for their own delivery. */
-export function parentCompactionInputs(index: ParentInputIndex | readonly SessionEntry[]) {
-	const ledger = index instanceof ParentInputIndex ? index : branchParentInputs(index);
+export function parentCompactionInputs(
+	index: ParentInputIndex | readonly SessionEntry[],
+	sessionId?: string,
+	activeWake?: ParentInputWake,
+) {
+	const ledger = index instanceof ParentInputIndex ? index : branchParentInputs(index, sessionId);
 	const pending = new Set(ledger.pendingInputs().map((input) => input.metadata.deliveryId));
-	const hiddenIds = hiddenParentInputIds(pending, ledger.skippedInputs());
+	const hiddenIds = hiddenParentInputIds(pending, ledger.skippedInputs(), activeWake);
 	return {
 		preservedIds: ledger.contextIds(),
 		hasHiddenInputs: hiddenIds.size !== 0,
+		hiddenDeliveryIds: hiddenIds,
 		/** A body hidden from the summarizer still anchors checkpoint scopes and covered-through boundaries. */
 		project(entry: SessionEntry): SessionEntry {
 			const input = hiddenIds.size && entry.type === "custom_message" && parentInputOf(entry);

@@ -7,11 +7,15 @@
  */
 
 import { createHash } from "node:crypto";
-import type { TaskBrief } from "../comms/comms-records.ts";
+import { renderTaskBrief, type TaskBrief } from "../comms/comms-records.ts";
+import { measureVerifyDispatchFloorBytes } from "../delegation/verifier-brief.ts";
 import type { StoredOutcome } from "../delegation/worker-outcome-contract.ts";
 import type { HostEventSubscriptionInput } from "../events/host-event-contract.ts";
 import type { KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
-import type { OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
+import {
+	MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH,
+	type OrchestrationThinkingLevel,
+} from "../orchestration/contracts.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type { Placement, PlacementPin } from "../placement/placement-types.ts";
 import type { ProofStakesLevel } from "../proof/stakes-levels.ts";
@@ -742,6 +746,52 @@ function requiredSlots(nodes: readonly PlanNodeSpec[]): number {
 	return nodes.length + nodes.filter((node) => node.kind === "verify").length;
 }
 
+function countVerifySubjects(members: readonly string[], nodesById: ReadonlyMap<string, PlanNodeSpec>): number {
+	const visited = new Set<string>();
+	const leaves = new Set<string>();
+	const visit = (nodeId: string): void => {
+		if (visited.has(nodeId)) return;
+		visited.add(nodeId);
+		const spec = nodesById.get(nodeId);
+		if (!spec) return;
+		if (isCodeSettledJoin(spec.kind) && spec.join) {
+			for (const member of spec.join.members) visit(member);
+			return;
+		}
+		leaves.add(nodeId);
+	};
+	for (const member of members) visit(member);
+	return leaves.size;
+}
+
+function checkVerifyDispatchBudget(
+	node: PlanNodeSpec,
+	nodesById: ReadonlyMap<string, PlanNodeSpec>,
+	problems: PlanFactProblem[],
+): void {
+	if (node.kind !== "verify" || !node.join) return;
+	const expandedSubjects = countVerifySubjects(node.join.members, nodesById);
+	const briefBytes = node.brief ? Buffer.byteLength(renderTaskBrief(node.brief), "utf8") : 0;
+	const reqBytes =
+		node.requirementIds.length > 0
+			? Buffer.byteLength(`Requirements this step proves: ${node.requirementIds.join(", ")}`, "utf8")
+			: 0;
+	const minBytes = measureVerifyDispatchFloorBytes({
+		nodeIdLen: node.id.length,
+		expandedSubjects,
+		briefBytes,
+		reqBytes,
+		criterion: node.join.criterion,
+	});
+	if (minBytes > MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH) {
+		problems.push({
+			fact: "F3",
+			nodeId: node.id,
+			fix: `step "${node.id}" verify dispatch exceeds ${MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH} UTF-8 bytes (${minBytes}); split verification across fewer steps or shorten brief/criteria`,
+		});
+	}
+}
+
 /**
  * Checks code facts F1-F7 over one plan version's nodes. Every failed refusing fact is listed at once; nothing is
  * recorded on a refusal. F7 refuses an unknown requirement id and moves open requirements no node cites to the root.
@@ -763,9 +813,11 @@ export function checkPlanFacts(
 	if (context.version > PLAN_LIMITS.versions) {
 		problems.push({ fact: "F3", fix: `this plan reached ${PLAN_LIMITS.versions} revisions; start a new plan` });
 	}
+	const byId = new Map(nodes.map((node) => [node.id, node]));
 	for (const node of nodes) {
 		checkNodeBounds(node, problems);
 		checkJoinShape(node, nodes, problems);
+		checkVerifyDispatchBudget(node, byId, problems);
 		checkScopes(node, context.maxScopeChars, context.sessionCwd, problems);
 	}
 	const order = planTopologicalOrder(nodes);
@@ -820,7 +872,6 @@ export function checkPlanFacts(
 		}
 	}
 	if (problems.length > 0 || !order.acyclic) return { ok: false, problems };
-	const byId = new Map(nodes.map((node) => [node.id, node]));
 	return {
 		ok: true,
 		nodes: order.order.map((id) => byId.get(id) as PlanNodeSpec),

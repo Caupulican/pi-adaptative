@@ -71,7 +71,7 @@ export const MAX_REVIEW_GOAL_CHARS = 4_000;
 /** Earlier notes shown to the review so it does not repeat them. */
 export const MAX_PRIOR_NOTES_SHOWN = 8;
 
-export const NOTE_KINDS = ["follow_up", "risk", "suggestion", "reminder"] as const;
+export const NOTE_KINDS = ["follow_up", "risk", "suggestion", "ideation", "reminder"] as const;
 export type ProactiveNoteKind = (typeof NOTE_KINDS)[number];
 
 export interface ProactiveNote {
@@ -87,7 +87,7 @@ const raiseNoteParameters = Type.Object(
 			NOTE_KINDS.map((kind) => Type.Literal(kind)),
 			{
 				description:
-					"follow_up: something left undone. risk: something likely to go wrong. suggestion: a better next step. reminder: something the owner said they wanted.",
+					"follow_up: something left undone. risk: something likely to go wrong. suggestion: a better next step. ideation: an evidence-backed out-of-the-box reframing, simplification, or higher-leverage alternative outside the current framing. reminder: something the owner said they wanted.",
 			},
 		),
 		text: Type.String({
@@ -120,7 +120,7 @@ export interface ReviewCapture {
 export function createRaiseNoteTool(
 	capture: ReviewCapture,
 	limit: number,
-	validateEvidence?: (ids: readonly string[]) => void,
+	validateEvidence?: (ids: readonly string[], kind?: ProactiveNoteKind) => void,
 ): AgentTool<typeof raiseNoteParameters> {
 	return {
 		name: RAISE_NOTE_TOOL_NAME,
@@ -135,7 +135,10 @@ export function createRaiseNoteTool(
 				};
 			}
 			const evidenceIds = params.evidenceIds ?? [];
-			if (validateEvidence) validateEvidence(evidenceIds);
+			if (params.kind === "ideation" && evidenceIds.length === 0) {
+				throw new Error("An ideation note must cite at least one source read evidence ID.");
+			}
+			if (validateEvidence) validateEvidence(evidenceIds, params.kind);
 			else if (evidenceIds.length > 0) throw new Error("This review cannot validate source evidence IDs.");
 			capture.raised.push({
 				kind: params.kind,
@@ -150,7 +153,7 @@ export function createRaiseNoteTool(
 
 export const REVIEW_SYSTEM_PROMPT = [
 	"You review a conversation between an owner and their coding agent. Decide whether there is something the owner would want to be told that they did not ask about.",
-	"Stay quiet by default: most reviews end with no note. Raise a note only when the conversation itself shows a concrete need, such as work the owner asked for that was left undone, a risk the agent saw and did not resolve, or a promise to come back to something.",
+	"Stay quiet by default: most reviews end with no note. Raise a note only when the conversation shows a concrete need (such as work the owner asked for that was left undone, a risk the agent saw and did not resolve, or a promise to come back to something), or when conversation plus verified workspace reads expose a high-leverage out-of-the-box ideation insight (simplification or reframing) the owner has not considered.",
 	`Use the ${RAISE_NOTE_TOOL_NAME} tool for each note. Do not repeat a note already raised. Do not summarize the conversation, praise it or ask questions. When there is nothing to raise, call no tool and answer with one word: none.`,
 	"When current evidence is necessary, use only the available read tools, with at most three read attempts in this review. Prefer the smallest relevant source. Finish all reads before raising any note; no further reads are allowed afterward.",
 	"You have at most two responses. If you need source reads, request the needed reads together in your first response, then raise supported notes or stay quiet in your second response.",

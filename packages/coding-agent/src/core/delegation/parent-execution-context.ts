@@ -189,7 +189,9 @@ export interface ParentExecutionEnvironment {
 	/** The session's context-GC store, where `artifact_retrieve context:<key>` originals live. */
 	getContextGcStoreDir?(): string | undefined;
 	/** Host-owned path alias table getter for expanding alias tokens in worker tool arguments. */
-	getPathAliasTable?: () => PathAliasTable;
+	getPathAliasTable?: (conversationKey?: string) => PathAliasTable;
+	/** Evict retired worker alias state and invalidate any late tool-table commits for that worker. */
+	evictWorkerAliasState?(agentId: string): void;
 	/** Shared-worktree attempts are one root observation. Isolated git dirs stay private. */
 	repositoryObserver?: RepositoryMutationObserver;
 	getSessionCwd?(): string;

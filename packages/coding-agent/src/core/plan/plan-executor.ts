@@ -51,7 +51,7 @@ import {
 	workerJoinResult,
 } from "./joins.ts";
 import { acceptPlanCall } from "./plan-acceptance.ts";
-import { buildPlanDispatch, decidePlacement, planReleaseKey } from "./plan-dispatch.ts";
+import { decidePlacement, planReleaseKey, tryBuildPlanDispatch } from "./plan-dispatch.ts";
 import type { PlanCallContext, PlanExecutorPort, PlanToolInput, PlanToolResult } from "./plan-executor-port.ts";
 import { PlanFingerprint, sameVisibleView } from "./plan-fingerprint.ts";
 import {
@@ -929,15 +929,17 @@ export class PlanExecutor implements PlanExecutorPort {
 		const node = this.nodeOf(record, action.nodeId);
 		const key = planReleaseKey(record.planId, node.id, node.since);
 		if (this.releasing.has(key) || this.resultGates.waiting(record.planId, node.id)) return;
-		const dispatch = buildPlanDispatch(snapshot, plan, record, node, planCriticalPath(record), {
+		const built = tryBuildPlanDispatch(snapshot, plan, record, node, planCriticalPath(record), {
 			reportOf: this.reportOf,
 			conflictingFindings: this.resultGates.findingsRead(record.planId, node.id, "conflict"),
 			openFindings: this.resultGates.findingsRead(record.planId, node.id, "open"),
 		});
-		if (node.kind === "verify" && dispatch.verification === undefined) {
-			this.holdStep(record.planId, node.id, node.since, "this verify step has no finished step to check");
+		if (!built.ok || (node.kind === "verify" && built.dispatch.verification === undefined)) {
+			const reason = !built.ok ? built.reason : "this verify step has no finished step to check";
+			this.holdStep(record.planId, node.id, node.since, reason);
 			return;
 		}
+		const dispatch = built.dispatch;
 		const query: RoomQuery = {
 			objectiveId: record.objectiveId,
 			weight: weightOf(dispatch.demand, dispatch.writeScope),

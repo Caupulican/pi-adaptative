@@ -71,6 +71,7 @@ export interface AgentSessionEventsPorts {
 	isClosingRuntimeWaitOnly(): boolean;
 	getListeners(): readonly AgentSessionEventListener[];
 	holdUnlistenedWarning(message: string): void;
+	holdUnpersistedInput?(messages: readonly AgentMessage[]): { readonly held: boolean; readonly withdrewEcho: boolean };
 	emitQueueUpdate(): void;
 	setDeliveryState(state: DeliveryState): void;
 	refreshForegroundEnvelope(): void;
@@ -165,7 +166,7 @@ export class AgentSessionEvents {
 					skillWorkPathsFromToolCall(
 						event.toolName,
 						event.args,
-						this.ports.pipeline().peekPathAliasTable(),
+						this.ports.pipeline().peekDisplayPathAliasTable(),
 						this.ports.cwd(),
 					),
 				);
@@ -267,6 +268,8 @@ export class AgentSessionEvents {
 								this.ports.durableCustomMessageTurns().noteOwnerChannelAppendUncertain(event.message);
 							} else if (error instanceof SessionAppendCommittedError) {
 								this.notePersistedUser(event.message);
+							} else {
+								this.retractRefusedUser(event.message);
 							}
 						}
 						throw error;
@@ -437,8 +440,9 @@ export class AgentSessionEvents {
 	private retractRefusedUser(message: AgentMessage): void {
 		this.ports.agent().removeMessage(message);
 		this.ports.foregroundRecovery().retractMessageOrigin?.(message);
-		this.emit({ type: "user_message_withdrawn", message });
-		this.ports.emitQueueUpdate();
+		const heldResult = this.ports.holdUnpersistedInput?.([message]);
+		if (!heldResult?.withdrewEcho) this.emit({ type: "user_message_withdrawn", message });
+		if (!heldResult?.held) this.ports.emitQueueUpdate();
 	}
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {

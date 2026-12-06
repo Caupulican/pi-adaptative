@@ -23,7 +23,7 @@ import {
 } from "../tools/read-operation-context.ts";
 import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
 import { type ProactivityInvestigationHost, ProactivityReadAuthority } from "./proactivity-read-authority.ts";
-import { RAISE_NOTE_TOOL_NAME } from "./proactivity-review.ts";
+import { type ProactiveNoteKind, RAISE_NOTE_TOOL_NAME } from "./proactivity-review.ts";
 
 const MAX_READ_ATTEMPTS = 3;
 const MAX_RESULT_BYTES = 8 * 1024;
@@ -343,8 +343,11 @@ export class ProactivityInvestigation {
 			throw new Error("Proactive source authority changed.");
 	}
 
-	validateEvidenceForNote(ids: readonly string[]): void {
+	validateEvidenceForNote(ids: readonly string[], kind?: ProactiveNoteKind): void {
 		this.assertHealthy();
+		if (kind === "ideation" && ids.length === 0) {
+			throw new Error("An ideation note must cite at least one source read evidence ID.");
+		}
 		if ((this.evidence.length > 0 && ids.length === 0) || ids.some((id) => !this.visibleEvidence.has(id)))
 			throw new Error("A note after investigation must cite source evidence already delivered to the model.");
 	}

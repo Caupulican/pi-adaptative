@@ -226,17 +226,15 @@ export interface SessionEdgeIntentControllerDeps extends DirectorySource {
 	getForegroundRun(): Pick<ForegroundRecoveryController, "turnOrigin" | "toolManifests">;
 	/** The session's notice owner: tells the owner once, at the session's notice destination (`observeOrWarn`: or a warning). */
 	getHarnessNotices(): Pick<HarnessNoticeController, "observe" | "observeOrWarn">;
-	/**
-	 * The owner-channel plane's answers for a run opened from an owner channel: whether the channel still holds the
-	 * owner's authority, and its full authority, the presentation of a held draft, the opener's sender digest. Absent: such
-	 * a run holds none.
-	 */
+	/** Remote owner-channel authority and draft presentation ports; absent when not opened from a channel. */
 	readonly ownerChannel?: Pick<
 		SessionEdgeDeps,
 		"isOwnerChannelLive" | "isOwnerChannelFull" | "presentOwnerDraft" | "ownerChannelSender"
 	>;
 	/** `SessionEdgeDeps.holdsAgainAtExecution`: whether executing the call reaches the edge again with no call. */
 	holdsAgainAtExecution?(call: EdgeCall): boolean;
+	/** True while a `[proactive-angle]` wake executes, suppressing deferred System One owner-policy classification. */
+	isProactiveAngleActive?(): boolean;
 }
 
 export class SessionEdgeIntentController {
@@ -249,15 +247,9 @@ export class SessionEdgeIntentController {
 	private remoteOwnerOperationGateInstance?: OperationGate;
 	/** The call the remote-owner operation gate is checking, for its operator question (one scope per call). */
 	private readonly remoteOwnerCall = new AsyncLocalStorage<EdgeCall>();
-	/**
-	 * Arguments of calls the remote-owner edge admitted on the owner's approval, with the draft each claimed, until the tool
-	 * gate settles the call (`settleApprovedCall`): the operation gate admits them too.
-	 */
+	/** Remote-owner calls admitted on owner approval and their claimed draft IDs until settled. */
 	private readonly approvedCalls = new WeakMap<object, string>();
-	/**
-	 * The drafts whose approval such a call claimed: a claimed approval admits no other call. `in-use` while the claiming
-	 * call is between admission and its body's start; `unrecorded` when that start could not record the release.
-	 */
+	/** Claimed draft states (`in-use` before start, `unrecorded` if start release failed). */
 	private readonly claimedApprovals = new Map<string, "in-use" | "unrecorded">();
 	private delegationGateInstance?: DelegationGate;
 	private edgeConfirmation?: EdgeConfirmationHandler;
@@ -420,8 +412,17 @@ export class SessionEdgeIntentController {
 		return effectiveEdgeGrants(this.edgeDeps());
 	}
 
+	/** Skip deferred System One owner-policy classification during `[proactive-angle]` wakes. */
+	settleOwnerPolicy(
+		target: Parameters<OwnerPolicyQueue<OwnerRequestClassificationOutcome>["settle"]>[0] = "latest",
+		signal?: AbortSignal,
+	): Promise<void> {
+		return this.deps.isProactiveAngleActive?.() ? Promise.resolve() : this.ownerPolicy.settle(target, signal);
+	}
+
 	/** Judges the root's calls of one assistant message ahead of their gate checks, under the run's authority. */
 	prewarmOperations(calls: readonly ToolCallStartContext[], signal: AbortSignal | undefined): void {
+		if (this.deps.isProactiveAngleActive?.()) return;
 		prewarmOperationGate(
 			this.runsRemoteOwner() ? this.remoteOwnerOperationGate : this.operationGate,
 			calls,
@@ -474,10 +475,8 @@ export class SessionEdgeIntentController {
 	}
 
 	/**
-	 * The engine both gates judge with, read where a gate meets a call. System One configured with none bound leaves the
-	 * call to the deterministic gates, as when it is off (System One is a quality plane, never an execution dependency),
-	 * and the owner is told once per episode: a `system-one-engine` notice, or a warning where the session keeps none.
-	 * The episode ends (`clear`) when a later call finds an engine bound or System One no longer configured.
+	 * Gate engine read where a gate meets a call; when unconfigured/unbound, gates fall back to deterministic rules
+	 * and notify the owner once per episode until bound or disabled.
 	 */
 	private gateEngine(): ReturnType<SessionEdgeIntentControllerDeps["systemOne"]["semanticDecisionEngine"]> {
 		const engine = this.deps.systemOne.semanticDecisionEngine();
@@ -547,7 +546,7 @@ export class SessionEdgeIntentController {
 		input: Pick<Parameters<typeof createSessionOperationGate>[0], "getEdgeGrants" | "askOperator">,
 	): OperationGate {
 		return createSessionOperationGate({
-			settleOwnerPolicy: (signal) => this.ownerPolicy.settle("latest", signal),
+			settleOwnerPolicy: (signal) => this.settleOwnerPolicy("latest", signal),
 			getEngine: () => this.gateEngine(),
 			// Read only for a call that carries no third party's words: the owner's words never approve a third party's call.
 			getRequest: () => this.deps.getLastUserRequest(),

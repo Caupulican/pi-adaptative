@@ -92,6 +92,13 @@
 			"reason": "owner-session note: the delivery id is the parent ledger's idempotency key, and the ledger accepts the note canonically before it is consumed, so an accepted note is not delivered again"
 		},
 		{
+			"file": "packages/coding-agent/src/core/proactivity/active-work-proactivity.ts",
+			"transport": "this.deps.deliverParentInput(",
+			"enclosing": ["runOnce"],
+			"count": 1,
+			"reason": "empirical active-work nudge: the delivery id is the parent ledger's idempotency key per work epoch and angle index, accepted canonically before the turn runs so duplicate wakes are rejected"
+		},
+		{
 			"file": "packages/coding-agent/src/core/background-lane-controller.ts",
 			"transport": "this.deps.deliverParentInput(",
 			"enclosing": ["openHostEventSession"],

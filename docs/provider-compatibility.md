@@ -7,9 +7,9 @@ Pi packages these reviewed installed client identities:
 | Claude Code | 2.1.332 | `a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026` |
 | Antigravity CLI | 1.5.20 | `f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48` |
 | Grok CLI | 1.0.96 | `1b4b99dd057eed06065988c046f3045bb3da27f698cc9a2e5d1f934b08f5ea1f` |
-| Command Code | 1.93.6 | `7a193eba1cae866049297ad7333cf9aebf94bbe5402f8328ca4400cf5acdd9ba` |
+| Command Code | 1.95.0 | `ea02a8a61c543d968ae2873fab53ee20f16d123b735d9cd312c7b43b6e9fa623` |
 
-The November 30 review covers Linux x86-64 executables and Command Code’s shipped
+The November 30 and December 6 reviews cover Linux x86-64 executables and Command Code’s shipped
 `dist/cli.mjs` bundle. BinaryAnalysis holds each digest and its REA or source comparison
 under the corresponding case.
 
@@ -20,6 +20,7 @@ the cause of an account restriction.
 
 | BinaryAnalysis case | Result for Pi |
 | --- | --- |
+| `command-code/1.95.0` | Twelve of thirteen normalized owner functions preserve their `1.93.6` structure (`createAuthFlowController` adds an `abandon` lifecycle helper while keeping callback, state token, CORS, and manual API-key validation semantics unchanged). The wire route table moves API endpoints from `/alpha/*` to `/v1/*` (`/v1/generate`, `/v1/whoami`, `/v1/billing/credits`, `/v1/billing/subscriptions`, and `/v1/usage/summary`), while `buildCommandAuthHeaders` retains its shared client headers. The embedded schema-1 catalog holds 130 rows (+7 models, 0 removed), while `provider/v1/models?view=client` remains the live catalog endpoint. |
 | `claude-code/2.1.332` | The production OAuth configuration object is byte-identical to 2.1.331. The bundle drops a local-development configuration builder. The selected exchange, refresh and SDK header functions retain their previous normalized structure. Pi constructs the Messages payload and controls request recovery separately. The comparison did not cover the complete Messages path or account billing. |
 | `antigravity/1.5.20` | All five reviewed login, configuration, scope, completion and saved-token functions match 1.5.18 after relocation normalization, including direct callees and inspected public literals and scope tables. The comparison did not cover inference, account discovery, quota reads, continuation or backend enforcement. Changing the packaged version makes a previously current Pi catalog eligible for rediscovery. |
 | `grok-cli/1.0.96` | The reviewed scope constructors and browser authorization window retain their instruction shapes. The device and refresh forms still construct the inspected public fields. The refresh classifier still distinguishes `invalid_grant` and `invalid_client`. Pi now requires a complete saved issuer/client pair for modern refresh and pins legacy device sessions to their original production issuer. The case records the limits of the native branch comparison. |

@@ -414,6 +414,9 @@ export function extendPathAliasTable(
 	texts: readonly string[],
 	options?: ExtendPathAliasOptions,
 ): { table: PathAliasTable; inserted: PathAliasEntry[] } {
+	if (texts.length === 0 && !options?.reservationTexts?.length) {
+		return { table, inserted: [] };
+	}
 	const minSaving = options?.minAliasSaving ?? DEFAULT_MIN_ALIAS_SAVING;
 	const existingPaths = new Set(table.entries.map((entry) => dedupeKey(entry.path)));
 	const entryIds = new Set(table.entries.map((entry) => entry.id));
@@ -484,6 +487,7 @@ export function buildPathAliasLegendDelta(
 		v: COMMS_RECORD_VERSION,
 		k: "path_alias_legend",
 		paused: options?.paused === true,
+		excludesLocalShell: true,
 		entries: pending.map((entry) => ({ id: entry.id, path: entry.path })),
 	};
 }
@@ -777,7 +781,7 @@ function contentTexts(content: unknown): string[] {
 }
 
 function textsFromMessage(message: AgentMessage): string[] {
-	if (message.role === "bashExecution") return [message.command, message.output];
+	if (message.role === "bashExecution") return message.excludeFromContext ? [] : [message.command, message.output];
 	if (message.role === "compactionSummary" || message.role === "branchSummary") return [message.summary];
 	// Host records (memory evidence, goal context, skill context, the failure ledger, the legend)
 	// are opaque to aliasing: they are sent the first time as fresh transients, before any alias
@@ -893,6 +897,11 @@ export interface MessageRewriteHooks {
 
 /** The custom message kind that carries the alias legend; its own text is never alias-rewritten. */
 export const PATH_ALIAS_LEGEND_CUSTOM_TYPE = "path_alias_legend";
+
+/** Whether a span contains a path separator and could hold an unaliased path worth pinning. */
+export function hasPathSeparator(rawPath: string): boolean {
+	return rawPath.includes("/") || rawPath.includes("\\");
+}
 
 /**
  * Structure-preserving message rewrite through caller-supplied hooks. The runtime uses it to render

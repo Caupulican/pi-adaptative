@@ -324,6 +324,7 @@ export interface ProactivitySettings {
 	ciEvents?: boolean; // default: true — CI results of the checkout become host events (git reads, `gh` calls); false stops that discovery
 	actAhead?: ActAheadSettings; // read only from the global and directory-profile layers
 	feedback?: ProactivityFeedbackSettings; // read only from the global and directory-profile layers
+	activeWork?: ActiveWorkProactivitySettings;
 }
 
 /**
@@ -355,6 +356,18 @@ export interface ActAheadSettings {
 export type ResolvedActAheadSettings = Required<Omit<ActAheadSettings, "command">> & Pick<ActAheadSettings, "command">;
 
 /**
+ * Empirically grounded problem-solving nudges while background work runs and the foreground model is idle.
+ */
+export interface ActiveWorkProactivitySettings {
+	enabled?: boolean; // default: true — false injects no active-work angle nudges
+	idleDelayMs?: number; // default: 8000 (1000..120000) — short foreground idle delay while work executes
+	maxAnglesPerWorkEpoch?: number; // default: 2 (0..3) — max angle nudges per distinct in-flight work set
+	maxAnglesPerSession?: number; // default: 8 (0..24) — max active-work angle nudges per session
+}
+
+export type ResolvedActiveWorkProactivitySettings = Required<ActiveWorkProactivitySettings>;
+
+/**
  * One registered channel's admission policy (`channels.<name>`). Read only from the global and directory-profile layers;
  * a channel without one is never started.
  */
@@ -376,8 +389,12 @@ export interface ChannelPolicySettings {
 	ownerAuthority?: "guarded" | "full"; // default: "guarded"; "full" (telegram and slack) runs an owner turn with the session's grants and mode
 }
 
-export type ResolvedProactivitySettings = Required<Omit<ProactivitySettings, "model" | "actAhead" | "feedback">> &
-	Pick<ProactivitySettings, "model">;
+export type ResolvedProactivitySettings = Required<
+	Omit<ProactivitySettings, "model" | "actAhead" | "feedback" | "activeWork">
+> &
+	Pick<ProactivitySettings, "model"> & {
+		activeWork?: ResolvedActiveWorkProactivitySettings;
+	};
 
 /** Routines of a session nobody has open, run by the background daemon (away). */
 export interface RoutineAwaySettings {

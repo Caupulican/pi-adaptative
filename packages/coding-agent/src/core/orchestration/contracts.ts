@@ -402,6 +402,13 @@ export interface ManagedLanePlacement {
 	readonly plan?: { readonly planId: string; readonly nodeId: string; readonly version: number };
 }
 
+/** Frozen host-captured review scope persisted at admission, immutable across retries and recovery. */
+export interface ReviewScopeSnapshot {
+	readonly subjectTaskIds: readonly string[];
+	readonly reviewedFiles: readonly string[];
+	readonly subjectModels?: ReadonlyArray<{ readonly provider: string; readonly modelId: string }>;
+}
+
 export interface OrchestrationDispatchRequest {
 	readonly objectiveRouteOrigin?: ObjectiveRouteOrigin;
 	taskId: string;
@@ -418,6 +425,8 @@ export interface OrchestrationDispatchRequest {
 	turnOrigin?: TurnOriginRecord;
 	/** Canonical host provenance: direct owner chat with a persistent bot (never routines, groups, root, or leaders). */
 	ownerDirect?: true;
+	/** Frozen host-captured review scope for a verify dispatch, immutable across retries and recovery. */
+	readonly reviewScope?: ReviewScopeSnapshot;
 	profileId: string;
 	instructions: string;
 	/**

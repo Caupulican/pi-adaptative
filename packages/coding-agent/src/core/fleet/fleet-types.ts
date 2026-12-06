@@ -138,6 +138,9 @@ export interface FleetDispatch {
 		readonly subjectTaskId: string;
 		readonly subjectAttemptId: string;
 		readonly directory?: string;
+		readonly reviewedSubjectTasks?: readonly { readonly taskId: string; readonly attemptId: string }[];
+		readonly reviewedFiles?: readonly string[];
+		readonly subjectModels?: ReadonlyArray<{ readonly provider: string; readonly modelId: string }>;
 	};
 }
 

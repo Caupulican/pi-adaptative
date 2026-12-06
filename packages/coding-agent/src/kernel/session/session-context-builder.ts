@@ -397,9 +397,15 @@ function compactedContextSections(
  * (their checkpoint entries included). Everything else before that compaction was compacted away. Empty when the
  * path holds no compaction.
  */
-export function retainedEntryIdsBeforeCompaction(path: readonly SessionEntry[]): ReadonlySet<string> {
+export function retainedEntryIdsBeforeCompaction(
+	path: readonly SessionEntry[],
+	sessionId?: string,
+): ReadonlySet<string> {
 	const retained = new Set<string>();
-	const sections = compactedContextSections(path);
+	const sections = compactedContextSections(
+		path,
+		sessionId === undefined ? undefined : parentInputContextIds(path, sessionId),
+	);
 	const latest = sections[sections.length - 1];
 	if (latest?.kind !== "compacted") return retained;
 	for (const section of sections) {
@@ -425,6 +431,7 @@ export function checkpointActivationPrefix(
 		CompactionEntry,
 		"firstKeptEntryId" | "retention" | "coveredThroughEntryId" | "summarizedGapEntryIds" | "scopeStartEntryId"
 	>,
+	sessionId?: string,
 ): AgentMessage[] {
 	const projected: CompactionEntry = {
 		type: "compaction",
@@ -435,8 +442,9 @@ export function checkpointActivationPrefix(
 		tokensBefore: 0,
 		...checkpoint,
 	};
-	const retained = retainedEntryIdsBeforeCompaction([...path, projected]);
-	const rows = sessionContextItems(path);
+	const preservedIds = sessionId === undefined ? undefined : parentInputContextIds(path, sessionId);
+	const retained = retainedEntryIdsBeforeCompaction([...path, projected], sessionId);
+	const rows = sessionContextItems(path, preservedIds);
 	const scopeIndex = path.findIndex(({ id }) => id === checkpoint.scopeStartEntryId);
 	const beforeScope = new Set(path.slice(0, Math.max(0, scopeIndex)).map(({ id }) => id));
 	const scoped = rows.filter(({ entry }) => !beforeScope.has(entry.id));
@@ -463,6 +471,7 @@ export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
+	sessionId?: string,
 ): SessionContext {
 	const path = branchPath(entries, leafId, byId);
 	if (!path) {
@@ -481,7 +490,11 @@ export function buildSessionContext(
 		}
 	}
 
-	return { messages: sessionContextItems(path).map((item) => item.message), thinkingLevel, model };
+	return {
+		messages: sessionContextItems(path, undefined, sessionId).map((item) => item.message),
+		thinkingLevel,
+		model,
+	};
 }
 
 /** One message of a rebuilt session context and the entry it came from (a compaction entry for its summary). */
@@ -574,6 +587,7 @@ export function deliveredTurnOrigin(message: AgentMessage): { turnOrigin?: TurnO
 export function sessionContextItems(
 	path: readonly SessionEntry[],
 	preservedIds?: ReadonlySet<string>,
+	sessionId?: string,
 ): SessionContextItem[] {
 	const items: SessionContextItem[] = [];
 	const appendMessage = (entry: SessionEntry) => {
@@ -581,8 +595,10 @@ export function sessionContextItems(
 		if (message) items.push({ entry, message });
 	};
 
+	const resolvedPreservedIds =
+		preservedIds ?? (sessionId === undefined ? undefined : parentInputContextIds(path, sessionId));
 	// Sections run earliest first: a scoped checkpoint follows the context of the entries before its scope.
-	for (const section of compactedContextSections(path, preservedIds)) {
+	for (const section of compactedContextSections(path, resolvedPreservedIds)) {
 		if (section.kind === "raw") {
 			// No compaction before this point - emit all messages, handle branch summaries and custom messages
 			for (let i = 0; i < section.end; i++) appendMessage(path[i] as SessionEntry);

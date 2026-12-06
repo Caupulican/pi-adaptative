@@ -1,7 +1,7 @@
 # Proactive reviews
 
 Pi reviews the conversation when the owner is idle and can raise a concrete follow-up, risk,
-suggestion or reminder. Proactivity is enabled by default. A review considers recent conversation,
+suggestion, ideation or reminder. Proactivity is enabled by default. A review considers recent conversation,
 the owner's standing preferences and accepted profile, open goal requirements, and earlier notes.
 Staying quiet is a normal result.
 
@@ -270,3 +270,44 @@ that returns after its result was pruned neither delivers that result again nor 
 however many other subjects were pruned meanwhile. Capacity that remains exhausted leaves unaccepted
 evidence with its source, which reports it and stays unready. Host events remain untrusted
 operational evidence in memory and never become owner preferences or permission grants.
+
+## Active-work empirical ideation
+
+While active delegated workers or running background tool tasks execute and the foreground model
+sits idle, the host can wake the main session with a bounded `[proactive-angle]` prompt
+(`proactivity.activeWork`, enabled by default) to push out-of-the-box empirical ideation and inspect
+uncovered problem angles rather than waiting for a manual user steer:
+
+- **Angle progression (`resolveProactiveAnglePlan`)**:
+  - Angle 1 (`ideation`): out-of-the-box empirical ideation & framing challenge (challenging hidden
+    assumptions with real workspace reads to test cleaner inversions, deletions, or simpler/stronger
+    alternatives; when `maxAnglesPerWorkEpoch` is `1`, combines ideation with boundary &
+    sibling-defect auditing).
+  - Angle 2 (`boundary_audit`): empirical caller, invariant & sibling-defect audit outside
+    reserved worker write paths.
+  - Angle 3 (`verification_prep`): failure-mode, integration & edge-case stress prep and concrete
+    verification criteria for when in-flight work lands.
+- **Bounds & work-epoch keys (`proactivity.activeWork`)**: `idleDelayMs` defaults to `8000` ms
+  (`1000..120000`), `maxAnglesPerWorkEpoch` defaults to `2` (`0..3`), and `maxAnglesPerSession`
+  defaults to `8` (`0..24`). A work epoch hashes the active set of worker IDs, running background
+  tool IDs, and goal ID.
+- **Anti-deadlock brakes**: Active-work wakes live outside `hasPendingIdleContinuation()`, never wait
+  on workers, skip/yield on `hasPendingOwnerInput()` or pending handoffs (including pending worker
+  notifications and background tool tasks with `terminalDelivery === "pending"`), and yield
+  immediately inside `beforeOwnership` if the foreground turns busy, owner input arrives, a
+  terminal handoff is pending, or the in-flight work epoch changes.
+- **Anti-uprising & empirical mandate**: Follow-up wakes stop automatically (`no_empirical_progress`)
+  if the preceding angle turn produced zero matched, non-error results from the built-in local
+  inspection allowlist (`read`, `grep`, `find`, `ls`, `repo_read`, `lookup`,
+  `artifact_retrieve`, `decision_ledger_read`, `skill`, `skill_audit`, verified as
+  `source === "builtin"` rather than SDK/extension overrides) or replied with
+  `no_additional_angle`; read-only `peer` queries (`status`, `options`, `obligations`) do not
+  count toward empirical progress. Active-work wakes forbid modifying reserved worker write paths,
+  `tool_search`, `codemode_search`, `codemode`, `tool_task`, outbound web tools (`webfetch`,
+  `web_search`), `systemone`, mutations, orchestration tools (`delegate`, `assign`, `plan`,
+  `bot`, `bash`, `edit`, `write`), mutating `peer` actions, unknown/non-builtin tools, polling
+  workers, committing/pushing/releasing, or running unauthorized local tests; foreground deferred
+  owner-policy classification (`settleOwnerPolicy`, `prewarmOperations`, `rootOperationGate`) and
+  host postflight claim classification (`afterTurn`) are skipped on `[proactive-angle]` wakes as
+  well, ensuring zero System One calls or ledger writes on the foreground wake while leaving
+  concurrent workers' `workerEdgeSource().settleOwnerPolicy()` unaffected.

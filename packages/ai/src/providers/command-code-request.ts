@@ -22,9 +22,9 @@ import { uuidv7 } from "../utils/uuid.ts";
 import { joinTextContent, transformMessages } from "./transform-messages.ts";
 
 export const COMMAND_CODE_BASE_URL = "https://api.commandcode.ai";
-export const COMMAND_CODE_GENERATE_ROUTE = "/alpha/generate";
+export const COMMAND_CODE_GENERATE_ROUTE = "/v1/generate";
 /** The Command Code client release whose wire protocol this adapter speaks. */
-export const COMMAND_CODE_CLIENT_VERSION = "1.93.6";
+export const COMMAND_CODE_CLIENT_VERSION = "1.95.0";
 
 type WireText = { type: "text"; text: string };
 type WireImage = { type: "image"; image: string; mimeType: string };

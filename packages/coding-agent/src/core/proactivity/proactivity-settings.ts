@@ -25,6 +25,7 @@ export function withProactivityChange(
 		delivery: settings.delivery,
 		preferences: settings.preferences,
 		ciEvents: settings.ciEvents,
+		...(settings.activeWork === undefined ? {} : { activeWork: settings.activeWork }),
 		...(settings.model === undefined ? {} : { model: settings.model }),
 		...change,
 	};

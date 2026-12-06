@@ -1186,9 +1186,7 @@ export class RuntimeBuilder {
 				runtimeGenerationAdmission(this.deps.getAgentDir()).assertResourceMutation(this.deps.getExtensionRunner()));
 		assertCurrent();
 		const previousRegistryNames = new Set(this._toolRegistry.keys());
-		// Re-derive from the pre-filter REQUEST, never from agent.state.tools: the active set is
-		// capability/profile-filtered, so feeding it back through setActiveToolsByName would
-		// permanently shrink what a later switch to a larger model (or permissive profile) restores.
+		// Re-derive from pre-filter REQUEST rather than capability/profile-filtered agent.state.tools.
 		const previousActiveToolNames = mapToolNamesForPlatform(
 			this.deps.getRequestedActiveToolNames() ?? this.deps.getActiveToolNames(),
 		);
@@ -1214,6 +1212,7 @@ export class RuntimeBuilder {
 					sourceInfo: createSyntheticSourceInfo(`<memory:${definition.name}>`, { source: "sdk" }),
 				})),
 		].filter((tool) => isAllowedTool(tool.definition.name));
+		const baseToolSource = this.deps.getBaseToolsOverride() ? "sdk" : "builtin";
 		const definitionRegistry = new Map<string, ToolDefinitionEntry>(
 			Array.from(this._baseToolDefinitions.entries())
 				.filter(([name]) => isAllowedTool(name))
@@ -1221,7 +1220,7 @@ export class RuntimeBuilder {
 					name,
 					{
 						definition,
-						sourceInfo: createSyntheticSourceInfo(`<builtin:${name}>`, { source: "builtin" }),
+						sourceInfo: createSyntheticSourceInfo(`<${baseToolSource}:${name}>`, { source: baseToolSource }),
 					},
 				]),
 		);
@@ -1256,14 +1255,15 @@ export class RuntimeBuilder {
 				.filter((definition) => isAllowedTool(definition.name))
 				.map((definition) => ({
 					definition,
-					sourceInfo: createSyntheticSourceInfo(`<builtin:${definition.name}>`, { source: "builtin" }),
+					sourceInfo: createSyntheticSourceInfo(`<${baseToolSource}:${definition.name}>`, {
+						source: baseToolSource,
+					}),
 				})),
 			runner,
 			getExecutionContext,
 		);
 		const toolRegistry = new Map<string, AgentTool>();
-		// Both sources cross the same binding/guard boundary; later extension entries still override built-ins.
-		// An SDK base-tool override replaces every built-in, so nothing is the harness's own then.
+		// Both cross the guard boundary; extensions override built-ins, and SDK override replaces all built-ins.
 		const harnessTools = new Set<AgentTool>(this.deps.getBaseToolsOverride() ? [] : wrappedBuiltInTools);
 		for (const tool of [...wrappedBuiltInTools, ...wrappedExtensionTools]) {
 			let bound = tool;

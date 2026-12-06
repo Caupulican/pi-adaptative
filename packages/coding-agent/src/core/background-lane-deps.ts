@@ -6,6 +6,7 @@
 import type { SessionManager } from "../kernel/node.ts";
 import type { GoalContinuationLoopOptions, GoalContinuationLoopResult } from "./agent-session-contracts.ts";
 import type { SessionConfinement } from "./autonomy/session-confinement.ts";
+import type { BackgroundToolTaskRecord } from "./background-tool-task-controller.ts";
 import type { OwnerChannelControl, OwnerChannelDelivery } from "./channels/owner-channel-types.ts";
 import type {
 	ForegroundTranscriptWriteDeps,
@@ -41,7 +42,13 @@ export interface BackgroundLaneControllerDeps
 		LaneModelResolverDeps,
 		Pick<
 			ProactivityControllerDeps,
-			"deliverParentInput" | "captureReviewContext" | "subscribeForegroundActivity" | "aggregateUsageWindow"
+			| "deliverParentInput"
+			| "captureReviewContext"
+			| "subscribeForegroundActivity"
+			| "aggregateUsageWindow"
+			| "hasPendingOwnerInput"
+			| "isToolReadOnly"
+			| "isToolBuiltin"
 		> {
 	/**
 	 * Observe a capability's kept state; true when the owner is told of it (the session can keep the notice). `onLost`
@@ -124,6 +131,8 @@ export interface BackgroundLaneControllerDeps
 	readonly ownerChannel?: OwnerChannelDelivery & { control(): OwnerChannelControl | undefined };
 	/** Rebuild the session's tool registry: the channel release tool follows the channel policies. */
 	refreshToolRegistry(): void;
+	/** Snapshot of session background tool tasks for active-work proactivity. */
+	listBackgroundToolTasks?(): readonly BackgroundToolTaskRecord[];
 	/** The session's genuine owner input: routine tool saves read the current run's owner source, routine intake its words. */
 	getOwnerEvidence(): Pick<
 		OwnerEvidenceLedger,

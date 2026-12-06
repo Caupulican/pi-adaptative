@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Added
+
+- Added harness-driven foreground-idle empirical ideation (`[proactive-angle]`) under a local read-only tool policy with prompt-cache prefix custody, wake-span isolation in request projections, compaction checkpoints, summarizers, `context_audit`, and path-alias sanitization.
+- Added a host-tracked 2-model iterative review loop (`review-loop.ts`) supporting round-2+ focus on newly modified files, 3-round reconsideration escalation, budget awareness, and model failover.
+
+### Improved
+
+- Expanded native bundled skills (`ambition`, `frontend-craft`, `polish-loop`, `skill-creator`, `skill-architect`, `skill-eval`, `simplify`, `deep-research`, `explain-architecture`, and team/review workflows) and generated documentation maps.
+
+### Fixed
+
+- Fixed Enter-to-steer (`Send now failed: Agent is already processing`) by routing mid-run sends cleanly, preserving editor drafts on queued/uncertain input, and distinguishing `SessionAppendCommittedError` vs `SessionAppendUncertainError`.
+- Hardened prompt-cache prefix and path-alias custody across excluded `!!` local shell turns, legacy legend sanitization, inactive worker retention, and worktree release cleanup at retirement and shutdown.
+
 ## [0.105.19] - 2026-12-06
 
 ### Added

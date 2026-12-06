@@ -1,13 +1,16 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { countHistoryWork } from "@caupulican/pi-ai/history-work";
+import { countHistoryWork, inheritHistoryWork } from "@caupulican/pi-ai/history-work";
 import { isLiteralCommittedToolReceipt } from "../../kernel/committed-tool-receipt.ts";
 import { readTransientRecordPayload } from "../../kernel/index.ts";
+import { hasLiteralPathEvidence, LegacyPathAliasLegendSanitizer } from "../../kernel/legacy-path-alias-legend.ts";
 import {
+	createVersionedMessageHistory,
 	immutableHistoryMessage,
 	isImmutableHistoryMessage,
 	type MessageHistoryVersion,
+	messageContentEpoch,
 	messageHistoryVersion,
 	unchangedMessagePrefix,
 	withMessageSource,
@@ -34,6 +37,7 @@ import {
 	displayPath,
 	emptyPathAliasTable,
 	extendPathAliasTable,
+	hasPathSeparator,
 	MAX_RESERVED_TOKENS,
 	PATH_ALIAS_LEGEND_CUSTOM_TYPE,
 	type PathAliasTable,
@@ -48,8 +52,10 @@ import {
 } from "./sqlite-runtime-index.ts";
 
 const RESERVED_TOKENS_KEY = "reserved_alias_tokens";
+const EXCLUDES_LOCAL_SHELL_KEY = "excludes_local_shell";
 const SCANNED_PERSIST_INTERVAL_MS = 5_000;
 const TABLE_CWD_KEY = "table_cwd";
+const MAX_RETAINED_WORKER_STATES = 64;
 
 interface PathAliasRecord {
 	/** Posix absolute (or drive-style) path — the durable, cwd-independent identity. */
@@ -90,6 +96,8 @@ const LEGEND_BUDGET_MARGIN = 1;
 export interface PathAliasSyncResult {
 	/** Text substitution preserves tool positions, call IDs, error flags and prior enforcement annotations. */
 	preservesToolPolicyIdentity?: true;
+	/** False when any message row identity changed relative to the input array (`rewritten !== input`). */
+	preservesOriginalIdentity?: boolean;
 	messages: AgentMessage[];
 	/** Verify advertised aliases against the live table and the cwd this projection used. */
 	verifyPathAliases?: (entries: readonly { id: string; path: string }[]) => boolean;
@@ -112,6 +120,10 @@ export interface PathAliasSyncResult {
 	 * the delta legend does.
 	 */
 	frameLegend?(frameTexts: readonly string[]): AgentMessage | undefined;
+	/** Commit this request's admitted alias table for tool argument expansion on its conversation. */
+	commitTable?: () => void;
+	/** True while this request's conversation alias custody remains valid and un-evicted. */
+	isTableCurrent?: () => boolean;
 }
 
 /** Digest identifying one legend content, for the frame legends and the cost count that a re-sent frame legend must not repeat. */
@@ -128,8 +140,10 @@ function legendText(message: Extract<AgentMessage, { role: "custom" }>): string 
 /** The render fold's state: the output aligned with the messages it covered, and the spellings they froze. */
 interface RenderState {
 	live: Map<string, string>;
+	pinSpellings: Map<string, string>;
 	rendered: AgentMessage[];
 	rewritten: boolean;
+	newPins: Array<readonly [string, string]>;
 }
 
 /** The legend fold's state over one history: the lines its records list, and whether a pause note is still on the wire. */
@@ -154,20 +168,91 @@ function legacyLegendIds(content: unknown): readonly string[] {
 	const ids: string[] = [];
 	// comms-legacy-decoder: legend records persisted before the typed record list their ids only as text lines.
 	for (const line of content.split("\n")) {
-		const separator = line.indexOf("=");
-		// The header and the pause and resume notes name no alias; only an `<id>=<path>` line lists one.
-		if (separator > 0) ids.push(line.slice(0, separator));
+		const sep = line.indexOf("=");
+		if (sep > 0) ids.push(line.slice(0, sep));
 	}
 	return ids;
 }
 
 /** The characters a legend record's pause or resume line takes up in its text (each with the newline that joins it): state, not charged. */
 function legendStateChars(record: PathAliasLegendRecord | undefined): number {
-	if (record === undefined) return 0;
 	return (
-		(record.paused === true ? PATH_ALIAS_LEGEND_PAUSED_LINE.length + 1 : 0) +
-		(record.resumed === true ? PATH_ALIAS_LEGEND_RESUMED_LINE.length + 1 : 0)
+		(record?.paused ? PATH_ALIAS_LEGEND_PAUSED_LINE.length + 1 : 0) +
+		(record?.resumed ? PATH_ALIAS_LEGEND_RESUMED_LINE.length + 1 : 0)
 	);
+}
+
+interface RenderedHistoryOutput {
+	readonly inputVersion: MessageHistoryVersion;
+	readonly inputLength: number;
+	readonly rows: AgentMessage[];
+	readonly tableCwd: string;
+	readonly epoch: number;
+}
+
+interface SyncProjection {
+	readonly rewritten: AgentMessage[];
+	readonly pauseVisible: boolean;
+	readonly paused: boolean;
+	readonly requestTable: PathAliasTable;
+	readonly requestRenderTable: PathAliasTable;
+	readonly baseSupportedIds: ReadonlySet<string> | undefined;
+	readonly remainingLegacyEntries: readonly { readonly id: string; readonly path: string }[];
+	readonly requestCommitted: ReadonlySet<string>;
+	readonly legacyIdsSnapshot: ReadonlySet<string>;
+	readonly inputVersion: MessageHistoryVersion | undefined;
+	readonly inputLength: number;
+	readonly hasAppendContinuity: boolean;
+	readonly liveSpellings: ReadonlyMap<string, string> | undefined;
+	readonly requestNewPins: ReadonlyArray<readonly [string, string]>;
+	readonly pinEndCursor: number;
+	readonly visible: ReadonlySet<string>;
+	readonly preservesOriginalIdentity: boolean;
+}
+
+interface RenderContext {
+	readonly table: PathAliasTable;
+	readonly legacyIds: ReadonlySet<string>;
+	readonly supportedIds: ReadonlySet<string> | undefined;
+	readonly state: ConversationAliasState;
+	readonly hasAppendContinuity: boolean;
+}
+
+interface SyncCacheEntry {
+	readonly cwd: string;
+	readonly version: MessageHistoryVersion | undefined;
+	readonly snapshot: readonly AgentMessage[] | undefined;
+	readonly length: number;
+	readonly scanned: number;
+	readonly borrowHistory: boolean;
+	readonly projection: SyncProjection;
+}
+
+interface ConversationAliasState {
+	readonly key: string;
+	readonly isForeground: boolean;
+	readonly sanitizer: LegacyPathAliasLegendSanitizer;
+	readonly historyLegendFolds: PrefixFoldByFirstItem<AgentMessage, LegendHistoryState>;
+	readonly wireLegendFolds: PrefixFoldByFirstItem<AgentMessage, LegendHistoryState>;
+	readonly visibleAliasFold: PrefixFoldByFirstItem<AgentMessage, Set<string>>;
+	renderFold: PrefixFold<AgentMessage, RenderState>;
+	rendered: WeakMap<
+		AgentMessage,
+		{
+			readonly message: AgentMessage;
+			readonly spellings: ReadonlyArray<readonly [string, string]>;
+			readonly pins: ReadonlyArray<readonly [string, string]>;
+			readonly aliasIds: readonly string[];
+		}
+	>;
+	frozenSpellings: Map<string, string>;
+	lastPinFoldState: RenderState | undefined;
+	committedPinCursor: number;
+	lastCommittedVersion: MessageHistoryVersion | undefined;
+	lastCommittedLength: number;
+	lastCommittedProjection: SyncProjection | undefined;
+	renderedOutput: RenderedHistoryOutput | undefined;
+	lastSync: SyncCacheEntry | undefined;
 }
 
 export class PathAliasRuntime {
@@ -216,73 +301,18 @@ export class PathAliasRuntime {
 	private readonly referencedIds = new WeakMap<AgentMessage, ReadonlySet<string>>();
 	/** What each durable legend record says, read once per record object (see {@link LegendRecordState}). */
 	private readonly legendRecordStates = new WeakMap<object, LegendRecordState>();
+	private legacyLoadedIds = new Set<string>();
+	private persistedIds = new Set<string>();
+	private readonly acceptedTables = new Map<string, PathAliasTable>();
+	private readonly pinnedSpellings = new Map<string, Map<string, string>>();
+	private foregroundToken = Symbol("foreground");
+	private readonly liveConversationTokens = new Map<string, symbol>();
+	private renderContext: RenderContext | undefined;
 	/** Mentions per alias id in rendered text, the savings side of the legend budget. */
 	private readonly mentionsById = new Map<string, number>();
 	private mintingPaused = false;
-	/**
-	 * Frozen provider spelling per already-rendered text span, keyed by a hash of the span BEFORE
-	 * rewriting. Rebuilt each sync from the spans actually present, so it holds exactly the live
-	 * context and a span that leaves the window (compaction, GC repacking) drops out.
-	 */
-	private frozenSpellings = new Map<string, string>();
-	/**
-	 * The render fold: what the messages it covered rendered to, and the live spellings after them. A request whose history
-	 * extends that prefix renders only the appended messages; rebuilding the live map from every message's spellings on every
-	 * request walked the whole transcript. A diverged history starts the fold over, and the spellings the last render froze
-	 * (`frozenSpellings`, which the fresh render reads) keep their bytes.
-	 */
-	private renderFold: PrefixFold<AgentMessage, RenderState> = this.createRenderFold();
-	/** The legend records of the history, and of the wire a legend is made for: each lineage has its own fold. */
-	private readonly historyLegendFolds = new PrefixFoldByFirstItem<AgentMessage, LegendHistoryState>(
-		() => ({ listed: new Set(), pauseVisible: false }),
-		(state, message) => this.foldLegendRecord(state, message),
-	);
-	private readonly wireLegendFolds = new PrefixFoldByFirstItem<AgentMessage, LegendHistoryState>(
-		() => ({ listed: new Set(), pauseVisible: false }),
-		(state, message) => this.foldLegendRecord(state, message),
-	);
-	/** The alias ids the rendered messages reference, folded over the render's output. */
-	private readonly visibleAliasFold = new PrefixFoldByFirstItem<AgentMessage, Set<string>>(
-		() => new Set(),
-		(ids, message) => {
-			for (const id of this.referencedAliasIds(message)) ids.add(id);
-		},
-	);
-	/**
-	 * Reuse an exact match, or skip the already-scanned rows of a certified append. An unversioned
-	 * source retains its reference snapshot for the legacy comparison. A directory change can alter
-	 * every display path, so its input always goes through the new table and render state.
-	 */
-	private lastSync:
-		| {
-				readonly cwd: string;
-				readonly version: MessageHistoryVersion | undefined;
-				readonly snapshot: readonly AgentMessage[] | undefined;
-				readonly length: number;
-				readonly scanned: number;
-				readonly borrowHistory: boolean;
-				readonly result: PathAliasSyncResult;
-		  }
-		| undefined;
-	/**
-	 * Each message's rendering, keyed by message identity, with the frozen spellings it contributed
-	 * and the alias ids its rendering references.
-	 *
-	 * A span keeps the spelling it was first sent with, so a message once rendered renders the same
-	 * bytes forever: re-rendering every message on every request -- hashing every text span to look
-	 * its frozen spelling up, then scanning every rendered text for the legend -- was 9% of host CPU
-	 * over a 1,500-turn session, growing with the transcript. Only messages this runtime has never
-	 * rendered are rendered now; the rest hand back the same object, which also keeps their identity
-	 * stable for the provider. Reset with the table when the working directory changes.
-	 */
-	private rendered = new WeakMap<
-		AgentMessage,
-		{
-			readonly message: AgentMessage;
-			readonly spellings: ReadonlyArray<readonly [string, string]>;
-			readonly aliasIds: readonly string[];
-		}
-	>();
+	private foregroundState: ConversationAliasState = this.createConversationState("foreground", true);
+	private readonly workerStates = new Map<string, ConversationAliasState>();
 	/**
 	 * A store that predates reservation persistence (`reservedIds` undefined after load) must have its
 	 * whole history scanned for standalone tokens once, since none of its earlier scans were kept.
@@ -314,23 +344,80 @@ export class PathAliasRuntime {
 		this.table = emptyPathAliasTable(".");
 	}
 
-	peekTable(): PathAliasTable {
-		return this.table;
+	peekTable(conversationKey = "foreground"): PathAliasTable {
+		return (
+			this.acceptedTables.get(conversationKey) ?? emptyPathAliasTable(this.loaded ? this.table.cwd : this.getCwd())
+		);
 	}
 
-	sync(messages: readonly AgentMessage[], borrowHistory = false): PathAliasSyncResult {
+	peekDisplayTable(): PathAliasTable {
+		const accepted = this.acceptedTables.get("foreground");
+		if (accepted) return accepted;
+		if (!this.loaded) return emptyPathAliasTable(this.getCwd());
+		return {
+			...this.table,
+			entries: this.table.entries.filter((e) => this.persistedIds.has(e.id) && !this.legacyLoadedIds.has(e.id)),
+		};
+	}
+
+	syncInactive(messages: readonly AgentMessage[], conversationKey = "foreground"): PathAliasSyncResult {
+		const isForeground = conversationKey === "foreground";
+		const sanitizer = (isForeground ? this.foregroundState : this.getConversationState(conversationKey)).sanitizer;
+		const cwd = this.getCwd();
+		const out = sanitizer.sanitize(messages, cwd);
+		const entries = sanitizer.collectRetainedEntries(out);
+		const requestToken = isForeground ? this.foregroundToken : this.liveConversationTokens.get(conversationKey);
+		const isTableCurrent = (): boolean =>
+			isForeground
+				? requestToken === this.foregroundToken
+				: requestToken !== undefined && this.liveConversationTokens.get(conversationKey) === requestToken;
+		return {
+			messages: out,
+			preservesToolPolicyIdentity: true,
+			preservesOriginalIdentity: out === messages,
+			isTableCurrent,
+			commitTable: () => {
+				if (!isTableCurrent())
+					throw new Error(`Committed path alias table for ${conversationKey} is no longer current`);
+				if (entries.length > 0) {
+					const prev = this.acceptedTables.get(conversationKey);
+					if (!prev || prev.cwd !== cwd || prev.entries !== entries) {
+						this.acceptedTables.set(conversationKey, { cwd, entries });
+					}
+				} else this.acceptedTables.delete(conversationKey);
+			},
+		};
+	}
+
+	evictConversation(conversationKey: string): void {
+		if (conversationKey === "foreground") return;
+		this.workerStates.delete(conversationKey);
+		this.acceptedTables.delete(conversationKey);
+		this.pinnedSpellings.delete(conversationKey);
+		this.liveConversationTokens.delete(conversationKey);
+	}
+
+	sync(
+		messages: readonly AgentMessage[],
+		borrowHistory = false,
+		options?: { readonly conversationKey?: string },
+	): PathAliasSyncResult {
 		this.ensureLoaded();
-		const cached = this.lastSync;
+		const conversationKey = options?.conversationKey ?? "foreground";
+		const isForeground = conversationKey === "foreground";
+		const convState = this.getConversationState(conversationKey);
+		const cached = convState.lastSync;
 		const version = messageHistoryVersion(messages);
 		const sameCwd = cached?.cwd === this.table.cwd;
 		const shared = sameCwd && cached.version && version ? unchangedMessagePrefix(cached.version, version) : 0;
 		if (sameCwd && cached.borrowHistory === borrowHistory && cached.length === messages.length) {
-			if (
-				version
-					? cached.version && shared === messages.length
-					: cached.snapshot && sameMessageSequence(cached.snapshot, messages)
-			)
-				return cached.result;
+			const exactMatch = version
+				? cached.version && shared === messages.length
+				: cached.snapshot && this.sameUnversionedSequence(cached.snapshot, messages);
+			if (exactMatch) {
+				inheritHistoryWork(messages, cached.projection.rewritten);
+				return this.buildSyncResult(conversationKey, cached.projection, convState);
+			}
 		}
 		// A candidate id that names a real file or directory under cwd (a literal `p/`
 		// tree) must never be assigned, or expansion would redirect real-file references.
@@ -345,47 +432,55 @@ export class PathAliasRuntime {
 		// Whole-table budget: an alias pays for itself per mention, but the legend is paid per line
 		// in every record that carries it. Once the lines cost more than every mention saves, minting
 		// stops (existing aliases keep working) until the balance recovers.
-		this.mintingPaused = this.legendCostExceedsSavings();
+		if (isForeground) this.mintingPaused = this.legendCostExceedsSavings();
+		const paused = this.mintingPaused;
+		const sanitizer = convState.sanitizer;
+		const inputMessages = sanitizer.sanitize(messages, this.table.cwd);
+		const { listed: requestCommitted, pauseVisible } = this.legendHistory(
+			inputMessages,
+			convState.historyLegendFolds,
+		);
+		const legacyIdsSnapshot: ReadonlySet<string> = new Set(this.legacyLoadedIds);
 		const scannedFrom = Math.min(shared, cached?.scanned ?? 0);
 		const unscanned: AgentMessage[] = [];
-		if (!this.mintingPaused) {
+		if (!paused) {
 			countHistoryWork(
 				messages,
 				"oldRowsRead",
 				Math.max(0, Math.min(cached?.length ?? 0, messages.length) - scannedFrom),
 			);
-			for (let index = scannedFrom; index < messages.length; index++) {
-				const message = messages[index]!;
+			for (let index = scannedFrom; index < inputMessages.length; index++) {
+				const message = inputMessages[index]!;
+				if (message.role === "bashExecution" && message.excludeFromContext) continue;
 				if (!this.scanned.has(this.scanFingerprint(message))) unscanned.push(message);
 			}
 		}
 		const textsToScan = collectMessageTexts(unscanned);
 		let scanWholeHistoryForReservations = !this.reservationHistoryScanned;
-		const reservationTexts = scanWholeHistoryForReservations ? collectMessageTexts(messages) : textsToScan;
+		const reservationTexts =
+			scanWholeHistoryForReservations && unscanned.length < inputMessages.length
+				? collectMessageTexts(inputMessages)
+				: textsToScan;
 		this.reservationHistoryScanned = true;
 		const existsMemo = new Map<string, boolean>();
+		if (textsToScan.length > 0 || reservationTexts.length > 0) {
+			countHistoryWork(messages, "auditRowsMaterialized", this.table.entries.length);
+		}
 		const extended = extendPathAliasTable(this.table, textsToScan, {
 			reservationTexts,
 			...(this.requireExistingTargets
 				? {
 						candidateExists: (path: string) => {
-							let exists = existsMemo.get(path);
-							if (exists === undefined) {
-								exists = existsSync(toStoredAbsolute(path, this.table.cwd));
-								existsMemo.set(path, exists);
-							}
-							return exists;
+							if (!existsMemo.has(path))
+								existsMemo.set(path, existsSync(toStoredAbsolute(path, this.table.cwd)));
+							return existsMemo.get(path)!;
 						},
 					}
 				: {}),
 			isIdTaken: (aliasId) => {
 				if (!pEntryExists) return false;
-				let taken = idTakenMemo.get(aliasId);
-				if (taken === undefined) {
-					taken = existsSync(join(this.table.cwd, aliasId));
-					idTakenMemo.set(aliasId, taken);
-				}
-				return taken;
+				if (!idTakenMemo.has(aliasId)) idTakenMemo.set(aliasId, existsSync(join(this.table.cwd, aliasId)));
+				return idTakenMemo.get(aliasId)!;
 			},
 		});
 		if (extended.inserted.length > 0 || extended.table !== this.table) {
@@ -399,9 +494,9 @@ export class PathAliasRuntime {
 			this.store?.upsertMany(rows);
 			const reservationsGrew = (extended.table.reservedIds?.length ?? 0) !== (this.table.reservedIds?.length ?? 0);
 			this.table = extended.table;
+			if (reservationsGrew) scanWholeHistoryForReservations = false;
 			if (reservationsGrew) {
 				this.store?.setMeta(RESERVED_TOKENS_KEY, JSON.stringify(this.table.reservedIds ?? []));
-				scanWholeHistoryForReservations = false;
 			}
 		}
 		// The one-time whole-history scan is recorded even when it reserved nothing, so the next
@@ -409,7 +504,7 @@ export class PathAliasRuntime {
 		if (scanWholeHistoryForReservations) {
 			this.store?.setMeta(RESERVED_TOKENS_KEY, JSON.stringify(this.table.reservedIds ?? []));
 		}
-		if (!this.mintingPaused) {
+		if (!paused) {
 			for (const message of unscanned) {
 				const fingerprint = this.scanFingerprint(message);
 				if (this.scanned.has(fingerprint)) continue;
@@ -424,67 +519,172 @@ export class PathAliasRuntime {
 		) {
 			this.persistScanned();
 		}
-		const rewritten = this.renderFrozen(messages, borrowHistory && version !== undefined);
-		// The legend a request carries is the delta of the aliases visible on its wire against the lines
-		// the model can actually see: the legend records in this history. Read from the history, not
-		// remembered by the process, so a restarted process does not re-send lines already there, and a
-		// compaction that summarized a record away re-sends the lines its still-visible aliases need.
-		const { listed: committed, pauseVisible } = this.legendHistory(messages, this.historyLegendFolds);
-		const visible = new Set(this.visibleAliasFold.fold(rewritten));
-		const table = this.table;
-		const paused = this.mintingPaused;
-		const result: PathAliasSyncResult = {
-			preservesToolPolicyIdentity: true,
-			messages: rewritten,
-			verifyPathAliases: (entries) => this.verifyRetainedPaths(table.cwd, entries),
-			legendFor: (visibleMessages, visibleTexts) => {
-				const ids = new Set(visible);
-				for (const message of visibleMessages) for (const id of this.referencedAliasIds(message)) ids.add(id);
-				for (const id of collectReferencedAliasIds(visibleTexts)) ids.add(id);
-				// A legend record on the wire (a carried frame legend) lists its lines as the history's own records do.
-				const onWire = this.legendHistory(visibleMessages, this.wireLegendFolds).listed;
-				const listed = onWire.size === 0 ? committed : new Set([...committed, ...onWire]);
-				const delta = buildPathAliasLegendDelta(table, ids, listed, { paused });
-				if (paused) {
-					if (delta !== undefined) return delta;
-					// A pause note already in the history stands for the rest of its turn; only a new pause gets one.
-					return pauseVisible
-						? undefined
-						: { v: COMMS_RECORD_VERSION, k: "path_alias_legend", paused: true, entries: [] };
-				}
-				if (!pauseVisible) return delta;
-				// Minting resumed while the pause note is on the wire: this record clears it, with the aliases pending on this request.
-				return {
-					v: COMMS_RECORD_VERSION,
-					k: "path_alias_legend",
-					paused: false,
-					resumed: true,
-					entries: delta?.entries ?? [],
-				};
+		const requestTable = this.table;
+		let requestRenderTable = requestTable;
+		let baseSupportedIds: Set<string> | undefined;
+		let remainingLegacyEntries: Array<{ readonly id: string; readonly path: string }> = [];
+		if (legacyIdsSnapshot.size > 0) {
+			const supportedEntries: Array<{ id: string; path: string }> = [];
+			const unsupported: Array<{ readonly id: string; readonly path: string }> = [];
+			baseSupportedIds = new Set<string>();
+			for (const entry of requestTable.entries) {
+				const supported =
+					!legacyIdsSnapshot.has(entry.id) ||
+					requestCommitted.has(entry.id) ||
+					sanitizer.hasLiteralEvidence(entry.path, requestTable.cwd, undefined, messages);
+				if (supported) {
+					baseSupportedIds.add(entry.id);
+					supportedEntries.push(entry);
+				} else unsupported.push(entry);
+			}
+			countHistoryWork(messages, "auditRowsMaterialized", requestTable.entries.length);
+			requestRenderTable = { ...requestTable, entries: supportedEntries };
+			remainingLegacyEntries = unsupported;
+		}
+		const hasAppendContinuity =
+			convState.lastCommittedVersion !== undefined &&
+			convState.lastCommittedLength > 0 &&
+			version !== undefined &&
+			unchangedMessagePrefix(convState.lastCommittedVersion, version) >= convState.lastCommittedLength;
+		const [rewritten, requestNewPins, pinEndCursor, liveSpellings] = this.renderFrozen(
+			inputMessages,
+			borrowHistory && version !== undefined,
+			{
+				table: requestRenderTable,
+				legacyIds: legacyIdsSnapshot,
+				supportedIds: baseSupportedIds,
+				state: convState,
+				hasAppendContinuity,
 			},
-			frameLegend: (frameTexts) => this.frameLegendMessage(frameTexts, table),
+		);
+		const visible = new Set(convState.visibleAliasFold.fold(rewritten));
+		const projection: SyncProjection = {
+			rewritten,
+			pauseVisible,
+			paused,
+			requestTable,
+			requestRenderTable,
+			baseSupportedIds,
+			remainingLegacyEntries,
+			requestCommitted,
+			legacyIdsSnapshot,
+			inputVersion: version,
+			inputLength: messages.length,
+			hasAppendContinuity,
+			liveSpellings,
+			requestNewPins,
+			pinEndCursor,
+			visible,
+			preservesOriginalIdentity: rewritten === messages,
 		};
-		this.lastSync = {
-			cwd: this.table.cwd,
+		convState.lastSync = {
+			cwd: requestTable.cwd,
 			version,
 			snapshot: version ? undefined : messages.slice(),
 			length: messages.length,
-			scanned: this.mintingPaused ? scannedFrom : messages.length,
+			scanned: paused ? scannedFrom : messages.length,
 			borrowHistory,
-			result,
+			projection,
 		};
 		if (!version) countHistoryWork(messages, "copiedRows", messages.length);
-		return result;
+		return this.buildSyncResult(conversationKey, projection, convState);
+	}
+
+	private buildSyncResult(
+		conversationKey: string,
+		projection: SyncProjection,
+		convState: ConversationAliasState,
+	): PathAliasSyncResult {
+		const { rewritten, requestTable, baseSupportedIds, remainingLegacyEntries, requestCommitted } = projection;
+		const admittedLegacyIds = baseSupportedIds ? new Set(baseSupportedIds) : undefined;
+		let finalActiveTable = projection.requestRenderTable;
+		const isForeground = convState.isForeground;
+		const requestToken = isForeground ? this.foregroundToken : this.liveConversationTokens.get(conversationKey);
+		const isTableCurrent = (): boolean =>
+			(isForeground
+				? requestToken === this.foregroundToken
+				: requestToken !== undefined && this.liveConversationTokens.get(conversationKey) === requestToken) &&
+			(!this.loaded || this.table.cwd === requestTable.cwd);
+		const admitExtraEvidence = (extraTexts: readonly string[]): PathAliasTable => {
+			if (extraTexts.length === 0 || remainingLegacyEntries.length === 0) return finalActiveTable;
+			let newlyAdmitted = false;
+			for (const entry of remainingLegacyEntries) {
+				if (
+					!admittedLegacyIds!.has(entry.id) &&
+					hasLiteralPathEvidence(extraTexts, entry.path, requestTable.cwd, { countChecksOn: rewritten })
+				) {
+					admittedLegacyIds!.add(entry.id);
+					newlyAdmitted = true;
+				}
+			}
+			if (newlyAdmitted) {
+				countHistoryWork(rewritten, "auditRowsMaterialized", requestTable.entries.length);
+				finalActiveTable = {
+					...requestTable,
+					entries: requestTable.entries.filter((entry) => admittedLegacyIds!.has(entry.id)),
+				};
+			}
+			return finalActiveTable;
+		};
+		return {
+			preservesToolPolicyIdentity: true,
+			preservesOriginalIdentity: projection.preservesOriginalIdentity,
+			messages: rewritten,
+			verifyPathAliases: (entries) => this.verifyRetainedPaths(requestTable.cwd, entries),
+			legendFor: (visibleMessages, visibleTexts) => {
+				const ids = new Set(projection.visible);
+				for (const message of visibleMessages) for (const id of this.referencedAliasIds(message)) ids.add(id);
+				for (const id of collectReferencedAliasIds(visibleTexts)) ids.add(id);
+				// A legend record on the wire (a carried frame legend) lists its lines as the history's own records do.
+				const onWire = this.legendHistory(visibleMessages, convState.wireLegendFolds).listed;
+				const listed = onWire.size === 0 ? requestCommitted : new Set([...requestCommitted, ...onWire]);
+				const activeTable =
+					projection.legacyIdsSnapshot.size > 0
+						? admitExtraEvidence([...visibleTexts, ...visibleMessages.flatMap(collectWireTexts)])
+						: finalActiveTable;
+				if (activeTable.entries.length > 0)
+					countHistoryWork(rewritten, "auditRowsMaterialized", activeTable.entries.length);
+				const delta = buildPathAliasLegendDelta(activeTable, ids, listed, { paused: projection.paused });
+				const pauseNote = (paused: boolean, entries: PathAliasLegendRecord["entries"]): PathAliasLegendRecord => ({
+					v: COMMS_RECORD_VERSION,
+					k: "path_alias_legend",
+					paused,
+					...(paused ? {} : { resumed: true }),
+					excludesLocalShell: true,
+					entries,
+				});
+				if (projection.paused) return delta !== undefined || projection.pauseVisible ? delta : pauseNote(true, []);
+				return projection.pauseVisible ? pauseNote(false, delta?.entries ?? []) : delta;
+			},
+			frameLegend: (frameTexts) =>
+				this.frameLegendMessage(frameTexts, admitExtraEvidence(frameTexts), convState.isForeground),
+			isTableCurrent,
+			commitTable: () => {
+				if (!isTableCurrent())
+					throw new Error(`Committed path alias table for ${conversationKey} is no longer current`);
+				this.acceptedTables.set(conversationKey, finalActiveTable);
+				if (convState.lastCommittedProjection === projection) return;
+				if (projection.hasAppendContinuity) {
+					if (projection.requestNewPins.length > 0) {
+						const target = this.pinnedSpellings.get(conversationKey) ?? new Map<string, string>();
+						if (!this.pinnedSpellings.has(conversationKey)) this.pinnedSpellings.set(conversationKey, target);
+						for (const [key, spelling] of projection.requestNewPins) target.set(key, spelling);
+					}
+				} else if (projection.liveSpellings && projection.liveSpellings.size > 0) {
+					this.pinnedSpellings.set(conversationKey, new Map(projection.liveSpellings));
+				} else this.pinnedSpellings.delete(conversationKey);
+				convState.lastCommittedProjection = projection;
+				convState.lastCommittedVersion = projection.inputVersion;
+				convState.lastCommittedLength = projection.inputLength;
+				convState.committedPinCursor = Math.max(convState.committedPinCursor, projection.pinEndCursor);
+			},
+		};
 	}
 
 	private verifyRetainedPaths(cwd: string, entries: readonly { id: string; path: string }[]): boolean {
 		if (!this.loaded || this.isActive?.() === false || this.getCwd() !== cwd || this.table.cwd !== cwd) return false;
-		if (this.retainedPaths?.table !== this.table) {
-			this.retainedPaths = {
-				table: this.table,
-				byId: new Map(this.table.entries.map(({ id, path }) => [id, path])),
-			};
-		}
+		if (this.retainedPaths?.table !== this.table)
+			this.retainedPaths = { table: this.table, byId: new Map(this.table.entries.map((e) => [e.id, e.path])) };
 		return entries.every(({ id, path }) => this.retainedPaths!.byId.get(id) === path);
 	}
 
@@ -512,16 +712,19 @@ export class PathAliasRuntime {
 	}
 
 	/** One step of the legend fold: a legend record's lines join the listed set, and its pause reading moves the state. */
-	private foldLegendRecord(state: LegendHistoryState, message: AgentMessage): void {
+	private foldLegendRecord(state: LegendHistoryState, message: AgentMessage, countBudget = true): void {
 		if (message.role !== "custom" || message.customType !== PATH_ALIAS_LEGEND_CUSTOM_TYPE) return;
-		const record = this.legendRecordState(message);
+		const record = this.legendRecordState(message, countBudget);
 		for (const id of record.ids) state.listed.add(id);
 		if (record.resumed) state.pauseVisible = false;
 		else if (record.paused) state.pauseVisible = true;
 	}
 
 	/** One legend record's reading, made once per record object, and charged to the cost side the first time it is read. */
-	private legendRecordState(message: Extract<AgentMessage, { role: "custom" }>): LegendRecordState {
+	private legendRecordState(
+		message: Extract<AgentMessage, { role: "custom" }>,
+		countBudget = true,
+	): LegendRecordState {
 		let state = this.legendRecordStates.get(message);
 		if (!state) {
 			const record = readPathAliasLegendRecord(readTransientRecordPayload(message.details));
@@ -532,7 +735,7 @@ export class PathAliasRuntime {
 			};
 			this.legendRecordStates.set(message, state);
 			// A record that lists no alias is a note on minting, and is not charged to the budget that pauses it.
-			if (state.ids.length > 0) this.countLegendChars(message, record);
+			if (countBudget && state.ids.length > 0) this.countLegendChars(message, record);
 		}
 		return state;
 	}
@@ -564,21 +767,27 @@ export class PathAliasRuntime {
 	 * append-only (`renderPathAliasLegendFrame`). Returned as the record reconciliation would append for it (see
 	 * `transientRecordMessageOf`), so the carried copy and any later reconciled copy are byte-identical.
 	 */
-	private frameLegendMessage(frameTexts: readonly string[], table: PathAliasTable): AgentMessage | undefined {
+	private frameLegendMessage(
+		frameTexts: readonly string[],
+		table: PathAliasTable,
+		isForeground = true,
+	): AgentMessage | undefined {
 		const paths = new Map(table.entries.map((entry) => [entry.id, entry.path] as const));
 		const referenced = collectReferencedAliasIds(frameTexts);
 		// An id leaves the order only when it leaves the table. `Set.add` keeps an id already listed where it stands.
-		const listed = new Set(this.frameLegendOrder.filter((id) => paths.has(id)));
-		for (const entry of table.entries) {
-			if (referenced.has(entry.id)) listed.add(entry.id);
-		}
-		this.frameLegendOrder = [...listed];
-		if (this.frameLegendOrder.length === 0) return undefined;
-		const entries = this.frameLegendOrder.flatMap((id) => {
-			const path = paths.get(id);
-			return path === undefined ? [] : [{ id, path }];
-		});
-		const record: PathAliasLegendRecord = { v: COMMS_RECORD_VERSION, k: "path_alias_legend", entries };
+		const baseOrder = isForeground ? this.frameLegendOrder : [];
+		const listed = new Set(baseOrder.filter((id) => paths.has(id)));
+		for (const entry of table.entries) if (referenced.has(entry.id)) listed.add(entry.id);
+		const order = [...listed];
+		if (isForeground) this.frameLegendOrder = order;
+		if (order.length === 0) return undefined;
+		const entries = order.flatMap((id) => (paths.has(id) ? [{ id, path: paths.get(id)! }] : []));
+		const record: PathAliasLegendRecord = {
+			v: COMMS_RECORD_VERSION,
+			k: "path_alias_legend",
+			excludesLocalShell: true,
+			entries,
+		};
 		const content = renderPathAliasLegendFrame(entries);
 		// The host transient's timestamp is not part of the record: `transientRecordMessageOf` derives it from the content.
 		const hostTransient = createCustomMessage(
@@ -589,7 +798,7 @@ export class PathAliasRuntime {
 			new Date(0).toISOString(),
 		);
 		const carried = transientRecordMessageOf(hostTransient);
-		if (carried !== undefined) this.frameLegendDigests.add(legendDigest(content));
+		if (isForeground && carried !== undefined) this.frameLegendDigests.add(legendDigest(content));
 		return carried;
 	}
 
@@ -621,10 +830,69 @@ export class PathAliasRuntime {
 	 * Called several times per provider request (preview, projection, commit) and must return the
 	 * same bytes each time; it does, because the freeze is resolved before the fresh rewrite.
 	 */
-	private createRenderFold(): PrefixFold<AgentMessage, RenderState> {
+	private sameUnversionedSequence(left: readonly AgentMessage[], right: readonly AgentMessage[]): boolean {
+		const same = sameMessageSequence(left, right);
+		countHistoryWork(right, "oldRowsRead", right.length);
+		return same;
+	}
+
+	private createConversationState(key: string, isForeground: boolean): ConversationAliasState {
+		const newLegendFold = () =>
+			new PrefixFoldByFirstItem<AgentMessage, LegendHistoryState>(
+				() => ({ listed: new Set(), pauseVisible: false }),
+				(acc, message) => this.foldLegendRecord(acc, message, isForeground),
+			);
+		return {
+			key,
+			isForeground,
+			sanitizer: new LegacyPathAliasLegendSanitizer(),
+			historyLegendFolds: newLegendFold(),
+			wireLegendFolds: newLegendFold(),
+			visibleAliasFold: new PrefixFoldByFirstItem<AgentMessage, Set<string>>(
+				() => new Set(),
+				(ids, m) => {
+					for (const id of this.referencedAliasIds(m)) ids.add(id);
+				},
+			),
+			renderFold: this.createRenderFold(isForeground),
+			rendered: new WeakMap(),
+			frozenSpellings: new Map(),
+			lastPinFoldState: undefined,
+			committedPinCursor: 0,
+			lastCommittedVersion: undefined,
+			lastCommittedLength: 0,
+			lastCommittedProjection: undefined,
+			renderedOutput: undefined,
+			lastSync: undefined,
+		};
+	}
+
+	private getConversationState(conversationKey: string): ConversationAliasState {
+		if (conversationKey === "foreground") return this.foregroundState;
+		if (!this.liveConversationTokens.has(conversationKey)) {
+			this.liveConversationTokens.set(conversationKey, Symbol(conversationKey));
+		}
+		const existing = this.workerStates.get(conversationKey);
+		if (existing) {
+			this.workerStates.delete(conversationKey);
+			this.workerStates.set(conversationKey, existing);
+			return existing;
+		}
+		while (this.workerStates.size >= MAX_RETAINED_WORKER_STATES) {
+			const oldest = this.workerStates.keys().next().value;
+			if (oldest === undefined) break;
+			// Evict only the heavyweight render/fold cache; keep acceptedTables and live tokens pinned until retirement.
+			this.workerStates.delete(oldest);
+		}
+		const state = this.createConversationState(conversationKey, false);
+		this.workerStates.set(conversationKey, state);
+		return state;
+	}
+
+	private createRenderFold(isForeground: boolean): PrefixFold<AgentMessage, RenderState> {
 		return new PrefixFold<AgentMessage, RenderState>(
-			() => ({ live: new Map(), rendered: [], rewritten: false }),
-			(state, message) => this.renderMessage(state, message),
+			() => ({ live: new Map(), pinSpellings: new Map(), rendered: [], rewritten: false, newPins: [] }),
+			(state, message) => this.renderMessage(state, message, isForeground),
 		);
 	}
 
@@ -632,7 +900,7 @@ export class PathAliasRuntime {
 	 * One step of the render fold. A fresh fold reads the frozen spellings of the last render, so a diverged history keeps the
 	 * bytes it already sent; the spellings of this render become the frozen ones once it returns.
 	 */
-	private renderMessage(state: RenderState, message: AgentMessage): void {
+	private renderMessage(state: RenderState, message: AgentMessage, isForeground: boolean): void {
 		// Host records pass through untouched. The legend defines the aliases: rewriting its own
 		// text turned every alias display back into an alias. Every other host record (memory
 		// evidence, goal context, skill context, the failure ledger) is sent raw as a fresh
@@ -640,48 +908,141 @@ export class PathAliasRuntime {
 		// the bytes of an already-sent message (a skill record's base path, measured live), which
 		// broke the cached prefix and disengaged the delta path on the very next request.
 		// A submitted completion report names the exact unchecked files the owner will review.
-		if (message.role === "custom" || isLiteralCommittedToolReceipt(message)) {
+		if (
+			message.role === "custom" ||
+			(message.role === "bashExecution" && message.excludeFromContext) ||
+			isLiteralCommittedToolReceipt(message)
+		) {
 			state.rendered.push(message);
 			return;
 		}
-		const memo = this.rendered.get(message);
+		const owner = this.renderContext?.state ?? this.foregroundState;
+		const memo = owner.rendered.get(message);
 		if (memo) {
 			// Its spellings stay live for any later message that repeats one of its spans.
 			for (const [key, spelling] of memo.spellings) state.live.set(key, spelling);
+			for (const [key, spelling] of memo.pins) {
+				state.pinSpellings.set(key, spelling);
+				state.newPins.push([key, spelling]);
+			}
 			state.rendered.push(memo.message);
 			state.rewritten ||= memo.message !== message;
 			return;
 		}
 		const spellings: Array<readonly [string, string]> = [];
+		const pins: Array<readonly [string, string]> = [];
+		const renderTable = this.renderContext?.table ?? this.table;
+		const legacyIds = this.renderContext?.legacyIds ?? this.legacyLoadedIds;
+		const pinnedSpellings = this.pinnedSpellings.get(owner.key);
 		const [rewritten] = rewriteAgentMessagesWith([message], (text) => {
 			const key = createHash("sha256").update(text).digest("hex");
-			const frozen = state.live.get(key) ?? this.frozenSpellings.get(key);
-			const spelling = frozen ?? rewriteText(this.table, text);
+			const frozen = state.live.get(key) ?? owner.frozenSpellings.get(key) ?? pinnedSpellings?.get(key);
+			const spelling = frozen ?? rewriteText(renderTable, text);
 			state.live.set(key, spelling);
 			spellings.push([key, spelling]);
+			if (spelling !== text || hasPathSeparator(text)) {
+				state.pinSpellings.set(key, spelling);
+				state.newPins.push([key, spelling]);
+				pins.push([key, spelling]);
+			}
 			return spelling;
 		});
 		const output =
 			rewritten !== message && isImmutableHistoryMessage(message)
 				? (immutableHistoryMessage(withMessageSource(message, rewritten!)) ?? rewritten!)
 				: rewritten!;
-		const aliasIds = [...collectActiveAliasIds(collectMessageTexts([output]))];
-		for (const id of aliasIds) {
-			this.legendIds.add(id);
-			this.mentionsById.set(id, (this.mentionsById.get(id) ?? 0) + 1);
+		const supportedIds = this.renderContext?.supportedIds;
+		const aliasIds = [...collectActiveAliasIds(collectMessageTexts([output]))].filter(
+			(id) => !legacyIds.has(id) || supportedIds?.has(id),
+		);
+		if (isForeground) {
+			for (const id of aliasIds) {
+				this.legendIds.add(id);
+				this.mentionsById.set(id, (this.mentionsById.get(id) ?? 0) + 1);
+			}
 		}
-		this.rendered.set(message, { message: output, spellings, aliasIds });
+		owner.rendered.set(message, { message: output, spellings, pins, aliasIds });
 		state.rendered.push(output);
 		state.rewritten ||= output !== message;
 	}
 
-	private renderFrozen(messages: readonly AgentMessage[], borrowHistory: boolean): AgentMessage[] {
-		const state = this.renderFold.fold(messages);
-		this.frozenSpellings = state.live;
-		if (borrowHistory && !state.rewritten) return messages as AgentMessage[];
-		// The caller keeps the array it is handed (the sync result), so the fold's own output is never shared out.
-		countHistoryWork(messages, "copiedRows", state.rendered.length);
-		return state.rendered.slice();
+	private renderFrozen(
+		messages: readonly AgentMessage[],
+		borrowHistory: boolean,
+		context: RenderContext,
+	): readonly [
+		AgentMessage[],
+		ReadonlyArray<readonly [string, string]>,
+		number,
+		ReadonlyMap<string, string> | undefined,
+	] {
+		const { state: convState } = context;
+		this.renderContext = context;
+		let state: RenderState;
+		try {
+			state = convState.renderFold.fold(messages);
+		} finally {
+			this.renderContext = undefined;
+		}
+		convState.frozenSpellings = state.live;
+		const liveSpellings = context.hasAppendContinuity ? undefined : new Map(state.pinSpellings);
+		if (state !== convState.lastPinFoldState) {
+			convState.lastPinFoldState = state;
+			convState.committedPinCursor = 0;
+		}
+		const newPins = state.newPins.slice(convState.committedPinCursor);
+		const pinEndCursor = state.newPins.length;
+		if (borrowHistory && !state.rewritten) {
+			convState.renderedOutput = undefined;
+			return [messages as AgentMessage[], newPins, pinEndCursor, liveSpellings];
+		}
+		const inputVersion = borrowHistory ? messageHistoryVersion(messages) : undefined;
+		if (inputVersion === undefined) {
+			// The caller keeps the array it is handed (the sync result), so the fold's own output is never shared out.
+			convState.renderedOutput = undefined;
+			countHistoryWork(messages, "copiedRows", state.rendered.length);
+			return [state.rendered.slice(), newPins, pinEndCursor, liveSpellings];
+		}
+		const prev = convState.renderedOutput;
+		const epoch = messageContentEpoch();
+		const canExtend =
+			prev !== undefined &&
+			prev.tableCwd === this.table.cwd &&
+			prev.epoch === epoch &&
+			prev.rows.length === prev.inputLength &&
+			unchangedMessagePrefix(prev.inputVersion, inputVersion) >= prev.inputLength &&
+			state.rendered.length >= prev.inputLength;
+		const saveOutput = (rows: AgentMessage[]) => {
+			convState.renderedOutput = {
+				inputVersion,
+				inputLength: messages.length,
+				rows,
+				tableCwd: this.table.cwd,
+				epoch,
+			};
+			return rows;
+		};
+		if (canExtend && prev) {
+			const appendedCount = state.rendered.length - prev.inputLength;
+			for (let i = prev.inputLength; i < state.rendered.length; i++) prev.rows.push(state.rendered[i]!);
+			countHistoryWork(messages, "copiedRows", appendedCount);
+			inheritHistoryWork(messages, prev.rows);
+			return [saveOutput(prev.rows), newPins, pinEndCursor, liveSpellings];
+		}
+		let firstChanged = state.rendered.length;
+		let scannedCount = 0;
+		for (let index = 0; index < state.rendered.length; index++) {
+			scannedCount++;
+			if (state.rendered[index] !== messages[index]) {
+				firstChanged = index;
+				break;
+			}
+		}
+		if (prev) countHistoryWork(messages, "oldRowsRead", Math.min(scannedCount, prev.inputLength));
+		const rows = createVersionedMessageHistory(state.rendered, { version: inputVersion, prefix: firstChanged });
+		countHistoryWork(messages, "copiedRows", rows.length);
+		inheritHistoryWork(messages, rows);
+		return [saveOutput(rows), newPins, pinEndCursor, liveSpellings];
 	}
 
 	private persistScanned(): void {
@@ -708,13 +1069,23 @@ export class PathAliasRuntime {
 		this.records = [];
 		this.retainedPaths = undefined;
 		this.loaded = false;
-		this.lastSync = undefined;
-		this.rendered = new WeakMap();
-		this.renderFold = this.createRenderFold();
+		this.resetRenderState();
+		this.legacyLoadedIds = new Set();
+		this.persistedIds = new Set();
 		this.reservationHistoryScanned = false;
 		this.scanned = new Set();
 		this.pendingScanned = [];
 		if (failure) throw failure.error;
+	}
+
+	private resetRenderState(): void {
+		this.foregroundToken = Symbol("foreground");
+		this.foregroundState = this.createConversationState("foreground", true);
+		this.workerStates.clear();
+		this.acceptedTables.clear();
+		this.pinnedSpellings.clear();
+		this.liveConversationTokens.clear();
+		this.renderContext = undefined;
 	}
 
 	private ensureLoaded(): void {
@@ -722,8 +1093,7 @@ export class PathAliasRuntime {
 		if (this.loaded) {
 			if (this.table.cwd !== cwd) {
 				this.table = this.buildTableForCwd(cwd);
-				this.rendered = new WeakMap();
-				this.renderFold = this.createRenderFold();
+				this.resetRenderState();
 			}
 			return;
 		}
@@ -734,18 +1104,19 @@ export class PathAliasRuntime {
 		// anchored to the cwd recorded at their creation (falling back to the current one).
 		const storedCwd = this.store.getMeta(TABLE_CWD_KEY);
 		const reservedTokensMeta = this.store.getMeta(RESERVED_TOKENS_KEY);
+		const excludesLocalShellMeta = this.store.getMeta(EXCLUDES_LOCAL_SHELL_KEY);
 		// Reservations persisted at all means every earlier scan is already carried forward.
 		this.reservationHistoryScanned = reservedTokensMeta !== undefined;
 		this.records = this.store.list().map((row) => ({
 			absolute: toStoredAbsolute(row.fullPath, storedCwd ?? cwd),
 			id: row.aliasId,
 		}));
-		this.table = {
-			cwd,
-			entries: [],
-			reservedIds: readReservedTokens(reservedTokensMeta),
-		};
-		this.table = this.buildTableForCwd(cwd);
+		this.persistedIds = new Set(this.records.map((record) => record.id));
+		this.legacyLoadedIds =
+			excludesLocalShellMeta !== "1" && this.records.length > 0 ? new Set(this.persistedIds) : new Set();
+		if (excludesLocalShellMeta !== "1" && this.records.length === 0)
+			this.store.setMeta(EXCLUDES_LOCAL_SHELL_KEY, "1");
+		this.table = this.buildTableForCwd(cwd, readReservedTokens(reservedTokensMeta));
 		if (!storedCwd) this.store.setMeta(TABLE_CWD_KEY, cwd);
 		this.scanned = new Set(this.store.listScanned());
 		// The persist interval counts from the load, so the first requests do not each write the mark.
@@ -753,11 +1124,11 @@ export class PathAliasRuntime {
 		this.loaded = true;
 	}
 
-	private buildTableForCwd(cwd: string): PathAliasTable {
+	private buildTableForCwd(cwd: string, reservedIds = this.table.reservedIds ?? []): PathAliasTable {
 		return {
 			cwd,
 			entries: this.records.map((record) => ({ id: record.id, path: displayPath(record.absolute, cwd) })),
-			reservedIds: this.table.reservedIds ?? [],
+			reservedIds,
 		};
 	}
 
@@ -787,13 +1158,12 @@ export function loadPathAliasTableReadOnly(cwd: string, databasePath: string): P
 	if (!store) return undefined;
 	try {
 		const storedCwd = store.getMeta(TABLE_CWD_KEY);
-		const records: PathAliasRecord[] = store.list().map((row) => ({
-			absolute: toStoredAbsolute(row.fullPath, storedCwd ?? cwd),
-			id: row.aliasId,
-		}));
 		return {
 			cwd,
-			entries: records.map((record) => ({ id: record.id, path: displayPath(record.absolute, cwd) })),
+			entries: store.list().map((row) => ({
+				id: row.aliasId,
+				path: displayPath(toStoredAbsolute(row.fullPath, storedCwd ?? cwd), cwd),
+			})),
 			reservedIds: readReservedTokens(store.getMeta(RESERVED_TOKENS_KEY)),
 		};
 	} finally {
@@ -825,10 +1195,5 @@ function readReservedTokens(raw: string | undefined): string[] {
  * answers, so testing it here would just move the cost rather than cut it.
  */
 function sameMessageSequence(a: readonly AgentMessage[], b: readonly AgentMessage[]): boolean {
-	if (a === b) return true;
-	if (a.length !== b.length) return false;
-	for (let index = 0; index < a.length; index++) {
-		if (a[index] !== b[index]) return false;
-	}
-	return true;
+	return a === b || (a.length === b.length && a.every((item, index) => item === b[index]));
 }

@@ -15,6 +15,7 @@ import { planReviewAnchorOfTask } from "../orchestration/plan-review-subjects.ts
 import { planStepRankOfTask } from "../orchestration/plan-step-rank.ts";
 import { isReviewRun } from "../orchestration/review-verdict.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
+import { attemptModelBinding } from "../orchestration/task-runtime-state.ts";
 import { isGoalObjectiveId } from "../orchestration/work-state-projection.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import type { RecoveredWorkerTerminalCompletion } from "./worker-attempt-executor.ts";
@@ -629,10 +630,25 @@ export class WorkerRecoveryCoordinator {
 		const durableVerificationOfTaskId = verificationOfTaskId ?? task?.verificationOfTaskId;
 		// A plan review run is re-admitted under its anchor and the verifier preset its durable contract admitted: its derived
 		// profile id is not in the profile store, so the store is not consulted for it.
-		const reviewOf =
-			task && isReviewRun(task)
-				? planReviewAnchorOfTask(this.options.lifecycle.getTaskRuntimeSnapshot(), attempt.taskId)
-				: undefined;
+		const snapshot = this.options.lifecycle.getTaskRuntimeSnapshot();
+		const anchor = task && isReviewRun(task) ? planReviewAnchorOfTask(snapshot, attempt.taskId) : undefined;
+		let reviewOf: WorkerDelegationRequest["reviewOf"] = anchor;
+		if (anchor) {
+			const scope = attempt.dispatch.reviewScope;
+			const anchorAttempt = !scope?.subjectModels?.length ? snapshot.attempts[anchor.attemptId] : undefined;
+			const anchorBinding = anchorAttempt ? attemptModelBinding(anchorAttempt) : undefined;
+			const subjectModels = scope?.subjectModels?.length
+				? scope.subjectModels
+				: anchorBinding
+					? [{ provider: anchorBinding.provider, modelId: anchorBinding.modelId }]
+					: undefined;
+			reviewOf = {
+				...anchor,
+				...(scope?.subjectTaskIds.length ? { reviewedSubjectTaskIds: scope.subjectTaskIds } : {}),
+				...(scope ? { reviewedFiles: scope.reviewedFiles } : {}),
+				...(subjectModels ? { subjectModels } : {}),
+			};
+		}
 		const reviewContract = reviewOf ? attempt.dispatch.executionContract?.worker : undefined;
 		// A plan step waits where its plan ranks it, read again from the plan as it stands.
 		const fleetRank = planStepRankOfTask(this.options.lifecycle.getTaskRuntimeSnapshot(), attempt.taskId);

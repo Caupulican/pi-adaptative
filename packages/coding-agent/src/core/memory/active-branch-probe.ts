@@ -19,6 +19,7 @@ import { retainedEntryIdsBeforeCompaction } from "../../kernel/session/session-m
 
 export interface ActiveBranchSource {
 	getLeafId(): string | null;
+	getSessionId?(): string;
 	getEntry(id: string): SessionEntry | undefined;
 	getEntryCount(): number;
 	/** The active branch's entries, root first. */
@@ -130,7 +131,7 @@ export class ActiveBranchProbe implements ActiveBranchView {
 			revision,
 			compactionEntryId: compaction.entryId,
 			before,
-			retained: retainedEntryIdsBeforeCompaction(path),
+			retained: retainedEntryIdsBeforeCompaction(path, this.source.getSessionId?.()),
 			after,
 			afterLeafId: this.leafId ?? null,
 		};

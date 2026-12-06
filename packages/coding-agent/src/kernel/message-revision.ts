@@ -110,6 +110,11 @@ interface HistoryRevision {
 	ordinaryArray: boolean;
 	positions: WeakMap<AgentMessage, Set<number>>;
 	version?: MessageHistoryVersion;
+	readonly predecessor?: {
+		readonly version: WeakRef<MessageHistoryVersion>;
+		readonly initialRevision: number;
+		readonly prefix: number;
+	};
 }
 
 export function isImmutableHistoryMessage(message: object): boolean {
@@ -179,8 +184,30 @@ function countUnownedRow(value: unknown): number {
 }
 
 /** Track structural edits at the array boundary, including writes made through ordinary Array APIs. */
-export function createVersionedMessageHistory(items: readonly AgentMessage[] = []): AgentMessage[] {
+export function createVersionedMessageHistory(
+	items: readonly AgentMessage[] = [],
+	predecessor?: { readonly version: MessageHistoryVersion; readonly prefix: number },
+): AgentMessage[] {
 	const rows = Array.from(items);
+	let resolvedPredecessor: HistoryRevision["predecessor"];
+	if (predecessor) {
+		const previousLength =
+			historyVersions.get(predecessor.version)?.length ??
+			projectedHistoryPrefixes.get(predecessor.version)?.length ??
+			0;
+		if (
+			!Number.isSafeInteger(predecessor.prefix) ||
+			predecessor.prefix < 0 ||
+			predecessor.prefix > Math.min(rows.length, previousLength)
+		) {
+			throw new RangeError("Invalid predecessor message history prefix");
+		}
+		resolvedPredecessor = {
+			version: new WeakRef(predecessor.version),
+			initialRevision: 0,
+			prefix: predecessor.prefix,
+		};
+	}
 	const history: HistoryRevision = {
 		revision: 0,
 		lastRewrite: 0,
@@ -189,6 +216,7 @@ export function createVersionedMessageHistory(items: readonly AgentMessage[] = [
 		firstUnownedRow: rows.findIndex((row) => countUnownedRow(row) !== 0),
 		ordinaryArray: true,
 		positions: new WeakMap(),
+		...(resolvedPredecessor ? { predecessor: resolvedPredecessor } : {}),
 	};
 	const dropPosition = (message: AgentMessage | undefined, index: number): void => {
 		if (message !== null && typeof message === "object") history.positions.get(message)?.delete(index);
@@ -492,14 +520,25 @@ export function unchangedMessagePrefix(previous: MessageHistoryVersion, current:
 	}
 	const before = historyVersions.get(previous);
 	const after = historyVersions.get(current);
-	if (!before || !after || before.history !== after.history || before.revision > after.revision) return 0;
-	let prefix = Math.min(before.length, after.length);
-	const { history } = after;
-	if (before.revision >= history.lastRewrite) return prefix;
-	if (before.revision < history.discardedThrough) return 0;
-	for (const [revision, index] of history.edits) {
-		if (revision > after.revision) break;
-		if (revision > before.revision) prefix = Math.min(prefix, index);
+	if (before && after && before.history === after.history) {
+		if (before.revision > after.revision) return 0;
+		let prefix = Math.min(before.length, after.length);
+		const { history } = after;
+		if (before.revision >= history.lastRewrite) return prefix;
+		if (before.revision < history.discardedThrough) return 0;
+		for (const [revision, index] of history.edits) {
+			if (revision > after.revision) break;
+			if (revision > before.revision) prefix = Math.min(prefix, index);
+		}
+		return prefix;
 	}
-	return prefix;
+	const predecessor = after?.history.predecessor;
+	if (after && predecessor && after.history.lastRewrite <= predecessor.initialRevision) {
+		const predVersion = predecessor.version.deref();
+		if (predVersion) {
+			const shared = unchangedMessagePrefix(previous, predVersion);
+			if (shared > 0) return Math.min(predecessor.prefix, shared, after.length);
+		}
+	}
+	return 0;
 }

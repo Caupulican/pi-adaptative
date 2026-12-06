@@ -17,10 +17,12 @@ import {
 	summarizerCanIngest,
 } from "../kernel/compaction/compaction.ts";
 import type { AgentLoopConfig, ResolvedProviderRequestAuth } from "../kernel/index.ts";
+import { sanitizeLegacyPathAliasLegends } from "../kernel/legacy-path-alias-legend.ts";
 import type { ProviderRequestSnapshotContext, StreamFn } from "../kernel/loop-config.ts";
 import { messageContentRevision, sameMessageContents } from "../kernel/message-revision.ts";
 import { convertToLlm } from "../kernel/messages.ts";
 import { toolActivationHistory } from "../kernel/provider-tool-projection.ts";
+import { parentInputMetadataOfMessage } from "../kernel/session/parent-input-ledger.ts";
 import type { AgentMessage, ThinkingLevel } from "../kernel/types.ts";
 
 /** Resolves final compaction lifecycle outcome, preferring an already-committed compaction entry on failure/cancel. */
@@ -172,6 +174,8 @@ export function sessionLaneSummarizerRequest(input: {
 	lastSent: LastSentRequest | undefined;
 	textToolCallProtocol: SimpleStreamOptions["textToolCallProtocol"];
 	sessionId: string;
+	hiddenParentDeliveryIds?: ReadonlySet<string>;
+	excludeToolActivation?: (message: AgentMessage) => boolean;
 }): StructuredCompactionRequest | undefined {
 	if (!sameCacheLane(input.compactionModel, input.sessionModel)) return undefined;
 	const materialize = (context: Context, activationHistory?: Iterable<ToolActivationEvidence>) =>
@@ -181,21 +185,33 @@ export function sessionLaneSummarizerRequest(input: {
 			input.compactionModel,
 			activationHistory,
 		).context;
+	const evidenceMessages =
+		input.hiddenParentDeliveryIds && input.hiddenParentDeliveryIds.size > 0
+			? input.liveMessages.filter(
+					(message) =>
+						message.role !== "custom" ||
+						!input.hiddenParentDeliveryIds!.has(parentInputMetadataOfMessage(message)?.deliveryId ?? ""),
+				)
+			: input.liveMessages;
 	// Retention may prune the call that activated a granted tool. Read it for disclosure only.
 	const context = materialize(
 		{
 			systemPrompt: input.systemPrompt,
-			messages: convertToLlm([...input.messagesToSummarize]),
+			messages: convertToLlm(sanitizeLegacyPathAliasLegends(input.messagesToSummarize, { evidenceMessages })),
 			tools: input.tools,
 		},
-		toolActivationHistory(input.liveMessages),
+		toolActivationHistory(input.liveMessages, input.excludeToolActivation),
 	);
 	const sentContext = extendSentContext(
 		input.lastSent,
 		input.compactionModel,
 		input.liveMessages,
 		context,
-		(newer) => materialize({ ...(input.lastSent?.context ?? {}), messages: convertToLlm([...newer]) }).messages,
+		(newer) =>
+			materialize({
+				...(input.lastSent?.context ?? {}),
+				messages: convertToLlm(sanitizeLegacyPathAliasLegends(newer, { evidenceMessages })),
+			}).messages,
 	);
 	return {
 		context,

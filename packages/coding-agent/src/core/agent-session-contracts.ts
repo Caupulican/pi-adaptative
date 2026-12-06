@@ -392,8 +392,12 @@ export interface PromptOptions {
 	 * with the reason); a hidden internal turn carries no input and reports none.
 	 */
 	preflightResult?: (success: boolean, ended?: OwnerInputEnd) => void;
-	/** Called once the submission has cleared preflight/preparation and is handing off to `agent.prompt()`. */
+	/** Called once the submission is handed off for delivery (agent.prompt(), an admitted live-consumer queue, a toolkit hit, or a handling extension). */
 	onDispatched?: () => void;
+	/** Called if this submission ends with an uncertain commit outcome (must not be re-drafted as unsent). */
+	onUncertain?: () => void;
+	/** Called once if this submission ends without delivery (withdrawn, held, cancelled, or refused). */
+	onEnded?: (ended: OwnerInputEnd) => void;
 	/** Withdraw an early-painted unpersisted user echo when submission unwinds before dispatch (Send Now). */
 	withdrawUndispatchedEcho?: boolean;
 	/** Permit idle goal continuation after this prompt settles. Defaults to true. */

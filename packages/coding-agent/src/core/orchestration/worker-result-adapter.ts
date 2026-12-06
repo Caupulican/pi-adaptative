@@ -10,6 +10,7 @@ import { utf8PrefixByBytes } from "../util/bounded-value.ts";
 import {
 	type ArtifactContract,
 	type EvidenceContract,
+	MAX_ORCHESTRATION_COLLECTION_LENGTH,
 	MAX_ORCHESTRATION_WORKER_RESULT_SUMMARY_BYTES,
 	ORCHESTRATION_SCHEMA_VERSION,
 	type WorkerBudgetRefusalContract,
@@ -294,6 +295,8 @@ export interface CreateWorkerResultContractInput {
 	verificationRequired?: boolean;
 	verificationCriterionIds?: readonly string[];
 	verificationSubject?: { taskId: string; attemptId: string };
+	reviewedSubjectFiles?: readonly string[];
+	reviewedSubjectTaskIds?: readonly string[];
 	reasonCode?: string;
 	/** The cost bound that refused the run's request, when one did: recorded on the result as its typed identity. */
 	budgetRefusal?: WorkerBudgetRefusalContract;
@@ -335,6 +338,61 @@ export function createWorkerResultContract(args: CreateWorkerResultContractInput
 		!claim.inconclusive?.length &&
 		claim.parentReviewRequired !== true &&
 		claim.hostVerdict?.verdict === "accepted";
+	const hostEvidence: EvidenceContract[] = [
+		...(claim.hostFindings ?? [])
+			.filter((finding) => finding.code === "mutation_uncertain")
+			.map((finding, index) => ({
+				evidenceId: `host-worker-uncertain-mutation-${index + 1}`,
+				kind: "observation" as const,
+				summary: finding.text,
+				artifactIds: [],
+				trusted: true,
+				createdAt,
+				metadata: { observation: WORKER_UNCERTAIN_MUTATION_OBSERVATION },
+			})),
+		...hostFileStateEvidence(changedFileObservations, createdAt),
+		...(args.outputArtifact
+			? [
+					{
+						evidenceId: "host-worker-terminal-output",
+						kind: "observation" as const,
+						summary: "Host persisted the complete terminal worker output.",
+						artifactIds: [args.outputArtifact.artifactId],
+						trusted: true,
+						createdAt,
+						metadata: { observation: "worker_terminal_output_persisted" },
+					},
+				]
+			: []),
+		...verificationEvidence(
+			claim,
+			summary,
+			args.accepted,
+			args.verificationCriterionIds ?? [],
+			createdAt,
+			args.verificationSubject,
+		),
+		...(args.reviewedSubjectFiles?.length || args.reviewedSubjectTaskIds?.length
+			? [
+					{
+						evidenceId: "review-subjects-snapshot",
+						kind: "review" as const,
+						summary: "Host snapshot of reviewed plan subjects and paths.",
+						artifactIds: [],
+						trusted: true,
+						createdAt,
+						metadata: {
+							subjectTaskIds: [...(args.reviewedSubjectTaskIds ?? [])],
+							reviewedFiles: [...(args.reviewedSubjectFiles ?? [])],
+						},
+					},
+				]
+			: []),
+	].slice(0, MAX_ORCHESTRATION_COLLECTION_LENGTH);
+	const boundedWorkerFindings = evidenceForClaim(claim, createdAt).slice(
+		0,
+		Math.max(0, MAX_ORCHESTRATION_COLLECTION_LENGTH - hostEvidence.length),
+	);
 	return {
 		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
 		resultId: `result-${args.handle.attemptId}-${args.handle.fencingToken}`,
@@ -347,42 +405,7 @@ export function createWorkerResultContract(args: CreateWorkerResultContractInput
 		reasonCode: args.reasonCode ?? `worker_${claim.status}`,
 		summary,
 		artifacts,
-		evidence: [
-			...evidenceForClaim(claim, createdAt),
-			...(claim.hostFindings ?? [])
-				.filter((finding) => finding.code === "mutation_uncertain")
-				.map((finding, index) => ({
-					evidenceId: `host-worker-uncertain-mutation-${index + 1}`,
-					kind: "observation" as const,
-					summary: finding.text,
-					artifactIds: [],
-					trusted: true,
-					createdAt,
-					metadata: { observation: WORKER_UNCERTAIN_MUTATION_OBSERVATION },
-				})),
-			...hostFileStateEvidence(changedFileObservations, createdAt),
-			...(args.outputArtifact
-				? [
-						{
-							evidenceId: "host-worker-terminal-output",
-							kind: "observation" as const,
-							summary: "Host persisted the complete terminal worker output.",
-							artifactIds: [args.outputArtifact.artifactId],
-							trusted: true,
-							createdAt,
-							metadata: { observation: "worker_terminal_output_persisted" },
-						},
-					]
-				: []),
-			...verificationEvidence(
-				claim,
-				summary,
-				args.accepted,
-				args.verificationCriterionIds ?? [],
-				createdAt,
-				args.verificationSubject,
-			),
-		],
+		evidence: [...hostEvidence, ...boundedWorkerFindings],
 		errors: blockers.map((message) => ({ code: "worker_blocker", message, retryable: false })),
 		...(args.verificationRequired
 			? { nextAction: "independent_verification_required" }

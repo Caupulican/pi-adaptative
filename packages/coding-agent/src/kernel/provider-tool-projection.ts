@@ -1,5 +1,6 @@
 import { isRecord, type Tool, type ToolActivationEvidence } from "@caupulican/pi-ai";
 import type { TSchema } from "typebox";
+import { PARENT_INPUT_WAKE_CUSTOM_TYPE, PROACTIVE_ANGLE_CUSTOM_TYPE } from "./session/parent-input-custom-types.ts";
 import type { AgentMessage } from "./types.ts";
 
 /**
@@ -21,13 +22,61 @@ export function checkpointToolNames(names: readonly unknown[]): string[] {
 	return [...unique];
 }
 
+const IN_WAKE_CUSTOM_TYPES = new Set([
+	PARENT_INPUT_WAKE_CUSTOM_TYPE,
+	"pi_tool_failure_ledger",
+	"context_visibility_projection",
+	"memory_context",
+	"task_steps_context",
+	"active_pipeline_context",
+	"parent-note-selection",
+	"reflection_turn_cue",
+]);
+
+function isInWakeCustomMessage(message: Extract<AgentMessage, { role: "custom" }>): boolean {
+	if (IN_WAKE_CUSTOM_TYPES.has(message.customType)) return true;
+	const { details } = message;
+	if (!isRecord(details)) return false;
+	if (
+		details.pointer === true ||
+		details.superseding === true ||
+		details.transientCleared === true ||
+		details.requestOnly === true
+	) {
+		return true;
+	}
+	return isRecord(details.record) && typeof details.record.v === "number" && typeof details.record.k === "string";
+}
+
 /** Keep activation in transcript order even when the provider history is a pruned projection. */
-export function* toolActivationHistory(messages: readonly AgentMessage[]): Iterable<ToolActivationEvidence> {
+export function* toolActivationHistory(
+	messages: readonly AgentMessage[],
+	excludeMessage?: (message: AgentMessage) => boolean,
+): Iterable<ToolActivationEvidence> {
+	let inProactiveAngleWake = false;
 	for (const message of messages) {
-		if (message.role === "assistant" || message.role === "toolResult") yield message;
-		else if (message.role === "compactionSummary" && isRecord(message.details)) {
-			const names = message.details.activatedTools;
-			if (Array.isArray(names)) yield* checkpointToolNames(names);
+		if (excludeMessage) {
+			if ((message.role === "assistant" || message.role === "toolResult") && !excludeMessage(message)) {
+				yield message;
+			} else if (message.role === "compactionSummary" && isRecord(message.details)) {
+				const names = message.details.activatedTools;
+				if (Array.isArray(names)) yield* checkpointToolNames(names);
+			}
+			continue;
+		}
+		if (message.role === "custom") {
+			if (message.customType === PROACTIVE_ANGLE_CUSTOM_TYPE) inProactiveAngleWake = true;
+			else if (!isInWakeCustomMessage(message)) inProactiveAngleWake = false;
+		} else if (message.role === "user") {
+			inProactiveAngleWake = false;
+		} else if (message.role === "assistant" || message.role === "toolResult") {
+			if (!inProactiveAngleWake) yield message;
+		} else if (message.role === "compactionSummary") {
+			inProactiveAngleWake = false;
+			if (isRecord(message.details)) {
+				const names = message.details.activatedTools;
+				if (Array.isArray(names)) yield* checkpointToolNames(names);
+			}
 		}
 	}
 }

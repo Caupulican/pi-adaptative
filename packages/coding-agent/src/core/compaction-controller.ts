@@ -819,6 +819,8 @@ export class CompactionController {
 		summaryBudgetScale = 1,
 		usageComponents = this.activeCompactionLifecycle?.usageComponents,
 	): CompactionExecutionOptions {
+		const sm = this.deps.sessionManager;
+		const angleIds = sm.getProactiveAngleWakeEntryIds();
 		const structuredRequest = sessionLaneSummarizerRequest({
 			compactionModel,
 			sessionModel,
@@ -829,7 +831,9 @@ export class CompactionController {
 			liveMessages: this.deps.agent.state.messages,
 			lastSent: this.summarizerReadsSentPrefix() ? this.deps.getLastSentRequest?.() : undefined,
 			textToolCallProtocol: this.deps.agent.textToolCallProtocol,
-			sessionId: this.deps.sessionManager.getSessionId(),
+			sessionId: sm.getSessionId(),
+			hiddenParentDeliveryIds: sm.getParentCompactionInputs().hiddenDeliveryIds,
+			...(angleIds.size > 0 ? { excludeToolActivation: (m) => angleIds.has(sm.getMessageEntryId(m) ?? "") } : {}),
 		});
 		const origin = this.deps.captureUsageOrigin?.();
 		return {
@@ -844,12 +848,7 @@ export class CompactionController {
 		};
 	}
 
-	/**
-	 * Open the durable compaction transaction only after deterministic preparation has produced its cut.
-	 * The caller must invoke this before extension or provider work begins. A failed append deliberately
-	 * leaves no active lifecycle, so the caller fails closed before starting summarization.
-	 */
-	/** The summarizer reads the packed projection, never stale host records in full. */
+	/** Open durable compaction only after preparation; summarizer reads packed projection, never full stale host records. */
 	private prepareCompactionWithPackedHostRecords(
 		...[branch, settings, options]: Parameters<typeof prepareCompaction>
 	): ReturnType<typeof prepareCompaction> {
@@ -2722,6 +2721,7 @@ export class CompactionController {
 			this.deps.sessionManager.getBranch(),
 			{ ...applied, scopeStartEntryId },
 			{ model: sessionModel, tools: this.deps.agent.state.tools },
+			this.deps.sessionManager.getSessionId(),
 		);
 		const sessionFile = this.deps.sessionManager.getSessionFile();
 		if (applied.retention?.mode === "original-user" && sessionFile) {

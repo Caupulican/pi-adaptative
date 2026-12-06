@@ -8,10 +8,9 @@
  * Extracted verbatim from agent-session.ts (god-file decomposition). Owns the latest
  * audit/policy/correlation/enforcement/gc reports, the {@link BrainCurator} sidecar and its last
  * skip reasons, and the lazily-built tool-artifact store. Everything else it needs — the turn
- * index, the session log reader, the settings manager, the model registry, agent/workspace dirs, the active tool
- * names, the disposed flag, the isolated-completion primitive, spawned-usage accounting, and the
- * live {@link MemoryManager} — is reached through narrow deps accessors rather than the whole
- * AgentSession.
+ * index, the session log reader, settings manager, model registry, agent/workspace dirs, active tool
+ * names, disposed flag, isolated-completion primitive, spawned-usage accounting, and live {@link MemoryManager}
+ * are reached through narrow deps accessors rather than the whole AgentSession.
  *
  * Provider-request planning boundary (deliberate): the per-turn stages ({@link estimateCurrentContextTokens},
  * {@link runContextAudit}, {@link runPromptPolicyPlanning}, {@link applyContextGc},
@@ -201,16 +200,12 @@ function estimateContextTokensMemoized(
 	let result: ContextTokenEstimate;
 	if (!usageInfo) {
 		let estimated = 0;
-		for (const message of messages) {
-			estimated += tokensFor(message);
-		}
+		for (const message of messages) estimated += tokensFor(message);
 		result = { tokens: estimated, usageTokens: 0, trailingTokens: estimated, lastUsageIndex: null };
 	} else {
 		const usageTokens = calculateContextTokens(usageInfo.usage);
 		let trailingTokens = 0;
-		for (let index = usageInfo.index + 1; index < messages.length; index++) {
-			trailingTokens += tokensFor(messages[index]);
-		}
+		for (let i = usageInfo.index + 1; i < messages.length; i++) trailingTokens += tokensFor(messages[i]);
 		result = { tokens: usageTokens + trailingTokens, usageTokens, trailingTokens, lastUsageIndex: usageInfo.index };
 	}
 	return result;
@@ -404,26 +399,30 @@ export class ContextPipeline {
 		return getContextStoreDir(this._contextStoreRoot(), "index", this.deps.getSessionManager().getSessionId());
 	}
 
-	applyPathAliases(messages: AgentMessage[]): PathAliasSyncResult {
+	applyPathAliases(messages: AgentMessage[], conversationKey = "foreground"): PathAliasSyncResult {
 		// A disposed owner or an unaliased tier never acquires alias storage.
 		const isActive = () => !this.deps.isDisposed() && this.deps.isPathAliasingEnabled?.() !== false;
-		if (!isActive()) return { messages };
 		this._pathAliasRuntime ??= new PathAliasRuntime(
 			() => this.deps.getCwd(),
 			() => join(this._indexDir(), "runtime.sqlite"),
 			() => this.deps.getTurnIndex(),
 			{ isActive },
 		);
-		return this._pathAliasRuntime.sync(messages, true);
+		return isActive()
+			? this._pathAliasRuntime.sync(messages, true, { conversationKey })
+			: this._pathAliasRuntime.syncInactive(messages, conversationKey);
 	}
 
-	peekPathAliasTable(): PathAliasTable {
-		return (
-			this._pathAliasRuntime?.peekTable() ?? {
-				cwd: this.deps.getCwd(),
-				entries: [],
-			}
-		);
+	peekPathAliasTable(conversationKey = "foreground"): PathAliasTable {
+		return this._pathAliasRuntime?.peekTable(conversationKey) ?? { cwd: this.deps.getCwd(), entries: [] };
+	}
+
+	peekDisplayPathAliasTable(): PathAliasTable {
+		return this._pathAliasRuntime?.peekDisplayTable() ?? { cwd: this.deps.getCwd(), entries: [] };
+	}
+
+	evictPathAliasConversation(conversationKey: string): void {
+		this._pathAliasRuntime?.evictConversation(conversationKey);
 	}
 
 	/**
@@ -523,10 +522,7 @@ export class ContextPipeline {
 	}
 
 	private _buildContextAuditOptions(): ContextAuditOptions {
-		return {
-			turnIndex: this.deps.getTurnIndex(),
-			artifactStore: this._toolArtifactStore,
-		};
+		return { turnIndex: this.deps.getTurnIndex(), artifactStore: this._toolArtifactStore };
 	}
 
 	private _buildContextProjectionOptions(): ContextProjectionOptions {
@@ -563,15 +559,11 @@ export class ContextPipeline {
 			},
 			conversation: `worker:${agentId}`,
 		};
-		let policyLane = this._workerContextPolicyLanes.get(agentId);
-		if (!policyLane) {
-			policyLane = {
-				auditHistory: new ContextAuditHistory(),
-				previews: new AcceptedPromptPreviews(),
-			};
-			if (!this.deps.isDisposed()) this._workerContextPolicyLanes.set(agentId, policyLane);
+		let contextPolicy = this._workerContextPolicyLanes.get(agentId);
+		if (!contextPolicy) {
+			contextPolicy = { auditHistory: new ContextAuditHistory(), previews: new AcceptedPromptPreviews() };
+			if (!this.deps.isDisposed()) this._workerContextPolicyLanes.set(agentId, contextPolicy);
 		}
-		const contextPolicy = policyLane;
 		const canRetrieve = toolNames.includes("artifact_retrieve");
 		return new ProviderRequestContextController({
 			runContextAudit: (history, transients) => this.runContextAudit(history, transients, contextPolicy),
@@ -579,13 +571,10 @@ export class ContextPipeline {
 			previewContextProjection: (history) => this.previewContextProjection(history, contextPolicy),
 			commitContextProjection: (projection) => this.commitContextProjection(projection, contextPolicy),
 			runPromptEnforcement: (history, report, context) =>
-				this.runPromptEnforcement(history, report, contextPolicy, {
-					...context,
-					canRetrieve: () => canRetrieve,
-				}),
+				this.runPromptEnforcement(history, report, contextPolicy, { ...context, canRetrieve: () => canRetrieve }),
 			applyContextGc: (history, writePayloads, frozenBelow) =>
 				this.applyContextGc(history, writePayloads, frozenBelow, lane),
-			applyPathAliases: (history) => this.applyPathAliases(history),
+			applyPathAliases: (history) => this.applyPathAliases(history, lane.conversation),
 			skillDiscovery: input.skillDiscovery,
 			getEdgeGrants,
 		}).plan(messages, sentPrefixCount, signal, wire, lane.custody.lane);
@@ -593,24 +582,22 @@ export class ContextPipeline {
 
 	/** The session is disposed: no worker conversation plans again, so their context-policy lanes go. */
 	clearWorkerContextPolicyLanes(): void {
+		for (const agentId of this._workerContextPolicyLanes.keys()) {
+			this._pathAliasRuntime?.evictConversation(`worker:${agentId}`);
+		}
 		this._workerContextPolicyLanes.clear();
 	}
 
 	/** Build a speculative provider-request projection. Publishing is a separate accepted-plan step. */
 	previewContextProjection(messages: readonly AgentMessage[], lane?: ContextPolicyLane): ContextProjection {
-		if (lane) {
-			return buildContextProjection(messages, { turnIndex: this.deps.getTurnIndex() });
-		}
+		if (lane) return buildContextProjection(messages, { turnIndex: this.deps.getTurnIndex() });
 		return buildContextProjection(messages, this._buildContextProjectionOptions());
 	}
 
 	/** Publish only the projection belonging to a provider plan that passed its currency gate. */
 	commitContextProjection(projection: ContextProjection, lane?: ContextPolicyLane): void {
-		if (lane) {
-			this._projectionStateForLane(lane).latest = projection;
-			return;
-		}
-		this._latestContextProjection = projection;
+		if (lane) this._projectionStateForLane(lane).latest = projection;
+		else this._latestContextProjection = projection;
 	}
 
 	/** Latest accepted root projection, or a pure full-scan preview for explicit messages. */

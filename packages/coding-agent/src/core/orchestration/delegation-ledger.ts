@@ -23,6 +23,7 @@ import type {
 	HarnessCapability,
 	ManagedLanePlacement,
 	OrchestrationDispatchRequest,
+	ReviewScopeSnapshot,
 	RiskBudget,
 	WorkerExecutionContract,
 	WorkerModelRouteSource,
@@ -125,6 +126,8 @@ export interface PrepareDelegationInput {
 	attemptOfTaskId?: string;
 	taskContext?: WorkerDelegationTaskContext;
 	birthContextForkReference?: WorkerContextForkReference;
+	/** Frozen host-captured review scope persisted at admission for verify runs. */
+	reviewScope?: ReviewScopeSnapshot;
 	/** Provenance of the admitted model; recorded on the dispatch, never compared as identity. */
 	modelRouteSource?: WorkerModelRouteSource;
 	modelPinSource?: string;
@@ -240,6 +243,7 @@ type NormalizedDelegationInput = {
 		| "birthContextForkReference"
 		| "modelRouteSource"
 		| "modelPinSource"
+		| "reviewScope"
 		| "senderAgentId"
 		| "knowledgeReferences"
 		| "subscriptions"
@@ -400,6 +404,7 @@ export class DelegationOrchestrationLedger {
 				...(input.birthContextForkReference ? { birthContextForkReference: input.birthContextForkReference } : {}),
 				...(input.modelRouteSource ? { modelRouteSource: input.modelRouteSource } : {}),
 				...(input.modelPinSource ? { modelPinSource: input.modelPinSource } : {}),
+				...(input.reviewScope ? { reviewScope: input.reviewScope } : {}),
 			},
 		}).attempt;
 	}
@@ -440,6 +445,7 @@ export class DelegationOrchestrationLedger {
 			...(input.brief ? { brief: input.brief } : {}),
 			...(input.birthContextForkReference ? { birthContextForkReference: input.birthContextForkReference } : {}),
 			...(input.modelRouteSource ? { modelRouteSource: input.modelRouteSource } : {}),
+			...(source.dispatch.reviewScope ? { reviewScope: source.dispatch.reviewScope } : {}),
 		});
 	}
 

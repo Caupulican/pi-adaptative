@@ -14,6 +14,7 @@
 import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
+import type { PersistedParentInput } from "../kernel/session/parent-input-ledger.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { orchestrationEventStoreDir } from "./agent-paths.ts";
 import type {
@@ -158,6 +159,7 @@ import { PlanExecutor } from "./plan/plan-executor.ts";
 import type { PlanExecutorPort } from "./plan/plan-executor-port.ts";
 import { ActAheadController } from "./proactivity/act-ahead-controller.ts";
 import type { CiFailureEvidenceReader } from "./proactivity/act-ahead-record.ts";
+import { collectInFlightWorkSnapshot } from "./proactivity/active-work-proactivity.ts";
 import {
 	type ParentWakeDelivery,
 	ProactivityController,
@@ -414,6 +416,13 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 				...deps,
 				timers: deps.getTimers().port("proactivity"),
 				getSystemOneEngine: () => deps.systemOne.recordingSemanticEngine(),
+				getInFlightWorkSnapshot: () =>
+					collectInFlightWorkSnapshot(
+						this.getLaneRecords(),
+						this.getTaskRuntimeSnapshot(),
+						deps.listBackgroundToolTasks?.(),
+						deps.getSessionId(),
+					),
 			},
 			this._laneModels,
 		);
@@ -1054,14 +1063,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		this._goalAutoContinue.reconcileToolAvailability(resumeGoalToolAvailable);
 	}
 
-	/**
-	 * Single-flight entry point for EVERY goal-continuation loop invocation — idle autosteer ({@link
-	 * _runScheduledGoalAutoContinue}) AND the manual `/goal start` / `/goal-continue` commands (reached through
-	 * `AgentSession.continueGoalLoop`). Both paths ultimately submit continuation prompts through the session's single
-	 * `prompt()` path, so two loops racing throws "Agent is already processing" from whichever submits second.
-	 * `_isGoalAutoContinuing` is the ONE owner of that mutex; `deps.continueGoalLoop` (the raw {@link
-	 * GoalLoopController} loop) must never be called directly outside this method, or the guard is bypassed.
-	 */
+	/** Single-flight mutex (`_isGoalAutoContinuing`) across idle autosteer and manual `/goal` continuation. */
 	async continueGoalLoopExclusive(options: GoalContinuationLoopOptions): Promise<GoalContinuationLoopResult> {
 		return this._goalAutoContinue.continueExclusive(options);
 	}
@@ -1072,10 +1074,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		this._retention?.clearTimer();
 	}
 
-	/**
-	 * True while EITHER idle lane has a continuation armed or running. The session's settled check
-	 * consults this so a debounce timer armed moments earlier suppresses the notification.
-	 */
+	/** True while either idle lane has a continuation armed or running (used by settled check to suppress idle notice). */
 	hasPendingIdleContinuation(): boolean {
 		return this._goalAutoContinue.hasPendingContinuation() || this._research.hasPendingContinuation();
 	}
@@ -1110,6 +1109,10 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 
 	getLastProactivitySkipReason(): string | undefined {
 		return this._proactivity.getLastSkipReason();
+	}
+
+	shouldSkipPendingTurnInput(input: PersistedParentInput): boolean {
+		return this._proactivity.shouldSkipPendingTurnInput(input);
 	}
 
 	/** The proactive topics the owner's replies set aside, each with when it ends; read-only. */
@@ -1300,10 +1303,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	}
 
 	retireWorkerAgent(...args: Parameters<WorkerAgentControlPort["retireWorkerAgent"]>) {
-		const retired = this._agentControl().retireWorkerAgent(...args);
-		// The retirement is the event that frees the worker's worktree lane, when it had one.
-		if (!retired.replayed) this._getWorkerController().releaseRetiredAgentLane(args[0]);
-		return retired;
+		return this._agentControl().retireWorkerAgent(...args);
 	}
 
 	resolveWorkerAgentLane(agentId: string, scope?: WorkerAgentControlScope): WorkerAgentLaneResolution | undefined {
@@ -1972,10 +1972,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		for (const agent of live) this.retireWorkerAgent(agent.agentId, undefined);
 	}
 
-	/**
-	 * The delegation limits a standing leader's runtime is granted: its children are its owned bots, nested up to
-	 * `leaders.maxDepth` levels, and the host ceilings still apply where the runtime is started.
-	 */
+	/** Delegation limits granted to a standing leader's runtime (children are owned bots up to maxDepth). */
 	private leaderDelegationLimits(): OrchestrationDelegationLimits {
 		const maxDepth = this.deps.getSettingsManager().getLeaderSettings().maxDepth;
 		return {
@@ -1985,10 +1982,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		};
 	}
 
-	/**
-	 * The Leaders rows of the Orchestration panel. Served until an orchestration commit or a bot-store change drops them;
-	 * reading the rows never builds the worker runtime.
-	 */
+	/** Leaders panel rows, cached across orchestration commits and bot-store changes without building worker runtime. */
 	listLeaderRows(): LeaderRow[] {
 		this._leaderRows ??= leaderRows(this.leaderDelegations(), (alias) => {
 			const bot = this.getBotTeamStore().getBot(alias);

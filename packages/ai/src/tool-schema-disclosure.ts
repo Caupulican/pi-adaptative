@@ -484,10 +484,10 @@ function sameTools(left: readonly Tool[], right: readonly Tool[]): boolean {
  * - each search result is answered with the full schemas of what it loaded, resolved against the plan's deferred set;
  * - a deferred tool a search loaded, the history already called, or `options.forcedToolName` names is appended after
  *   the resident tools in first-activation order, so activation extends the tool list and never reorders it;
- * - the history activation reads is `options.activationHistory` when given (the conversation's whole transcript), then
- *   the request's own messages: a bounded projection of the transcript (a folded or packed context view) no longer
- *   carries the search or call that activated a tool, while the conversation still shows the model it used that tool,
- *   so activation read from the projection alone would drop a tool the model goes on to call;
+ * - when `options.activationHistory` is provided, activation reads `options.activationHistory` (and
+ *   `options.forcedToolName`) while `context.messages` is scanned only for search-result text rendering; activation falls
+ *   back to scanning `context.messages` only when `options.activationHistory` is omitted (so a bounded projection of the
+ *   transcript can supply the full durable `activationHistory` without letting refused/excluded proposals leak through);
  * - with `options.appendActivated` false (a text tool protocol, whose primer sits in the system prompt) activated tools
  *   are not appended: the search result already carries their schemas, and the reply parser accepts every granted tool.
  * A list with nothing to defer is sent eager without the search tool; a native or already disclosed list is unchanged.
@@ -544,11 +544,12 @@ export function discloseToolSchemas(
 	}
 	const rewrite = (index: number): void => {
 		const message = context.messages[index]!;
-		const matches = closing
-			? message.role === "toolResult"
-				? searchResultTools(plan, message)
-				: undefined
-			: activateFrom(plan, message, activate);
+		const matches =
+			closing || options.activationHistory !== undefined
+				? message.role === "toolResult"
+					? searchResultTools(plan, message)
+					: undefined
+				: activateFrom(plan, message, activate);
 		if (matches === undefined || message.role !== "toolResult") return;
 		const cached = rewrittenSearchResults.get(message);
 		const rewritten: ToolResultMessage =

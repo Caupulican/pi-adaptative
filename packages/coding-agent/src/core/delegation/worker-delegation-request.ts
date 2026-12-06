@@ -343,7 +343,13 @@ export interface WorkerDelegationRequest {
 	 * Host-only: the review run's anchor, the first worker result a plan verify step checks. The review's prompt, claim and trusted
 	 * evidence name it; the run reconciles nothing. Never model-settable.
 	 */
-	reviewOf?: { readonly taskId: string; readonly attemptId: string };
+	reviewOf?: {
+		readonly taskId: string;
+		readonly attemptId: string;
+		readonly reviewedFiles?: readonly string[];
+		readonly reviewedSubjectTaskIds?: readonly string[];
+		readonly subjectModels?: ReadonlyArray<{ readonly provider: string; readonly modelId: string }>;
+	};
 	/** Host-only: the plan step this request runs (set from its fleet dispatch). Never model-settable. */
 	planStep?: { readonly planId: string; readonly nodeId: string };
 	/**

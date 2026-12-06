@@ -65,7 +65,13 @@ const model: Model<Api> = {
 };
 
 function aliasLegend(entries: readonly PathAliasLegendEntry[], frame: boolean) {
-	const record = { v: 1 as const, k: "path_alias_legend" as const, entries, ...(frame ? {} : { paused: false }) };
+	const record = {
+		v: 1 as const,
+		k: "path_alias_legend" as const,
+		excludesLocalShell: true as const,
+		entries,
+		...(frame ? {} : { paused: false }),
+	};
 	return createCustomMessage(
 		record.k,
 		frame ? renderPathAliasLegendFrame(entries) : renderPathAliasLegend(record),

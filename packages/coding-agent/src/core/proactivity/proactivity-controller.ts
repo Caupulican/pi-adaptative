@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
-import type { ParentInputMode } from "../../kernel/session/parent-input-ledger.ts";
+import type { ParentInputMode, PersistedParentInput } from "../../kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentSessionEvent, IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session.ts";
@@ -28,7 +28,12 @@ import { getActiveSessionBranchEntries } from "../session-snapshot.ts";
 import type { SessionCapabilities } from "../session-standing.ts";
 import type { ResolvedProactivityFeedbackSettings, ResolvedProactivitySettings } from "../settings/settings-schema.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
-import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
+import type { TimerPort } from "../util/timer-port.ts";
+import {
+	type ActiveInFlightWorkSnapshot,
+	ActiveWorkProactivityController,
+	ForegroundIdleScheduler,
+} from "./active-work-proactivity.ts";
 import {
 	decideNoteFeedback,
 	foldFeedback,
@@ -194,6 +199,11 @@ export interface ProactivityControllerDeps extends ProactivityInvestigationHost 
 	timers?: TimerPort;
 	/** The session's harness notices: a gate the owner can act on is told once, a started review clears it. */
 	observeHarnessNotice?(kind: HarnessNoticeKind, read: () => HarnessNoticeObservation | undefined): void;
+	/** Snapshot of active background workers/tools and pending handoffs for empirical active-work nudges. */
+	getInFlightWorkSnapshot?(): ActiveInFlightWorkSnapshot;
+	hasPendingOwnerInput?(): boolean;
+	isToolReadOnly?(toolName: string): boolean | undefined;
+	isToolBuiltin?(toolName: string): boolean;
 }
 
 /** The active goal and what is still open on it, bounded: the host's own record of work the owner asked for. */
@@ -230,23 +240,33 @@ function reviewSubject(
  * the host admits reads and validates their evidence before any note reaches the owner.
  */
 export class ProactivityController {
-	private _timer: unknown;
 	private _isRunning = false;
 	private _aborted = false;
 	private _lastSkipReason: string | undefined;
 	private _daily: ProactivityDailyState = {};
-	private _unsubscribeActivity: (() => void) | undefined;
 	private readonly abortController = new AbortController();
 	private readonly deps: ProactivityControllerDeps;
 	private readonly models: LaneModelResolver;
+	private readonly _idleScheduler: ForegroundIdleScheduler;
+	private readonly _activeWork: ActiveWorkProactivityController;
 
 	constructor(deps: ProactivityControllerDeps, models: LaneModelResolver) {
 		this.deps = deps;
 		this.models = models;
+		this._idleScheduler = new ForegroundIdleScheduler(deps);
+		this._activeWork = new ActiveWorkProactivityController(deps);
 	}
 
 	getLastSkipReason(): string | undefined {
 		return this._lastSkipReason;
+	}
+
+	getActiveWorkSkipReason(): string | undefined {
+		return this._activeWork.getLastSkipReason();
+	}
+
+	shouldSkipPendingTurnInput(input: PersistedParentInput): boolean {
+		return this._activeWork.shouldSkipPendingTurnInput(input);
 	}
 
 	getDailyState(): ProactivityDailyState {
@@ -254,46 +274,32 @@ export class ProactivityController {
 	}
 
 	abort(): void {
+		this._activeWork.abort();
 		if (this._aborted) return;
 		this._aborted = true;
-		this._unsubscribeActivity?.();
-		this._unsubscribeActivity = undefined;
-		this.clearTimer();
+		this._idleScheduler.dispose();
 		this.abortController.abort();
 	}
 
 	clearTimer(): void {
-		if (this._timer === undefined) return;
-		(this.deps.timers ?? SYSTEM_TIMER_PORT).clearTimeout(this._timer);
-		this._timer = undefined;
+		this._activeWork.clearTimer();
+		this._idleScheduler.clear();
 	}
 
 	/** Arms the review when every gate holds; otherwise records the first gate that did not and arms nothing. */
 	scheduleFromIdle(): void {
+		this._activeWork.scheduleFromIdle();
 		if (this._isRunning || this._aborted || this.deps.isDisposed() || !this.deps.standing.runsProactiveReview) return;
-		// The prompt tail can schedule while its outer submission still owns the foreground.
-		// Subscribe lazily: the composition root constructs lanes before the foreground owner.
-		this._unsubscribeActivity ??= this.deps.subscribeForegroundActivity(() => {
-			if (this.deps.isForegroundBusy()) this.clearTimer();
-			else if (this._timer === undefined) this.scheduleFromIdle();
-		});
+		this._idleScheduler.subscribe(() => this.scheduleFromIdle());
 		const reason = this.gate();
 		this._lastSkipReason = reason;
 		if (reason !== undefined) {
-			this.clearTimer();
+			this._idleScheduler.clear();
 			this.noticeSkip(reason, this.deps.getSettingsManager().getProactivitySettings());
 			return;
 		}
 		const settings = this.deps.getSettingsManager().getProactivitySettings();
-		const timers = this.deps.timers ?? SYSTEM_TIMER_PORT;
-		const timer = timers.setTimeout(() => {
-			if (this._timer !== timer) return;
-			this._timer = undefined;
-			void this.runScheduled();
-		}, settings.idleDelayMs);
-		const previous = this._timer;
-		this._timer = timer;
-		if (previous !== undefined) timers.clearTimeout(previous);
+		this._idleScheduler.arm(settings.idleDelayMs, () => this.runScheduled());
 	}
 
 	private gate(): string | undefined {
@@ -560,8 +566,8 @@ export class ProactivityController {
 				maxTokens: capability.laneMaxOutputTokens,
 				tools: [
 					...reviewInvestigation.tools,
-					createRaiseNoteTool(capture, settings.maxNotesPerRun, (ids) =>
-						reviewInvestigation.validateEvidenceForNote(ids),
+					createRaiseNoteTool(capture, settings.maxNotesPerRun, (ids, kind) =>
+						reviewInvestigation.validateEvidenceForNote(ids, kind),
 					),
 				],
 				maxTurns: 2,

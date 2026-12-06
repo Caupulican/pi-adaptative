@@ -48,12 +48,47 @@ import {
 	sanitizeNumberSetting,
 } from "./settings-rules.ts";
 import type {
+	ActiveWorkProactivitySettings,
+	ResolvedActiveWorkProactivitySettings,
 	ResolvedProactivitySettings,
 	ResolvedResearchLaneSettings,
 	ResolvedRoutineAwaySettings,
 	RoutinesSettings,
 	Settings,
 } from "./settings-schema.ts";
+
+const DEFAULT_ACTIVE_WORK_IDLE_DELAY_MS = 8_000;
+const MIN_ACTIVE_WORK_IDLE_DELAY_MS = 1_000;
+const MAX_ACTIVE_WORK_IDLE_DELAY_MS = 120_000;
+const DEFAULT_ACTIVE_WORK_MAX_ANGLES_PER_EPOCH = 2;
+const DEFAULT_ACTIVE_WORK_MAX_ANGLES_PER_SESSION = 8;
+
+/** Bounds for empirical active-work angle nudges while background workers or tools execute. */
+export function resolveActiveWorkProactivitySettings(
+	configured?: ActiveWorkProactivitySettings,
+): ResolvedActiveWorkProactivitySettings {
+	return {
+		enabled: typeof configured?.enabled === "boolean" ? configured.enabled : true,
+		idleDelayMs: sanitizeIntegerSetting(
+			configured?.idleDelayMs,
+			DEFAULT_ACTIVE_WORK_IDLE_DELAY_MS,
+			MIN_ACTIVE_WORK_IDLE_DELAY_MS,
+			MAX_ACTIVE_WORK_IDLE_DELAY_MS,
+		),
+		maxAnglesPerWorkEpoch: sanitizeIntegerSetting(
+			configured?.maxAnglesPerWorkEpoch,
+			DEFAULT_ACTIVE_WORK_MAX_ANGLES_PER_EPOCH,
+			0,
+			3,
+		),
+		maxAnglesPerSession: sanitizeIntegerSetting(
+			configured?.maxAnglesPerSession,
+			DEFAULT_ACTIVE_WORK_MAX_ANGLES_PER_SESSION,
+			0,
+			24,
+		),
+	};
+}
 
 /** Proactivity bounds: idle delay, owner turns between runs, run and spend caps, delivery and preferences. */
 export function resolveProactivitySettings(settings: Pick<Settings, "proactivity">): ResolvedProactivitySettings {
@@ -106,6 +141,7 @@ export function resolveProactivitySettings(settings: Pick<Settings, "proactivity
 				? configured.preferences.trim().slice(0, MAX_PROACTIVITY_PREFERENCES_CHARS)
 				: "",
 		ciEvents: typeof configured.ciEvents === "boolean" ? configured.ciEvents : true,
+		activeWork: resolveActiveWorkProactivitySettings(configured.activeWork),
 	};
 	if (typeof configured.model === "string" && configured.model.trim().length > 0) {
 		resolved.model = configured.model;

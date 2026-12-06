@@ -965,7 +965,7 @@ export class InteractiveMode {
 
 		let readinessChecked = false;
 		while (true) {
-			const userInput = await this.getUserInput();
+			const { text, images, pasted } = await this.getUserInput();
 			this.activityLane?.start({
 				id: "runtime:turn",
 				kind: "runtime",
@@ -973,7 +973,7 @@ export class InteractiveMode {
 			});
 			this.ui.requestRender();
 			try {
-				await this.session.prompt(userInput.text, { images: userInput.images, pasted: userInput.pasted });
+				await this.session.prompt(text, { streamingBehavior: "steer", images, pasted });
 			} catch (error: unknown) {
 				this.showError(error instanceof Error ? error.message : notices.unknownErrorOccurred);
 			} finally {

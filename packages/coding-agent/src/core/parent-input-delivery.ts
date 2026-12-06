@@ -1,4 +1,4 @@
-import type { Agent, CustomMessage } from "../kernel/index.ts";
+import type { Agent, AgentMessage, CustomMessage } from "../kernel/index.ts";
 import {
 	type ParentInputAppendReceipt,
 	type ParentInputMode,
@@ -11,6 +11,7 @@ import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./
 import type { GoalSessionController } from "./goals/goal-session-controller.ts";
 import { type WorkerReceiptOrigin, workerReceiptOriginFromValue } from "./orchestration/worker-receipt-origin.ts";
 import { ParentInputSteerController, type ParentInputSteerDeps } from "./parent-input-steer.ts";
+import { batchCarriesProactiveAngle } from "./proactivity/active-work-proactivity.ts";
 import type { RuntimeWorkLease } from "./runtime-generation-admission.ts";
 import { boundedRedactedDiagnosticText } from "./security/secret-text.ts";
 import { isSessionAppendAnchorCurrent } from "./session-snapshot.ts";
@@ -61,7 +62,7 @@ export interface ParentInputReceipt {
 
 export interface ParentInputDeliveryDeps {
 	getSessionManager(): SessionManager;
-	getAgent(): Pick<Agent, "state" | "resetSanitizerPrefixHorizon">;
+	getAgent(): Pick<Agent, "state" | "resetSanitizerPrefixHorizon"> & Partial<Pick<Agent, "appendMessage">>;
 	/** Existing lifecycle repair resolves interrupted provider/tool outcomes before continuation. */
 	prepareHistory(lease: ForegroundSubmissionLease): void | Promise<void>;
 	warn(message: string): void;
@@ -70,6 +71,48 @@ export interface ParentInputDeliveryDeps {
 	/** Queues a message for the running turn's next model step; absent, a steered input starts a turn like `turn`. */
 	steer?: ParentInputSteerDeps["steer"];
 	commitRoutedMessages?(): void;
+	shouldSkipPendingTurnInput?(input: PersistedParentInput): boolean;
+	withWakeExecutionPolicy?<T>(inputs: readonly PersistedParentInput[], run: () => Promise<T>): Promise<T>;
+}
+
+/**
+ * Refresh `agent.state.messages` from `manager.buildSessionContext().messages` without resetting
+ * sanitizer/cache prefix state when every existing prefix entry keeps the same durable entry ID.
+ */
+export function syncSessionMessagesPreservingPrefix(
+	agent: {
+		state: { messages: AgentMessage[] };
+		resetSanitizerPrefixHorizon(): void;
+		appendMessage?(message: AgentMessage): void;
+	},
+	manager: Pick<SessionManager, "buildSessionContext" | "getMessageEntryId">,
+): void {
+	const previous = agent.state.messages;
+	const next = manager.buildSessionContext().messages;
+	let isStrictAppend = previous.length <= next.length;
+	if (isStrictAppend) {
+		for (let i = 0; i < previous.length; i += 1) {
+			const prevId = manager.getMessageEntryId(previous[i]!);
+			const nextId = manager.getMessageEntryId(next[i]!);
+			if (!prevId || prevId !== nextId) {
+				isStrictAppend = false;
+				break;
+			}
+		}
+	}
+	if (isStrictAppend) {
+		if (previous.length === next.length) return;
+		if (typeof agent.appendMessage === "function") {
+			for (let i = previous.length; i < next.length; i += 1) {
+				agent.appendMessage(next[i]!);
+			}
+			return;
+		}
+		agent.state.messages = [...previous, ...next.slice(previous.length)];
+		return;
+	}
+	agent.state.messages = next;
+	agent.resetSanitizerPrefixHorizon();
 }
 
 /** One canonical input, followed by a recoverable wake; never a second append to retry inference. */
@@ -222,9 +265,7 @@ export class ParentInputDeliveryController {
 			// Pending note exposure is governed by the request projection; keep canonical
 			// history complete so a consumed note remains available to later turns.
 			try {
-				const agent = this.deps.getAgent();
-				agent.state.messages = manager.buildSessionContext().messages;
-				agent.resetSanitizerPrefixHorizon();
+				syncSessionMessagesPreservingPrefix(this.deps.getAgent(), manager);
 			} catch (error) {
 				this.reportAcceptedFailure("context projection", error);
 			}
@@ -372,6 +413,22 @@ export class ParentInputDeliveryController {
 			throw error;
 		}
 		try {
+			let skippedAny = false;
+			if (!manager.getParentInputWake() && this.deps.shouldSkipPendingTurnInput) {
+				for (const pendingTurn of manager.getPendingParentInputs("turn")) {
+					if (
+						this.deps.shouldSkipPendingTurnInput(pendingTurn) &&
+						manager.skipPendingParentInput(pendingTurn.metadata.deliveryId, "obsolete_angle", {
+							allowUnopenedTurn: true,
+						})
+					) {
+						skippedAny = true;
+					}
+				}
+			}
+			if (skippedAny) {
+				syncSessionMessagesPreservingPrefix(this.deps.getAgent(), manager);
+			}
 			const wake = manager.beginParentInputWake();
 			if (!wake) return;
 			const pending = new Map(manager.getPendingParentInputs("turn").map((input) => [input.entryId, input]));
@@ -391,8 +448,7 @@ export class ParentInputDeliveryController {
 			await this.deps.prepareHistory(lease);
 			for (const input of inputs) this.assertCurrent(manager, input, lease);
 			const agent = this.deps.getAgent();
-			agent.state.messages = manager.buildSessionContext().messages;
-			agent.resetSanitizerPrefixHorizon();
+			syncSessionMessagesPreservingPrefix(agent, manager);
 			const selected = new Set(inputs.map((input) => input.entryId));
 			const openings = agent.state.messages.filter((message) =>
 				selected.has(manager.getMessageEntryId(message) ?? ""),
@@ -400,20 +456,27 @@ export class ParentInputDeliveryController {
 			const opening = openings[0];
 			if (openings.length !== inputs.length || opening?.role !== "custom")
 				throw new Error("A parent input is missing from canonical history.");
-			if (!manager.getParentInputWake()?.completed) {
-				// Only the run answering this batch binds its provider requests to the wake.
-				// Post-turn corrections hold the submission but answer a new prompt of their own.
-				const deactivate = manager.activateParentInputWake(wake.wakeId);
-				try {
-					await this.foreground.runCommittedHistory(openings, lease, this.abort.signal);
-				} finally {
-					deactivate();
+			const runBatch = async (): Promise<void> => {
+				if (!manager.getParentInputWake()?.completed) {
+					// Only the run answering this batch binds its provider requests to the wake.
+					// Post-turn corrections hold the submission but answer a new prompt of their own.
+					const deactivate = manager.activateParentInputWake(wake.wakeId);
+					try {
+						await this.foreground.runCommittedHistory(openings, lease, this.abort.signal);
+					} finally {
+						deactivate();
+					}
 				}
-			}
-			for (const input of inputs) this.assertCurrent(manager, input, lease);
-			if (!manager.getParentInputWake()?.completed)
-				throw new Error("Parent wake has no matching terminal provider answer.");
-			await this.afterTurn?.(opening, lease);
+				for (const input of inputs) this.assertCurrent(manager, input, lease);
+				if (!manager.getParentInputWake()?.completed)
+					throw new Error("Parent wake has no matching terminal provider answer.");
+				if (
+					!batchCarriesProactiveAngle(openings.map((message) => (message.role === "custom" ? message : undefined)))
+				) {
+					await this.afterTurn?.(opening, lease);
+				}
+			};
+			await (this.deps.withWakeExecutionPolicy ? this.deps.withWakeExecutionPolicy(inputs, runBatch) : runBatch());
 			for (const input of inputs) this.assertCurrent(manager, input, lease);
 			manager.settleParentInputWake(wake.wakeId);
 		} catch (error) {

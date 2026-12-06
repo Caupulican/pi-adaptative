@@ -198,6 +198,8 @@ export interface WorkerAgentControlCoordinatorOptions {
 	haltReportDeadlineMs?(): number;
 	/** Told which mailbox messages a running attempt read into its turn (`WorkerMailPort.messagesRead`). */
 	messagesRead?: WorkerMailPort["messagesRead"];
+	/** Host cleanup hook invoked once when a logical worker agent is retired (or on replay). */
+	onAgentRetired?(agentId: string, replayed: boolean): void;
 }
 
 export interface WorkerAgentControlResourceSnapshot {
@@ -1333,12 +1335,12 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		this.requireControl();
 		let target = this.requireControllableAgent(agentId, scope);
 		if (target.status === "retired") {
+			this.options.onAgentRetired?.(target.agentId, true);
 			return { agent: this.workerAgentView(target), retired: true, replayed: true };
 		}
 		const activity = this.activityForAgent(target);
-		if (activity !== "idle") {
+		if (activity !== "idle")
 			throw new Error(`Logical worker agent '${target.agentId}' cannot retire while ${activity}.`);
-		}
 		const mailbox = this.getMailbox(target.agentId);
 		if (mailbox.pendingTaskBearing().length > 0) {
 			this.reconcileTaskBearingMailbox(target.agentId);
@@ -1392,6 +1394,7 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 			);
 		}
 		const retired = this.options.getLifecycle().retireAgent(target.agentId);
+		this.options.onAgentRetired?.(target.agentId, false);
 		this.notifyStateChangedBestEffort();
 		return { agent: this.workerAgentView(retired), retired: true, replayed: false };
 	}
@@ -1734,19 +1737,15 @@ export class WorkerAgentControlCoordinator implements WorkerAgentControlPort {
 		attempt: AttemptRuntimeState | undefined,
 	): WorkerAgentActivity {
 		if (attempt?.status === "suspended" || agent.status === "suspended") return "suspended";
-		if (attempt?.status === "queued" || attempt?.status === "leased" || attempt?.status === "running") {
+		if (attempt?.status === "queued" || attempt?.status === "leased" || attempt?.status === "running")
 			return "active";
-		}
 		return "idle";
 	}
 
 	private controlledAgentAttempt(
 		agentId: string,
 		scope: WorkerAgentControlScope,
-	): {
-		agent: AgentBindingContract;
-		attempt: AttemptRuntimeState | undefined;
-	} {
+	): { agent: AgentBindingContract; attempt: AttemptRuntimeState | undefined } {
 		this.requireControl();
 		const agent = this.requireControllableAgent(agentId, scope);
 		return { agent, attempt: this.latestAgentAttempt(agent) };

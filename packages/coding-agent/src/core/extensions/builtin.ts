@@ -1,8 +1,13 @@
 import { Type } from "typebox";
 import { estimateStringTokens, estimateTokens } from "../../kernel/compaction/compaction.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { isSuppressedPathAliasLegend, sanitizeLegacyPathAliasLegends } from "../../kernel/legacy-path-alias-legend.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
-import { sessionContextItems } from "../../kernel/session/session-manager.ts";
+import {
+	type ParentInputWake,
+	parentCompactionInputs,
+	sessionContextItems,
+} from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { plainName } from "../../presentation/plain-text.ts";
 import type { SelfCompactionView } from "../compaction/self-compaction-controller.ts";
@@ -170,11 +175,27 @@ function collectContinuousChatTurnAudit(
 }
 
 /** The rows of the context a rebuild of `branch` (root to leaf) holds, read from the session's own rebuild. */
-export function collectActiveContextAudit(branch: readonly SessionEntry[]): ActiveContextAudit {
+export function collectActiveContextAudit(
+	branch: readonly SessionEntry[],
+	sessionId?: string,
+	options?: { readonly activeWake?: ParentInputWake },
+): ActiveContextAudit {
+	const inputs = parentCompactionInputs(branch, sessionId, options?.activeWake);
+	const visibleBranch = inputs.hasHiddenInputs ? branch.map(inputs.project) : branch;
+	const window = options?.activeWake?.window;
+	const visibleItems: Array<{ entry: SessionEntry; message: AgentMessage }> = [];
+	for (const { entry, message } of sessionContextItems(visibleBranch, inputs.preservedIds, sessionId)) {
+		if (message.role === "bashExecution" && message.excludeFromContext) continue;
+		if (window && !window.admitsPriorEntry(entry.id)) continue;
+		visibleItems.push({ entry, message });
+	}
+	const sanitizedMessages = sanitizeLegacyPathAliasLegends(visibleItems.map((item) => item.message));
 	const audit: ActiveContextAudit = { messages: [], rows: [] };
-	for (const { entry, message } of sessionContextItems(branch)) {
+	for (let index = 0; index < visibleItems.length; index++) {
+		const message = sanitizedMessages[index]!;
+		if (isSuppressedPathAliasLegend(message)) continue;
 		audit.messages.push(message);
-		addRow(audit.rows, entry, message);
+		addRow(audit.rows, visibleItems[index]!.entry, message);
 	}
 	return audit;
 }
@@ -327,7 +348,9 @@ export function createCoreDiagnosticsToolDefinitions(
 				const query = params.query?.trim().toLowerCase();
 
 				const branch = ctx.sessionManager.getBranch();
-				const sessionContext = collectActiveContextAudit(branch);
+				const sessionContext = collectActiveContextAudit(branch, ctx.sessionManager.getSessionId(), {
+					activeWake: ctx.sessionManager.getActiveParentInputWake?.(),
+				});
 				// Under ICM no request carries the rebuilt session context: a turn's requests carry its frame and its own
 				// messages, and between turns nothing is sent until the next turn rebuilds from the chat view.
 				const continuousChat = getContinuousChatAudit?.();

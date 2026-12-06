@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Added
+
+- Refreshed `models.generated.ts` and `image-models.generated.ts` model catalogs.
+- Added the `discloseToolSchemas` helper so OpenAI Codex WebSocket, OpenAI Responses, and planner schema disclosure share one normalization boundary.
+
+### Improved
+
+- Synced OpenAI Codex transport, turn metadata, and websocket incremental handling with `rust-v0.176.0-alpha.25`.
+- Aligned Command Code provider compatibility with CLI `1.95.0` `/v1/*` routing and request expectations.
+
+### Fixed
+
+- Fixed OpenAI Codex `input_image` payload validation and formatting to prevent `image_url must be valid base64` HTTP 400 errors.
+
 ## [0.105.19] - 2026-12-06
 
 ## [0.105.18] - 2026-12-05

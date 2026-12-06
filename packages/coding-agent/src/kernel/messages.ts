@@ -6,6 +6,7 @@
  */
 
 import type { ImageContent, Message, TextContent } from "@caupulican/pi-ai";
+import { isSuppressedPathAliasLegend, sanitizeLegacyPathAliasLegends } from "./legacy-path-alias-legend.ts";
 import type { AgentMessage } from "./types.ts";
 
 /** Text typed by the sender, without adding separators between text parts or including image payloads. */
@@ -163,7 +164,7 @@ export function createCustomMessage(
  * - Custom extensions and tools
  */
 export function convertToLlm(messages: AgentMessage[]): Message[] {
-	return convertMessageRows(messages, convertMessage);
+	return convertMessageRows(sanitizeLegacyPathAliasLegends(messages), convertMessage);
 }
 
 type MessageConverter = (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
@@ -257,6 +258,7 @@ function buildConvertedMessage(m: AgentMessage): Message | undefined {
 				timestamp: m.timestamp,
 			};
 		case "custom": {
+			if (isSuppressedPathAliasLegend(m)) return undefined;
 			const content = typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content;
 			return {
 				role: "user",

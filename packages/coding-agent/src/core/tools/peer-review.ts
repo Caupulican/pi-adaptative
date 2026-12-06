@@ -76,7 +76,7 @@ export function createPeerReviewToolDefinition(
 		promptSnippet: "Peer plan and delivery review",
 		promptGuidelines: [
 			"Use peer to consult an independent reviewer before committing to hard or materially uncertain plans, or before delivering complex or risky work, especially when the owner configured an advisor.",
-			"Start with peer options when no advisor is pinned; supply complete verbatim evidence so findings can be grounded, then verify and resolve every finding in your own lane.",
+			"Start with peer options when no advisor is pinned; supply complete verbatim evidence so findings can be grounded, pass newlyModifiedFiles on round 2+ follow-ups so subsequent reviews focus on changed code, batch sibling bug fixes together, and reconsider the approach after 3 failed rounds (`reviewLoop.reconsiderApproach`). When full workspace inspection is needed in a separate session, pair with a read-only distinct-model `delegate` reviewer.",
 		],
 		parameters: schema,
 		async execute(_toolCallId, input: Static<typeof schema>, signal, _onUpdate, context) {

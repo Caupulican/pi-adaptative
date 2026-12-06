@@ -14,7 +14,6 @@ import type { LaneTracker } from "../autonomy/lane-tracker.ts";
 import { appendLaneRecordSnapshot, getLaneRecordSnapshots } from "../autonomy/session-lane-record.ts";
 import { composeSubagentSystemPrompt } from "../autonomy/subagent-prompt.ts";
 import { AUTONOMY_TELEMETRY_EVENT_TYPES, type AutonomyTelemetryEvent } from "../autonomy/telemetry-events.ts";
-import type { PathAliasTable } from "../context/path-alias-table.ts";
 import { type WorkerCeilingSource, workerCeilingOf } from "../delegation/worker-parent-ceiling.ts";
 import { type GoalState, isGoalExecutionActive } from "../goals/goal-state.ts";
 import type { NormalizedProfile } from "../profile-registry.ts";
@@ -59,8 +58,6 @@ export interface ResearchLaneControllerDeps extends WorkerCeilingSource {
 	): string | undefined;
 	runIsolatedCompletion(opts: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
 	collectWorkspaceSources: typeof collectWorkspaceSources;
-	/** Host-owned path alias table getter for expanding alias tokens in research tool arguments. */
-	getPathAliasTable?: () => PathAliasTable;
 }
 
 type ResearchLaneScheduleSettings = Pick<
@@ -257,7 +254,6 @@ export class ResearchLaneController {
 						...getPrivateLaneDeniedPaths(this.deps.getCwd(), this.deps.getAgentDir()),
 						...(bounded?.deniedPaths ?? []),
 					],
-					...(this.deps.getPathAliasTable ? { getPathAliasTable: this.deps.getPathAliasTable } : {}),
 				});
 				toolSurface = activeToolSurface;
 				this.warnUnboundToolGrants(laneProfile, activeToolSurface);

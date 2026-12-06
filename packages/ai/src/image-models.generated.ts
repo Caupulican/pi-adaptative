@@ -5,6 +5,16 @@ import type { ImagesApi, ImagesModel } from "./types.ts";
 
 export const IMAGE_MODELS = {
 	openrouter: {
+		"black-forest-labs/flux-3-1-image": {
+			id: "black-forest-labs/flux-3-1-image",
+			name: "Black Forest Labs: FLUX 3.1 Image",
+			api: "openrouter-images",
+			provider: "openrouter",
+			baseUrl: "https://openrouter.ai/api/v1",
+			input: ["text", "image"],
+			output: ["image"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		} satisfies ImagesModel<"openrouter-images">,
 		"black-forest-labs/flux-3-image": {
 			id: "black-forest-labs/flux-3-image",
 			name: "Black Forest Labs: FLUX 3 Image",
@@ -305,16 +315,6 @@ export const IMAGE_MODELS = {
 			output: ["image", "text"],
 			cost: { input: 10, output: 10, cacheRead: 1.25, cacheWrite: 0 },
 		} satisfies ImagesModel<"openrouter-images">,
-		"openai/gpt-5-image-mini": {
-			id: "openai/gpt-5-image-mini",
-			name: "OpenAI: GPT-5 Image Mini",
-			api: "openrouter-images",
-			provider: "openrouter",
-			baseUrl: "https://openrouter.ai/api/v1",
-			input: ["image", "text"],
-			output: ["image", "text"],
-			cost: { input: 2.5, output: 2, cacheRead: 0.25, cacheWrite: 0 },
-		} satisfies ImagesModel<"openrouter-images">,
 		"openai/gpt-5.4-image-2": {
 			id: "openai/gpt-5.4-image-2",
 			name: "OpenAI: GPT-5.4 Image 2",
@@ -324,26 +324,6 @@ export const IMAGE_MODELS = {
 			input: ["image", "text"],
 			output: ["image", "text"],
 			cost: { input: 8, output: 15, cacheRead: 2, cacheWrite: 0 },
-		} satisfies ImagesModel<"openrouter-images">,
-		"openai/gpt-image-1": {
-			id: "openai/gpt-image-1",
-			name: "OpenAI: GPT Image 1",
-			api: "openrouter-images",
-			provider: "openrouter",
-			baseUrl: "https://openrouter.ai/api/v1",
-			input: ["text", "image"],
-			output: ["image"],
-			cost: { input: 10, output: 10, cacheRead: 1.25, cacheWrite: 0 },
-		} satisfies ImagesModel<"openrouter-images">,
-		"openai/gpt-image-1-mini": {
-			id: "openai/gpt-image-1-mini",
-			name: "OpenAI: GPT Image 1 Mini",
-			api: "openrouter-images",
-			provider: "openrouter",
-			baseUrl: "https://openrouter.ai/api/v1",
-			input: ["text", "image"],
-			output: ["image"],
-			cost: { input: 2.5, output: 2.5, cacheRead: 0.25, cacheWrite: 0 },
 		} satisfies ImagesModel<"openrouter-images">,
 		"openai/gpt-image-2": {
 			id: "openai/gpt-image-2",
@@ -462,6 +442,16 @@ export const IMAGE_MODELS = {
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text", "image"],
+			output: ["image"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		} satisfies ImagesModel<"openrouter-images">,
+		"recraft/recraft-v2": {
+			id: "recraft/recraft-v2",
+			name: "Recraft: Recraft V2",
+			api: "openrouter-images",
+			provider: "openrouter",
+			baseUrl: "https://openrouter.ai/api/v1",
+			input: ["text"],
 			output: ["image"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		} satisfies ImagesModel<"openrouter-images">,

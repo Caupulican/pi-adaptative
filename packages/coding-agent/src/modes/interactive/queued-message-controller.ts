@@ -9,6 +9,7 @@ import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import type { AppKeybinding } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { joinOwnerWords, type OwnerTextRange, type OwnerWords } from "../../core/learning/owner-evidence-ledger.ts";
+import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
 import type { SessionImageStore } from "../../core/session-image-store.ts";
 import * as clipboardInput from "../../presentation/clipboard-input.ts";
 import * as compactionQueue from "./compaction-queue.ts";
@@ -127,27 +128,40 @@ export class QueuedMessageController {
 		const images = entries.flatMap((entry) => entry.images ?? []);
 		this.host.activityLane?.announce(interfaceText().queue.interrupting(entries.length), "neutral");
 		let dispatched = false;
+		let uncertain = false;
+		let endedState: OwnerInputEnd["state"] | undefined;
+		const canRestoreToEditor = () => !dispatched && !uncertain && endedState !== "withdrawn" && endedState !== "held";
 		try {
 			await this.host.session.abort("send now", { ordinaryWork: "transfer" });
-			// The aborted prompt still holds the foreground lease until its tail finishes; a root prompt
-			// submitted before that is refused as busy.
+			// Wait for the aborted turn's foreground tail before prompting so we do not steer a dying run,
+			// and still specify streamingBehavior: "steer" in case another claimant takes the foreground first.
 			await this.host.session.waitForForegroundIdle();
 			await this.host.session.prompt(text, {
+				streamingBehavior: "steer",
 				images: images.length ? images : undefined,
 				pasted,
 				processSlashCommands: false,
 				withdrawUndispatchedEcho: true,
+				preflightResult: (_accepted, ended) => {
+					endedState = ended?.state;
+				},
 				onDispatched: () => {
 					dispatched = true;
 				},
+				onUncertain: () => {
+					uncertain = true;
+				},
+				onEnded: (ended) => {
+					endedState = ended.state;
+				},
 			});
-			if (!dispatched) {
+			if (canRestoreToEditor()) {
 				this.restoreEntriesToEditor(entries);
 				this.host.showStatus(interfaceText().queue.restored(entries.length));
 			}
 		} catch (error) {
 			const detail = error instanceof Error ? error.message : String(error);
-			if (!dispatched) {
+			if (canRestoreToEditor()) {
 				// Failed pre-dispatch returns the complete input through the same clipboard owner as take-back.
 				this.restoreEntriesToEditor(entries);
 				this.host.showError(interfaceText().queue.sendNowFailed(detail, images.length > 0));

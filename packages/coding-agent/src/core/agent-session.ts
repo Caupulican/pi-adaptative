@@ -259,6 +259,10 @@ import {
 	type QueuedInput,
 } from "./pending-input-queue-controller.ts";
 import { appendPipelineRunSnapshot, getLatestPipelineRunSnapshot, type PipelineRun } from "./pipelines/index.ts";
+import {
+	createProactiveAngleExecutionPolicyState,
+	enforceProactiveAngleToolPolicy,
+} from "./proactivity/active-work-proactivity.ts";
 import { createProactivityToolDefinition } from "./proactivity/proactivity-tool.ts";
 import { ProfileFilterController } from "./profile-filter-controller.ts";
 import { DurableOwnerRuleStore, type OwnerRulePolicy } from "./project-rules/durable-owner-rules.ts";
@@ -473,19 +477,15 @@ export class AgentSession {
 	private readonly _localRuntimeController: LocalRuntimeController;
 	private readonly _localPrefixWarm: LocalPrefixWarmController;
 	private readonly _toolProtocol: ToolProtocolController;
-	/** Assembles the session's base system prompt from live session state (see
-	 * system-prompt-builder.ts); owns the paired _baseSystemPromptOptions. */
+	/** System prompt builder (system-prompt-builder.ts); owns `_baseSystemPromptOptions`. */
 	private readonly _systemPromptBuilder: SystemPromptBuilder;
 	/** The owner's session-scoped system prompt override (`/sysprompt`). */
 	readonly ownerSystemPrompt: SessionSystemPromptController;
 	/** The agent-soul file: the root agent's write gate, and the owner's edit, review and history. */
 	readonly soul: SoulController;
-	/** Autonomy telemetry sink + status/diagnostic snapshots (see autonomy-telemetry.ts); owns
-	 * the latest gate outcome and the bounded gate-outcome history. */
+	/** Autonomy telemetry sink and bounded gate-outcome history (autonomy-telemetry.ts). */
 	private readonly _autonomyTelemetry: AutonomyTelemetry;
-	/** Goal auto-continue + research lane + recursive worker-agent orchestration + model-fitness probe (see
-	 * background-lane-controller.ts); owns the lane timers/guards, the last research-lane skip
-	 * reason, the live LaneTracker, and the in-flight research/worker abort controllers. */
+	/** Execution-plane coordinator for goal continuation, research, workers, and fitness (background-lane-controller.ts). */
 	private readonly _backgroundLanes: BackgroundLaneController;
 	/** Session-local ownership of tool calls transferred after the foreground latency budget. */
 	private readonly _backgroundToolTasks: BackgroundToolTaskController;
@@ -493,9 +493,7 @@ export class AgentSession {
 	private readonly _durableCustomMessageTurns: DurableCustomMessageTurnController;
 	private readonly _harnessNotices: HarnessNoticeController;
 	private readonly _humanInput: HumanInputController;
-	/** Plug-and-play memory subsystem (see memory-controller.ts); owns the OKF retrieval provider, the
-	 * latest retrieval/prompt-inclusion reports, the reload-safe MemoryManager, the recall
-	 * effectiveness tracker, and the extension-contributed pending providers. */
+	/** Memory subsystem (memory-controller.ts): OKF retrieval, recall tracking, and extension providers. */
 	private readonly _memory: MemoryController;
 	/** The foreground prefix ICM compactions repeat: the last accepted request's system prompt and tools. */
 	private readonly _continuousChatPrefix = new ContinuousChatPrefixSource();
@@ -504,9 +502,7 @@ export class AgentSession {
 	private readonly _selfCompaction: SelfCompactionController;
 	/** Provider request hook generation, replay-safe planning, admission, and lifecycle commit. */
 	private readonly _providerRequestRuntime: ProviderRequestRuntimeController;
-	/** Per-turn context-shaping subsystem (see context-pipeline.ts); owns the latest
-	 * audit/policy/correlation/enforcement/gc reports, the brain-curation sidecar + its skip reasons,
-	 * and the tool-output artifact store. Invoked stage-by-stage by provider-request planning. */
+	/** Per-turn context pipeline (context-pipeline.ts): audit/policy/gc reports, brain curation, and artifacts. */
 	private readonly _pipeline: ContextPipeline;
 	private _extensionRunnerRef?: { current?: ExtensionRunner };
 	private _initialActiveToolNames?: string[];
@@ -515,8 +511,7 @@ export class AgentSession {
 	private _toolProfileFilter?: Required<ResourceProfileFilterSettings>;
 	private readonly _isExplicitModel: boolean;
 	private readonly _isExplicitThinking: boolean;
-	/** Usage/cost/stats accounting, /context estimate, and session export (see session-analytics.ts);
-	 * owns the spawned-usage and daily-usage memo caches. */
+	/** Cost/stats accounting, /context estimate, and export (session-analytics.ts). */
 	private readonly _analytics: SessionAnalytics;
 	readonly spawnedUsageReceipts: ReturnType<SessionAnalytics["createSpawnedUsageReceiptPort"]>;
 	/** The session manager's usage owner: pending paid usage, admission confirmations, and the reviewer's sink. */
@@ -525,11 +520,9 @@ export class AgentSession {
 	private readonly _costGuard: CostGuardController;
 	/** Host-turn reasoning policy (host-turn-reasoning.ts): the latest decision and this session's lowered count. */
 	readonly hostTurnReasoning: HostTurnReasoningController;
-	/** Per-turn model-router subsystem (see model-router-controller.ts); owns the transient route/intent,
-	 * the cheap-turn session buffer, the escalation/retry flags, and the sticky last-decision/skip-reason
-	 * used by the status report. Its parallel routed drive path delegates every turn back to
-	 * {@link ForegroundRecoveryController.runAgentPrompt} so the drive loop stays host-side. */
+	/** Per-turn model-router subsystem (model-router-controller.ts); routed turns delegate back to runAgentPrompt. */
 	private readonly _modelRouter: ModelRouterController;
+	private readonly _proactiveAngleWakePolicy = createProactiveAngleExecutionPolicyState();
 	private readonly _foregroundLifecycle: ForegroundLifecycleAdapter;
 	private readonly _foregroundRecovery: ForegroundRecoveryController;
 	private readonly _failureCorpus: FailureCorpusRecorder;
@@ -597,6 +590,7 @@ export class AgentSession {
 		isClosingRuntimeWaitOnly: () => this._closingRuntimeWaitOnly,
 		getListeners: () => this._eventListeners,
 		holdUnlistenedWarning: (message) => this._foregroundLifecycle.hold(message),
+		holdUnpersistedInput: (m) => this._pendingQueue.holdUnpersisted(m, () => this._emitQueueUpdate()),
 		emitQueueUpdate: () => this._emitQueueUpdate(),
 		setDeliveryState: (state) => this.setDeliveryState(state),
 		refreshForegroundEnvelope: () => this._refreshForegroundEnvelope(),
@@ -848,6 +842,7 @@ export class AgentSession {
 			getHarnessNotices: () => this._harnessNotices,
 			ownerChannel: this.ownerChannel,
 			holdsAgainAtExecution: (call) => this._runtimeBuilder.holdsAgainAtExecution(call),
+			isProactiveAngleActive: () => this._proactiveAngleWakePolicy.isActive(),
 		});
 		this._unsettledLadder = new SessionUnsettledLadderController({
 			getSessionManager: () => this.sessionManager,
@@ -859,7 +854,7 @@ export class AgentSession {
 			getSystemOneController: () => this._semanticPlane.controller,
 			resolveExpensiveModel: () => this._modelRouter.resolveExpensiveModel(),
 			runIsolatedCompletion: (opts) => this.runIsolatedCompletion(opts),
-			settleLatestOwnerPolicy: (signal) => this._edgeIntent.ownerPolicy.settle("latest", signal),
+			settleLatestOwnerPolicy: (signal) => this._edgeIntent.settleOwnerPolicy("latest", signal),
 			getGoalStateSnapshot: () => this.getGoalStateSnapshot(),
 			getLaneRecords: () => this._backgroundLanes.getLaneRecords(),
 			getExtensionUIContext: () => this._extensionUIContext,
@@ -1331,6 +1326,10 @@ export class AgentSession {
 			reportWorkerTerminal: (handoff) => this.reportWorkerTerminal(handoff),
 			recordUnsettledForOwner: (items) => this._unsettledLadder.queueWorkerUnsettled(items),
 			deliverParentInput: (input, options) => this._durableCustomMessageTurns.deliverParentInput(input, options),
+			listBackgroundToolTasks: () => this._backgroundToolTasks?.list() ?? [],
+			hasPendingOwnerInput: () => this._pendingQueue.count > 0,
+			isToolReadOnly: (toolName) => this.agent.state.tools.find((t) => t.name === toolName)?.readOnly,
+			isToolBuiltin: (toolName) => this._runtimeBuilder.getToolSourceInfo(toolName)?.source === "builtin",
 			captureReviewContext: (maxChars) => this._memory.captureReviewContext(maxChars),
 			aggregateUsageWindow: (window) => this._analytics.aggregateUsageWindow(window),
 			subscribeForegroundActivity: (listener) => this._foregroundRecovery.subscribeActivity(listener),
@@ -1342,16 +1341,15 @@ export class AgentSession {
 			...createWorkerSkillAccess(this._skillVault),
 			addSpawnedUsage: (usage, opts) => this.addSpawnedUsage(usage, opts),
 			runIsolatedCompletion: (opts) => this.runIsolatedCompletion(opts),
-			// RAW loop, deliberately bypassing the public `continueGoalLoop` — that method now delegates
-			// to this controller's own `continueGoalLoopExclusive` guard, so routing through it here would
-			// recurse into the guard from inside itself instead of driving the actual continuation pass.
+			// RAW loop bypassing public continueGoalLoop to avoid re-entering continueGoalLoopExclusive.
 			continueGoalLoop: (options) => this._goals.continueLoop(options),
 			// A running worker or background tool is the fact the goal loop reports as waiting.
 			// Waiting for that occupancy here never observes it: the caller is what would release it.
 			isForegroundBusy: () => this._isForegroundPhaseBusy(),
 			waitForForegroundIdle: () => this._foregroundRecovery.waitForIdle(),
 			collectWorkspaceSources: (args) => this._collectWorkspaceSources(args),
-			getPathAliasTable: () => this._pipeline.peekPathAliasTable(),
+			getPathAliasTable: (conversationKey?: string) => this._pipeline.peekPathAliasTable(conversationKey),
+			evictWorkerAliasState: (agentId) => this._pipeline.evictPathAliasConversation(`worker:${agentId}`),
 			...createWorkerSettlementPolicy(this._unsettledLadder.judges, (items) =>
 				this._unsettledLadder.queueWorkerUnsettled(items),
 			),
@@ -1819,10 +1817,7 @@ export class AgentSession {
 		const unsubscribeOwnerAnswers = subscribeHumanInputActivity(this.sessionManager, (activity) => {
 			if (activity.phase === "settled") this._selfCompaction.schedule();
 		});
-		// A queued worker that contended with the foreground model is held until the foreground goes
-		// idle. Every foreground turn driver (prompt, custom-message and handoff turns, goal and
-		// continuation runs) releases its submission lease when it ends, so that release is the idle
-		// event; the end of `prompt()` is only one of the paths that reach it.
+		// Drain queued worker delegations whenever any foreground submission lease releases to idle.
 		const unsubscribeQueuedWorkers = this._foregroundRecovery.subscribeActivity(() => {
 			if (this._isForegroundPhaseBusy()) return;
 			this._cache.atColdMoment("foreground turn boundary");
@@ -1851,6 +1846,15 @@ export class AgentSession {
 					this._emit({ type: "message_end", message });
 				},
 				warn: (message) => this._emit({ type: "warning", message }),
+				shouldSkipPendingTurnInput: (input) => this._backgroundLanes.shouldSkipPendingTurnInput(input),
+				withWakeExecutionPolicy: (inputs, run) =>
+					this._proactiveAngleWakePolicy.wrap(
+						inputs.map((input) => {
+							const entry = this.sessionManager.getEntry(input.entryId);
+							return entry?.type === "custom_message" ? entry : undefined;
+						}),
+						run,
+					),
 			},
 			steering: () => this.agent,
 			appendMessage: (message, lease) =>
@@ -1975,7 +1979,8 @@ export class AgentSession {
 				);
 			},
 			(calls, signal) => {
-				if (this.settingsManager.getEdgeSettings().mode === "yolo") return undefined;
+				if (this._proactiveAngleWakePolicy.isActive() || this.settingsManager.getEdgeSettings().mode === "yolo")
+					return undefined;
 				if (this._edgeIntent.ownerPolicy.size === 0) return this._edgeIntent.prewarmOperations(calls, signal);
 				void this._edgeIntent.ownerPolicy
 					.settle("latest", signal)
@@ -2424,7 +2429,7 @@ export class AgentSession {
 		});
 		this._toolGate = new ToolGateController({
 			currentRequestWorkRefusal: () => greetingWorkRefusal(currentGoalOwner(this._reflection.ownerEvidence)),
-			settleOwnerPolicy: (signal) => this._edgeIntent.ownerPolicy.settle("latest", signal),
+			settleOwnerPolicy: (signal) => this._edgeIntent.settleOwnerPolicy("latest", signal),
 			getExecutionMode: () => this.settingsManager.getEdgeSettings().mode,
 			gateSelfCompaction: (toolName, assistantMessage) =>
 				this._selfCompaction.gateToolCall(toolName, assistantMessage),
@@ -2447,6 +2452,15 @@ export class AgentSession {
 			ruleHooks: this._ruleHooks,
 			checkToolApplicability: (toolName, args) => {
 				const source = this._runtimeBuilder.getToolSourceInfo(toolName);
+				if (this._proactiveAngleWakePolicy.isActive()) {
+					const blocked = enforceProactiveAngleToolPolicy(
+						toolName,
+						args,
+						this.agent.state.tools.find((t) => t.name === toolName)?.readOnly,
+						source?.source === "builtin",
+					);
+					if (blocked) return blocked;
+				}
 				const aliases = optionalToolRequestAliases(toolName, source, () => {
 					const verification = this.runtimeUpdates.getExtensionVerificationTarget();
 					return verification
@@ -2598,7 +2612,8 @@ export class AgentSession {
 				this._agentEvents.noteSystemOneTaskDirectoryUnavailable(error),
 			getSystemOneController: () => this._semanticPlane.controller,
 			announceOwnerFollowUpsWhenPresent: () => this._unsettledLadder.announceOwnerFollowUpsWhenPresent(),
-			runToolkitHit: (scriptName, messages, signal) => this._runToolkitHit(scriptName, messages, signal),
+			runToolkitHit: (scriptName, messages, signal, onDispatched) =>
+				this._runToolkitHit(scriptName, messages, signal, onDispatched),
 			claimCorrection: (turnOpening) => this._unsettledLadder.claimCorrection(turnOpening),
 			flushOwnerItems: (lease) => this._unsettledLadder.flushOwnerItems(lease),
 			scheduleIdleWork: (options, afterPrompt) => this._scheduleIdleWork(options, afterPrompt),
@@ -3324,7 +3339,7 @@ export class AgentSession {
 	 * operator always sees their own paths.
 	 */
 	peekPathAliasTable(): PathAliasTable {
-		return this._pipeline.peekPathAliasTable();
+		return this._pipeline.peekDisplayPathAliasTable();
 	}
 
 	/**
@@ -3453,9 +3468,7 @@ export class AgentSession {
 		};
 	}
 
-	// =========================================================================
-	// Event Subscription
-	// =========================================================================
+	// ---- Event Subscription ----
 
 	private _emit(event: AgentSessionEvent): void {
 		this._agentEvents.emit(event);
@@ -3908,25 +3921,14 @@ export class AgentSession {
 		return this._baseSystemPrompt !== previousBaseSystemPrompt;
 	}
 
-	// =========================================================================
-	// Prompting
-	// =========================================================================
+	// ---- Prompting ----
 
-	/**
-	 * Re-enter an interrupted ask_question call from its durable request snapshot. Pending requests
-	 * are presented again; already-checkpointed answers are replayed without asking twice. The
-	 * original toolCallId is preserved so provider tool-call ordering remains valid on /resume.
-	 */
+	/** Re-enter an interrupted ask_question snapshot, replaying checkpointed answers while keeping toolCallId order. */
 	async resumePendingHumanInput(): Promise<boolean> {
 		return this._humanInput.resumePending();
 	}
 
-	/**
-	 * Shared {@link OllamaRuntime} for a given server, lazily created and cached by baseUrl so every
-	 * caller — the router's readiness gate and any host UI's own model-lifecycle commands (e.g.
-	 * `/models`) — sees and can stop the SAME pi-managed process instead of each tracking its own
-	 * untracked child. Delegates to {@link LocalRuntimeController}.
-	 */
+	/** Shared cached OllamaRuntime per baseUrl via LocalRuntimeController so router and UI share one process. */
 	getLocalRuntime(baseUrl?: string): OllamaRuntime {
 		return this._localRuntimeController.getLocalRuntime(baseUrl);
 	}
@@ -3949,11 +3951,7 @@ export class AgentSession {
 		return this._localRuntimeController.deriveOllamaServerUrl(modelBaseUrl);
 	}
 
-	/**
-	 * A small message's side trip pays for itself when writing its brief on the side-trip model costs less
-	 * than the talker reading its warm prefix to answer (`switchCostUsd`); a price-free side-trip model
-	 * always does. Without prices on either side there is no evidence, and the talker answers.
-	 */
+	/** Side trips pay off when brief cost < talker warm prefix read cost (`switchCostUsd`); price-free always approves. */
 	private _sideTripApproves(model: Model<Api>, text: string): boolean {
 		return this._cache.sideTripApproves(model, text);
 	}
@@ -3966,6 +3964,7 @@ export class AgentSession {
 		scriptName: string,
 		turnMessages: readonly AgentMessage[],
 		signal?: AbortSignal,
+		onDispatched?: () => void,
 	): Promise<void> {
 		return runToolkitHit(
 			{
@@ -3977,6 +3976,7 @@ export class AgentSession {
 			scriptName,
 			turnMessages,
 			signal,
+			onDispatched,
 		);
 	}
 
@@ -4374,9 +4374,7 @@ export class AgentSession {
 		});
 	}
 
-	// =========================================================================
-	// Compaction
-	// =========================================================================
+	// ---- Compaction ----
 
 	/**
 	 * Manually compact the session context.

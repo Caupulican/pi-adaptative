@@ -101,6 +101,7 @@ export interface WorkerStartPhasePort<A> {
 	planVerifierPreset(subject: {
 		readonly subjectTaskId: string;
 		readonly subjectAttemptId: string;
+		readonly reviewedSubjectTasks?: readonly { readonly taskId: string; readonly attemptId: string }[];
 	}): { ok: true; resolved: ResolvedWorkerProfilePreset } | { ok: false; reason: string };
 	/** The fresh lane directory a start that never ran leaves behind, removed by `discardLaneDirectory`. */
 	laneDirectory(admission: A): string;
@@ -218,6 +219,19 @@ export function workerRequestForDispatch(
 					reviewOf: {
 						taskId: dispatch.verification.subjectTaskId,
 						attemptId: dispatch.verification.subjectAttemptId,
+						...(dispatch.verification.reviewedFiles
+							? { reviewedFiles: dispatch.verification.reviewedFiles }
+							: {}),
+						...(dispatch.verification.reviewedSubjectTasks
+							? {
+									reviewedSubjectTaskIds: dispatch.verification.reviewedSubjectTasks.map(
+										(subject) => subject.taskId,
+									),
+								}
+							: {}),
+						...(dispatch.verification.subjectModels
+							? { subjectModels: dispatch.verification.subjectModels }
+							: {}),
 					},
 				}
 			: {}),

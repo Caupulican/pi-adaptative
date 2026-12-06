@@ -504,6 +504,8 @@ export interface AgentContextPlan {
 	readonly discoveredSkillReplay?: readonly AgentMessage[];
 	/** This projection appended an unpersisted request-only suffix. */
 	hasRequestOnlySuffix?: boolean;
+	/** Authoritative predicate excluding messages (e.g. proactive-angle wake spans) from deferred tool-schema activation. */
+	readonly excludeToolActivation?: (message: AgentMessage) => boolean;
 	/** Host-owned instructions appended to the system channel for this request only. */
 	transientSystemPrompt?: string;
 	/**
@@ -556,6 +558,7 @@ export type AgentContextPlanPayload = Pick<
 	| "transientReconciliationBase"
 	| "nonCompactableHead"
 	| "compressionPolicy"
+	| "excludeToolActivation"
 >;
 
 /** A replay-safe planning hook as installed on an agent. */

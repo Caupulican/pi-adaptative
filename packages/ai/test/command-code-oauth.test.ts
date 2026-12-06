@@ -1,4 +1,4 @@
-/** Regression coverage for Command Code 1.93.4 browser handoff, legacy JSON, and manual-key competition. */
+/** Regression coverage for Command Code 1.95.0 browser handoff, legacy JSON, and manual-key competition. */
 
 import { request as httpRequest } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -268,7 +268,7 @@ describe("Command Code OAuth parity", () => {
 			const credentials = await attempt.login;
 			expect(fetchMock).toHaveBeenCalledOnce();
 			const [url, init] = fetchMock.mock.calls[0] ?? [];
-			expect(String(url)).toBe("https://api.commandcode.ai/alpha/whoami");
+			expect(String(url)).toBe("https://api.commandcode.ai/v1/whoami");
 			expect(new Headers(init?.headers).get("authorization")).toBe("Bearer cc-manual-key");
 			expect(credentials).toMatchObject({
 				access: "cc-manual-key",

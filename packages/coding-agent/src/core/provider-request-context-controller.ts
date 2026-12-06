@@ -788,15 +788,22 @@ export class ProviderRequestContextController {
 		// and the curator digests the GC pass looked up -- which `previewGc.isCurrent()` re-resolves.
 		// Re-projecting the whole request per stage, and deep-comparing every message to prove the
 		// re-projection matched, cost three full passes over the history on every request.
-		const planCurrent = () => dependenciesCurrent() && previewGc.isCurrent() && previewEnforcement.isCurrent();
+		const planCurrent = () =>
+			dependenciesCurrent() &&
+			previewGc.isCurrent() &&
+			previewEnforcement.isCurrent() &&
+			pathAliasPlan.isTableCurrent?.() !== false;
 
 		const history = composeProviderHistory(previewGc, previewEnforcement);
 		let committed = false;
+		const rewriteMayEqualSource =
+			compactableMessages !== pathAliasPlan.messages || pathAliasPlan.preservesOriginalIdentity !== false;
 		return {
 			messages:
 				compactableMessages !== previewGc.messages &&
 				compactableMessages !== messages &&
 				compactableMessages.length === messages.length &&
+				rewriteMayEqualSource &&
 				compactableMessages.every((message, index) => message === messages[index])
 					? messages
 					: compactableMessages,
@@ -810,7 +817,8 @@ export class ProviderRequestContextController {
 			discoveredSkillReplay,
 			verifyPathAliases: pathAliasPlan.verifyPathAliases,
 			...(carriedRecords === undefined ? {} : { carriedRecords }),
-			isCurrent: () => dependenciesCurrent() && skillContextCurrent(false),
+			isCurrent: () =>
+				dependenciesCurrent() && skillContextCurrent(false) && pathAliasPlan.isTableCurrent?.() !== false,
 			isDispatchCurrent: () =>
 				previewEnforcement.isDispatchCurrent?.() !== false &&
 				skillContextCurrent(true) &&
@@ -833,6 +841,7 @@ export class ProviderRequestContextController {
 				memoryPlan?.commit();
 				// The owner is shown the brief only by a request that is sent, so its items are marked seen here.
 				returnBriefPlan?.commit?.();
+				pathAliasPlan.commitTable?.();
 				if (contextProjection) this.deps.commitContextProjection?.(contextProjection);
 				committed = true;
 			},

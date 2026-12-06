@@ -50,6 +50,7 @@ import {
 	type ParentInputWake,
 	type ParentNoteSelection,
 	type PersistedParentInput,
+	PROACTIVE_ANGLE_CUSTOM_TYPE,
 	parentCompactionInputs,
 	parentInputMetadataOfMessage,
 	parentNoteMarker,
@@ -175,6 +176,10 @@ import { WORKER_PROJECT_ENROLLMENT_CUSTOM_TYPE } from "./worker-project-enrollme
 
 export * from "./lifecycle-ledger.ts";
 export {
+	type ParentInputWake,
+	parentCompactionInputs,
+} from "./parent-input-ledger.ts";
+export {
 	buildSessionContext,
 	getLatestCompactionEntry,
 	isWholePathCompaction,
@@ -214,11 +219,8 @@ export {
 } from "./session-version-migration.ts";
 
 /**
- * Per-custom-type memo of the last `getLatestCustomEntryOnBranch` answer for the current leaf. A
- * miss is remembered too: without it every request that asks for an absent record type (task
- * automation, task directory) walked the whole branch again. Keyed by the `byId` index it was
- * computed against, so any index replacement (reload, fork, branch rebuild, new session) drops it
- * whole; bounded to a few live types, never one slot per historical entry.
+ * Per-custom-type memo of last `getLatestCustomEntryOnBranch` lookup (including misses) keyed by `byId` so
+ * index replacement drops it whole and absent types do not re-walk the branch.
  */
 interface LatestCustomEntryCache {
 	readonly byId: Map<string, SessionEntry>;
@@ -306,6 +308,7 @@ export type ReadonlySessionManager = Pick<
 	| "onEntriesPersisted"
 	| "getTree"
 	| "getSessionName"
+	| "getActiveParentInputWake"
 	| "getSessionLifecycleIndex"
 	| "inspectSessionLifecycle"
 	| "planSessionLifecycleRepair"
@@ -320,28 +323,15 @@ export type SessionTranscriptView = Pick<
 export { getDefaultSessionDir, getDefaultSessionDirCandidates } from "./session-default-dirs.ts";
 
 /**
- * Manages conversation sessions as append-only trees stored in JSONL files.
- *
- * Each session entry has an id and parentId forming a tree structure. The "leaf"
- * pointer tracks the current position. Appending creates a child of the current leaf.
- * Branching moves the leaf to an earlier entry, allowing new branches without
- * modifying history.
- *
- * Use buildSessionContext() to get the resolved message list for the LLM, which
- * handles compaction summaries and follows the path from root to current leaf.
+ * Manages conversation sessions as append-only trees in JSONL files with branch-leaf tracking.
+ * Use buildSessionContext() to resolve the active root-to-leaf message list across compactions.
  */
 export class SessionManager {
 	private sessionId: string = "";
 	private sessionFile: string | undefined;
 	private sessionDir: string;
 	private cwd: string;
-	/**
-	 * Where the session's durable state lives: its agent config dir (e.g. ~/.pi/agent, kept absolute), which gives the default
-	 * session-dir candidates of usesDefaultSessionDir(), and the orchestration home whose bundle admits every write of its
-	 * file and holds the session's own state. Injected explicitly by the caller (SessionManager never resolves them from
-	 * app config) and carried by an in-memory session too: its session's orchestration state lives there, though the
-	 * manager itself writes no file.
-	 */
+	/** Explicit durable roots (agent config dir and orchestration home); in-memory sessions carry them without file I/O. */
 	private readonly roots: SessionStorageRoots;
 	private persist: boolean;
 	private readonly readOnly: boolean;
@@ -353,12 +343,7 @@ export class SessionManager {
 	private fileEntries: FileEntry[] = [];
 	private entries: SessionEntry[] = [];
 	private byId: Map<string, SessionEntry> = new Map();
-	/**
-	 * Persisted message object -> entry id, so "is this exact message object persisted, and where"
-	 * is O(1) instead of a walk over the branch. Built lazily from `byId` and kept in step with
-	 * appends; rebuilt whenever `byId` is replaced (a reload or branch rebuild), which the identity
-	 * guard detects. Weak, so a message that leaves memory leaves the index.
-	 */
+	/** Lazy weak `message -> entryId` index keyed by `byId` (rebuilt when `byId` is replaced). */
 	private messageEntryIndex:
 		| { readonly byId: Map<string, SessionEntry>; readonly ids: WeakMap<object, string> }
 		| undefined;
@@ -2048,19 +2033,31 @@ export class SessionManager {
 		return this._parentInputIndex().skippedInputs();
 	}
 
-	/** Skip a stale held note. Returns false for selected, bound or no longer pending inputs. */
-	skipPendingParentInput(deliveryId: string, reason: string): boolean {
+	getProactiveAngleWakeEntryIds(): ReadonlySet<string> {
+		return this._parentInputIndex().getAngleWakeEntryIds();
+	}
+
+	/** Skip a stale held note or unopened turn input. Returns false for selected, bound or no longer pending inputs. */
+	skipPendingParentInput(
+		deliveryId: string,
+		reason: string,
+		options?: { readonly allowUnopenedTurn?: boolean },
+	): boolean {
 		this.assertMutationReady();
 		const held = () =>
 			this._parentInputIndex()
-				.pendingInputs("next-owner-turn")
+				.pendingInputs(options?.allowUnopenedTurn ? undefined : "next-owner-turn")
 				.find((input) => input.metadata.deliveryId === deliveryId);
 		const selected = () =>
 			[
 				this.plannedParentNotes,
 				...[...(this.parentNoteAdmission?.owners.values() ?? [])].map((owner) => owner.selection),
 			].some((selection) => selection?.inputs.some((input) => input.deliveryId === deliveryId)) ||
-			this._parentInputIndex().bound(deliveryId);
+			this._parentInputIndex().bound(deliveryId) ||
+			(this._parentInputIndex()
+				.openWake()
+				?.inputs.some((input) => input.deliveryId === deliveryId) ??
+				false);
 		const input = held();
 		if (!input || selected()) return false;
 		return this._withParentInputMutation(input.metadata.origin, () => {
@@ -2090,9 +2087,11 @@ export class SessionManager {
 			const entry = this.getEntry(input.entryId);
 			if (entry?.type !== "custom_message" || typeof entry.content !== "string")
 				throw new Error("Parent input requires canonical text.");
+			if (selected.length > 0 && entry.customType === PROACTIVE_ANGLE_CUSTOM_TYPE) break;
 			if (selected.length >= MAX_PARENT_WAKE_INPUTS || chars + entry.content.length > MAX_PARENT_WAKE_CHARS) break;
 			chars += entry.content.length;
 			selected.push(input);
+			if (entry.customType === PROACTIVE_ANGLE_CUSTOM_TYPE) break;
 		}
 		return selected;
 	}
@@ -2695,7 +2694,7 @@ export class SessionManager {
 		if (!cached || cached.leafId !== this.leafId) {
 			cached = {
 				leafId: this.leafId,
-				context: buildSessionContext(this.entries, this.leafId, this.byId),
+				context: buildSessionContext(this.entries, this.leafId, this.byId, this.getSessionId()),
 			};
 			this.sessionContextCache = cached;
 		}
