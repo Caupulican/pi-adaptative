@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Published standalone binaries containing the `0.105.21`–`0.105.22` harness stability, shell framing, worker delegation, wake delivery, context-custody, and `SessionChannels` fault-backoff fixes after stabilizing remaining Windows CI release-gate timing waits.
+
 ## [0.105.22] - 2026-12-07
 
 ### Fixed

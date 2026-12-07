@@ -3856,13 +3856,15 @@ describe("outbox idempotency round 62 regressions", () => {
 				privateChat: true,
 				forwarded: false,
 			});
-			for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 40));
 			for (
 				let i = 0;
-				i < 30 && (new ChannelJournal(agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0;
+				i < 80 &&
+				(sent.length < 2 ||
+					(new ChannelJournal(agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0);
 				i++
 			)
-				await new Promise((r) => setTimeout(r, 20));
+				await new Promise((r) => setTimeout(r, 40));
+			expect(new ChannelJournal(agentDir, "telegram").read().result.pendingControls ?? []).toEqual([]);
 			sent.length = 0;
 			clockNow += 2_000;
 

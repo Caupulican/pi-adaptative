@@ -22777,7 +22777,8 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			} as never);
 			// First sync attempts openHost("telegram") -> badFileCwd fails -> refuse() computes ownerHoldersKey() despite EACCES.
 			awayHosts.sync("stamp-1");
-			await new Promise((r) => setTimeout(r, 80));
+			for (let i = 0; i < 60 && !awayInternal.refused.has("telegram"); i++)
+				await new Promise((r) => setTimeout(r, 50));
 			expect(awayInternal.refused.get("telegram")?.stamp).toContain("unreadable:EACCES away telegram.json");
 			// Subsequent sync() ticks read refusalStamp(telegram) cleanly while healthy slack host continues refreshing!
 			expect(() => awayHosts.sync("stamp-1")).not.toThrow();
