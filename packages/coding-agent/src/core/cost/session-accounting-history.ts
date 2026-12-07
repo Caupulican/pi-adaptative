@@ -51,28 +51,19 @@ export class SessionAccountingHistory {
 	 */
 	async close(): Promise<void> {
 		const state = this.state;
-		const session = state?.session ?? this.deps.getSession();
-		const file = state?.file ?? session.getSessionFile();
-		const canReconcile = Boolean(file && session.hasDurableSessionFile());
 		const hadScheduled = Boolean(state?.scheduled);
 		const wasUnloadedWithoutLoad = Boolean(state && !state.loaded && !state.loading);
 		this.reset();
 		await Promise.allSettled([...this.loads]);
-		if (!canReconcile || !file) return;
-		const behind = Boolean(hadScheduled || wasUnloadedWithoutLoad || state?.needsRefresh || state?.deferred);
-		const roots = session.getStorageRoots();
-		const exactProjection = behind
-			? undefined
-			: await readAccountingProjection(file, {
-					exactSource: true,
-					orchestrationHome: roots.orchestrationHome,
-				}).catch(() => undefined);
-		if (behind || !exactProjection) {
-			try {
-				await reconcileSessionAccounting(roots, file);
-			} catch {
-				// Best-effort flush on close.
-			}
+		if (!state) return;
+		const file = state.file;
+		if (!file || !state.session.hasDurableSessionFile()) return;
+		const behind = Boolean(hadScheduled || wasUnloadedWithoutLoad || state.needsRefresh || state.deferred);
+		if (!behind) return;
+		try {
+			await reconcileSessionAccounting(state.session.getStorageRoots(), file);
+		} catch {
+			// Best-effort flush on close.
 		}
 	}
 
