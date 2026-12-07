@@ -189,6 +189,7 @@ export function projectBoundedCombinedState(
 		candidateDigest?: string;
 		integrityState?: "available" | "unavailable";
 		history?: readonly RouteHistoryEntry[];
+		evidenceMarker?: number;
 	},
 ): BoundedCombinedStateProjection {
 	const obj = runtime.objectives[objectiveId];
@@ -258,7 +259,7 @@ export function projectBoundedCombinedState(
 				...(entry.executor ? { executor: entry.executor } : {}),
 			})),
 			repeated_route_count: options?.history?.length
-				? repeatedRouteCount(options.history, evidenceMarkerOf(runtime, objectiveId))
+				? repeatedRouteCount(options.history, options.evidenceMarker ?? evidenceMarkerOf(runtime, objectiveId))
 				: 0,
 		},
 	};

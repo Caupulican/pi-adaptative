@@ -272,12 +272,14 @@ export interface OutcomeDigest {
 		/** The evidence source ids the finding rests on. They name sources, never places in the project. */
 		readonly cites: readonly string[];
 	}[];
+	readonly omittedFindings?: number;
 	readonly receipts?: readonly {
 		readonly command: string;
 		readonly exitCode?: number;
 		readonly isError: boolean;
 		readonly attestedBy?: string;
 	}[];
+	readonly omittedReceipts?: number;
 }
 
 export const OUTCOME_LIMITS = {
@@ -293,7 +295,9 @@ export const OUTCOME_LIMITS = {
 	digestMaxBytes: 64 * 1024,
 	digestSummaryChars: 2000,
 	digestBlockerDetailChars: 500,
-	digestFindings: 12,
+	digestFindingChars: 1200,
+	digestCommandChars: 512,
+	digestFindings: 32,
 	digestReceipts: 32,
 	describeChars: 280,
 } as const;

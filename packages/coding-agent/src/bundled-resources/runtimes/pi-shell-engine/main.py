@@ -55,36 +55,13 @@ class _OutputSink:
         sys.stdout.buffer.flush()
 
 
-def _write_frame(
-    request_id: str | None,
-    exit_code: int,
-    cwd: str,
-    env_delta: dict,
-    unsupported: dict | None,
-) -> None:
-    frame = {
-        "exitCode": exit_code,
-        "cwd": cwd,
-        "envDelta": env_delta,
-        "unsupported": unsupported,
-    }
-    if request_id is not None:
-        frame["requestId"] = request_id
-    # stderr is the control channel. Command stderr is explicitly merged into
-    # the command-output sink by ExecContext, so this frame cannot collide with
-    # arbitrary command bytes (including RECORD_SEPARATOR).
-    sys.stderr.buffer.write(RECORD_SEPARATOR)
-    sys.stderr.buffer.write(json.dumps(frame, separators=(",", ":")).encode("utf-8"))
-    sys.stderr.buffer.write(RECORD_SEPARATOR)
-    sys.stderr.buffer.flush()
-
-
 def _write_terminal(
     request_id: str | None,
     exit_code: int,
     cwd: str,
     env_delta: dict,
     unsupported: dict | None,
+    shell_exited: bool = False,
 ) -> None:
     sys.stdout.buffer.flush()
     if request_id is not None:
@@ -95,7 +72,23 @@ def _write_terminal(
         sys.stdout.buffer.write(request_id.encode("ascii"))
         sys.stdout.buffer.write(RECORD_SEPARATOR)
         sys.stdout.buffer.flush()
-    _write_frame(request_id, exit_code, cwd, env_delta, unsupported)
+    frame = {
+        "exitCode": exit_code,
+        "cwd": cwd,
+        "envDelta": env_delta,
+        "unsupported": unsupported,
+    }
+    if shell_exited:
+        frame["shellExited"] = True
+    if request_id is not None:
+        frame["requestId"] = request_id
+    # stderr is the control channel. Command stderr is explicitly merged into
+    # the command-output sink by ExecContext, so this frame cannot collide with
+    # arbitrary command bytes (including RECORD_SEPARATOR).
+    sys.stderr.buffer.write(RECORD_SEPARATOR)
+    sys.stderr.buffer.write(json.dumps(frame, separators=(",", ":")).encode("utf-8"))
+    sys.stderr.buffer.write(RECORD_SEPARATOR)
+    sys.stderr.buffer.flush()
 
 
 def _request_id(request: dict) -> str | None:
@@ -164,7 +157,7 @@ def _run_request(request: dict) -> None:
         ast = parser_module.parse(tokens)
         exit_code = exec_module.execute(ast, ctx)
     except ShellExit as exc:
-        _write_terminal(request_id, exc.exit_code, state.cwd, state.delta(original_env), None)
+        _write_terminal(request_id, exc.exit_code, state.cwd, state.delta(original_env), None, shell_exited=True)
         return
     except UnsupportedConstruct as exc:
         output.write(exc.message.encode("utf-8", errors="replace"))
@@ -178,19 +171,19 @@ def _run_request(request: dict) -> None:
         return
     except ParamExpansionError as exc:
         output.write(f"bash: {exc.name}: {exc.message}\n".encode("utf-8", errors="replace"))
-        _write_terminal(request_id, 1, state.cwd, state.delta(original_env), None)
+        _write_terminal(request_id, 1, state.cwd, state.delta(original_env), None, shell_exited=True)
         return
     except (OSError, ValueError, UnicodeError) as exc:
         # Expected command/builtin failures must remain framed and must never
         # leak a Python traceback into the host shell protocol.
         output.write(f"shell: {exc}\n".encode("utf-8", errors="replace"))
-        _write_terminal(request_id, 1, state.cwd, state.delta(original_env), None)
+        _write_terminal(request_id, 1, state.cwd, state.delta(original_env), None, shell_exited=True)
         return
     except Exception as exc:
         # Last-resort protocol boundary: preserve a bounded, actionable error
         # while keeping the control frame parseable.
         output.write(f"shell engine internal error: {type(exc).__name__}: {exc}\n".encode("utf-8", errors="replace"))
-        _write_terminal(request_id, 1, state.cwd, state.delta(original_env), None)
+        _write_terminal(request_id, 1, state.cwd, state.delta(original_env), None, shell_exited=True)
         return
 
     _write_terminal(request_id, exit_code, state.cwd, state.delta(original_env), None)

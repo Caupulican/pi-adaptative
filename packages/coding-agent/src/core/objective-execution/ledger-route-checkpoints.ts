@@ -28,11 +28,12 @@ export interface LedgerRouteCheckpointsDeps {
 export function routeHistoryEntry(
 	route: ObjectiveRoute,
 	runtime: TaskRuntimeProjection | undefined,
+	evidenceMarker?: number,
 ): RouteHistoryEntry {
 	return {
 		route: route.route,
 		reasonCodes: route.reason_codes,
-		evidenceMarker: evidenceMarkerOf(runtime, route.objective_id),
+		evidenceMarker: evidenceMarker ?? evidenceMarkerOf(runtime, route.objective_id),
 		workKey: ObjectiveStallDetector.computeStrategyFingerprint({
 			route: route.route,
 			targetRequirementIds: route.target_requirement_ids,
@@ -65,7 +66,7 @@ export class LocalRouteHistory {
 			.map((row) => row.entry);
 	}
 
-	record(route: ObjectiveRoute, runtime: TaskRuntimeProjection, executor: string): void {
+	record(route: ObjectiveRoute, runtime: TaskRuntimeProjection, executor: string, evidenceMarker?: number): void {
 		if (OBJECTIVE_WAIT_ROUTES.includes(route.route)) return;
 		const prior = this.rows.find((row) => row.cycleId === route.cycle_id);
 		if (prior) {
@@ -75,7 +76,7 @@ export class LocalRouteHistory {
 		this.rows.push({
 			objectiveId: route.objective_id,
 			cycleId: route.cycle_id,
-			entry: executedStrategy(routeHistoryEntry(route, runtime), executor),
+			entry: executedStrategy(routeHistoryEntry(route, runtime, evidenceMarker), executor),
 		});
 		if (this.rows.length > 20) this.rows.shift();
 	}
@@ -89,14 +90,14 @@ export class LedgerRouteCheckpoints {
 		this.deps = deps;
 	}
 
-	async recordRoute(route: ObjectiveRoute): Promise<void> {
+	async recordRoute(route: ObjectiveRoute, evidenceMarker?: number): Promise<void> {
 		this.deps.getLedger()?.recordRoute({
 			sessionId: this.deps.sessionId,
 			cwd: this.deps.cwd,
 			objectiveId: route.objective_id,
 			cycleId: route.cycle_id,
 			decidedAt: (this.deps.now ?? Date.now)(),
-			...routeHistoryEntry(route, this.deps.getSnapshot()),
+			...routeHistoryEntry(route, this.deps.getSnapshot(), evidenceMarker),
 		});
 	}
 
@@ -137,9 +138,9 @@ export class LedgerRouteCheckpoints {
 	 * Stalled when the tail of the ledger repeats one executable route on one evidence marker. A
 	 * repeated wait is waiting on work in flight, never a repeated strategy.
 	 */
-	async evaluate(objectiveId: string): Promise<StallEvaluation> {
+	async evaluate(objectiveId: string, evidenceMarker?: number): Promise<StallEvaluation> {
 		const history = await this.recentRoutes(objectiveId, 8);
-		return evaluateRouteHistory(history, evidenceMarkerOf(this.deps.getSnapshot(), objectiveId));
+		return evaluateRouteHistory(history, evidenceMarker ?? evidenceMarkerOf(this.deps.getSnapshot(), objectiveId));
 	}
 }
 

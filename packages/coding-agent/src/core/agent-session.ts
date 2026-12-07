@@ -230,7 +230,6 @@ import type { PrismLlamaCppRuntime } from "./models/llamacpp-runtime.ts";
 import type { OllamaRuntime, TransformersRuntime } from "./models/local-runtime.ts";
 import type { ExecutionLoopMode, ObjectiveExecutionController } from "./objective-execution/index.ts";
 import { ObjectiveMutationLedger } from "./objective-execution/objective-mutation-ledger.ts";
-import type { ObjectiveRoute } from "./objective-execution/objective-route.ts";
 import { type TrustedDeployAdapter, TrustedDeployAdapterRegistry } from "./objective-execution/release-delivery.ts";
 import {
 	RepositoryMutationObserver,
@@ -793,7 +792,8 @@ export class AgentSession {
 			},
 			refreshBaseSystemPrompt: () => this._refreshBaseSystemPrompt(),
 			resetSanitizerPrefixHorizon: () => this.agent.resetSanitizerPrefixHorizon(),
-			previewWorkerModel: () => this._backgroundLanes.previewWorkerModel(),
+			previewWorkerModel: (role) => this._backgroundLanes.previewWorkerModel(role),
+			findModel: (provider, modelId) => this._modelRegistry.find(provider, modelId),
 			getGoalState: () => this._goals.getState(),
 			getObjective: (id) => this._backgroundLanes.getTaskRuntimeSnapshot()?.objectives[id]?.objective,
 			executeObjectiveRootRoute: (route, signal, submitted) =>
@@ -1183,6 +1183,7 @@ export class AgentSession {
 		this._goals = new GoalSessionController({
 			currentWorkerEvidenceIds: this.goalProof.currentWorkerEvidenceIds,
 			getSessionManager: () => this.sessionManager,
+			hasActiveSelfCompaction: () => this._selfCompaction.hasActiveSelfCompaction(),
 			timers: config.timers,
 			getModel: () => this.model,
 			completionSources: () => this._runtimeBuilder.goalCompletionSources(),
@@ -1247,6 +1248,7 @@ export class AgentSession {
 		this._backgroundLanes = new BackgroundLaneController({
 			refreshToolRegistry: () => this._runtimeBuilder.refreshToolRegistry(),
 			isDisposed: () => this._disposed,
+			hasActiveSelfCompaction: () => this._selfCompaction.hasActiveSelfCompaction(),
 			standing: this._caps,
 			observeHarnessNotice: (kind, read, onLost) => this._harnessNotices.observe(kind, read, onLost),
 			getSessionId: () => this.sessionId,
@@ -1346,7 +1348,7 @@ export class AgentSession {
 			// A running worker or background tool is the fact the goal loop reports as waiting.
 			// Waiting for that occupancy here never observes it: the caller is what would release it.
 			isForegroundBusy: () => this._isForegroundPhaseBusy(),
-			waitForForegroundIdle: () => this._foregroundRecovery.waitForIdle(),
+			waitForForegroundIdle: () => this._foregroundRecovery.waitForForegroundOccupancy(),
 			collectWorkspaceSources: (args) => this._collectWorkspaceSources(args),
 			getPathAliasTable: (conversationKey?: string) => this._pipeline.peekPathAliasTable(conversationKey),
 			evictWorkerAliasState: (agentId) => this._pipeline.evictPathAliasConversation(`worker:${agentId}`),
@@ -1629,9 +1631,7 @@ export class AgentSession {
 			// Evidence-preserving compaction runs on the session's own semantic engine. Without one
 			// the planner is never consulted and compaction behaves exactly as it did before.
 			getRetentionDecisionEngine: () => this._semanticDecisionEngine(),
-			getRetentionPins: () => ({
-				unresolvedProofObligations: this._getActiveVerificationIds(),
-			}),
+			getRetentionPins: () => ({ unresolvedProofObligations: this._getActiveVerificationIds() }),
 			// Large elided evidence becomes a referenced context artifact rather than being discarded.
 			getRetentionArtifactStore: () => {
 				const store = this._getToolArtifactStore();
@@ -1674,7 +1674,7 @@ export class AgentSession {
 			askForHandoff: (message) => this.sendCustomMessage(message, { triggerTurn: true }),
 			continueFromHandoff: () => this._continueAfterErrors(),
 			isForegroundBusy: () => this._isForegroundPhaseBusy(),
-			waitForForegroundIdle: () => this._foregroundRecovery.waitForIdle(),
+			waitForForegroundIdle: () => this._foregroundRecovery.waitForForegroundOccupancy(),
 			isDisposed: () => this._disposed,
 			isAwaitingOwner: () => getResumableHumanInputSnapshot(this.sessionManager)?.status === "pending",
 			onTurnContextReleased: (outcome) => this._cache.onSelfCompactionTurnReleased(outcome),
@@ -1776,7 +1776,7 @@ export class AgentSession {
 			replaceUnsupportedModel: (message, signal) => this._modelAccess.replaceUnsupportedModel(message, signal),
 			onRunStopped: (message, classified) => this._usageReset.runStopped(message, classified),
 			onSuccessfulAssistant: () => this._compaction.resetOverflowRecovery(),
-			hasPendingCompactionHandoff: () => this._selfCompaction.state().status === "pending",
+			hasPendingCompactionHandoff: () => this._selfCompaction.isStatusActive(),
 			settleRuntimeUpdate: (signal, beginRuntimeHandoff) => this.runtimeUpdates.settle(signal, beginRuntimeHandoff),
 			holdUndeliveredQueue: () => {
 				this._pendingQueue.holdUndelivered();
@@ -1788,6 +1788,7 @@ export class AgentSession {
 				(this._semanticPlane.controller?.isEvaluating ?? false) ||
 				this._semanticPlane.health.hasForegroundEvaluations(),
 			hasPendingIdleContinuation: () =>
+				this._selfCompaction.hasPendingContinuation() ||
 				(!isOwnIdleContinuationAdmission() && this._backgroundLanes.hasPendingIdleContinuation()) ||
 				hasPendingOrdinaryWorkResume(this.ordinaryWork),
 			prepareRun: async () => {
@@ -1837,6 +1838,7 @@ export class AgentSession {
 			goals: this._goals,
 			parentInput: {
 				getSessionManager: () => this.sessionManager,
+				hasActiveSelfCompaction: () => this._selfCompaction.hasActiveSelfCompaction(),
 				getAgent: () => this.agent,
 				prepareHistory: () => this._foregroundLifecycle.repair(),
 				commitRoutedMessages: () => this._foregroundLifecycle.commitRoutedMessages(),
@@ -2081,6 +2083,7 @@ export class AgentSession {
 			getAgentDir: () => this._agentDir,
 			getOrchestrationHome: () => orchestrationHome,
 			getSessionManager: () => this.sessionManager,
+			getTurnIndex: () => this._agentEvents.turnIndex,
 			getSemanticUsage: () => this._semanticUsage,
 			getSettingsManager: () => this.settingsManager,
 			integrationBranch: () => this._edgeIntent.localCommitBranch() || undefined,
@@ -2417,11 +2420,7 @@ export class AgentSession {
 				const activeNames = new Set(this.getActiveToolNames());
 				return this.getAllTools()
 					.filter((tool) => activeNames.has(tool.name))
-					.map((tool) => ({
-						name: tool.name,
-						description: tool.description,
-						parameters: tool.parameters,
-					}));
+					.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
 			},
 			// With no envelope the gate allows every candidate.
 			isCandidateAllowed: (toolName) =>
@@ -2431,8 +2430,8 @@ export class AgentSession {
 			currentRequestWorkRefusal: () => greetingWorkRefusal(currentGoalOwner(this._reflection.ownerEvidence)),
 			settleOwnerPolicy: (signal) => this._edgeIntent.settleOwnerPolicy("latest", signal),
 			getExecutionMode: () => this.settingsManager.getEdgeSettings().mode,
-			gateSelfCompaction: (toolName, assistantMessage) =>
-				this._selfCompaction.gateToolCall(toolName, assistantMessage),
+			gateSelfCompaction: (toolName, assistantMessage, args) =>
+				this._selfCompaction.gateToolCall(toolName, assistantMessage, args),
 			getMutationScope: () => this.mutationScope,
 			getMutationAnnouncer: () => this._shellSessionKey,
 			getPathAliasTable: () => this._pipeline.peekPathAliasTable(),
@@ -2917,7 +2916,7 @@ export class AgentSession {
 				getDecisionLedger: () => this.getDecisionLedger(),
 				backgroundLanes: this._backgroundLanes,
 				goals: this._goals,
-				chooseObjectiveExecutor: (route) => this._chooseObjectiveExecutor(route),
+				chooseObjectiveExecutor: (route, candidate) => this._cache.chooseObjectiveExecutor(route, candidate),
 				retrieveForObjective: (route, signal, submitted) =>
 					this._cache.retrieveForObjective(route, signal, submitted),
 				waitForObjectiveWorkers: (context, signal) => this._workState.waitForObjectiveWorkers(context, signal),
@@ -3183,6 +3182,8 @@ export class AgentSession {
 		const interrupted = isInterruptedAssistantStopReason(this._findLastAssistantMessage()?.stopReason);
 		const handoff = allowHandoff && !interrupted && this._selfCompaction.schedule();
 		if (!interrupted && !handoff) this._backgroundLanes.scheduleGoalAutoContinueFromIdle(options);
+		if (!handoff && !this._selfCompaction.hasActiveSelfCompaction())
+			this._durableCustomMessageTurns.recoverParentInputs();
 		this._backgroundLanes.scheduleResearchLaneFromIdle();
 	}
 
@@ -3582,7 +3583,6 @@ export class AgentSession {
 		this._disposed = true;
 		this._goals.executionCustody.changed();
 		this._ownerReturnBrief.dispose();
-		trackRequired(() => this._analytics.dispose());
 		const humanInputPreparation = this._humanInput.invalidate("session dispose");
 		this._runtimeBuilder.closeMutationAdmission();
 		this._runtimeAdmission.close();
@@ -3657,11 +3657,8 @@ export class AgentSession {
 		);
 		trackRequired(() => {
 			const inputs = humanInputPreparation.finally(() => this.sessionManager.settleBackgroundAppends());
-			const mutations = this._runtimeBuilder.settleMutations(
-				(event) => this._emit(event),
-				this._runtimeMutationWaitClock,
-			);
-			const release = () => this._disposeSettledRuntime(processesEnded);
+			const mutations = this._runtimeBuilder.settleMutations((e) => this._emit(e), this._runtimeMutationWaitClock);
+			const release = () => this._disposeSettledRuntime(processesEnded, lanesEnded);
 			return this._runtimeAdmission.finishClose([inputs, mutations], () =>
 				this._durableCustomMessageTurns.closeParentInputsBefore(release),
 			);
@@ -3669,7 +3666,7 @@ export class AgentSession {
 		void finish();
 	}
 
-	private _disposeSettledRuntime(processesEnded: readonly Promise<void>[]): Promise<void> {
+	private _disposeSettledRuntime(processesEnded: readonly Promise<void>[], lanesEnded: Promise<void>): Promise<void> {
 		const { safely, track, trackRequired, finish } = createSessionShutdownTracker();
 		safely(() => this._extensionRunner.invalidate());
 		trackRequired(async () => this._resourceLoader.dispose?.());
@@ -3679,6 +3676,9 @@ export class AgentSession {
 			),
 		);
 		this._eventListeners = [];
+		const settleBackgroundLanes = () => lanesEnded.catch(() => undefined);
+		const disposeAnalytics = () =>
+			this.sessionManager.settleBackgroundAppends().finally(() => this._analytics.dispose());
 		trackRequired(() =>
 			settleClosingSessionMemory({
 				waitForAgentIdle: () => this.agent.waitForIdle(),
@@ -3686,12 +3686,14 @@ export class AgentSession {
 				settleCompaction: () => this._compaction.settled(),
 				settleOwnerGoalIntent: () => this._promptSubmission.ownerGoalIntent.settle(),
 				settleRoutineIntake: () => this._backgroundLanes.settleRoutineIntake(),
+				settleBackgroundLanes,
 				releaseAgentConsumer: () => {
 					safely(() => this._disconnectFromAgent());
 					this._closingConsumerReleased = true;
 				},
 				shutdownMemory: () => this._memory.shutdown(),
 				disposeSemanticUsage: () => safely(() => this._semanticUsage.dispose()),
+				disposeAnalytics,
 				holdWarning: (message) => this._foregroundLifecycle.hold(message),
 				holdLateWork: (work) => this._runtimeAdmission.holdBundleUntil(work),
 			}),
@@ -3954,10 +3956,6 @@ export class AgentSession {
 	/** Side trips pay off when brief cost < talker warm prefix read cost (`switchCostUsd`); price-free always approves. */
 	private _sideTripApproves(model: Model<Api>, text: string): boolean {
 		return this._cache.sideTripApproves(model, text);
-	}
-
-	private _chooseObjectiveExecutor(route: ObjectiveRoute): "root" | "worker" {
-		return this._cache.chooseObjectiveExecutor(route);
 	}
 
 	private async _runToolkitHit(
@@ -5031,16 +5029,19 @@ export class AgentSession {
 		runId: string,
 		options: { reviewedSkillComparison?: boolean } = {},
 	) {
-		const ports = createSessionAutoLearnPorts(
-			this,
-			this.settingsManager,
-			this._agentDir,
-			this._cwd,
-			this._reflection,
-			() => this._semanticPlane.recordingSemanticEngine(),
-			options.reviewedSkillComparison === true,
+		return decideAutoLearnProposals(
+			set,
+			runId,
+			createSessionAutoLearnPorts(
+				this,
+				this.settingsManager,
+				this._agentDir,
+				this._cwd,
+				this._reflection,
+				() => this._semanticPlane.recordingSemanticEngine(),
+				options.reviewedSkillComparison === true,
+			),
 		);
-		return decideAutoLearnProposals(set, runId, ports);
 	}
 
 	getSelfCompactionView(): SelfCompactionView {

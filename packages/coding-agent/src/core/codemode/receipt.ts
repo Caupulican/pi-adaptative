@@ -89,6 +89,7 @@ export const CODEMODE_READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"decision_ledger_read",
 	"memory_read",
 	"skill_audit",
+	"submit_report",
 ]);
 
 /** Whether a Code Mode run recorded zero mutations and touched only known read-only tools. */

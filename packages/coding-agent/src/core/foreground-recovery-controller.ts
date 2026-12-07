@@ -1152,9 +1152,7 @@ export class ForegroundRecoveryController {
 								() => this.turnOrigin.end(),
 								detachAbort,
 								() => --this.activeRuns,
-								() => {
-									if (releaseLease && lease && this.ownsSubmission(lease)) this.releaseSubmission(lease);
-								},
+								() => releaseLease && lease && this.ownsSubmission(lease) && this.releaseSubmission(lease),
 								() => this.resolveIdleWaiters(),
 							],
 							"Could not release all foreground run resources.",
@@ -1209,7 +1207,12 @@ export class ForegroundRecoveryController {
 		this.notifyActivity();
 	}
 
-	async waitForIdle(): Promise<void> {
+	waitForForegroundOccupancy(): Promise<void> {
+		return this.waitForIdle(false);
+	}
+
+	async waitForIdle(includeContinuations = true): Promise<void> {
+		const isBusy = () => (includeContinuations ? this.isBusy : this.hasForegroundOccupancy());
 		const watch = watchForegroundWait(
 			this.deps.timers,
 			(event) => this.deps.emit(event),
@@ -1237,21 +1240,15 @@ export class ForegroundRecoveryController {
 				}
 				if (this.deps.agent.state.isStreaming) watch.blocked();
 				await this.deps.agent.waitForIdle();
-				if (!this.isBusy) return;
+				if (!isBusy()) return;
 				watch.blocked();
-				// Evaluation, semantic health, or an armed continuation is still occupancy.
-				// Those owners wake this waiter when they clear. Register first, then recheck,
-				// so a clear that lands between the check and the registration is not lost.
 				await new Promise<void>((resolve) => {
-					let settled = false;
 					const finish = (): void => {
-						if (settled) return;
-						settled = true;
 						this.idleWaiters.delete(finish);
 						resolve();
 					};
 					this.idleWaiters.add(finish);
-					if (this.shutdownReason || !this.isBusy) finish();
+					if (this.shutdownReason || !isBusy()) finish();
 				});
 			}
 		} catch (error) {

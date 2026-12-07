@@ -39,6 +39,7 @@ import {
 	isReadOnlyCodeModeReport,
 	summarizeCodeModeReport,
 } from "../codemode/receipt.ts";
+import { isCodeModeSelfCompactionHandoffCall } from "../compaction/self-compaction.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { NestedCallHost } from "./nested-tool-call.ts";
 import { renderTextComponent } from "./render-utils.ts";
@@ -88,7 +89,7 @@ const codeModeExecuteSchema = Type.Object(
 			minLength: 1,
 			maxLength: MAX_SCRIPT_BYTES,
 			description:
-				"JavaScript script run in a confined VM with `tools` and `search`. Supports async/await, top-level await, and top-level `return <value>`. Every `tools.<name>(args)` returns `Promise<string>` (or rejects with ToolRefused / ToolFailed / ToolLimit / ToolCancelled).",
+				"JavaScript script run in a confined VM with `tools` and `search`. Supports async/await, top-level await, and top-level `return <value>`. Prefer Promise.allSettled(...) for independent batches (uncaught Promise.all rejection cancels siblings) and String.raw`...` for bash/regex strings with backslashes. Every `tools.<name>(args)` returns `Promise<string>` (or rejects with ToolRefused / ToolFailed / ToolLimit / ToolCancelled).",
 		}),
 		timeout: Type.Optional(
 			Type.Number({
@@ -214,7 +215,7 @@ function classifyExecutionFailure(error: unknown): {
 		return {
 			failureCode: "codemode_syntax",
 			errorKind: "tool_failure",
-			message: `${error.message}. Fix the JavaScript before retrying. For nested quoting, write the script to a file before running it.`,
+			message: `${error.message}. Use String.raw\`...\` for bash/regex strings with backslashes (or write deeply nested scripts to a file) and fix the JavaScript before retrying.`,
 		};
 	}
 	if (error instanceof CodeModeSecurityError) {
@@ -245,8 +246,12 @@ function readOnlyEmptyReport(): CodeModeReport {
 	};
 }
 
-function toExecutionError(error: unknown, report: CodeModeReport | undefined): unknown {
+function toExecutionError(error: unknown, report: CodeModeReport | undefined, runAborted = false): unknown {
 	if (readAgentToolPolicyDeniedError(error) !== undefined) return error;
+	const siblingCancelNote =
+		report && report.outcomes.cancelled > 0 && !runAborted
+			? "\nNote: An uncaught rejection aborted the script and cancelled in-flight sibling calls; use Promise.allSettled(...) for independent batches so one failure does not cancel siblings."
+			: "";
 	const receipt = codeModeFailureReceipt(report);
 	const errorDetails = report
 		? {
@@ -257,7 +262,7 @@ function toExecutionError(error: unknown, report: CodeModeReport | undefined): u
 		: undefined;
 	const existing = readAgentToolExecutionError(error);
 	if (existing) {
-		const boundedMessage = formatBoundedCodeModeOutput(existing.message);
+		const boundedMessage = formatBoundedCodeModeOutput(`${existing.message}${siblingCancelNote}`);
 		if (
 			boundedMessage === existing.message &&
 			(existing.receipt !== undefined || receipt === undefined) &&
@@ -277,7 +282,7 @@ function toExecutionError(error: unknown, report: CodeModeReport | undefined): u
 	const classified = classifyExecutionFailure(error);
 	const reportText = report && report.calls > 0 ? formatCodeModeReport(report) : undefined;
 	return new AgentToolExecutionError(
-		formatBoundedCodeModeOutput(classified.message, reportText),
+		formatBoundedCodeModeOutput(`${classified.message}${siblingCancelNote}`, reportText),
 		classified.failureCode,
 		"",
 		classified.errorKind,
@@ -355,7 +360,7 @@ export function createCodeModeExecuteToolDefinition(
 			"Run JavaScript in a confined VM with `tools` and `search`. Batch file reads, searches, parallel async calls, and multi-step edits in one call instead of round-tripping.",
 		promptSnippet: "Execute JavaScript in a confined VM with tools.*",
 		promptGuidelines: [
-			"Batch multi-file reads, searches, and disjoint-file edits in parallel inside execute() with Promise.all(...) or Promise.allSettled(...) and return only the distilled result.",
+			"Batch multi-file reads, searches, and disjoint-file edits in parallel inside execute() with Promise.allSettled(...) (uncaught Promise.all rejections cancel siblings), use String.raw`...` for bash/regex strings with backslashes, and return only the distilled result.",
 			"Every tools.<name>(args) call returns Promise<string> (or rejects with ToolRefused, ToolFailed, ToolLimit, or ToolCancelled); search(queryOrOpts) / tools.search(queryOrOpts) returns { total, matches, text }.",
 		],
 		parameters: codeModeExecuteSchema,
@@ -365,6 +370,7 @@ export function createCodeModeExecuteToolDefinition(
 		async execute(toolCallId, input: CodeModeExecuteInput, signal, onUpdate) {
 			let deadline: ReturnType<typeof setTimeout> | undefined;
 			let closedReport: CodeModeReport | undefined;
+			let runAborted = signal?.aborted === true;
 			try {
 				if (signal?.aborted) {
 					closedReport = readOnlyEmptyReport();
@@ -407,6 +413,7 @@ export function createCodeModeExecuteToolDefinition(
 					maxCalls,
 					cwd: options.getCwd?.(),
 					signal: runSignal,
+					allowSelfCompactionHandoff: isCodeModeSelfCompactionHandoffCall(CODEMODE_EXECUTE_TOOL_NAME, input),
 					onProgress: emitProgress,
 				});
 				try {
@@ -447,10 +454,12 @@ export function createCodeModeExecuteToolDefinition(
 							? singleLinePreview(serialized, MAX_VALUE_PREVIEW_CHARS)
 							: undefined;
 					const receipt = codeModeFailureReceipt(finalReport);
+					const resumeAfterIdle = bridge.getResumeAfterIdle();
 
 					return {
 						content: [{ type: "text", text }, ...images],
 						...(receipt ? { failureReceipt: receipt } : {}),
+						...(resumeAfterIdle !== undefined ? { terminate: true, handoff: "resume_after_idle" as const } : {}),
 						details: {
 							kind: "codemode_execute",
 							codeMode: finalReport,
@@ -461,6 +470,27 @@ export function createCodeModeExecuteToolDefinition(
 						},
 					};
 				} catch (error) {
+					runAborted = runSignal.aborted;
+					const resumeAfterIdle = bridge.getResumeAfterIdle();
+					if (!runAborted && resumeAfterIdle !== undefined) {
+						bridge.abort();
+						await bridge.drain(undefined, 250);
+						closedReport = bridge.close();
+						const summaryLine = formatCodeModeReport(closedReport);
+						const text = formatBoundedCodeModeOutput(
+							resumeAfterIdle || "Self-compaction handoff note saved; turn ends at handoff.",
+							summaryLine,
+						);
+						return {
+							content: [{ type: "text", text }, ...bridge.getImages()],
+							terminate: true,
+							handoff: "resume_after_idle" as const,
+							details: {
+								kind: "codemode_execute",
+								codeMode: closedReport,
+							},
+						};
+					}
 					if (timeout.signal.aborted && !signal?.aborted) throw timeout.signal.reason;
 					throw error;
 				} finally {
@@ -471,7 +501,7 @@ export function createCodeModeExecuteToolDefinition(
 					}
 				}
 			} catch (error) {
-				throw toExecutionError(error, closedReport);
+				throw toExecutionError(error, closedReport, runAborted);
 			} finally {
 				if (deadline !== undefined) clearTimeout(deadline);
 			}

@@ -6,23 +6,78 @@
 import { createHash } from "node:crypto";
 
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import { type CandidateSnapshot, captureCandidateSnapshotAsync } from "../system-one/candidate-snapshot.ts";
+
+export async function captureOptionalSnapshot(repoRoot: string | undefined): Promise<CandidateSnapshot | undefined> {
+	if (!repoRoot) return undefined;
+	try {
+		return await captureCandidateSnapshotAsync(repoRoot);
+	} catch {
+		return undefined;
+	}
+}
+
+export interface ObjectiveEvidenceProgress {
+	readonly progressRevision?: number;
+	readonly verifiedEvidenceIds?: readonly string[];
+	readonly workspaceDigest?: string;
+}
 
 /** A stable digest of the objective definition and accepted evidence. New attempts alone have no effect. */
-export function evidenceMarkerOf(snapshot: TaskRuntimeProjection | undefined, objectiveId: string): number {
+export function evidenceMarkerOf(
+	snapshot: TaskRuntimeProjection | undefined,
+	objectiveId: string,
+	progress?: ObjectiveEvidenceProgress,
+): number {
 	const objective = snapshot?.objectives[objectiveId];
 	const evidence = objective?.evidence.filter((item) => item.trusted) ?? [];
 	evidence.sort((left, right) => left.evidenceId.localeCompare(right.evidenceId));
 	const cursor = objective?.goalSource;
+	const hasProgress =
+		progress !== undefined &&
+		(progress.progressRevision !== undefined ||
+			progress.verifiedEvidenceIds !== undefined ||
+			progress.workspaceDigest !== undefined);
+	const verifiedIds =
+		hasProgress && progress?.verifiedEvidenceIds ? [...progress.verifiedEvidenceIds].sort() : undefined;
 	const subject = [
 		objective?.objective.description,
 		objective?.objective.acceptanceCriteria,
 		cursor?.lastCorrection?.ownerEntryId,
 		cursor?.correctedOutcomeProof,
 		evidence,
+		...(hasProgress ? [progress!.progressRevision, verifiedIds, progress!.workspaceDigest] : []),
 	];
 	const digest = createHash("sha256").update(JSON.stringify(subject)).digest();
 	// Use a separate numeric range from the legacy count, within SQLite's exact JavaScript integer range.
 	return 2 ** 48 + digest.readUIntBE(0, 6);
+}
+
+/** Tracks per-objective verified progress markers so stale route-history counts do not trigger false stalls. */
+export class ObjectiveProgressMarkerGuard {
+	private readonly lastByObjective = new Map<string, number>();
+
+	apply(objectiveId: string, marker: number, stall: StallEvaluation): StallEvaluation {
+		const previous = this.lastByObjective.get(objectiveId);
+		if (previous !== undefined && previous !== marker && stall.repeatedWithoutNewEvidence) {
+			return { ...stall, stalled: false, repeatedWithoutNewEvidence: false, reason: undefined };
+		}
+		return stall;
+	}
+
+	record(objectiveId: string, marker: number): void {
+		this.lastByObjective.set(objectiveId, marker);
+	}
+
+	async evaluateWithProgress(
+		objectiveId: string,
+		runtime: TaskRuntimeProjection,
+		progress: ObjectiveEvidenceProgress,
+		evaluateStall: (marker: number) => StallEvaluation | Promise<StallEvaluation>,
+	): Promise<{ marker: number; stall: StallEvaluation }> {
+		const marker = evidenceMarkerOf(runtime, objectiveId, progress);
+		return { marker, stall: this.apply(objectiveId, marker, await evaluateStall(marker)) };
+	}
 }
 
 export interface StallEvaluation {

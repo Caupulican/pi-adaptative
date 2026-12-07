@@ -1,6 +1,7 @@
 import { isRecord } from "@caupulican/pi-ai";
+import type { ToolFailurePhase } from "@caupulican/pi-ai/tool-repair-registry";
 import type { ToolResultMessage } from "@caupulican/pi-ai/types";
-import type { ToolFailureMemoryRecord } from "./tool-failure-memory.ts";
+import type { ToolFailureMemoryRecord, ToolFailureState } from "./tool-failure-memory.ts";
 
 const MAX_FAILURE_CODE_CHARS = 48;
 
@@ -127,4 +128,48 @@ export function firstToolResultText(message: ToolResultMessage): string {
 		}
 	}
 	return "";
+}
+
+/** Whether `details` marks a lifecycle `TOOL_NOT_STARTED` recovery notice (never a model mistake). */
+export function isLifecycleNotStartedRecovery(details: unknown): boolean {
+	if (!isRecord(details) || !isRecord(details.piLifecycleRecovery)) return false;
+	const recovery = details.piLifecycleRecovery;
+	return recovery.version === 1 && recovery.code === "TOOL_NOT_STARTED";
+}
+
+/** Whether one successful call of the same tool clears this failure record immediately. */
+export function resolvesOnSingleSameToolSuccess(
+	record: Pick<ToolFailureMemoryRecord, "failureCode" | "phase">,
+): boolean {
+	return record.failureCode === "codemode_syntax" || record.phase === "validation";
+}
+
+export function isToolFailurePhase(value: unknown): value is ToolFailurePhase {
+	return (
+		value === "validation" ||
+		value === "policy" ||
+		value === "preflight" ||
+		value === "execution" ||
+		value === "timeout" ||
+		value === "cancelled" ||
+		value === "provisioning"
+	);
+}
+
+export function inferToolFailurePhase(state: ToolFailureState, failureCode: string): ToolFailurePhase {
+	if (failureCode === "malformed_call" || failureCode === "unknown_tool" || failureCode === "invalid_arguments") {
+		return "validation";
+	}
+	if (
+		failureCode === "blocked" ||
+		failureCode === "permission_denied" ||
+		failureCode === "owner_authorization_required"
+	) {
+		return "policy";
+	}
+	if (failureCode === "preflight_error") return "preflight";
+	if (failureCode === "aborted" || failureCode === "cancelled") return "cancelled";
+	if (failureCode === "timeout" || failureCode === "etimedout") return "timeout";
+	if (failureCode === "provisioning_failed" || failureCode === "command_not_found") return "provisioning";
+	return state === "rejected" ? "validation" : "execution";
 }

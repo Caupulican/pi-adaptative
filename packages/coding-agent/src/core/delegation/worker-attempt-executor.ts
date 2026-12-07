@@ -70,6 +70,7 @@ import {
 	type WorkerReportContext,
 	worthAFollowUpTurn,
 } from "./worker-report.ts";
+import { wrapPlanRequestWithEdgeScope } from "./worker-request-planner.ts";
 import {
 	runWorker,
 	type WorkerCompletion,
@@ -79,7 +80,7 @@ import {
 } from "./worker-runner.ts";
 import { prepareWorkerAttemptPrompt, workerAttemptProviderTools } from "./worker-system-prompt.ts";
 import { captureWorkerTerminalOutputArtifact } from "./worker-terminal-output-artifact.ts";
-import { WorkerUsageAccounting } from "./worker-usage-accounting.ts";
+import { flushFinalWorkerUsage, WorkerUsageAccounting } from "./worker-usage-accounting.ts";
 
 export interface RecoveredWorkerTerminalCompletion {
 	attemptId: string;
@@ -868,6 +869,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 							return projectCompletion(options.recoveredTerminal, currentUsage().costUsd);
 						}
 						const retentionPolicy = createRetentionPolicy(signal);
+						const planRequest = wrapPlanRequestWithEdgeScope(options);
 						let activeProviderTurn: WorkerProviderTurnProtocol | undefined;
 						const closeActiveProviderTurn = (): void => {
 							const active = activeProviderTurn;
@@ -1401,8 +1403,8 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 																sentPrefixCount,
 																retained,
 															);
-															const plan: AgentContextPlan = options.planRequest
-																? await options.planRequest(retained, frozenBelow, signal, wire)
+															const plan: AgentContextPlan = planRequest
+																? await planRequest(retained, frozenBelow, signal, wire)
 																: { messages: retained };
 															const projectKnowledge = options.knowledgeBroker?.projectKnowledge;
 															if (!projectKnowledge) return plan;
@@ -1535,10 +1537,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 				});
 				stopUsageClock();
 				const usage = checkpointUsage("Persisted final cumulative worker usage before terminal result.");
-				const failedOutcome =
-					rawOutcome.laneStatus === "failed" ||
-					rawOutcome.laneStatus === "timeout" ||
-					rawOutcome.laneStatus === "budget_exhausted";
+				const failedOutcome = ["failed", "timeout", "budget_exhausted"].includes(rawOutcome.laneStatus);
 				harnessLog.log(failedOutcome ? "warn" : "info", "workers", "a worker attempt finished", () => ({
 					agentId: options.agentId,
 					attemptId: options.durableHandle.attemptId,
@@ -1576,7 +1575,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 			} finally {
 				// Settled already when the loop read its mailbox last; an abnormal end settles here, before the terminal.
 				hostTools.settle();
-				stopUsageClock();
+				flushFinalWorkerUsage(stopUsageClock, options.toolSurface.gateway);
 				for (const signal of usageSignals) signal.removeEventListener("abort", stopUsageClock);
 				usageSignals.clear();
 			}

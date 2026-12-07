@@ -482,8 +482,8 @@ export class WorkerLifecycle {
 		return {
 			identity: Object.freeze({ leaseId: identity.leaseId, fencingToken: identity.fencingToken }),
 			baseline,
-			record: (usage, lockOptions) => {
-				runtime.recordAttemptUsage(identity, usage, lockOptions);
+			record: (usage, lockOptions, options) => {
+				runtime.recordAttemptUsage(identity, usage, lockOptions, options);
 			},
 			read: (lockOptions) => {
 				const accounting = runtime.getSnapshot(lockOptions).attempts[identity.attemptId]?.usageAccounting;

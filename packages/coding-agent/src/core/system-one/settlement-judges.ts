@@ -217,19 +217,24 @@ export class SettlementJudges {
 		messages: Parameters<typeof toolResultEvidence>[0];
 		signal?: AbortSignal;
 		interpretationContext?: string;
+		skipConsult?: boolean;
 	}): Promise<LadderOutcome> {
 		return settleUnsettledItems(
 			{
 				getJudge: () => this.deps.getSystemOneController(),
-				consult: async ({ item, evidence, signal, interpretationContext }) => {
-					const reply = await this.consultExpensiveModel({
-						systemPrompt: UNSETTLED_ITEM_CONSULT_PROMPT,
-						message: itemConsultMessage({ item, evidence, interpretationContext }),
-						laneKind: "unsettled-item-consult",
-						...(signal ? { signal } : {}),
-					});
-					return typeof reply === "object" ? parseItemConsult(reply.text, reply.ref) : undefined;
-				},
+				...(input.skipConsult
+					? {}
+					: {
+							consult: async ({ item, evidence, signal, interpretationContext }) => {
+								const reply = await this.consultExpensiveModel({
+									systemPrompt: UNSETTLED_ITEM_CONSULT_PROMPT,
+									message: itemConsultMessage({ item, evidence, interpretationContext }),
+									laneKind: "unsettled-item-consult",
+									...(signal ? { signal } : {}),
+								});
+								return typeof reply === "object" ? parseItemConsult(reply.text, reply.ref) : undefined;
+							},
+						}),
 			},
 			{
 				items: input.items,
@@ -249,6 +254,7 @@ export class SettlementJudges {
 			items: readonly string[];
 			messages: Parameters<typeof toolResultEvidence>[0];
 			signal?: AbortSignal;
+			skipConsult?: boolean;
 		},
 		queueUnsettled: (items: readonly string[]) => void,
 	): Promise<{ settled: readonly string[]; unsettled: readonly string[]; ownerFollowUp?: string }> {

@@ -1,11 +1,18 @@
+import { createHash } from "node:crypto";
 import {
+	ATTEMPT_USAGE_COST_FIELDS,
 	addAttemptUsage,
 	attemptUsageIncrease,
-	EMPTY_ATTEMPT_USAGE,
+	REQUIRED_ATTEMPT_USAGE_FIELDS,
 	reconcileAttemptUsage,
 	validateAttemptUsageSnapshot,
 } from "./attempt-usage.ts";
-import type { AttemptLease, AttemptUsageSnapshot } from "./contracts.ts";
+import {
+	type AppendOrchestrationEventInput,
+	type AttemptLease,
+	type AttemptUsageSnapshot,
+	toJsonObject,
+} from "./contracts.ts";
 
 export type AttemptUsageGenerationIdentity = Pick<AttemptLease, "leaseId" | "fencingToken">;
 
@@ -23,8 +30,9 @@ export interface AttemptUsageAccounting {
 }
 
 function sameUsage(left: AttemptUsageSnapshot, right: AttemptUsageSnapshot): boolean {
-	return (Object.keys(EMPTY_ATTEMPT_USAGE) as Array<keyof AttemptUsageSnapshot>).every(
-		(key) => left[key] === right[key],
+	return (
+		REQUIRED_ATTEMPT_USAGE_FIELDS.every((key) => left[key] === right[key]) &&
+		ATTEMPT_USAGE_COST_FIELDS.every((key) => left[key] === right[key])
 	);
 }
 
@@ -97,6 +105,21 @@ export function beginAttemptUsageGeneration(
 	};
 }
 
+function resolveGenerationDelta(
+	accounting: AttemptUsageAccounting,
+	identity: AttemptUsageGenerationIdentity,
+	usage: AttemptUsageSnapshot,
+): {
+	generation: AttemptUsageGeneration;
+	reported: AttemptUsageSnapshot;
+	delta: AttemptUsageSnapshot;
+} {
+	const generation = findUsageGeneration(accounting, identity);
+	if (!generation) throw new Error("Usage generation is not registered.");
+	const reported = validateAttemptUsageSnapshot(usage, "generation usage report");
+	return { generation, reported, delta: attemptUsageIncrease(reported, generation.reported) };
+}
+
 /**
  * Record a received charge without granting execution authority. Registration establishes the
  * generation identity; late reports keep that identity across suspension or a subsequent resume.
@@ -107,13 +130,62 @@ export function recordAttemptGenerationUsage(
 	identity: AttemptUsageGenerationIdentity,
 	usage: AttemptUsageSnapshot,
 ): AttemptUsageAccounting {
-	const generation = findUsageGeneration(accounting, identity);
-	if (!generation) throw new Error("Usage generation is not registered.");
-	const reported = validateAttemptUsageSnapshot(usage, "generation usage report");
-	const delta = attemptUsageIncrease(reported, generation.reported);
+	const { generation, reported, delta } = resolveGenerationDelta(accounting, identity, usage);
 	if (Object.values(delta).every((value) => value === 0)) return accounting;
 	const generations = { ...accounting.generations, [identity.leaseId]: { ...generation, reported } };
 	return { total: totalAttemptGenerationUsage(generations), generations };
+}
+
+function isMeteredDelta(delta: AttemptUsageSnapshot): boolean {
+	return (
+		delta.toolCalls > 0 ||
+		delta.inputTokens > 0 ||
+		delta.outputTokens > 0 ||
+		delta.cacheReadTokens > 0 ||
+		delta.cacheWriteTokens > 0 ||
+		delta.totalTokens > 0 ||
+		delta.costUsd > 0 ||
+		ATTEMPT_USAGE_COST_FIELDS.some((field) => (delta[field] ?? 0) > 0)
+	);
+}
+
+/** Whether any metered field (`toolCalls`, token counts, `costUsd`, component costs) increased beyond `activeWallClockMs`. */
+export function hasMeteredAttemptUsageIncrease(
+	accounting: AttemptUsageAccounting,
+	identity: AttemptUsageGenerationIdentity,
+	usage: AttemptUsageSnapshot,
+): boolean {
+	return isMeteredDelta(resolveGenerationDelta(accounting, identity, usage).delta);
+}
+
+/** Deterministic SHA-256 digest over metered fields only, excluding `activeWallClockMs`. */
+export function meteredAttemptUsageDigest(usage: AttemptUsageSnapshot): string {
+	const { activeWallClockMs: _activeWallClockMs, ...metered } = usage;
+	return createHash("sha256").update(JSON.stringify(metered)).digest("hex");
+}
+
+/** Build the durable `attempt.usage_recorded` event when metered fields advance or a final wall-clock flush advances `activeWallClockMs`. */
+export function attemptUsageRecordedEvent(
+	accounting: AttemptUsageAccounting,
+	attemptId: string,
+	identity: AttemptUsageGenerationIdentity,
+	reported: AttemptUsageSnapshot,
+	options?: { final?: boolean },
+): AppendOrchestrationEventInput | undefined {
+	const { delta } = resolveGenerationDelta(accounting, identity, reported);
+	const metered = isMeteredDelta(delta);
+	if (!metered && !(options?.final && delta.activeWallClockMs > 0)) return undefined;
+	const digest = meteredAttemptUsageDigest(reported);
+	const idempotencyKey = metered
+		? `attempt-usage-recorded:${attemptId}:${identity.fencingToken}:${digest}`
+		: `attempt-usage-recorded:${attemptId}:${identity.fencingToken}:final:${digest}:${Math.trunc(reported.activeWallClockMs)}`;
+	return {
+		type: "attempt.usage_recorded",
+		aggregateId: attemptId,
+		actor: "runtime",
+		idempotencyKey,
+		payload: toJsonObject({ attemptId, ...identity, usage: reported }),
+	};
 }
 
 /** Overlay this generation's received but possibly unwritten counters without changing durable state. */

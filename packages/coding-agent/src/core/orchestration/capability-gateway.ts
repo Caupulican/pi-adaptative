@@ -12,7 +12,12 @@ import {
 	resolveToolCallPathAccess,
 	type ToolCallFacts,
 } from "../tool-capability-policy.ts";
-import { attemptUsageFromGatewayUsage, reconcileAttemptUsage, validateAttemptUsageSnapshot } from "./attempt-usage.ts";
+import {
+	ATTEMPT_USAGE_COST_FIELDS,
+	attemptUsageFromGatewayUsage,
+	reconcileAttemptUsage,
+	validateAttemptUsageSnapshot,
+} from "./attempt-usage.ts";
 import {
 	type AttemptUsageAccounting,
 	type AttemptUsageGenerationIdentity,
@@ -71,6 +76,10 @@ export interface GatewayUsageDelta {
 	/** Provider-authoritative total. Defaults to the supplied detail sum when omitted. */
 	totalTokens?: number;
 	costUsd?: number;
+	inputCostUsd?: number;
+	outputCostUsd?: number;
+	cacheReadCostUsd?: number;
+	cacheWriteCostUsd?: number;
 }
 
 export interface GatewayUsageSnapshot {
@@ -81,6 +90,10 @@ export interface GatewayUsageSnapshot {
 	cacheWriteTokens: number;
 	totalTokens: number;
 	costUsd: number;
+	inputCostUsd?: number;
+	outputCostUsd?: number;
+	cacheReadCostUsd?: number;
+	cacheWriteCostUsd?: number;
 	wallClockMs: number;
 }
 
@@ -89,7 +102,7 @@ export interface GatewayUsageAccountingPort {
 	readonly identity: AttemptUsageGenerationIdentity;
 	readonly baseline: AttemptUsageSnapshot;
 	read(): AttemptUsageAccounting;
-	record(usage: AttemptUsageSnapshot): void;
+	record(usage: AttemptUsageSnapshot, options?: { final?: boolean }): void;
 }
 
 export interface ProviderBudgetReservation {
@@ -189,7 +202,20 @@ function validateInitialUsage(usage: GatewayInitialUsage): void {
 	}
 }
 
-function validatedUsageDelta(delta: GatewayUsageDelta): Required<GatewayUsageDelta> {
+type ValidatedUsageDelta = {
+	inputTokens: number;
+	outputTokens: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	totalTokens: number;
+	costUsd: number;
+	inputCostUsd?: number;
+	outputCostUsd?: number;
+	cacheReadCostUsd?: number;
+	cacheWriteCostUsd?: number;
+};
+
+function validatedUsageDelta(delta: GatewayUsageDelta): ValidatedUsageDelta {
 	const inputTokens = delta.inputTokens === undefined ? 0 : delta.inputTokens;
 	const outputTokens = delta.outputTokens === undefined ? 0 : delta.outputTokens;
 	const cacheReadTokens = delta.cacheReadTokens === undefined ? 0 : delta.cacheReadTokens;
@@ -217,7 +243,25 @@ function validatedUsageDelta(delta: GatewayUsageDelta): Required<GatewayUsageDel
 			"CapabilityGateway: usage delta must contain finite non-negative values and safe-integer token counts.",
 		);
 	}
-	return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, costUsd };
+	const validated: ValidatedUsageDelta = {
+		inputTokens,
+		outputTokens,
+		cacheReadTokens,
+		cacheWriteTokens,
+		totalTokens,
+		costUsd,
+	};
+	for (const field of ATTEMPT_USAGE_COST_FIELDS) {
+		const value = delta[field];
+		if (value === undefined) continue;
+		if (!Number.isFinite(value) || value < 0) {
+			throw new Error(
+				"CapabilityGateway: usage delta must contain finite non-negative values and safe-integer token counts.",
+			);
+		}
+		validated[field] = value;
+	}
+	return validated;
 }
 
 /**
@@ -239,6 +283,7 @@ export class CapabilityGateway {
 	private lastWallClockMs = 0;
 	private usageAccounting?: GatewayUsageAccountingPort;
 	private usageStarted = false;
+	private dirtyUsage = false;
 	private toolCalls: number;
 	private inputTokens: number;
 	private outputTokens: number;
@@ -246,6 +291,10 @@ export class CapabilityGateway {
 	private cacheWriteTokens: number;
 	private totalTokens: number;
 	private costUsd: number;
+	private inputCostUsd?: number;
+	private outputCostUsd?: number;
+	private cacheReadCostUsd?: number;
+	private cacheWriteCostUsd?: number;
 
 	constructor(options: CapabilityGatewayOptions) {
 		const initialUsage: GatewayInitialUsage = options.initialUsage ?? {
@@ -275,6 +324,10 @@ export class CapabilityGateway {
 		this.cacheWriteTokens = initialUsage.cacheWriteTokens;
 		this.totalTokens = initialUsage.totalTokens;
 		this.costUsd = initialUsage.costUsd;
+		this.inputCostUsd = initialUsage.inputCostUsd;
+		this.outputCostUsd = initialUsage.outputCostUsd;
+		this.cacheReadCostUsd = initialUsage.cacheReadCostUsd;
+		this.cacheWriteCostUsd = initialUsage.cacheWriteCostUsd;
 		this.publishUsage();
 	}
 
@@ -291,19 +344,31 @@ export class CapabilityGateway {
 		this.cacheWriteTokens = baseline.cacheWriteTokens;
 		this.totalTokens = baseline.totalTokens;
 		this.costUsd = baseline.costUsd;
+		this.inputCostUsd = baseline.inputCostUsd;
+		this.outputCostUsd = baseline.outputCostUsd;
+		this.cacheReadCostUsd = baseline.cacheReadCostUsd;
+		this.cacheWriteCostUsd = baseline.cacheWriteCostUsd;
 		this.initialWallClockMs = baseline.activeWallClockMs;
 		this.lastWallClockMs = baseline.activeWallClockMs;
 		this.startedAt = startedAt;
+		this.dirtyUsage = false;
 		this.usageAccounting = port;
 		this.publishUsage();
 	}
 
 	/** Persist cumulative local counters. A failed/ambiguous write can retry this exact state. */
-	flushUsage(): void {
+	flushUsage(options?: { final?: boolean }): void {
 		let recorded = false;
 		let recordFailure: unknown;
+		const final = options?.final === true || this.stoppedAt !== undefined;
 		try {
-			this.usageAccounting?.record(attemptUsageFromGatewayUsage(this.getLocalUsage()));
+			if (this.dirtyUsage || options?.final) {
+				this.usageAccounting?.record(
+					attemptUsageFromGatewayUsage(this.getLocalUsage()),
+					final ? { final: true } : undefined,
+				);
+				this.dirtyUsage = false;
+			}
 			recorded = true;
 		} catch (error) {
 			recordFailure = error;
@@ -340,7 +405,10 @@ export class CapabilityGateway {
 
 	/** Shutdown stops active time, but received billing facts may still be recorded afterward. */
 	stopUsageClock(): void {
-		this.stoppedAt ??= this.currentTime();
+		if (this.stoppedAt === undefined) {
+			this.stoppedAt = this.currentTime();
+			this.dirtyUsage = true;
+		}
 	}
 
 	async execute<T>(
@@ -363,6 +431,7 @@ export class CapabilityGateway {
 		}
 		this.toolCalls = toolCalls;
 		this.usageStarted = true;
+		this.dirtyUsage = true;
 		this.flushUsage();
 		this.audit(toolName, "allow", "allowed");
 	}
@@ -375,13 +444,23 @@ export class CapabilityGateway {
 		const cacheWriteTokens = this.cacheWriteTokens + validated.cacheWriteTokens;
 		const totalTokens = this.totalTokens + validated.totalTokens;
 		const costUsd = this.costUsd + validated.costUsd;
+		const nextComponentCost = (current: number | undefined, inc: number | undefined): number | undefined =>
+			current !== undefined || inc !== undefined ? (current ?? 0) + (inc ?? 0) : undefined;
+		const inputCostUsd = nextComponentCost(this.inputCostUsd, validated.inputCostUsd);
+		const outputCostUsd = nextComponentCost(this.outputCostUsd, validated.outputCostUsd);
+		const cacheReadCostUsd = nextComponentCost(this.cacheReadCostUsd, validated.cacheReadCostUsd);
+		const cacheWriteCostUsd = nextComponentCost(this.cacheWriteCostUsd, validated.cacheWriteCostUsd);
 		if (
 			!Number.isSafeInteger(inputTokens) ||
 			!Number.isSafeInteger(outputTokens) ||
 			!Number.isSafeInteger(cacheReadTokens) ||
 			!Number.isSafeInteger(cacheWriteTokens) ||
 			!Number.isSafeInteger(totalTokens) ||
-			!Number.isFinite(costUsd)
+			!Number.isFinite(costUsd) ||
+			(inputCostUsd !== undefined && !Number.isFinite(inputCostUsd)) ||
+			(outputCostUsd !== undefined && !Number.isFinite(outputCostUsd)) ||
+			(cacheReadCostUsd !== undefined && !Number.isFinite(cacheReadCostUsd)) ||
+			(cacheWriteCostUsd !== undefined && !Number.isFinite(cacheWriteCostUsd))
 		) {
 			throw new Error("CapabilityGateway: usage delta would exceed safe cumulative usage bounds.");
 		}
@@ -391,7 +470,25 @@ export class CapabilityGateway {
 		this.cacheWriteTokens = cacheWriteTokens;
 		this.totalTokens = totalTokens;
 		this.costUsd = costUsd;
+		this.inputCostUsd = inputCostUsd;
+		this.outputCostUsd = outputCostUsd;
+		this.cacheReadCostUsd = cacheReadCostUsd;
+		this.cacheWriteCostUsd = cacheWriteCostUsd;
 		this.usageStarted = true;
+		if (
+			validated.inputTokens > 0 ||
+			validated.outputTokens > 0 ||
+			validated.cacheReadTokens > 0 ||
+			validated.cacheWriteTokens > 0 ||
+			validated.totalTokens > 0 ||
+			validated.costUsd > 0 ||
+			(validated.inputCostUsd ?? 0) > 0 ||
+			(validated.outputCostUsd ?? 0) > 0 ||
+			(validated.cacheReadCostUsd ?? 0) > 0 ||
+			(validated.cacheWriteCostUsd ?? 0) > 0
+		) {
+			this.dirtyUsage = true;
+		}
 		// The receipt owner first records its cumulative invocation baseline, then flushes. Throwing
 		// from persistence inside this delta callback would let a receipt retry add the delta twice.
 		if (!this.usageAccounting) this.publishUsage();
@@ -477,6 +574,10 @@ export class CapabilityGateway {
 			cacheWriteTokens: this.cacheWriteTokens,
 			totalTokens: this.totalTokens,
 			costUsd: this.costUsd,
+			...(this.inputCostUsd !== undefined ? { inputCostUsd: this.inputCostUsd } : {}),
+			...(this.outputCostUsd !== undefined ? { outputCostUsd: this.outputCostUsd } : {}),
+			...(this.cacheReadCostUsd !== undefined ? { cacheReadCostUsd: this.cacheReadCostUsd } : {}),
+			...(this.cacheWriteCostUsd !== undefined ? { cacheWriteCostUsd: this.cacheWriteCostUsd } : {}),
 			wallClockMs: this.wallClockMsAt(this.currentTime()),
 		};
 	}

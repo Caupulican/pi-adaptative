@@ -1,6 +1,23 @@
 import { createHash, randomUUID } from "node:crypto";
+import { basename } from "node:path";
 import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
 import { programOverOwnerWords } from "../security/owner-paste-boundary.ts";
+import {
+	afterWrapperOptions,
+	collectShellCommandWords,
+	extractNestedExpansionScripts,
+	parseEnvSplitString,
+	parseShellCompound,
+	RUNNING_WRAPPER_VALUE_OPTIONS,
+	type ShellCommandDialect,
+	type ShellCompoundNode,
+	skipWrapperOptions,
+	stripPosixHereDocumentBodies,
+	tokenizeShellCommand,
+	WRAPPERS_WITH_SETTING_OPERAND,
+	XARGS_FLAGS,
+	XARGS_VALUE_OPTIONS,
+} from "../tools/shell-command-parser.ts";
 import type {
 	AcquisitionDecision,
 	AcquisitionDisposition,
@@ -100,12 +117,519 @@ export interface ExternalCapabilityAcquisitionGateDeps {
 	}>;
 }
 
-/** Package-manager install shapes the charter's package-install grant governs. */
+/** Fallback package-manager install pattern when shell tokenization fails (`null`) or depth/compound limits hit. */
 const PACKAGE_INSTALL_PATTERN =
-	/\b(?:npm\s+(?:i|install|add)|pnpm\s+(?:add|install)|yarn\s+add|bun\s+(?:add|install)|pip3?\s+install|cargo\s+install|go\s+install|gem\s+install|apt(?:-get)?\s+install|brew\s+install)\b/i;
+	/\b(?:npm\s+(?:i|install|add|ci)|pnpm\s+(?:add|install)|yarn\s+(?:add|install)|bun\s+(?:add|install)|pip3?\s+install|cargo\s+(?:install|add)|go\s+install|gem\s+install|apt(?:-get)?\s+install|brew\s+install)\b/i;
 
-export function isPackageInstall(request: AcquisitionRequest): boolean {
-	return PACKAGE_INSTALL_PATTERN.test(`${request.command ?? ""} ${request.source} ${request.scriptContent ?? ""}`);
+export type ShellAcquisitionAssessment =
+	| { readonly kind: "none" }
+	| { readonly kind: "package_install" }
+	| { readonly kind: "unresolved"; readonly reason: string };
+
+const MAX_SHELL_CLASSIFY_DEPTH = 4;
+const MAX_WRAPPER_UNWRAP_DEPTH = 16;
+const POSIX_SHELL_BINARIES = new Set(["sh", "bash", "dash", "zsh", "ksh", "ash", "mksh"]);
+const POWERSHELL_BINARIES = new Set(["pwsh", "powershell"]);
+const ASSIGNMENT_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/u;
+
+const NPM_INSTALL_SUBCOMMANDS = new Set(["i", "install", "add", "ci"]);
+const ALT_NPM_INSTALL_SUBCOMMANDS = new Set(["add", "install"]);
+const NPM_VALUE_FLAGS = new Set(
+	"--prefix -C --cache --userconfig --registry --workspace -w --tag --save-prefix --loglevel --cwd --filter".split(
+		" ",
+	),
+);
+const PIP_VALUE_FLAGS = new Set(
+	(
+		"--python --root-user-action --proxy --retries --timeout --exists-action --trusted-host --cert --client-cert " +
+		"--cache-dir --log -c --constraint -e --editable -r --requirement -t --target -i --index-url " +
+		"--extra-index-url -f --find-links --prefix --root --platform --python-version --implementation --abi"
+	).split(" "),
+);
+const CARGO_VALUE_FLAGS = new Set("-C --config -Z --color --manifest-path --target-dir --lockfile-path".split(" "));
+const APT_VALUE_FLAGS = new Set(
+	"-o --option -c --config-file -t --target-release --default-release -a --host-architecture --color".split(" "),
+);
+const UV_VALUE_FLAGS = new Set(
+	(
+		"--directory --project -p --python --cache-dir --config-file --color --index-url --default-index " +
+		"--extra-index-url -f --find-links --keyring-provider --allow-insecure-host -C --index"
+	).split(" "),
+);
+const BREW_VALUE_FLAGS = new Set(["--env"]);
+const GEM_VALUE_FLAGS = new Set(
+	"-s --source --config-file --platform -p --http-proxy -i --install-dir -n --bindir".split(" "),
+);
+const GO_VALUE_FLAGS = new Set(["-C"]);
+const PYTHON_VALUE_FLAGS = new Set(["-W", "-X", "--check-hash-based-pycs"]);
+const MANAGER_INSTALL_SPECS: ReadonlyMap<
+	string,
+	{ readonly valueFlags: ReadonlySet<string>; readonly subcommands: ReadonlySet<string> }
+> = new Map([
+	["pip", { valueFlags: PIP_VALUE_FLAGS, subcommands: new Set(["install"]) }],
+	["pip3", { valueFlags: PIP_VALUE_FLAGS, subcommands: new Set(["install"]) }],
+	["cargo", { valueFlags: CARGO_VALUE_FLAGS, subcommands: new Set(["install", "add"]) }],
+	["apt", { valueFlags: APT_VALUE_FLAGS, subcommands: new Set(["install"]) }],
+	["apt-get", { valueFlags: APT_VALUE_FLAGS, subcommands: new Set(["install"]) }],
+	["brew", { valueFlags: BREW_VALUE_FLAGS, subcommands: new Set(["install"]) }],
+	["gem", { valueFlags: GEM_VALUE_FLAGS, subcommands: new Set(["install"]) }],
+	["go", { valueFlags: GO_VALUE_FLAGS, subcommands: new Set(["install"]) }],
+]);
+const TRUTHY_OFFLINE_ENV_VALUES = new Set(["1", "true", "yes", "on"]);
+const REMOTE_SCHEME_RE = /^(?:https?|ftp|ssh|git|git\+(?:ssh|https?|file)):\/\//iu;
+const REMOTE_HOST_PREFIX_RE = /^(?:github|gitlab|bitbucket|gist):/iu;
+const GIT_SUFFIX_RE = /\.git(?:$|[#@])/iu;
+const GITHUB_SHORTHAND_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:[#@].*)?$/u;
+const LOCAL_OR_REGISTRY_PREFIX_RE = /^(?:\.|\/|[A-Za-z]:[\\/]|file:|link:|workspace:|npm:|portal:|patch:)/iu;
+
+function mergeAssessments(
+	current: ShellAcquisitionAssessment,
+	next: ShellAcquisitionAssessment,
+): ShellAcquisitionAssessment {
+	if (current.kind === "package_install" || next.kind === "package_install") {
+		return { kind: "package_install" };
+	}
+	if (current.kind === "unresolved") return current;
+	return next;
+}
+
+function isTruthyOfflineEnv(value: string): boolean {
+	return TRUTHY_OFFLINE_ENV_VALUES.has(value.trim().toLowerCase());
+}
+
+function isRemotePackageSpecifier(arg: string): boolean {
+	const value = arg.trim();
+	if (!value) return false;
+	if (REMOTE_SCHEME_RE.test(value) || REMOTE_HOST_PREFIX_RE.test(value) || GIT_SUFFIX_RE.test(value)) return true;
+	const atIndex = value.startsWith("@") ? value.indexOf("@", 1) : value.indexOf("@");
+	const target = atIndex >= 0 ? value.slice(atIndex + 1) : "";
+	if (target && (REMOTE_SCHEME_RE.test(target) || REMOTE_HOST_PREFIX_RE.test(target) || GIT_SUFFIX_RE.test(target))) {
+		return true;
+	}
+	if (
+		target &&
+		!target.startsWith("@") &&
+		!LOCAL_OR_REGISTRY_PREFIX_RE.test(target) &&
+		GITHUB_SHORTHAND_RE.test(target)
+	) {
+		return true;
+	}
+	return !value.startsWith("@") && !LOCAL_OR_REGISTRY_PREFIX_RE.test(value) && GITHUB_SHORTHAND_RE.test(value);
+}
+
+function findSubcommandIndex(args: readonly string[], valueFlags: ReadonlySet<string>, start = 0): number {
+	for (let index = start; index < args.length; index++) {
+		const arg = args[index]!;
+		if (arg === "--") break;
+		if (valueFlags.has(arg)) {
+			index++;
+			continue;
+		}
+		if (arg.startsWith("-")) continue;
+		return index;
+	}
+	return -1;
+}
+
+function isExemptOfflineNpmInstall(subcommandIndex: number, args: readonly string[], envOffline: boolean): boolean {
+	let offlineFlag: boolean | undefined;
+	let hasIgnoreScripts = false;
+	let hasPackageLockOnly = false;
+	let hasRemoteSpecifier = false;
+	let pastDoubleDash = false;
+	for (let index = 0; index < args.length; index++) {
+		const arg = args[index]!;
+		if (index === subcommandIndex) continue;
+		if (!pastDoubleDash && arg === "--") {
+			pastDoubleDash = true;
+			continue;
+		}
+		if (!pastDoubleDash && arg.startsWith("-")) {
+			if (arg === "--offline" || arg === "--offline=true") offlineFlag = true;
+			else if (arg === "--no-offline" || arg === "--offline=false") offlineFlag = false;
+			else if (arg === "--ignore-scripts" || arg === "--ignore-scripts=true") hasIgnoreScripts = true;
+			else if (arg === "--no-ignore-scripts" || arg === "--ignore-scripts=false") hasIgnoreScripts = false;
+			else if (arg === "--package-lock-only" || arg === "--package-lock-only=true") hasPackageLockOnly = true;
+			else if (arg === "--no-package-lock-only" || arg === "--package-lock-only=false") hasPackageLockOnly = false;
+			else if (NPM_VALUE_FLAGS.has(arg)) index++;
+			continue;
+		}
+		if (isRemotePackageSpecifier(arg)) hasRemoteSpecifier = true;
+	}
+	const strictlyOffline = offlineFlag !== undefined ? offlineFlag : envOffline;
+	return strictlyOffline && !hasRemoteSpecifier && (hasIgnoreScripts || hasPackageLockOnly);
+}
+
+function isPythonPipInstall(args: readonly string[]): boolean {
+	for (let index = 0; index < args.length; index++) {
+		const arg = args[index]!;
+		if (arg === "--" || !arg.startsWith("-") || arg === "-c") return false;
+		if (PYTHON_VALUE_FLAGS.has(arg)) {
+			index++;
+			continue;
+		}
+		if (arg === "-m" || arg.startsWith("-m")) {
+			const moduleName = arg === "-m" ? args[++index] : arg.slice(2);
+			if (moduleName !== "pip" && moduleName !== "pip3") return false;
+			const subIdx = findSubcommandIndex(args, PIP_VALUE_FLAGS, index + 1);
+			return subIdx >= 0 && args[subIdx]!.toLowerCase() === "install";
+		}
+	}
+	return false;
+}
+
+function assessPosixShellInvocation(
+	program: string,
+	args: readonly string[],
+	depth: number,
+	baseOffline: boolean,
+): ShellAcquisitionAssessment {
+	for (let index = 0; index < args.length; index++) {
+		const arg = args[index]!;
+		if (arg === "-o" || arg === "+o") {
+			index++;
+			continue;
+		}
+		if (arg === "--command" || arg.startsWith("--command=")) {
+			const script = arg === "--command" ? args[index + 1] : arg.slice("--command=".length);
+			if (script === undefined)
+				return { kind: "unresolved", reason: `${program} --command is missing its script operand.` };
+			return classifyShellPackageInstall(script, "posix", depth + 1, baseOffline);
+		}
+		if (!arg.startsWith("--") && /^-[a-z]*c[a-z]*$/iu.test(arg)) {
+			const script = args[index + 1];
+			if (script === undefined)
+				return { kind: "unresolved", reason: `${program} ${arg} is missing its script operand.` };
+			return classifyShellPackageInstall(script, "posix", depth + 1, baseOffline);
+		}
+		if (arg === "-s" || (!arg.startsWith("--") && /^-[a-z]*s[a-z]*$/iu.test(arg)) || arg === "-")
+			return { kind: "unresolved", reason: `${program} reads commands from standard input.` };
+		if (arg === "--") {
+			const target = args[index + 1];
+			if (target !== undefined && target !== "-") return { kind: "none" };
+			return { kind: "unresolved", reason: `${program} reads commands from standard input.` };
+		}
+		if (!arg.startsWith("-") && !arg.startsWith("+")) return { kind: "none" };
+	}
+	return { kind: "unresolved", reason: `${program} reads commands from standard input.` };
+}
+
+function assessPowerShellInvocation(
+	program: string,
+	args: readonly string[],
+	depth: number,
+	baseOffline: boolean,
+): ShellAcquisitionAssessment {
+	for (let index = 0; index < args.length; index++) {
+		const arg = args[index]!;
+		if (/^-(?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)$/iu.test(arg)) {
+			return {
+				kind: "unresolved",
+				reason: `${program} executes an encoded command that cannot be inspected statically.`,
+			};
+		}
+		if (/^-(?:c|command)$/iu.test(arg)) {
+			const script = args.slice(index + 1).join(" ");
+			return script.length > 0
+				? classifyShellPackageInstall(script, "powershell", depth + 1, baseOffline)
+				: { kind: "none" };
+		}
+	}
+	return { kind: "none" };
+}
+
+function classifySimpleCommand(
+	words: readonly string[],
+	dialect: ShellCommandDialect,
+	depth: number,
+	baseOffline = false,
+): ShellAcquisitionAssessment {
+	let args = [...words];
+	let segmentOfflineEnv = baseOffline;
+	for (let guard = 0; guard < MAX_WRAPPER_UNWRAP_DEPTH; guard++) {
+		let start = 0;
+		while (start < args.length) {
+			const assign = ASSIGNMENT_RE.exec(args[start]!);
+			if (!assign) break;
+			if (assign[1]!.toLowerCase() === "npm_config_offline") {
+				segmentOfflineEnv = isTruthyOfflineEnv(assign[2]!);
+			}
+			start++;
+		}
+		args = args.slice(start);
+		const rawProgram = args[0];
+		if (rawProgram === undefined) return { kind: "none" };
+		if (dialect === "posix" && /[$`]/u.test(rawProgram)) {
+			return { kind: "unresolved", reason: `Dynamic command word (${rawProgram}) cannot be verified statically.` };
+		}
+		const program = basename(rawProgram)
+			.toLowerCase()
+			.replace(/\.(?:exe|cmd|bat)$/u, "");
+		const rest = args.slice(1);
+
+		const runningValues = RUNNING_WRAPPER_VALUE_OPTIONS.get(program);
+		if (runningValues) {
+			let next = afterWrapperOptions(
+				args,
+				program === "nice" && /^-\d+$/u.test(args[1] ?? "") ? 2 : 1,
+				runningValues,
+			);
+			if (program === "command" && args.slice(1, next).some((arg) => /^-[a-zA-Z]*[vV]/u.test(arg))) {
+				return { kind: "none" };
+			}
+			if (WRAPPERS_WITH_SETTING_OPERAND.has(program)) next++;
+			if (next >= args.length) return { kind: "none" };
+			args = args.slice(next);
+			continue;
+		}
+		if (program === "env") {
+			let index = 1;
+			while (index < args.length) {
+				const arg = args[index]!;
+				const splitCommand = parseEnvSplitString(args, index);
+				if (splitCommand !== undefined) {
+					return splitCommand
+						? classifyShellPackageInstall(splitCommand, "posix", depth + 1, segmentOfflineEnv)
+						: { kind: "none" };
+				}
+				if (arg === "-i" || arg === "--ignore-environment") {
+					segmentOfflineEnv = false;
+					index++;
+					continue;
+				}
+				if (arg === "-u" || arg === "--unset") {
+					if ((args[index + 1] ?? "").toLowerCase() === "npm_config_offline") segmentOfflineEnv = false;
+					index += 2;
+					continue;
+				}
+				if (arg.toLowerCase().startsWith("--unset=")) {
+					if (arg.slice("--unset=".length).toLowerCase() === "npm_config_offline") segmentOfflineEnv = false;
+					index++;
+					continue;
+				}
+				const assign = ASSIGNMENT_RE.exec(arg);
+				if (assign) {
+					if (assign[1]!.toLowerCase() === "npm_config_offline") {
+						segmentOfflineEnv = isTruthyOfflineEnv(assign[2]!);
+					}
+					index++;
+					continue;
+				}
+				if (arg === "-C" || arg === "--chdir") {
+					index += 2;
+					continue;
+				}
+				if (arg === "--") {
+					index++;
+					break;
+				}
+				if (arg.startsWith("-") && arg !== "-") {
+					index++;
+					continue;
+				}
+				break;
+			}
+			if (index >= args.length) return { kind: "none" };
+			args = args.slice(index);
+			continue;
+		}
+		if (program === "watch") {
+			const next = afterWrapperOptions(args, 1, new Set(["-n", "--interval", "-q", "--equexit"]));
+			const script = args.slice(next).join(" ").trim();
+			return script ? classifyShellPackageInstall(script, "posix", depth + 1, segmentOfflineEnv) : { kind: "none" };
+		}
+		if (program === "xargs") {
+			const next = skipWrapperOptions(args, 1, XARGS_FLAGS, XARGS_VALUE_OPTIONS);
+			if (typeof next === "string") return { kind: "unresolved", reason: next };
+			if (next >= args.length) return { kind: "none" };
+			args = args.slice(next);
+			continue;
+		}
+		if (program === "eval") {
+			const evalArgs = rest[0] === "--" ? rest.slice(1) : rest;
+			const script = evalArgs.join(" ");
+			if (!script.trim()) {
+				return { kind: "unresolved", reason: "eval with empty command text cannot be verified statically." };
+			}
+			const assessed = classifyShellPackageInstall(script, dialect, depth + 1, segmentOfflineEnv);
+			if (assessed.kind !== "none") return assessed;
+			if (/[$`]/u.test(script)) {
+				return { kind: "unresolved", reason: "eval with shell expansion cannot be verified statically." };
+			}
+			return { kind: "none" };
+		}
+		if (POSIX_SHELL_BINARIES.has(program)) {
+			return assessPosixShellInvocation(program, rest, depth, segmentOfflineEnv);
+		}
+		if (POWERSHELL_BINARIES.has(program)) {
+			return assessPowerShellInvocation(program, rest, depth, segmentOfflineEnv);
+		}
+		if (program === "npm" || program === "pnpm" || program === "yarn" || program === "bun") {
+			const subIdx = findSubcommandIndex(rest, NPM_VALUE_FLAGS);
+			const subcommand = subIdx >= 0 ? rest[subIdx]!.toLowerCase() : "";
+			const isInstall =
+				program === "npm" ? NPM_INSTALL_SUBCOMMANDS.has(subcommand) : ALT_NPM_INSTALL_SUBCOMMANDS.has(subcommand);
+			return isInstall && !isExemptOfflineNpmInstall(subIdx, rest, segmentOfflineEnv)
+				? { kind: "package_install" }
+				: { kind: "none" };
+		}
+		if (program === "uv") {
+			const subIdx = findSubcommandIndex(rest, UV_VALUE_FLAGS);
+			const subcommand = subIdx >= 0 ? rest[subIdx]!.toLowerCase() : "";
+			if (subcommand === "add") return { kind: "package_install" };
+			if (subcommand === "pip" || subcommand === "tool") {
+				const nestedIdx = findSubcommandIndex(
+					rest,
+					subcommand === "pip" ? PIP_VALUE_FLAGS : UV_VALUE_FLAGS,
+					subIdx + 1,
+				);
+				if (nestedIdx >= 0 && rest[nestedIdx]!.toLowerCase() === "install") {
+					return { kind: "package_install" };
+				}
+			}
+			return { kind: "none" };
+		}
+		if (/^python(?:\d+(?:\.\d+)?)?$/u.test(program)) {
+			return isPythonPipInstall(rest) ? { kind: "package_install" } : { kind: "none" };
+		}
+		const managerSpec = MANAGER_INSTALL_SPECS.get(program);
+		if (managerSpec) {
+			const subStart = program === "cargo" && rest[0]?.startsWith("+") ? 1 : 0;
+			const subIdx = findSubcommandIndex(rest, managerSpec.valueFlags, subStart);
+			const subcommand = subIdx >= 0 ? rest[subIdx]!.toLowerCase() : "";
+			return managerSpec.subcommands.has(subcommand) ? { kind: "package_install" } : { kind: "none" };
+		}
+		return { kind: "none" };
+	}
+	return { kind: "unresolved", reason: `Command wrapper nesting exceeded ${MAX_WRAPPER_UNWRAP_DEPTH} levels.` };
+}
+
+function classifyCompoundNodes(
+	nodes: readonly ShellCompoundNode[],
+	dialect: ShellCommandDialect,
+	depth: number,
+	baseOffline: boolean,
+): ShellAcquisitionAssessment {
+	let result: ShellAcquisitionAssessment = { kind: "none" };
+	for (const node of nodes) {
+		if (node.kind === "simple") {
+			result = mergeAssessments(
+				result,
+				classifySimpleCommand(
+					node.words.map((word) => word.value),
+					dialect,
+					depth,
+					baseOffline,
+				),
+			);
+		} else if (node.kind === "group") {
+			result = mergeAssessments(result, classifyCompoundNodes(node.body, dialect, depth, baseOffline));
+		} else if (node.kind === "if" || node.kind === "case") {
+			for (const list of node.lists) {
+				result = mergeAssessments(result, classifyCompoundNodes(list, dialect, depth, baseOffline));
+				if (result.kind === "package_install") return result;
+			}
+		} else if (node.kind === "loop") {
+			result = mergeAssessments(result, classifyCompoundNodes(node.condition, dialect, depth, baseOffline));
+			if (result.kind === "package_install") return result;
+			result = mergeAssessments(result, classifyCompoundNodes(node.body, dialect, depth, baseOffline));
+		}
+		if (result.kind === "package_install") return result;
+	}
+	return result;
+}
+
+function classifyShellPackageInstall(
+	text: string,
+	dialect: ShellCommandDialect,
+	depth = 0,
+	baseOffline = false,
+): ShellAcquisitionAssessment {
+	if (!text.trim()) return { kind: "none" };
+	if (depth >= MAX_SHELL_CLASSIFY_DEPTH) {
+		return PACKAGE_INSTALL_PATTERN.test(text)
+			? { kind: "package_install" }
+			: { kind: "unresolved", reason: `Shell nesting exceeded ${MAX_SHELL_CLASSIFY_DEPTH} levels.` };
+	}
+	const stripped = dialect === "posix" ? stripPosixHereDocumentBodies(text) : undefined;
+	const tokens = tokenizeShellCommand(stripped ? stripped.text : text, dialect, { compound: true });
+	if (!tokens) {
+		return PACKAGE_INSTALL_PATTERN.test(text)
+			? { kind: "package_install" }
+			: {
+					kind: "unresolved",
+					reason: stripped?.unresolvedReason ?? "Shell command could not be tokenized cleanly.",
+				};
+	}
+
+	let result: ShellAcquisitionAssessment = { kind: "none" };
+	const heredocIssue =
+		stripped?.unresolvedReason ??
+		(stripped?.unclosed
+			? "Shell command contains an unclosed here-document."
+			: stripped?.unquotedWithCommandSubstitution
+				? "Unquoted here-document contains shell command substitution."
+				: undefined);
+	if (heredocIssue) result = { kind: "unresolved", reason: heredocIssue };
+	for (const token of tokens) {
+		const nested = extractNestedExpansionScripts(token.expansions);
+		if (nested.unresolved.length > 0) {
+			result = mergeAssessments(result, { kind: "unresolved", reason: nested.unresolved[0]! });
+		}
+		for (const script of nested.scripts) {
+			result = mergeAssessments(result, classifyShellPackageInstall(script, "posix", depth + 1, baseOffline));
+			if (result.kind === "package_install") return result;
+		}
+		for (const group of token.groups ?? []) {
+			if (group.kind === "block" || group.kind === "subexpression" || group.kind === "group") {
+				result = mergeAssessments(result, classifyShellPackageInstall(group.body, dialect, depth + 1, baseOffline));
+				if (result.kind === "package_install") return result;
+			}
+		}
+	}
+
+	if (dialect === "posix") {
+		const parsed = parseShellCompound(tokens, { allowHereDocuments: true });
+		if (typeof parsed === "string") {
+			for (const words of collectShellCommandWords(tokens)) {
+				const simple = classifySimpleCommand(words, dialect, depth, baseOffline);
+				if (simple.kind === "package_install") return simple;
+			}
+			return result.kind === "unresolved" ? result : { kind: "unresolved", reason: parsed };
+		}
+		return mergeAssessments(result, classifyCompoundNodes(parsed, dialect, depth, baseOffline));
+	}
+
+	for (const words of collectShellCommandWords(tokens)) {
+		result = mergeAssessments(result, classifySimpleCommand(words, dialect, depth, baseOffline));
+		if (result.kind === "package_install") return result;
+	}
+	return result;
+}
+
+export function classifyPackageInstall(
+	request: AcquisitionRequest,
+	dialect: ShellCommandDialect = "posix",
+): ShellAcquisitionAssessment {
+	const inputs = [
+		request.command,
+		request.scriptContent,
+		!request.command && !request.scriptContent ? request.source : undefined,
+	];
+	let result: ShellAcquisitionAssessment = { kind: "none" };
+	for (const input of inputs) {
+		if (!input) continue;
+		result = mergeAssessments(result, classifyShellPackageInstall(input, dialect));
+		if (result.kind === "package_install") return result;
+	}
+	if (request.source && request.source !== request.command && PACKAGE_INSTALL_PATTERN.test(request.source)) {
+		return { kind: "package_install" };
+	}
+	return result;
+}
+
+export function isPackageInstall(request: AcquisitionRequest, dialect: ShellCommandDialect = "posix"): boolean {
+	return classifyPackageInstall(request, dialect).kind === "package_install";
 }
 
 /** Closed-world authority: every permission absent from the charter is denied. */
@@ -203,12 +727,39 @@ export class ExternalCapabilityAcquisitionGate {
 			});
 		}
 
-		if (!authority.allowPackageInstalls && isPackageInstall(request)) {
+		const inferredAssessment =
+			request.packageInstall === undefined && request.unresolvedExecution === undefined
+				? classifyPackageInstall(request, request.dialect)
+				: undefined;
+		const packageInstall = request.packageInstall ?? inferredAssessment?.kind === "package_install";
+		const unresolvedExecution = request.unresolvedExecution ?? inferredAssessment?.kind === "unresolved";
+		const unresolvedReason =
+			request.unresolvedReason ??
+			(inferredAssessment?.kind === "unresolved" ? inferredAssessment.reason : undefined);
+
+		if (!authority.allowPackageInstalls && packageInstall) {
 			deterministicFindings.push({
 				id: "charter-package-install-prohibited",
 				level: "deny",
 				message: "Package installs are not authorized by the execution charter.",
 			});
+		}
+
+		if (unresolvedExecution) {
+			const detail = unresolvedReason ? ` (${unresolvedReason})` : "";
+			deterministicFindings.push(
+				authority.allowPackageInstalls
+					? {
+							id: "unresolved-execution",
+							level: "warn",
+							message: `Command execution contains dynamic or uninspectable syntax${detail}.`,
+						}
+					: {
+							id: "charter-unresolved-acquisition",
+							level: "deny",
+							message: `Command execution could not be statically cleared against package install prohibitions${detail}.`,
+						},
+			);
 		}
 
 		// Shell execution governs running externally-obtained script content. It deliberately does not

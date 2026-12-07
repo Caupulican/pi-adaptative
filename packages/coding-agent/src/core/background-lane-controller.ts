@@ -435,6 +435,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			hasInFlightLaneForGoal: (goalId) => this._hasInFlightLaneForGoal(goalId),
 			continueGoalLoop: deps.continueGoalLoop,
 			isForegroundBusy: deps.isForegroundBusy,
+			hasActiveSelfCompaction: deps.hasActiveSelfCompaction,
 			waitForForegroundIdle: deps.waitForForegroundIdle,
 			markGoalToolUnavailable: deps.markGoalToolUnavailable,
 			emit: deps.emit,
@@ -444,8 +445,8 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	}
 
 	/** The model a fresh worker would run on now (see WorkerDelegationController.previewWorkerModel). */
-	previewWorkerModel(): Model<Api> | undefined {
-		return this._getWorkerController().previewWorkerModel();
+	previewWorkerModel(role?: "explorer" | "implementer"): Model<Api> | undefined {
+		return this._getWorkerController().previewWorkerModel(role);
 	}
 
 	/**

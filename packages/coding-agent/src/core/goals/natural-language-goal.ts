@@ -232,6 +232,32 @@ function isClassificationRemainder(remainder: string): boolean {
 	return afterBudget.length === 0 || STANDALONE_GOAL_FILLER.test(afterBudget);
 }
 
+const ANAPHORIC_GOAL_REFERENCE = /\b(?:it|this|that|everything|all of it|the above)\b/i;
+const CONCRETE_TASK_TARGET =
+	/`[^`]+`|https?:\/\/|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+|\b[A-Za-z0-9_-]+\.(?:ts|tsx|js|mjs|cjs|json|md|rs|py|go|sql|yml|yaml|toml|css|html)\b/i;
+const GENERIC_CONTINUATION_WORDS =
+	/\b(?:it|this|that|these|those|everything|anything|something|nothing|all|above|below|same|such|do|does|did|done|make|fix|finish|complete|handle|implement|build|run|check|test|verify|ship|keep|get|work|continue|proceed|deliver|ensure|review|audit|update|apply|resolve|stop|stopping|ask|asking|confirm|confirming|report|reporting|back|without|until|before|after|for|from|on|in|at|by|as|into|with|or|but|if|when|while|then|so|also|still|only|just|now|here|there|very|well|fully|properly|carefully|cleanly|completely|thoroughly|really|please|can|could|would|should|will|must|need|needs|want|sure)\b/gi;
+
+function isAnaphoricGoalRemainder(remainder: string): boolean {
+	if (!ANAPHORIC_GOAL_REFERENCE.test(remainder) || CONCRETE_TASK_TARGET.test(remainder)) return false;
+	const leftover = remainderWithoutBudgetPhrase(remainderWithoutProcessPhrases(remainder))
+		.replace(GENERIC_CONTINUATION_WORDS, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	return !leftover || leftover.split(" ").length <= 1;
+}
+
+function combinePriorWithOwnerNote(prior: string, note: string): string {
+	const suffix = `\n\nOwner note: ${note}`;
+	const combined = `${prior}${suffix}`;
+	if (combined.length <= MAX_GOAL_OBJECTIVE_LENGTH) return combined;
+	if (suffix.length < MAX_GOAL_OBJECTIVE_LENGTH) {
+		const room = MAX_GOAL_OBJECTIVE_LENGTH - suffix.length;
+		return `${prior.slice(0, room).trimEnd()}${suffix}`;
+	}
+	return combined.slice(0, MAX_GOAL_OBJECTIVE_LENGTH).trimEnd();
+}
+
 function userMessageText(content: unknown): string {
 	if (typeof content === "string") return content.trim();
 	if (!Array.isArray(content)) return "";
@@ -291,12 +317,15 @@ function matchExplicitChatGoal(
 	if (remainder === undefined) return undefined;
 	const inline = remainder && !isClassificationRemainder(remainder) ? remainder : undefined;
 	const prior = priorUserText?.trim();
+	const hasPrior = Boolean(prior && prior !== text.trim() && prior.length <= MAX_GOAL_OBJECTIVE_LENGTH);
 	const objective =
-		inline && inline.length <= MAX_GOAL_OBJECTIVE_LENGTH
-			? inline
-			: prior && prior !== text.trim() && prior.length <= MAX_GOAL_OBJECTIVE_LENGTH
-				? prior
-				: undefined;
+		inline && hasPrior && isAnaphoricGoalRemainder(inline)
+			? combinePriorWithOwnerNote(prior!, inline)
+			: inline && inline.length <= MAX_GOAL_OBJECTIVE_LENGTH
+				? inline
+				: hasPrior
+					? prior
+					: undefined;
 	return objective ? { objective } : {};
 }
 

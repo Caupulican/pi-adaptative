@@ -65,9 +65,10 @@ export class LaneToolUsage {
 		const delta = { ...current };
 		let changed = false;
 		for (const key of Object.keys(delta) as Array<keyof BilledUsage>) {
-			delta[key] -= previous[key];
-			if (delta[key] < 0) throw new Error("Billed tool usage cannot decrease within an invocation.");
-			changed ||= delta[key] > 0;
+			const next = (current[key] ?? 0) - (previous[key] ?? 0);
+			if (next < 0) throw new Error("Billed tool usage cannot decrease within an invocation.");
+			delta[key] = next;
+			changed ||= next > 0;
 		}
 		if (changed) this.recordUsage?.(delta);
 		this.reported.set(toolCallId, current);

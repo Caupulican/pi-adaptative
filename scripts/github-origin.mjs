@@ -8,16 +8,33 @@
  * shared `.git/config`.
  * Parser ownership is packages/coding-agent/src/core/github-origin-pin.ts.
  */
+import "./lib/worktree-module-resolution.mjs";
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import {
-	githubOriginPinPlan,
-	parseGhResolvedMap,
-	parseGithubOriginSlug,
-} from "../packages/coding-agent/src/core/github-origin-pin.ts";
 
-export { githubOriginPinPlan, parseGhResolvedMap, parseGithubOriginSlug };
+const require = createRequire(import.meta.url);
+let githubOriginPinModule;
+
+function loadGithubOriginPin() {
+	if (!githubOriginPinModule) {
+		githubOriginPinModule = require("../packages/coding-agent/src/core/github-origin-pin.ts");
+	}
+	return githubOriginPinModule;
+}
+
+export function githubOriginPinPlan(originUrl, resolvedByRemote) {
+	return loadGithubOriginPin().githubOriginPinPlan(originUrl, resolvedByRemote);
+}
+
+export function parseGhResolvedMap(configText) {
+	return loadGithubOriginPin().parseGhResolvedMap(configText);
+}
+
+export function parseGithubOriginSlug(url) {
+	return loadGithubOriginPin().parseGithubOriginSlug(url);
+}
 
 export function pinGithubOriginGhDefault({ cwd, git } = {}) {
 	const run =
@@ -41,14 +58,16 @@ export function pinGithubOriginGhDefault({ cwd, git } = {}) {
 		.map((line) => line.trim())
 		.filter(Boolean);
 	if (gitDir && commonDir && gitDir !== commonDir) return { slug: undefined, setOrigin: false, unset: [] };
+	const { githubOriginPinPlan: planPin, parseGhResolvedMap: parseMap, parseGithubOriginSlug: parseSlug } =
+		loadGithubOriginPin();
 	const originUrl = run(["remote", "get-url", "origin"]).trim();
 	const resolvedText = run(["config", "--get-regexp", "^remote\\..*\\.gh-resolved$"], { allowFail: true });
-	const plan = githubOriginPinPlan(originUrl, parseGhResolvedMap(resolvedText));
+	const plan = planPin(originUrl, parseMap(resolvedText));
 	if (plan.setOrigin) run(["config", "remote.origin.gh-resolved", "base"]);
 	for (const remote of plan.unset) {
 		run(["config", "--unset-all", `remote.${remote}.gh-resolved`], { allowFail: true });
 	}
-	return { slug: parseGithubOriginSlug(originUrl), ...plan };
+	return { slug: parseSlug(originUrl), ...plan };
 }
 
 /**

@@ -95,75 +95,105 @@ function toRelativePosix(cwd: string, absolute: string): string {
 	return path.relative(cwd, absolute).split(path.sep).join("/");
 }
 
+async function runRipgrepLocate(
+	rg: string,
+	query: string,
+	roots: readonly string[],
+	cwd: string,
+	fixedStrings: boolean,
+	signal?: AbortSignal,
+): Promise<LocateQueryResult & { readonly regexParseError?: boolean }> {
+	const args = [
+		"--json",
+		"--line-number",
+		"--color=never",
+		"--smart-case",
+		"--no-messages",
+		"--max-count",
+		String(MAX_HITS_PER_FILE),
+		"--max-filesize",
+		String(MAX_FILE_BYTES),
+		...(fixedStrings ? ["--fixed-strings"] : []),
+		"-e",
+		query,
+		"--",
+		...roots,
+	];
+	const child = spawn(rg, args, { cwd, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
+	const terminationController = new AbortController();
+	const onAbort = () => terminationController.abort();
+	if (signal?.aborted) onAbort();
+	else signal?.addEventListener("abort", onAbort, { once: true });
+	const hits: LocateHit[] = [];
+	let capped = false;
+	let stderr = "";
+	child.stderr?.on("data", (chunk) => {
+		stderr += chunk.toString();
+	});
+	const lines = createInterface({ input: child.stdout });
+	lines.on("line", (line) => {
+		if (capped || !line.trim()) return;
+		let event: {
+			type?: string;
+			data?: { path?: { text?: string }; line_number?: number; lines?: { text?: string } };
+		};
+		try {
+			event = JSON.parse(line);
+		} catch {
+			return;
+		}
+		const file = event.data?.path?.text;
+		const lineNumber = event.data?.line_number;
+		if (event.type !== "match" || !file || typeof lineNumber !== "number") return;
+		hits.push({
+			path: toRelativePosix(cwd, path.resolve(cwd, file)),
+			line: lineNumber,
+			text: event.data?.lines?.text ?? "",
+		});
+		if (hits.length >= MAX_HITS_PER_QUERY) {
+			capped = true;
+			terminationController.abort();
+		}
+	});
+	const terminal = await waitForChildProcessWithTermination(child, {
+		signal: terminationController.signal,
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		killGraceMs: SEARCH_KILL_GRACE_MS,
+	}).finally(() => {
+		lines.close();
+		signal?.removeEventListener("abort", onAbort);
+	});
+	if (signal?.aborted) throw new Error("Operation aborted");
+	if (terminal.reason === "timeout") return { hits, error: `search timed out after ${SEARCH_TIMEOUT_MS} ms` };
+	// rg exits 1 for no match; 2 is an unusable pattern or root when nothing was found.
+	if (!capped && terminal.code !== 0 && terminal.code !== 1 && hits.length === 0) {
+		return {
+			hits,
+			error: stderr.trim() || `ripgrep exited with code ${terminal.code}`,
+			regexParseError: terminal.code === 2 && /regex parse error/i.test(stderr),
+		};
+	}
+	return capped ? { hits, truncated: true } : { hits };
+}
+
 /** The default search: ripgrep with smart case over the given roots, hits streamed and capped. */
 export function ripgrepLocateSearch(options?: ManagedSearchToolOptions): LocateSearch {
 	return async (query, roots, cwd, signal) => {
 		const rg = await resolveManagedSearchTool("rg", options?.managedToolResolver);
-		const args = [
-			"--json",
-			"--line-number",
-			"--color=never",
-			"--smart-case",
-			"--no-messages",
-			"--max-count",
-			String(MAX_HITS_PER_FILE),
-			"--max-filesize",
-			String(MAX_FILE_BYTES),
-			"-e",
-			query,
-			"--",
-			...roots,
-		];
-		const child = spawn(rg, args, { cwd, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
-		const terminationController = new AbortController();
-		const onAbort = () => terminationController.abort();
-		if (signal?.aborted) onAbort();
-		else signal?.addEventListener("abort", onAbort, { once: true });
-		const hits: LocateHit[] = [];
-		let capped = false;
-		let stderr = "";
-		child.stderr?.on("data", (chunk) => {
-			stderr += chunk.toString();
-		});
-		const lines = createInterface({ input: child.stdout });
-		lines.on("line", (line) => {
-			if (capped || !line.trim()) return;
-			let event: {
-				type?: string;
-				data?: { path?: { text?: string }; line_number?: number; lines?: { text?: string } };
-			};
-			try {
-				event = JSON.parse(line);
-			} catch {
-				return;
-			}
-			const file = event.data?.path?.text;
-			const lineNumber = event.data?.line_number;
-			if (event.type !== "match" || !file || typeof lineNumber !== "number") return;
-			hits.push({
-				path: toRelativePosix(cwd, path.resolve(cwd, file)),
-				line: lineNumber,
-				text: event.data?.lines?.text ?? "",
-			});
-			if (hits.length >= MAX_HITS_PER_QUERY) {
-				capped = true;
-				terminationController.abort();
-			}
-		});
-		const terminal = await waitForChildProcessWithTermination(child, {
-			signal: terminationController.signal,
-			timeoutMs: SEARCH_TIMEOUT_MS,
-			killGraceMs: SEARCH_KILL_GRACE_MS,
-		}).finally(() => {
-			lines.close();
-			signal?.removeEventListener("abort", onAbort);
-		});
-		if (signal?.aborted) throw new Error("Operation aborted");
-		if (terminal.reason === "timeout") return { hits, error: `search timed out after ${SEARCH_TIMEOUT_MS} ms` };
-		// rg exits 1 for no match; 2 is an unusable pattern or root when nothing was found.
-		if (!capped && terminal.code !== 0 && terminal.code !== 1 && hits.length === 0)
-			return { hits, error: stderr.trim() || `ripgrep exited with code ${terminal.code}` };
-		return capped ? { hits, truncated: true } : { hits };
+		const first = await runRipgrepLocate(rg, query, roots, cwd, false, signal);
+		if (first.regexParseError) {
+			const retry = await runRipgrepLocate(rg, query, roots, cwd, true, signal);
+			return retry.truncated
+				? { hits: retry.hits, truncated: true }
+				: retry.error
+					? { hits: retry.hits, error: retry.error }
+					: { hits: retry.hits };
+		}
+		return first.truncated
+			? { hits: first.hits, truncated: true }
+			: first.error
+				? { hits: first.hits, error: first.error }
+				: { hits: first.hits };
 	};
 }
 
@@ -196,12 +226,21 @@ function declaredName(text: string): string | undefined {
 	return method && !NOT_A_METHOD.has(method) ? method : undefined;
 }
 
-/** A query as the search read it: smart case, so an uppercase letter makes it case-sensitive; unusable patterns match nothing. */
+function escapeRegExpLiteral(literal: string): string {
+	return literal.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+/** A query as the search read it: smart case, falling back to an escaped literal pattern for unescaped regex tokens. */
 function queryMatcher(query: string): RegExp | undefined {
+	const flags = /[A-Z]/.test(query) ? "" : "i";
 	try {
-		return new RegExp(query, /[A-Z]/.test(query) ? "" : "i");
+		return new RegExp(query, flags);
 	} catch {
-		return undefined;
+		try {
+			return new RegExp(escapeRegExpLiteral(query), flags);
+		} catch {
+			return undefined;
+		}
 	}
 }
 

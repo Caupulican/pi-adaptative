@@ -38,6 +38,8 @@ export interface MinionReport {
 	readonly accepted: boolean;
 	/** The worker's own summary; untrusted until accepted. */
 	readonly summary?: string;
+	/** Unsettled items reported by the worker alongside its summary. */
+	readonly inconclusive?: readonly string[];
 	/** Why the report was not accepted, or why the worker did not start. */
 	readonly reason?: string;
 }
@@ -57,6 +59,12 @@ export async function gatherWithMinions(
  * line for each question that produced nothing accepted. Bounded by `maxChars`; later reports are cut
  * first, and the cut is stated.
  */
+function formatReportContent(summary: string, inconclusive?: readonly string[]): string {
+	const trimmed = summary.trim() || "(empty report)";
+	if (!inconclusive?.length) return trimmed;
+	return `${trimmed}\nInconclusive:\n${inconclusive.map((item) => `- ${item}`).join("\n")}`;
+}
+
 export function formatGatheredEvidence(reports: readonly MinionReport[], maxChars: number): string {
 	const header = `Gathered evidence: ${reports.filter((report) => report.accepted).length} of ${reports.length} read-only workers returned accepted reports (each checked against its own transcript).`;
 	const parts = [header];
@@ -64,8 +72,10 @@ export function formatGatheredEvidence(reports: readonly MinionReport[], maxChar
 	let omitted = 0;
 	for (const [index, report] of reports.entries()) {
 		const body = report.accepted
-			? wrapUntrustedText(report.summary ?? "(empty report)", `minion:${index + 1}`)
-			: `(no accepted report: ${report.reason ?? "unknown"})`;
+			? wrapUntrustedText(formatReportContent(report.summary ?? "", report.inconclusive), `minion:${index + 1}`)
+			: report.summary?.trim() && report.inconclusive?.length
+				? `(unaccepted report (${report.reason ?? "unknown"}))\n${wrapUntrustedText(formatReportContent(report.summary, report.inconclusive), `minion:${index + 1}`)}`
+				: `(no accepted report: ${report.reason ?? "unknown"})`;
 		const part = `\n\n### ${index + 1}. ${report.question}\n${body}`;
 		if (used + part.length > maxChars) {
 			omitted++;

@@ -111,7 +111,13 @@ export interface BashOperations {
 			 */
 			detached?: boolean;
 		},
-	) => Promise<{ exitCode: number | null; signal?: string | null; cwd?: string; initialCwd?: string }>;
+	) => Promise<{
+		exitCode: number | null;
+		signal?: string | null;
+		cwd?: string;
+		initialCwd?: string;
+		completionVerified?: boolean;
+	}>;
 }
 
 /** Result of one host-side bash execution (the `!` command path and RPC). */

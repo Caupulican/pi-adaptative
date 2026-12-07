@@ -442,13 +442,34 @@ export function createContinuousChatPlanWrapper(
 		dependencies?.add(head.wire);
 		dependencies?.add(plan.messages);
 		if (plan.transientMessages) dependencies?.add(plan.transientMessages);
+		let sawOffer = false;
+		let offerAccepted = false;
+		let candidateNativeHistory: boolean | undefined;
+		const explainRetentionRefusal = (): string => {
+			if (!retention) return "retention_unavailable";
+			if (!dependencies?.complete) return "incomplete_dependencies";
+			if (!dependencies.isCurrent()) return "stale_dependencies";
+			if (legend && isFrameLegend(legend) && frameLegend === undefined) return "unreplayable_frame_legend";
+			if (request.attempt !== 0) return "retry_attempt";
+			if ((plan.nonCompactableHead ?? 0) !== 0) return "non_compactable_head";
+			if (candidateNativeHistory === false) return "non_native_history";
+			if (carried && carried.model !== request.model) return "model_changed";
+			if (carried && carried.account !== request.providerAccountKey) return "account_changed";
+			if (lastCommittedTurnHandle && lastCommittedTurnHandle.turnId + 1 !== handle.turnId) return "turn_gap";
+			if (lastCommittedTurnHandle?.latestCompaction !== undefined) return "prior_turn_compacted";
+			if (!sawOffer) return "offer_not_called";
+			return offerAccepted ? "retention_commit_refused" : "retention_offer_refused";
+		};
 		const notifyTurnFrameRebuilt = (): void => {
 			const lane = request.model
 				? cacheLaneKey(request.model.api, request.model.provider, request.model.id)
 				: undefined;
-			source.onTurnFrameRebuilt?.("ICM rebuilt the turn frame", lane ? { lane } : undefined);
+			source.onTurnFrameRebuilt?.(
+				`ICM rebuilt the turn frame (${explainRetentionRefusal()})`,
+				lane ? { lane } : undefined,
+			);
 		};
-		const history =
+		const baseHistory =
 			dependencies &&
 			retention?.plan(
 				handle,
@@ -484,6 +505,16 @@ export function createContinuousChatPlanWrapper(
 					if (isTurnCurrent()) handle.noteFrame(frame.length > 0 ? frame : freshFrame, lineage);
 				},
 			);
+		const history = baseHistory && {
+			...baseHistory,
+			offer: (candidate: Parameters<typeof baseHistory.offer>[0]) => {
+				sawOffer = true;
+				candidateNativeHistory = candidate.nativeHistory;
+				const offered = baseHistory.offer(candidate);
+				offerAccepted = offered !== undefined;
+				return offered;
+			},
+		};
 		const { carriedRecords: _carriedRecords, discoveredSkillReplay: _skillReplay, ...planWithoutHead } = plan;
 		return {
 			...planWithoutHead,

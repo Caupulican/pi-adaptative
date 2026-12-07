@@ -992,6 +992,16 @@ export class WorkerConversation {
 		return messages;
 	}
 
+	/** Zero-clone count of wire-native assistant turns across the raw worker transcript. */
+	getAssistantTurnCount(): number {
+		let count = 0;
+		visitWorkerSessionEntries(this.sessionManager, 0, this.sessionManager.getEntryCount(), (entry) => {
+			const message = rawWorkerTranscriptMessage(entry);
+			if (message && isWireNativeWorkerTranscriptMessage(message) && message.role === "assistant") count++;
+		});
+		return count;
+	}
+
 	/** Streams raw wire-native messages one durable entry at a time, without imposing a per-message byte ceiling. */
 	*streamRawTranscriptMessages(): Generator<Message> {
 		const entryCount = this.sessionManager.getEntryCount();
@@ -1017,19 +1027,16 @@ export class WorkerConversation {
 		const cursor = options.cursor ?? 0;
 		const maxMessages = options.maxMessages ?? MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES;
 		const maxBytes = options.maxBytes ?? MAX_WORKER_TRANSCRIPT_PAGE_BYTES;
-		if (!Number.isSafeInteger(cursor) || cursor < 0) {
+		if (!Number.isSafeInteger(cursor) || cursor < 0)
 			throw new TypeError("Worker transcript cursor must be a non-negative safe integer.");
-		}
-		if (!Number.isSafeInteger(maxMessages) || maxMessages < 1 || maxMessages > MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES) {
+		if (!Number.isSafeInteger(maxMessages) || maxMessages < 1 || maxMessages > MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES)
 			throw new TypeError(
 				`Worker transcript page message count must be from 1 through ${MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES}.`,
 			);
-		}
-		if (!Number.isSafeInteger(maxBytes) || maxBytes < 2 || maxBytes > MAX_WORKER_TRANSCRIPT_PAGE_BYTES) {
+		if (!Number.isSafeInteger(maxBytes) || maxBytes < 2 || maxBytes > MAX_WORKER_TRANSCRIPT_PAGE_BYTES)
 			throw new TypeError(
 				`Worker transcript page byte ceiling must be from 2 through ${MAX_WORKER_TRANSCRIPT_PAGE_BYTES}.`,
 			);
-		}
 
 		const messages: Message[] = [];
 		let consumedMessages = 0;
@@ -1038,10 +1045,13 @@ export class WorkerConversation {
 		let pageClosed = false;
 		const singleMessageByteLimit = maxBytes - 2;
 		const entryCount = this.sessionManager.getEntryCount();
-		if (cursor > entryCount) {
-			throw new TypeError("Worker transcript cursor exceeds the durable transcript length.");
-		}
+		if (cursor > entryCount) throw new TypeError("Worker transcript cursor exceeds the durable transcript length.");
 		let nextEntryCursor = cursor;
+		const omit = (entryIndex: number): void => {
+			consumedMessages += 1;
+			omittedMessages += 1;
+			nextEntryCursor = entryIndex + 1;
+		};
 		if (cursor < entryCount) {
 			const visitedThrough = this.sessionManager.visitEntries(
 				cursor,
@@ -1065,41 +1075,25 @@ export class WorkerConversation {
 						(persistedBytes !== undefined && persistedBytes > inputLimit) ||
 						((options.projection !== "inspection" || persistedBytes === undefined) &&
 							boundedTranscriptJsonBytes(message, inputLimit) > inputLimit)
-					) {
-						consumedMessages += 1;
-						omittedMessages += 1;
-						nextEntryCursor = entryIndex + 1;
-						return;
-					}
+					)
+						return omit(entryIndex);
 
 					let clonedMessage: Message;
 					let messageBytes: number;
 					try {
 						const projected =
 							options.projection === "inspection" ? projectWorkerTranscriptForInspection(message) : message;
-						if (boundedTranscriptJsonBytes(projected, singleMessageByteLimit) > singleMessageByteLimit) {
-							consumedMessages += 1;
-							omittedMessages += 1;
-							nextEntryCursor = entryIndex + 1;
-							return;
-						}
+						if (boundedTranscriptJsonBytes(projected, singleMessageByteLimit) > singleMessageByteLimit)
+							return omit(entryIndex);
 						const serializedMessage = stringifySessionJson(projected);
 						if (serializedMessage === undefined)
 							throw new TypeError("Worker transcript message is not JSON-persistable.");
 						messageBytes = Buffer.byteLength(serializedMessage, "utf8");
 						clonedMessage = JSON.parse(serializedMessage) as Message;
 					} catch {
-						consumedMessages += 1;
-						omittedMessages += 1;
-						nextEntryCursor = entryIndex + 1;
-						return;
+						return omit(entryIndex);
 					}
-					if (messageBytes > singleMessageByteLimit) {
-						consumedMessages += 1;
-						omittedMessages += 1;
-						nextEntryCursor = entryIndex + 1;
-						return;
-					}
+					if (messageBytes > singleMessageByteLimit) return omit(entryIndex);
 					const separatorBytes = messages.length > 0 ? 1 : 0;
 					if (serializedBytes + separatorBytes + messageBytes > maxBytes) {
 						pageClosed = true;

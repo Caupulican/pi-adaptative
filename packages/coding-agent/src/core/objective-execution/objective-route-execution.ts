@@ -151,9 +151,9 @@ export async function dispatchObjectiveRoute(
 	if (
 		root &&
 		(!dispatcher ||
+			!ports.deps.chooseExecutor ||
 			route.reason_codes.includes(SAME_LANE_VERIFICATION_RECOVERY_REASON_CODE) ||
-			route.reason_codes.includes("requirement_prerequisites_unmet") ||
-			(ports.deps.chooseExecutor?.(route) ?? "root") === "root")
+			route.reason_codes.includes("requirement_prerequisites_unmet"))
 	)
 		return runRoot(root);
 
@@ -187,6 +187,8 @@ export async function dispatchObjectiveRoute(
 
 	let binding: ExpertBinding | undefined;
 	let selectionResult: ExpertSelectionResult | undefined;
+	let plannedRequest: ReturnType<typeof buildWorkerCapabilityRequest> | undefined;
+	let plannedSelection: ExpertSelectionResult | undefined;
 	const taskId = `${objectiveId}-${escalated ? "escalate" : route.route}-${ports.cycle}`;
 	if (ports.deps.expertSelector) {
 		const priorAttempts = Object.values(runtime.attempts).filter(
@@ -197,7 +199,7 @@ export async function dispatchObjectiveRoute(
 			: route.route === "verify" || route.route === "review"
 				? "high"
 				: "medium";
-		const request = buildWorkerCapabilityRequest({
+		plannedRequest = buildWorkerCapabilityRequest({
 			objectiveId,
 			taskId,
 			route,
@@ -212,11 +214,17 @@ export async function dispatchObjectiveRoute(
 		try {
 			// System One judges the category from the objective's own words; the ranking only falls back.
 			const objectiveRecord = runtime.objectives[objectiveId]?.objective;
-			selectionResult = await ports.deps.expertSelector.select(request, {
+			const selectOptions = {
 				signal,
 				requestText: [objectiveRecord?.title, objectiveRecord?.description, route.route].filter(Boolean).join("\n"),
-			});
-			binding = selectionResult.primary;
+			};
+			if (typeof ports.deps.expertSelector.plan === "function") {
+				plannedSelection = await ports.deps.expertSelector.plan(plannedRequest, selectOptions);
+				binding = plannedSelection.primary;
+			} else {
+				selectionResult = await ports.deps.expertSelector.select(plannedRequest, selectOptions);
+				binding = selectionResult.primary;
+			}
 		} catch (error) {
 			if (error instanceof NoEligibleExpertError) {
 				const rejected = new Set(error.rejectedCandidates.flatMap((candidate) => candidate.reasonCodes));
@@ -226,7 +234,27 @@ export async function dispatchObjectiveRoute(
 		}
 	}
 
+	const candidate = binding ? { provider: binding.provider, modelId: binding.model_id } : undefined;
 	try {
+		if (root && (ports.deps.chooseExecutor?.(route, candidate) ?? "root") === "root") {
+			return await runRoot(root);
+		}
+		if (
+			plannedSelection &&
+			plannedRequest &&
+			ports.deps.expertSelector &&
+			typeof ports.deps.expertSelector.reserve === "function"
+		) {
+			try {
+				selectionResult = await ports.deps.expertSelector.reserve(plannedRequest, plannedSelection, signal);
+			} catch (error) {
+				if (error instanceof NoEligibleExpertError) {
+					const rejected = new Set(error.rejectedCandidates.flatMap((c) => c.reasonCodes));
+					return unavailable(["no_eligible_expert", ...rejected]);
+				}
+				throw error;
+			}
+		}
 		// FC-040: Pre-implementation responsibility guard before material write
 		let responsibilityStatement: ResponsibilityStatement | undefined;
 		if (route.route === "implement" && ports.deps.responsibilityController) {

@@ -160,6 +160,36 @@ export interface ApplyGoalActionOptions {
 	dependencyCovered?: (requirementId: string) => boolean;
 }
 
+/** Trusted goal progress snapshot used by objective stall detection. */
+export function goalProgressSnapshot(
+	state: GoalState | undefined,
+): { progressRevision: number; verifiedEvidenceIds: readonly string[] } | undefined {
+	if (!state) return undefined;
+	return {
+		progressRevision: state.progressRevision ?? 0,
+		verifiedEvidenceIds: state.evidence.filter(isTrustedGoalEvidence).map((item) => item.id),
+	};
+}
+
+/**
+ * Why a recorded evidence entry did not verify, and what would. An unverified entry cannot satisfy
+ * a requirement, so saying only "unverified" left the model to guess (measured live: three failed
+ * goal calls in a row after a test run recorded with a command string as its locator).
+ */
+export function unverifiedEvidenceReason(kind: GoalEvidenceKind): string {
+	switch (kind) {
+		case "tool":
+		case "test":
+			return `it cannot satisfy a requirement; set uri to the toolCallId of the call that produced it`;
+		case "file":
+			return "it cannot satisfy a requirement; set uri to a path under cwd that exists";
+		case "worker":
+			return "it cannot satisfy a requirement; set uri to a completed, reviewed worker laneId";
+		default:
+			return "a finding never verifies and cannot satisfy a requirement; cite tool, test, file, or worker evidence instead";
+	}
+}
+
 function requirementExists(state: GoalState, requirementId: string): boolean {
 	return state.requirements.some((requirement) => requirement.id === requirementId);
 }

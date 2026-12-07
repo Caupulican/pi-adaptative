@@ -15,6 +15,7 @@ import {
 import {
 	hasUsableModelPerfSample,
 	isModelPerfProfile,
+	MAX_DECODE_TOKENS_PER_SECOND,
 	type ModelPerfProfile,
 	type ModelPerfSample,
 	updateModelPerfProfile,
@@ -90,12 +91,22 @@ function emptyProfile(): ModelAdaptationProfile {
 	return { rules: [], teachStats: {} };
 }
 
+function sanitizePerfProfile(perf: unknown): ModelPerfProfile | undefined {
+	if (!isModelPerfProfile(perf)) return undefined;
+	if (perf.decodeTokensPerSecond !== undefined && perf.decodeTokensPerSecond > MAX_DECODE_TOKENS_PER_SECOND) {
+		const { decodeTokensPerSecond: _corrupt, ...rest } = perf;
+		return rest;
+	}
+	return perf;
+}
+
 function normalizeProfile(profile: Partial<ModelAdaptationProfile> | undefined): ModelAdaptationProfile {
+	const perf = sanitizePerfProfile(profile?.perf);
 	return {
 		rules: Array.isArray(profile?.rules) ? profile.rules.filter(isRule) : [],
 		...(isProtocol(profile?.protocol) && { protocol: profile.protocol }),
 		...(isToolProbe(profile?.toolProbe) && { toolProbe: profile.toolProbe }),
-		...(isModelPerfProfile(profile?.perf) && { perf: profile.perf }),
+		...(perf && { perf }),
 		...(isCapabilityTierDemotion(profile?.capabilityTier) && { capabilityTier: profile.capabilityTier }),
 		teachStats: isRecordObject(profile?.teachStats) ? filterTeachStats(profile.teachStats) : {},
 	};

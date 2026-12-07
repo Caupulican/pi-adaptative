@@ -6,6 +6,7 @@ export const POWERSHELL_7_GUARD =
 export const POWERSHELL_SESSION_READY_MARKER = "\x1epi-shell-ready\x1e";
 export const POWERSHELL_SESSION_STDERR_READY_MARKER = "\x1epi-shell-stderr-ready\x1e\n";
 export const POWERSHELL_STDERR_BARRIER_LABEL = "stderr";
+export const POWERSHELL_ENV_ACK_LABEL = "env-ok";
 
 const POWERSHELL_HEADLESS_ENVIRONMENT = {
 	NO_COLOR: "1",
@@ -62,6 +63,80 @@ export const POWERSHELL_BOOTSTRAP = [
 	"\tif ($__pi_thrown -and ($__pi_code -eq 0)) { $__pi_code = 1 }",
 	`\t[Console]::Error.Write(('{0}{1}:${POWERSHELL_STDERR_BARRIER_LABEL}{0}{2}' -f [char]30, $__pi_nonce, [char]10))`,
 	"\t[Console]::Error.Flush()",
-	"\t[Console]::Out.Write(('{0}{1}{2}:{3}{1}' -f [char]10, [char]30, $__pi_nonce, $__pi_code))",
+	"\t$__pi_cwd = ''",
+	"\ttry { $__pi_cwd = (Get-Location).Path } catch {}",
+	"\t$__pi_cwd_len = [System.Text.Encoding]::UTF8.GetByteCount($__pi_cwd)",
+	"\t[Console]::Out.Write([string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0}{1}{2}:v1:{3}:{4}:{5}{1}', [object[]]@([char]10, [char]30, $__pi_nonce, $__pi_code, $__pi_cwd_len, $__pi_cwd)))",
 	"}",
 ].join("\n");
+
+function escapeSingleQuotesPowerShell(value: string): string {
+	return value.replace(/'/g, "''");
+}
+
+/** One protocol line: `<nonce> <base64(utf8 command)>`. Base64 keeps arbitrary multi-line commands line-safe. */
+export function buildPowerShellWire(
+	command: string,
+	nonce: string,
+	cdTo: string | null,
+	environmentPrelude?: string | null,
+): string {
+	const parts: string[] = [];
+	if (environmentPrelude) parts.push(environmentPrelude);
+	if (cdTo) parts.push(`Set-Location -LiteralPath '${escapeSingleQuotesPowerShell(cdTo)}' -ErrorAction Stop`);
+	parts.push(command);
+	return `${nonce} ${Buffer.from(parts.join("\n"), "utf8").toString("base64")}\n`;
+}
+
+/**
+ * Emit PowerShell process environment updates followed by a per-nonce stderr acknowledgement marker
+ * so host caching only advances if every assignment succeeded.
+ */
+export function buildPowerShellEnvironmentPrelude(
+	current: NodeJS.ProcessEnv,
+	desired: NodeJS.ProcessEnv,
+	nonce: string,
+): string | null {
+	const currentByName = new Map(
+		Object.entries(current)
+			.filter((entry): entry is [string, string] => entry[1] !== undefined)
+			.map(([name, value]) => [name.toLowerCase(), { name, value }]),
+	);
+	const desiredByName = new Map(
+		Object.entries(desired)
+			.filter((entry): entry is [string, string] => entry[1] !== undefined)
+			.map(([name, value]) => [name.toLowerCase(), { name, value }]),
+	);
+	const setValues = [...desiredByName.entries()].flatMap(([identity, entry]) =>
+		currentByName.get(identity)?.value === entry.value ? [] : [entry],
+	);
+	const removeNames = [...currentByName.entries()].flatMap(([identity, entry]) =>
+		desiredByName.has(identity) ? [] : [entry.name],
+	);
+	if (setValues.length === 0 && removeNames.length === 0) return null;
+	if (
+		setValues.some((entry) => entry.name.includes("\0") || entry.value.includes("\0")) ||
+		removeNames.some((name) => name.includes("\0"))
+	) {
+		throw new Error("Shell environment cannot contain NUL bytes.");
+	}
+	const encoded = Buffer.from(JSON.stringify({ setValues, removeNames }), "utf8").toString("base64");
+	return [
+		`$__pi_env_doc = [System.Text.Json.JsonDocument]::Parse([System.Convert]::FromBase64String('${encoded}'))`,
+		"try {",
+		"\t$__pi_env_root = $__pi_env_doc.RootElement",
+		"\tforeach ($__pi_env_item in $__pi_env_root.GetProperty('setValues').EnumerateArray()) { [System.Environment]::SetEnvironmentVariable($__pi_env_item.GetProperty('name').GetString(), $__pi_env_item.GetProperty('value').GetString(), 'Process') }",
+		"\tforeach ($__pi_env_item in $__pi_env_root.GetProperty('removeNames').EnumerateArray()) { [System.Environment]::SetEnvironmentVariable($__pi_env_item.GetString(), [NullString]::Value, 'Process') }",
+		"\t$__pi_env_actual = [System.Environment]::GetEnvironmentVariables('Process')",
+		"\t$__pi_env_map = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::OrdinalIgnoreCase)",
+		"\tforeach ($__pi_env_entry in $__pi_env_actual.GetEnumerator()) { $__pi_env_map[[string]$__pi_env_entry.Key] = [string]$__pi_env_entry.Value }",
+		"\tforeach ($__pi_env_item in $__pi_env_root.GetProperty('setValues').EnumerateArray()) { $__pi_env_k = $__pi_env_item.GetProperty('name').GetString(); $__pi_env_v = $__pi_env_item.GetProperty('value').GetString(); if (-not $__pi_env_map.ContainsKey($__pi_env_k) -or ($__pi_env_map[$__pi_env_k] -cne $__pi_env_v)) { throw \"Failed to apply environment variable '$__pi_env_k'.\" } }",
+		"\tforeach ($__pi_env_item in $__pi_env_root.GetProperty('removeNames').EnumerateArray()) { $__pi_env_k = $__pi_env_item.GetString(); if ($__pi_env_map.ContainsKey($__pi_env_k)) { throw \"Failed to remove environment variable '$__pi_env_k'.\" } }",
+		"} finally {",
+		"\t$__pi_env_doc.Dispose()",
+		"\tRemove-Variable -Name __pi_env_doc,__pi_env_root,__pi_env_item,__pi_env_actual,__pi_env_map,__pi_env_entry,__pi_env_k,__pi_env_v -ErrorAction SilentlyContinue",
+		"}",
+		`[Console]::Error.Write(('{0}${nonce}:${POWERSHELL_ENV_ACK_LABEL}{0}{1}' -f [char]30, [char]10))`,
+		"[Console]::Error.Flush()",
+	].join("\n");
+}

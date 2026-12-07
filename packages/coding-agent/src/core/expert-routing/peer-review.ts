@@ -309,7 +309,7 @@ export class PeerReviewController {
 		this.deps.adoptLegacyVerification?.(this.buildLegacyVerificationOwners(reviews));
 		this.deps.reconcileVerification(
 			reviews
-				.filter((review) => review.outcome === "reviewed" && !review.verificationRecorded)
+				.filter((r) => r.outcome === "reviewed" && !r.verificationRecorded && !r.acknowledgement && !r.settled)
 				.map((review) => peerReportId(review.key)),
 			reviews.filter((review) => review.outcome !== "reviewed").map((review) => peerReportId(review.key)),
 		);
@@ -949,16 +949,22 @@ export class PeerReviewController {
 		pendingEntryId: string,
 		staleReason?: string,
 	): PeerReviewResult {
+		const reviewed = result.status === "reviewed" ? result : undefined;
+		const hasVerificationObligations =
+			reviewed !== undefined &&
+			reviewed.stage !== "plan" &&
+			(reviewed.review.findings.length > 0 ||
+				buildPeerEvidenceGaps(reviewed.review.limitations, reviewed.stage, key).length > 0);
 		const receipt: PeerReviewReceipt = {
 			...pending,
 			outcome: result.status,
 			summary: result.status === "reviewed" ? result.review.summary : result.reason,
-			...(result.status === "reviewed"
+			...(reviewed
 				? {
-						verdict: result.review.verdict,
-						limitations: result.review.limitations,
-						findings: result.review.findings,
-						verificationRecorded: false,
+						verdict: reviewed.review.verdict,
+						limitations: reviewed.review.limitations,
+						findings: reviewed.review.findings,
+						verificationRecorded: !hasVerificationObligations,
 						...(staleReason ? { staleReason: staleReason.slice(0, 1000) } : {}),
 					}
 				: {}),
@@ -967,31 +973,27 @@ export class PeerReviewController {
 		try {
 			receiptEntryId = this.recordReceipt(runtime, receipt);
 		} catch (error) {
-			if (result.status === "reviewed")
+			if (reviewed)
 				this.unpublished.set(pendingEntryId, {
 					pendingEntryId,
 					receipt: pending,
-					result: { ...result, usage: undefined },
+					result: { ...reviewed, usage: undefined },
 					staleReason,
 				});
-			const recovery =
-				result.status === "reviewed"
-					? "Fix storage and recover the retained review without another model call."
-					: "Fix storage and inspect the attempt before retrying.";
+			const cause = error instanceof Error ? error.message : String(error);
+			const recovery = reviewed
+				? "Fix storage and recover the retained review without another model call."
+				: "Fix storage and inspect the attempt before retrying.";
 			return {
 				status: "unavailable",
 				reviewKey: key,
-				reason:
-					`Peer receipt could not be saved: ${error instanceof Error ? error.message : String(error)}. ${recovery}`.slice(
-						0,
-						1000,
-					),
-				...(result.status === "reviewed" ? { retainedReview: result.review } : {}),
+				reason: `Peer receipt could not be saved: ${cause}. ${recovery}`.slice(0, 1000),
+				...(reviewed ? { retainedReview: reviewed.review } : {}),
 				...retainedPeerUsage(result),
 			};
 		}
 		this.unpublished.delete(pendingEntryId);
-		if (result.status === "reviewed" && runtime.isSystemOneEnabled()) {
+		if (result.status === "reviewed" && hasVerificationObligations && runtime.isSystemOneEnabled()) {
 			try {
 				if (runtime.openVerificationCount() === undefined)
 					throw new Error("System One verification is unavailable.");
@@ -1000,26 +1002,21 @@ export class PeerReviewController {
 				this.recordReceipt(runtime, { ...receipt, verificationRecorded: true });
 				this.deps.releaseVerification(peerReportId(key));
 			} catch (error) {
-				result = {
-					...result,
-					verificationWarning:
-						`The review is saved, but verification registration or cleanup needs attention: ${error instanceof Error ? error.message : String(error)}. Inspect the findings and recheck completion after resolving the cause.`.slice(
-							0,
-							1000,
-						),
-				};
+				const cause = error instanceof Error ? error.message : String(error);
+				const warning = `The review is saved, but verification registration or cleanup needs attention: ${cause}. Inspect the findings and recheck completion after resolving the cause.`;
+				result = { ...result, verificationWarning: warning.slice(0, 1000) };
 			}
 		}
-		const recorded: PeerReviewResult =
+		const staleNote =
 			staleReason && result.status === "reviewed"
+				? `${staleReason} The returned review was retained as historical advice and cannot satisfy completion.${result.verificationWarning ? ` ${result.verificationWarning}` : ""}`
+				: undefined;
+		const recorded: PeerReviewResult =
+			staleNote && result.status === "reviewed"
 				? {
 						status: "unavailable",
 						reviewKey: key,
-						reason:
-							`${staleReason} The returned review was retained as historical advice and cannot satisfy completion.${result.verificationWarning ? ` ${result.verificationWarning}` : ""}`.slice(
-								0,
-								1000,
-							),
+						reason: staleNote.slice(0, 1000),
 						retainedReview: result.review,
 						...retainedPeerUsage(result),
 					}

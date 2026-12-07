@@ -52,7 +52,7 @@ const STREAM_STALL =
 const SERVER_ERROR =
 	/(?<![A-Za-z0-9])(?:500|502|503|504)(?![A-Za-z0-9])|service.?unavailable|server.?error|internal.?error|provider.?returned.?error|upstream.?connect|http2 request did not get a response|ResourceExhausted|retry delay|provider retry directive:\s*retry|you can retry your request|try your request again|please retry your request/i;
 const NETWORK =
-	/network.?error|connection.?error|connection.?refused|connection.?lost|websocket.?closed|websocket.?error|other side closed|fetch failed|getaddrinfo|ENOTFOUND|EAI_AGAIN|socket hang up|socket connection was closed|timed? out|timeout|terminated/i;
+	/network.?error|connection.?error|connection.?refused|connection.?lost|websocket.?closed|websocket.?error|websocket_connection_limit_reached|other side closed|fetch failed|getaddrinfo|ENOTFOUND|EAI_AGAIN|socket hang up|socket connection was closed|timed? out|timeout|terminated/i;
 /**
  * The summarizer's own marker for a checkpoint that ended at the output length limit
  * (`finalizeSummaryResponse`). The provider answered normally; the same request only length-stops
@@ -147,7 +147,8 @@ export function classifyFailure(input: ClassifyFailureInput): ClassifiedError {
 				shouldFallback:
 					signature.reason === "billing_or_quota" ||
 					signature.reason === "auth" ||
-					signature.reason === "model_unsupported",
+					signature.reason === "model_unsupported" ||
+					signature.reason === "network",
 				shouldRotateCredential: signature.reason === "auth",
 				retryable:
 					signature.reason === "rate_limit" ||

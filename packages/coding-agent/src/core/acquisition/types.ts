@@ -1,3 +1,5 @@
+import type { ShellCommandDialect } from "../tools/shell-command-parser.ts";
+
 export type AcquisitionDisposition = "allow" | "rewrite_safe_route" | "deny";
 
 export interface DeterministicFinding {
@@ -31,6 +33,10 @@ export interface AcquisitionRequest {
 	readonly revision?: string;
 	readonly checksum?: string;
 	readonly scriptContent?: string;
+	readonly dialect?: ShellCommandDialect;
+	readonly packageInstall?: boolean;
+	readonly unresolvedExecution?: boolean;
+	readonly unresolvedReason?: string;
 	readonly signal?: AbortSignal;
 }
 

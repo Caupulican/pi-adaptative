@@ -92,7 +92,8 @@ function entryForCoordinate(
 ): ContinuousChatViewEntry {
 	const node = nodes.get(continuousChatNodeKey(coordinate));
 	if (node !== undefined) return entryForNode(node);
-	const pending = `${renderContinuousChatPendingLine(coordinate, CONTINUOUS_CHAT_NOT_SUMMARIZED)}\n`;
+	const reason = coordinate.level > 0 ? CONTINUOUS_CHAT_NOT_MERGED : CONTINUOUS_CHAT_NOT_SUMMARIZED;
+	const pending = `${renderContinuousChatPendingLine(coordinate, reason)}\n`;
 	return { ...coordinate, size: Buffer.byteLength(pending, "utf8") };
 }
 
@@ -116,6 +117,14 @@ export function refreshContinuousChatViewEntry(state: ContinuousChatViewState, n
 	const start = continuousChatNodeFirstMessage(node);
 	const index = viewEntryIndex(state, start);
 	const current = state.entries[index];
+	const previous = index > 0 ? state.entries[index - 1] : undefined;
+	const covering =
+		current !== undefined && continuousChatNodeFirstMessage(current) === start
+			? current
+			: previous !== undefined &&
+					continuousChatNodeFirstMessage(previous) + continuousChatNodeMessageCount(previous.level) > start
+				? previous
+				: undefined;
 	const previousBytes = continuousChatViewBytes(state);
 	let bytes = previousBytes;
 	if (current?.level === node.level && current.ordinal === node.ordinal) {
@@ -125,11 +134,12 @@ export function refreshContinuousChatViewEntry(state: ContinuousChatViewState, n
 		state.revision++;
 	}
 	liveViewBytes.set(state, bytes);
+	if (covering !== undefined && covering.level > node.level) return false;
 	if (bytes <= state.highBytes) return false;
 	state.batchPending = true;
 	const spansEntries =
 		current !== undefined && current.level < node.level && continuousChatNodeFirstMessage(current) === start;
-	return bytes < previousBytes || previousBytes <= state.highBytes || spansEntries;
+	return bytes < previousBytes || previousBytes <= state.highBytes || spansEntries || bytes > state.highBytes * 2;
 }
 
 function validateCompletePartition(state: ContinuousChatViewState): void {
@@ -199,7 +209,39 @@ function* fitContinuousChatView(
 		enqueue(pair.parent.ordinal % 2 === 0 ? pair.first : pair.first - count, count);
 		if (++merges % 256 === 0) yield;
 	}
-	if (fit === "arrival" || mergedBytes <= Math.max(state.lowBytes, before - state.highBytes)) {
+	const maxStoredBytes = state.highBytes * 2;
+	let collapsing = mergedBytes > maxStoredBytes;
+	while (mergedBytes > maxStoredBytes && collapsing) {
+		collapsing = false;
+		const collapsed: ContinuousChatViewEntry[] = [];
+		for (let first = 0; first < state.totalMessages; ) {
+			const entry = slots.get(first);
+			if (!entry) throw new TypeError("Continuous-chat fit lost a partition entry.");
+			collapsed.push(entry);
+			first += continuousChatNodeMessageCount(entry.level);
+			while (mergedBytes > maxStoredBytes && collapsed.length >= 2) {
+				const left = collapsed[collapsed.length - 2]!;
+				const right = collapsed[collapsed.length - 1]!;
+				const parent = continuousChatParentCoordinate(left, right);
+				if (parent === undefined) break;
+				const merged = entryForCoordinate(parent, nodes);
+				if (merged.size >= left.size + right.size) break;
+				collapsed.splice(collapsed.length - 2, 2, merged);
+				mergedBytes += merged.size - left.size - right.size;
+				collapsing = true;
+			}
+		}
+		if (collapsing) {
+			slots.clear();
+			for (const entry of collapsed) slots.set(continuousChatNodeFirstMessage(entry), entry);
+			yield;
+		}
+	}
+	if (
+		fit === "arrival" ||
+		before > maxStoredBytes ||
+		mergedBytes <= Math.max(state.lowBytes, before - state.highBytes)
+	) {
 		const entries: ContinuousChatViewEntry[] = [];
 		for (let first = 0; first < state.totalMessages; ) {
 			const entry = slots.get(first);
@@ -301,15 +343,17 @@ export function catchUpContinuousChatView(
 			entries.push(entry);
 			bytes += entry.size;
 		}
-		const state: ContinuousChatViewState = {
-			...current,
-			revision: current.revision + (expectedMessages - current.totalMessages) + 1,
-			totalMessages: expectedMessages,
-			batchPending: current.batchPending || bytes > current.highBytes ? bytes > current.lowBytes : false,
-			entries,
-		};
-		liveViewBytes.set(state, bytes);
-		return state;
+		if (bytes <= current.highBytes * 2) {
+			const state: ContinuousChatViewState = {
+				...current,
+				revision: current.revision + (expectedMessages - current.totalMessages) + 1,
+				totalMessages: expectedMessages,
+				batchPending: current.batchPending || bytes > current.highBytes ? bytes > current.lowBytes : false,
+				entries,
+			};
+			liveViewBytes.set(state, bytes);
+			return state;
+		}
 	}
 	let next = current;
 	while (next.totalMessages < expectedMessages) next = advanceContinuousChatView(next, next.totalMessages, nodes);
@@ -338,11 +382,14 @@ function renderedLineFor(
 	coordinate: ContinuousChatNodeCoordinate,
 	nodes: ReadonlyMap<string, ContinuousChatTreeNode>,
 	reason: string,
+	canZoom = true,
 ): RenderedLine {
 	const node = nodes.get(continuousChatNodeKey(coordinate));
 	return renderedLine(
 		coordinate,
-		node === undefined ? renderContinuousChatPendingLine(coordinate, reason) : renderContinuousChatViewLine(node),
+		node === undefined
+			? renderContinuousChatPendingLine(coordinate, reason, canZoom)
+			: renderContinuousChatViewLine(node, canZoom),
 		node !== undefined,
 	);
 }
@@ -354,17 +401,21 @@ function renderedLineFor(
  * passes end, and a collapsed line opens back into its two lines through zoom. Nothing is stored: merges in the tree
  * and in both stored views are unchanged, and what a model reads stays bounded while merges lag or fail.
  */
-function viewRows(state: ContinuousChatViewState, nodes: ReadonlyMap<string, ContinuousChatTreeNode>): RenderedLine[] {
+function viewRows(
+	state: ContinuousChatViewState,
+	nodes: ReadonlyMap<string, ContinuousChatTreeNode>,
+	canZoom = true,
+): RenderedLine[] {
 	let rows: RenderedLine[] = [];
 	for (const entry of state.entries) {
-		let row = renderedLineFor(entry, nodes, CONTINUOUS_CHAT_NOT_SUMMARIZED);
+		let row = renderedLineFor(entry, nodes, CONTINUOUS_CHAT_NOT_SUMMARIZED, canZoom);
 		while (!row.built) {
 			const left = rows.at(-1);
 			if (!left || left.built) break;
 			const parent = continuousChatParentCoordinate(left, row);
 			if (!parent) break;
 			rows.pop();
-			row = renderedLineFor(parent, nodes, CONTINUOUS_CHAT_NOT_MERGED);
+			row = renderedLineFor(parent, nodes, CONTINUOUS_CHAT_NOT_MERGED, canZoom);
 		}
 		rows.push(row);
 	}
@@ -382,7 +433,7 @@ function viewRows(state: ContinuousChatViewState, nodes: ReadonlyMap<string, Con
 				if (left === undefined || right === undefined) break;
 				const parent = continuousChatParentCoordinate(left, right);
 				if (parent === undefined) break;
-				const merged = renderedLineFor(parent, nodes, CONTINUOUS_CHAT_NOT_MERGED);
+				const merged = renderedLineFor(parent, nodes, CONTINUOUS_CHAT_NOT_MERGED, canZoom);
 				next.splice(next.length - 2, 2, merged);
 				total += merged.bytes - left.bytes - right.bytes;
 				collapsed = true;
@@ -412,9 +463,10 @@ export function renderContinuousChatView(
 	nodes: ReadonlyMap<string, ContinuousChatTreeNode>,
 	projection: ContinuousChatViewProjection,
 	recentKinds: ReadonlyMap<number, ContinuousChatMessageKind> = new Map(),
+	canZoom = true,
 ): RenderedContinuousChatView {
 	validateCompletePartition(state);
-	const rows = viewRows(state, nodes);
+	const rows = viewRows(state, nodes, canZoom);
 	const firstPending = rows.findIndex((row) => !row.built);
 	return Object.freeze({
 		text: `<chat>\n${rows

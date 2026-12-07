@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Improved
+
+- Extracted and hardened the shell sentinel frame parser for length-framed status/cwd framing, split-chunk delivery, and locale-invariant PowerShell exit-code reporting.
+- Improved linked git worktree support in repository hooks (`post-checkout` and `github-origin.mjs`).
+
+### Fixed
+
+- Hardened worker delegation, claim/receipt acceptance, peer review routing, and usage/cost accounting projection across concurrent and recovered runs.
+- Fixed foreground wake delivery, goal loop and objective execution recovery, continuous-chat history/projection consistency, and prompt-cache prefix/path-alias custody.
+- Fixed partial-batch skill admission so valid skills load atomically alongside reported failures without evicting batch members, and hardened shell/tool failure classification and secret redaction boundaries.
+
 ## [0.105.20] - 2026-12-06
 
 ### Added

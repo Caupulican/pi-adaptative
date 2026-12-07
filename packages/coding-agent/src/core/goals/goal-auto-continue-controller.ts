@@ -53,6 +53,7 @@ export interface GoalAutoContinueControllerDeps {
 	markGoalToolUnavailable(): void;
 	emit(event: AgentSessionEvent): void;
 	onContinuationActivity?(): void;
+	hasActiveSelfCompaction?(): boolean;
 	/**
 	 * The `goal-continuation` port the wake is armed on (the continuation delay, a worker- or plan-deadline resume, the
 	 * scheduled-failure retry) and whose clock measures what is left of a worker deadline. It must be the clock the goal
@@ -272,7 +273,7 @@ export class GoalAutoContinueController {
 		settings: ReturnType<GoalAutoContinueControllerSettingsSource["getAutonomySettings"]>,
 	): GoalAutoContinueTimerPlan {
 		const { maxStallTurns, goalAutoContinue, goalAutoContinueDelayMs } = settings;
-		if (!goalAutoContinue) return { action: "clear" };
+		if (!goalAutoContinue || this.deps.hasActiveSelfCompaction?.()) return { action: "clear" };
 		const snapshot = this.deps.getGoalRuntimeSnapshot({ maxStallTurns });
 		const continuation = snapshot.continuation;
 		const resumeAtMs = continuation.resumeAt === undefined ? Number.NaN : Date.parse(continuation.resumeAt);
@@ -356,6 +357,9 @@ export class GoalAutoContinueController {
 				}
 				const postWaitGuard = this.unavailableResult(options);
 				if (postWaitGuard) return postWaitGuard;
+				if (this.deps.hasActiveSelfCompaction?.()) {
+					return this.skippedResult(options, "continuation_not_allowed");
+				}
 				try {
 					const result = await this.deps.continueGoalLoop(options);
 					interrupted = result.stopReason === "turn_interrupted";
@@ -389,6 +393,10 @@ export class GoalAutoContinueController {
 			.getSettingsManager()
 			.getAutonomySettings();
 		if (!goalAutoContinue) return;
+		if (this.deps.hasActiveSelfCompaction?.()) {
+			this.clearTimer();
+			return;
+		}
 		const snapshot = this.deps.getGoalRuntimeSnapshot({ maxStallTurns });
 		if (snapshot.continuation.action !== "continue") {
 			// The deadline may move while this timer is armed (a fresher bound worker, clock correction,
@@ -413,7 +421,7 @@ export class GoalAutoContinueController {
 			// (a bot's, `BotOwedWork.refused`), so a pass armed here would only be refused again.
 			if (isRunAdmissionRefusal(error)) return;
 		}
-		if (!interrupted && !this._disposed && !this.deps.isDisposed()) {
+		if (!interrupted && !this._disposed && !this.deps.isDisposed() && !this.deps.hasActiveSelfCompaction?.()) {
 			const nextSnapshot = this.deps.getGoalRuntimeSnapshot({ maxStallTurns });
 			if (nextSnapshot.continuation.action === "continue") {
 				this.scheduleFromIdle();
@@ -530,7 +538,7 @@ export class GoalAutoContinueController {
 
 	private skippedResult(
 		options: GoalContinuationLoopOptions,
-		stopReason: "already_continuing" | "session_disposed" | "goal_tool_unavailable",
+		stopReason: "already_continuing" | "session_disposed" | "goal_tool_unavailable" | "continuation_not_allowed",
 	): GoalContinuationLoopResult {
 		return {
 			turnsSubmitted: 0,

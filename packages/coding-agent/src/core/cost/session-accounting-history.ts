@@ -3,7 +3,7 @@ import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { FileSnapshotChangedError } from "../../kernel/storage/bounded-file.ts";
 import { readAccountingProjection, reconcileSessionAccounting } from "./accounting-history.ts";
 import { type HistoricalAccountingProjection, projectHistoricalAccounting } from "./accounting-projection.ts";
-import { SPAWNED_USAGE_CUSTOM_TYPE } from "./usage-records.ts";
+import { SEMANTIC_USAGE_CUSTOM_TYPE, SPAWNED_USAGE_CUSTOM_TYPE } from "./usage-records.ts";
 
 interface HistoryState {
 	session: SessionManager;
@@ -45,12 +45,35 @@ export class SessionAccountingHistory {
 	}
 
 	/**
-	 * The owner is closing: stop observing, and resolve once every load in flight has finished. A load reads the session file
-	 * through an open handle, so a session that closed without joining it would still hold its own file open.
+	 * The owner is closing: stop observing, resolve once every load in flight has finished, and flush one bounded
+	 * best-effort reconciliation if accounting was still behind or deferred. A load reads the session file through an
+	 * open handle, so a session that closed without joining it would still hold its own file open.
 	 */
-	close(): Promise<void> {
+	async close(): Promise<void> {
+		const state = this.state;
+		const session = state?.session ?? this.deps.getSession();
+		const file = state?.file ?? session.getSessionFile();
+		const canReconcile = Boolean(file && session.hasDurableSessionFile());
+		const hadScheduled = Boolean(state?.scheduled);
+		const wasUnloadedWithoutLoad = Boolean(state && !state.loaded && !state.loading);
 		this.reset();
-		return Promise.allSettled([...this.loads]).then(() => undefined);
+		await Promise.allSettled([...this.loads]);
+		if (!canReconcile || !file) return;
+		const behind = Boolean(hadScheduled || wasUnloadedWithoutLoad || state?.needsRefresh || state?.deferred);
+		const roots = session.getStorageRoots();
+		const exactProjection = behind
+			? undefined
+			: await readAccountingProjection(file, {
+					exactSource: true,
+					orchestrationHome: roots.orchestrationHome,
+				}).catch(() => undefined);
+		if (behind || !exactProjection) {
+			try {
+				await reconcileSessionAccounting(roots, file);
+			} catch {
+				// Best-effort flush on close.
+			}
+		}
 	}
 
 	hasProjection(): boolean {
@@ -106,11 +129,19 @@ export class SessionAccountingHistory {
 				)
 					return;
 				observed.revision++;
-				const workerChanged = event.entryIds.some((id) => {
+				const accountingChanged = event.entryIds.some((id) => {
 					const entry = session.getEntry(id);
-					return entry?.type === "custom" && entry.customType === SPAWNED_USAGE_CUSTOM_TYPE;
+					if (!entry) return false;
+					if (entry.type === "custom") {
+						return (
+							entry.customType === SPAWNED_USAGE_CUSTOM_TYPE || entry.customType === SEMANTIC_USAGE_CUSTOM_TYPE
+						);
+					}
+					return (
+						entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage !== undefined
+					);
 				});
-				if (!observed.loaded || observed.deferred || observed.failed || workerChanged || event.rewritten) {
+				if (!observed.loaded || observed.deferred || observed.failed || accountingChanged || event.rewritten) {
 					observed.needsRefresh = true;
 					observed.retriesLeft = 1;
 					this.schedule(observed);
@@ -161,21 +192,27 @@ export class SessionAccountingHistory {
 		let updated = false;
 		let failure: { readonly error: unknown } | undefined;
 		const load = (async () => {
+			const roots = state.session.getStorageRoots();
 			const projection =
-				(!state.loaded ? await readAccountingProjection(file) : undefined) ??
-				(await reconcileSessionAccounting(state.session.getStorageRoots(), file));
+				(!state.loaded
+					? await readAccountingProjection(file, {
+							exactSource: true,
+							orchestrationHome: roots.orchestrationHome,
+						})
+					: undefined) ?? (await reconcileSessionAccounting(roots, file));
 			if (projection.sessionId !== state.sessionId)
 				throw new Error("Accounting projection session identity changed.");
+			state.loaded = true;
+			state.deferred = false;
 			if (!this.isCurrent(state)) return;
 			state.projection = projection;
 			state.entries = projectHistoricalAccounting(state.session.getEntries(), projection);
 			state.count = state.session.getEntryCount();
-			state.loaded = true;
-			state.deferred = false;
 			state.failed = false;
 			updated = true;
 		})()
 			.catch((error: unknown) => {
+				if (error instanceof FileSnapshotChangedError) state.deferred = true;
 				if (!this.isCurrent(state)) return;
 				state.loaded = true;
 				state.deferred = error instanceof FileSnapshotChangedError;

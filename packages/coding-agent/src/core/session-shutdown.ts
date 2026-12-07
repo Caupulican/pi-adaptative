@@ -183,6 +183,8 @@ export interface ClosingSessionMemoryPorts {
 	releaseAgentConsumer(): void;
 	shutdownMemory(): Promise<void>;
 	disposeSemanticUsage(): void;
+	settleBackgroundLanes?(): Promise<void>;
+	disposeAnalytics?(): Promise<void>;
 	holdWarning(message: string): void;
 	/** Work that outlived its bounded wait; it keeps the session bundle protected until it has physically ended. */
 	holdLateWork(work: Promise<void>): void;
@@ -235,6 +237,8 @@ export async function settleClosingSessionMemory(ports: ClosingSessionMemoryPort
 			lateMemory = true;
 			const released = pending
 				.finally(() => ports.disposeSemanticUsage())
+				.finally(() => ports.settleBackgroundLanes?.())
+				.finally(() => ports.disposeAnalytics?.())
 				.catch((error: unknown) => {
 					process.emitWarning(error instanceof Error ? error : "Memory cleanup failed after session shutdown");
 				});
@@ -242,7 +246,17 @@ export async function settleClosingSessionMemory(ports: ClosingSessionMemoryPort
 			ports.holdWarning("Memory shutdown exceeded its closing budget. Its session bundle remains protected.");
 		});
 	} finally {
-		if (!lateMemory) ports.disposeSemanticUsage();
+		if (!lateMemory) {
+			try {
+				ports.disposeSemanticUsage();
+			} finally {
+				try {
+					await ports.settleBackgroundLanes?.();
+				} finally {
+					await ports.disposeAnalytics?.();
+				}
+			}
+		}
 	}
 }
 

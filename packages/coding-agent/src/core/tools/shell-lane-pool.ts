@@ -13,6 +13,7 @@
  * `disposeLane`.
  */
 
+import { buildBashExportReplayGate } from "../../utils/shell.ts";
 import { settleIndependentLifecycle } from "../lifecycle-settlement.ts";
 import { waitInQueue } from "./abortable-queue-wait.ts";
 import { disposePersistentShellSession, ShellExportLedger } from "./shell-session.ts";
@@ -290,7 +291,8 @@ export class ShellSessionLanes {
 	 */
 	withExports(command: string): string {
 		const prelude = this.exports.preludeFor(undefined);
-		return prelude === undefined ? command : `${prelude}\n${command}`;
+		if (!prelude) return command;
+		return buildBashExportReplayGate(prelude, [command]).join("\n");
 	}
 }
 

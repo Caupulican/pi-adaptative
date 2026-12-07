@@ -130,10 +130,14 @@ export class ContinuousChatRecordProjection {
 					this.db.prepare("INSERT INTO source_records VALUES(?,?,?)").run(record.id, sessionId, entryId);
 					this.db
 						.prepare(
-							`INSERT INTO source_groups VALUES(?,?,?,1,?,'unreviewed') ON CONFLICT(session_id,entry_id) DO UPDATE SET record_count=record_count+1,candidate=max(candidate,excluded.candidate),first_id=CASE WHEN excluded.candidate=1 AND candidate=0 THEN excluded.first_id ELSE first_id END`,
+							`INSERT INTO source_groups VALUES(?,?,?,1,?,?) ON CONFLICT(session_id,entry_id) DO UPDATE SET record_count=record_count+1,candidate=max(candidate,excluded.candidate),first_id=CASE WHEN excluded.candidate=1 AND candidate=0 THEN excluded.first_id ELSE first_id END,state=CASE WHEN excluded.candidate=1 AND state='unchanged' THEN 'unreviewed' ELSE state END`,
 						)
-						.run(sessionId, entryId, record.id, candidate ? 1 : 0);
-					if (candidate && (!old || old.candidate === 0) && (!old || old.state === "unreviewed")) {
+						.run(sessionId, entryId, record.id, candidate ? 1 : 0, candidate ? "unreviewed" : "unchanged");
+					if (
+						candidate &&
+						(!old || old.candidate === 0) &&
+						(!old || old.state === "unreviewed" || old.state === "unchanged")
+					) {
 						const first = this.db
 							.prepare("SELECT min(id) AS id FROM source_records WHERE session_id=? AND entry_id=?")
 							.get(sessionId, entryId)?.id;

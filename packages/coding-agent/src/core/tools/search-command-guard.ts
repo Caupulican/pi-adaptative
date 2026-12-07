@@ -1,6 +1,8 @@
 import { homedir } from "node:os";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import { minimatch } from "minimatch";
+import type { TruncationResult } from "../../kernel/utils/truncate.ts";
+import type { BashToolDetails } from "./schemas/bash.ts";
 import { redirectTakesTarget, stripShellInvocationPrefixes, tokenizeShellCommand } from "./shell-command-parser.ts";
 
 export const BROAD_SEARCH_OUTPUT_ROUTE = "route-to-file" as const;
@@ -451,91 +453,180 @@ function assessInvocation(args: string[], cwd: string, readsPipe: boolean): Sear
 	}
 }
 
+interface WalkedShellInvocation {
+	readonly words: string[];
+	readonly readsPipe: boolean;
+	readonly hasRedirect: boolean;
+	readonly hasNonHereStringRedirect: boolean;
+	readonly separatorAfter: string | undefined;
+}
+
+function walkShellInvocations<T>(
+	command: string,
+	onInvocation: (segment: WalkedShellInvocation) => T | undefined,
+): T | undefined {
+	const tokens = tokenizeShellCommand(command);
+	if (!tokens) return undefined;
+	let words: string[] = [];
+	let ignoreRedirectTarget = false;
+	let readsPipe = false;
+	let hasRedirect = false;
+	let hasNonHereStringRedirect = false;
+	let continuing = false;
+	for (const token of tokens) {
+		if (token.kind === "arg") {
+			if (ignoreRedirectTarget) {
+				ignoreRedirectTarget = false;
+				continue;
+			}
+			words.push(token.value);
+			continue;
+		}
+		if (token.kind === "redirect") {
+			hasRedirect = true;
+			if (!token.value.endsWith("<<<")) hasNonHereStringRedirect = true;
+			ignoreRedirectTarget = redirectTakesTarget(token.value);
+			continue;
+		}
+		ignoreRedirectTarget = false;
+		if (words.length === 0 && !hasRedirect && continuing && (token.value === "\n" || token.value === "\r")) {
+			continue;
+		}
+		const hit = onInvocation({
+			words,
+			readsPipe,
+			hasRedirect,
+			hasNonHereStringRedirect,
+			separatorAfter: token.value,
+		});
+		if (hit !== undefined) return hit;
+		words = [];
+		readsPipe = token.kind === "pipe";
+		hasRedirect = false;
+		hasNonHereStringRedirect = false;
+		continuing = token.kind === "pipe" || token.value === "&&" || token.value === "||";
+	}
+	return onInvocation({ words, readsPipe, hasRedirect, hasNonHereStringRedirect, separatorAfter: undefined });
+}
+
 /**
  * Reject shell searches whose filesystem scope cannot be proven narrow. Dedicated grep/find
  * tools already own result caps and artifacts; this closes the raw-shell bypass before execution.
  */
 export function assessShellSearchScope(command: string, cwd: string): SearchScopeAssessment {
-	const tokens = tokenizeShellCommand(command);
-	if (!tokens) {
-		return { kind: "scoped" };
-	}
-
-	let invocation: string[] = [];
-	let ignoreRedirectTarget = false;
-	let readsPipe = false;
-	const assessCurrent = (): SearchScopeAssessment => assessInvocation(invocation, cwd, readsPipe);
-
-	for (const token of tokens) {
-		if (token.kind === "arg") {
-			if (!ignoreRedirectTarget) invocation.push(token.value);
-			continue;
-		}
-		if (token.kind === "redirect") {
-			ignoreRedirectTarget = redirectTakesTarget(token.value);
-			continue;
-		}
-		const assessment = assessCurrent();
-		if (assessment.kind === "broad") return assessment;
-		invocation = [];
-		ignoreRedirectTarget = false;
-		readsPipe = token.kind === "pipe";
-	}
-
-	return assessCurrent();
+	return (
+		walkShellInvocations(command, ({ words, readsPipe }) => {
+			const assessment = assessInvocation(words, cwd, readsPipe);
+			return assessment.kind === "broad" ? assessment : undefined;
+		}) ?? { kind: "scoped" }
+	);
 }
 
 /**
- * Ripgrep and grep reserve exit code 1 for a successful search with zero matches. Shell lists
- * return the final command's status, so compound diagnostics ending in either search must preserve
- * that semantic instead of turning an empty result into a tool failure. This scans the
- * already-bounded command once and only accepts an unambiguous final invocation; syntax, IO, and
- * regex errors remain exit code 2.
+ * Hint when `find` fails with bash exit 2 due to an unescaped `(` (e.g. JS string literal stripping `\(`),
+ * or when a diagnostic runner processed no files.
  */
-export function expectedContentSearchNoMatch(
-	command: string,
-	exitCode: number | null,
-): ShellContentSearchTool | undefined {
-	if (exitCode !== 1) return undefined;
-	const tokens = tokenizeShellCommand(command);
-	if (!tokens) return undefined;
-
-	let invocation: string[] = [];
-	let ignoreRedirectTarget = false;
-	let connector: string | undefined;
-	let invocationConnector: string | undefined;
-	let finalInvocation: string[] | undefined;
-	let finalInvocationConnector: string | undefined;
-	const finishInvocation = () => {
-		if (invocation.length > 0) {
-			finalInvocation = invocation;
-			finalInvocationConnector = invocationConnector;
+export function bashSyntaxHint(command: string, exitCode: number | null, outputText: string): string | undefined {
+	if (exitCode !== 2) return undefined;
+	const tokens = tokenizeShellCommand(command, "posix", { compound: true });
+	if (!tokens) {
+		if (/syntax error/i.test(outputText) && /(?:^|[;|&(\s])find\s+[^\n;|&]*\(/u.test(command)) {
+			return "Hint: unescaped '(' after 'find' is a shell syntax error (JS strings strip '\\(' unless doubled as '\\\\(' or written with String.raw`...`). Escape parentheses as \\( \\) or quote them as '(' ')'.";
 		}
-		invocation = [];
-		invocationConnector = undefined;
-	};
+		return undefined;
+	}
+	let segmentWords: string[] = [];
+	let ignoreRedirectTarget = false;
 	for (const token of tokens) {
 		if (token.kind === "arg") {
-			if (!ignoreRedirectTarget) {
-				if (invocation.length === 0) invocationConnector = connector;
-				invocation.push(token.value);
+			if (ignoreRedirectTarget) {
+				ignoreRedirectTarget = false;
+				continue;
 			}
+			segmentWords.push(token.value);
 			continue;
 		}
 		if (token.kind === "redirect") {
 			ignoreRedirectTarget = redirectTakesTarget(token.value);
 			continue;
 		}
-		finishInvocation();
 		ignoreRedirectTarget = false;
-		connector = token.value;
+		if (token.kind === "operator" && token.value === "(") {
+			const normalized = stripShellInvocationPrefixes(segmentWords);
+			if (commandName(normalized[0] ?? "") === "find") {
+				return "Hint: unescaped '(' after 'find' is a shell syntax error (JS strings strip '\\(' unless doubled as '\\\\(' or written with String.raw`...`). Escape parentheses as \\( \\) or quote them as '(' ')'.";
+			}
+		}
+		segmentWords = [];
 	}
-	finishInvocation();
+	return undefined;
+}
 
-	// `prior && search` can return the prior command's exit 1 without executing the search.
-	if (!finalInvocation || finalInvocationConnector === "&&") return undefined;
-	const normalizedInvocation = stripShellInvocationPrefixes(finalInvocation);
-	const name = commandName(normalizedInvocation[0] ?? "");
-	if (name === "rg" || name === "ripgrep") return "rg";
-	return name === "grep" ? "grep" : undefined;
+export function formatBashExitAnnotations(
+	command: string,
+	exitCode: number,
+	text: string,
+	isDiagnostics: boolean,
+): string {
+	const coverage =
+		/No files were processed in the specified paths/i.test(text) && isDiagnostics
+			? "\nNo files were processed. Inspect path existence and the checker's include/ignore rules."
+			: "";
+	const syntaxHint = bashSyntaxHint(command, exitCode, text);
+	return `${coverage}${syntaxHint ? `\n${syntaxHint}` : ""}`;
+}
+
+export function formatBroadSearchOutput(input: {
+	content: string;
+	emptyText: string;
+	truncation: TruncationResult;
+	fullOutputPath?: string;
+	fullOutputError?: string;
+	persistedOutputTruncated?: boolean;
+	persistedOutputBytes?: number;
+	maxPersistedLabel: string;
+	autoRoutedReason?: string;
+	inspectNotice: string;
+	isNonZeroFailure: boolean;
+}): { text: string; details: BashToolDetails } {
+	const {
+		content,
+		emptyText,
+		truncation,
+		fullOutputPath,
+		fullOutputError,
+		persistedOutputTruncated,
+		persistedOutputBytes,
+		maxPersistedLabel,
+		autoRoutedReason,
+		inspectNotice,
+		isNonZeroFailure,
+	} = input;
+	if (fullOutputPath) {
+		const persistenceNotice = persistedOutputTruncated
+			? `The managed ${maxPersistedLabel} file limit was reached; later output was discarded.`
+			: "";
+		const autoRoutedNotice = autoRoutedReason
+			? `Routed automatically because ${autoRoutedReason}; a narrower search would have returned inline. `
+			: "";
+		const routedNotice = `Broad search output routed to ${fullOutputPath}. ${autoRoutedNotice}${persistenceNotice} ${inspectNotice}`;
+		const inlineOutput = isNonZeroFailure ? content.replace(/\r/g, "").trimEnd() : "";
+		return {
+			text: inlineOutput ? `${inlineOutput}\n\n${routedNotice}` : routedNotice,
+			details: {
+				...(truncation.truncated ? { truncation } : {}),
+				fullOutputPath,
+				persistedOutputTruncated,
+				persistedOutputBytes,
+			},
+		};
+	}
+	const boundedTail = content.replace(/\r/g, "") || emptyText;
+	return {
+		text: `Broad search output could not be routed to a managed file${fullOutputError ? `: ${fullOutputError}` : ""}. Bounded tail:\n${boundedTail}`,
+		details: {
+			...(truncation.truncated ? { truncation } : {}),
+			fullOutputError: fullOutputError ?? "managed output file unavailable",
+		},
+	};
 }

@@ -3,7 +3,7 @@ import { statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import { withSessionBundleAdmission } from "../../kernel/session/session-bundle-lifecycle.ts";
-import type { SessionStorageRoots } from "../../kernel/session/session-bundle-paths.ts";
+import type { OrchestrationHome, SessionStorageRoots } from "../../kernel/session/session-bundle-paths.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { parseSessionEntries } from "../../kernel/session/session-manager.ts";
 import { FileSnapshotChangedError, readBoundedFile, readBoundedFileSync } from "../../kernel/storage/bounded-file.ts";
@@ -20,7 +20,7 @@ import { type HistoricalAccountingProjection, projectHistoricalAccounting } from
 import { decodeAccountingProjection } from "./accounting-projection-codec.ts";
 import { readSemanticAccountingEvidence } from "./semantic-accounting-evidence.ts";
 import { SEMANTIC_USAGE_CUSTOM_TYPE, type SemanticUsageReport } from "./usage-records.ts";
-import { collectWorkerAccountingEvidence } from "./worker-usage-history.ts";
+import { collectWorkerAccountingEvidenceWithSources, workerAccountingSourcePaths } from "./worker-usage-history.ts";
 
 const MAX_ACCOUNTING_BYTES = 32 * 1024 * 1024;
 const MAX_ACCOUNTING_SOURCE_BYTES = 512 * 1024 * 1024;
@@ -29,6 +29,7 @@ interface VerifiedProjection {
 	projection: HistoricalAccountingProjection;
 	versions: readonly { path: string; signature: string; allowAbsent?: boolean }[];
 	bytes: number;
+	exactSource: boolean;
 }
 const verifiedProjections = new Map<string, VerifiedProjection>();
 let verifiedBytes = 0;
@@ -61,12 +62,16 @@ function matchesBytes(source: AccountingSourceRevision, bytes: Buffer, appendOnl
 	);
 }
 
+function revisionKey(source: AccountingSourceRevision): string {
+	return `${source.path}:${source.size}:${source.sha256}`;
+}
+
 function revisions(projection: HistoricalAccountingProjection): AccountingSourceRevision[] {
 	return [
 		...new Map(
-			projection.groups
-				.flatMap((group) => group.evidence)
-				.map((source) => [`${source.path}:${source.size}:${source.sha256}`, source]),
+			[...projection.groups.flatMap((group) => group.evidence), ...(projection.workerSources ?? [])].map(
+				(source) => [revisionKey(source), source],
+			),
 		).values(),
 	];
 }
@@ -78,9 +83,9 @@ function annotateEvidence(
 	return {
 		...projection,
 		groups: projection.groups.map((group) => {
-			const changed = group.evidence.filter((source) => states.has(source.path));
+			const changed = group.evidence.filter((source) => states.has(revisionKey(source)));
 			const base = group.diagnostic?.split("\nEvidence status:")[0]?.slice(0, 3500) ?? "";
-			const absent = changed.filter((source) => states.get(source.path)?.startsWith("absent")).length;
+			const absent = changed.filter((source) => states.get(revisionKey(source))?.startsWith("absent")).length;
 			const status = changed.length
 				? `\nEvidence status: ${absent} absent, ${changed.length - absent} changed after reconciliation; retained parent accounting.`
 				: "";
@@ -101,7 +106,24 @@ function capturedEntries(
 	return loaded.filter((entry): entry is SessionEntry => entry.type !== "session");
 }
 
-async function loadProjection(sessionFile: string): Promise<
+async function hasMissingWorkerSources(
+	projection: HistoricalAccountingProjection,
+	orchestrationHome: OrchestrationHome | undefined,
+): Promise<boolean> {
+	if (projection.missingTranscripts === undefined) return true;
+	for (const path of projection.missingTranscripts) {
+		if ((await sourceVersion(path, true)) !== "absent-after-reconciliation") return true;
+	}
+	if (!orchestrationHome) return false;
+	const recordedPaths = new Set((projection.workerSources ?? revisions(projection)).map((source) => source.path));
+	const liveWorkerPaths = await workerAccountingSourcePaths(orchestrationHome, projection.sessionId);
+	return liveWorkerPaths.some((path) => !recordedPaths.has(path));
+}
+
+async function loadProjection(
+	sessionFile: string,
+	options?: { exactSource?: boolean; orchestrationHome?: OrchestrationHome },
+): Promise<
 	| {
 			projection: HistoricalAccountingProjection;
 			entries?: readonly SessionEntry[];
@@ -110,8 +132,14 @@ async function loadProjection(sessionFile: string): Promise<
 	| undefined
 > {
 	try {
+		const exactSource = options?.exactSource === true;
 		const cached = verifiedProjections.get(sessionFile);
-		if (cached && (await versionsMatch(cached.versions))) return cached;
+		if (cached && (!exactSource || cached.exactSource) && (await versionsMatch(cached.versions))) {
+			if (exactSource && (await hasMissingWorkerSources(cached.projection, options?.orchestrationHome))) {
+				return undefined;
+			}
+			return cached;
+		}
 		const markerVersion = await sourceVersion(accountingProjectionPath(sessionFile));
 		const serialized = await readBoundedFile(
 			accountingProjectionPath(sessionFile),
@@ -134,25 +162,49 @@ async function loadProjection(sessionFile: string): Promise<
 		if (versions[0]?.signature !== markerVersion)
 			throw new FileSnapshotChangedError("Accounting projection changed while loading.");
 		const raw = await readBoundedFile(sessionFile, MAX_ACCOUNTING_SOURCE_BYTES, "Accounting session source");
+		const matchesExactSource = raw.length === projection.source.size;
+		if (exactSource && !matchesExactSource) return undefined;
 		const entries = capturedEntries(projection, raw, sessionFile);
 		if (!entries) return undefined;
+		const workerSourcesByPath = new Map((projection.workerSources ?? []).map((source) => [source.path, source]));
+		const digestByPath = new Map<string, { readonly size: number; readonly sha256: string } | undefined>();
+		const readDigestOnce = async (
+			path: string,
+		): Promise<{ readonly size: number; readonly sha256: string } | undefined> => {
+			if (digestByPath.has(path)) return digestByPath.get(path);
+			const evidence = await readBoundedFile(path, MAX_ACCOUNTING_SOURCE_BYTES, "Accounting evidence").catch(
+				(error: unknown) => {
+					if (isMissingFileError(error)) return undefined;
+					throw error;
+				},
+			);
+			const digest = evidence
+				? { size: evidence.length, sha256: createHash("sha256").update(evidence).digest("hex") }
+				: undefined;
+			digestByPath.set(path, digest);
+			return digest;
+		};
+		let staleLiveSource = false;
 		const evidenceStates = new Map<string, string>();
+		for (const source of projection.workerSources ?? []) {
+			const digest = await readDigestOnce(source.path);
+			if (!digest || digest.size !== source.size || digest.sha256 !== source.sha256) staleLiveSource = true;
+		}
 		for (const source of revisions(projection)) {
 			if (source.path === sessionFile) {
 				if (!matchesBytes(source, raw, true)) return undefined;
 			} else {
-				const evidence = await readBoundedFile(
-					source.path,
-					MAX_ACCOUNTING_SOURCE_BYTES,
-					"Accounting evidence",
-				).catch((error: unknown) => {
-					if (isMissingFileError(error)) return undefined;
-					throw error;
-				});
-				if (!evidence) evidenceStates.set(source.path, "absent after reconciliation; retained parent accounting");
-				else if (!matchesBytes(source, evidence))
-					evidenceStates.set(source.path, "changed after reconciliation; retained parent accounting");
+				const digest = await readDigestOnce(source.path);
+				if (!digest) {
+					evidenceStates.set(revisionKey(source), "absent after reconciliation; retained parent accounting");
+				} else if (digest.size !== source.size || digest.sha256 !== source.sha256) {
+					evidenceStates.set(revisionKey(source), "changed after reconciliation; retained parent accounting");
+					if (!workerSourcesByPath.has(source.path)) staleLiveSource = true;
+				}
 			}
+		}
+		if (exactSource && (staleLiveSource || (await hasMissingWorkerSources(projection, options?.orchestrationHome)))) {
+			return undefined;
 		}
 		projection = annotateEvidence(projection, evidenceStates);
 		if (!(await versionsMatch(versions)))
@@ -169,7 +221,12 @@ async function loadProjection(sessionFile: string): Promise<
 				verifiedBytes -= verifiedProjections.get(oldest)!.bytes;
 				verifiedProjections.delete(oldest);
 			}
-			verifiedProjections.set(sessionFile, { projection, versions, bytes: retainedBytes });
+			verifiedProjections.set(sessionFile, {
+				projection,
+				versions,
+				bytes: retainedBytes,
+				exactSource: matchesExactSource && !staleLiveSource,
+			});
 			verifiedBytes += retainedBytes;
 		}
 		return { projection, entries, versions };
@@ -181,8 +238,9 @@ async function loadProjection(sessionFile: string): Promise<
 
 export async function readAccountingProjection(
 	sessionFile: string,
+	options?: { exactSource?: boolean; orchestrationHome?: OrchestrationHome },
 ): Promise<HistoricalAccountingProjection | undefined> {
-	return (await loadProjection(sessionFile))?.projection;
+	return (await loadProjection(sessionFile, options))?.projection;
 }
 
 /** Small revision identity; consumers must not retain the bounded owner's projection payload. */
@@ -238,11 +296,11 @@ export function readProjectedSessionEntriesSync(sessionFile: string): readonly S
 						: readBoundedFileSync(source.path, MAX_ACCOUNTING_SOURCE_BYTES, "Accounting evidence");
 				if (!matchesBytes(source, bytes, source.path === sessionFile)) {
 					if (source.path === sessionFile) return undefined;
-					evidenceStates.set(source.path, "changed after reconciliation; retained parent accounting");
+					evidenceStates.set(revisionKey(source), "changed after reconciliation; retained parent accounting");
 				}
 			} catch (error) {
 				if (!isMissingFileError(error) || source.path === sessionFile) throw error;
-				evidenceStates.set(source.path, "absent after reconciliation; retained parent accounting");
+				evidenceStates.set(revisionKey(source), "absent after reconciliation; retained parent accounting");
 			}
 		}
 		projection = annotateEvidence(projection, evidenceStates);
@@ -278,29 +336,32 @@ export async function reconcileSessionAccounting(
 			? [entry.data as SemanticUsageReport]
 			: [],
 	);
-	let groups: AccountingEvidenceGroup[] = (
-		await Promise.all([
-			collectWorkerAccountingEvidence(homeOf, header.id, entries),
-			readSemanticAccountingEvidence({
-				orchestrationHome: home,
-				sessionId: header.id,
-				reports,
-				entries,
-				// Where the session was made, by its file's directory: a bot session's bundle may be gone or still in the
-				// owner's home, while what an earlier build kept is in its bot's home.
-				legacyEvidenceDir: legacyBotSystemOneEvidenceDir(
-					roots.agentDir,
-					sessionStorageRootsOfDir(roots.agentDir, dirname(sessionFile)).orchestrationHome,
-				),
-			}),
-		])
-	).flat();
+	const [workerEvidence, semanticGroups] = await Promise.all([
+		collectWorkerAccountingEvidenceWithSources(homeOf, header.id, entries),
+		readSemanticAccountingEvidence({
+			orchestrationHome: home,
+			sessionId: header.id,
+			reports,
+			entries,
+			// Where the session was made, by its file's directory: a bot session's bundle may be gone or still in the
+			// owner's home, while what an earlier build kept is in its bot's home.
+			legacyEvidenceDir: legacyBotSystemOneEvidenceDir(
+				roots.agentDir,
+				sessionStorageRootsOfDir(roots.agentDir, dirname(sessionFile)).orchestrationHome,
+			),
+		}),
+	]);
+	let groups: AccountingEvidenceGroup[] = [...workerEvidence.groups, ...semanticGroups];
+	const workerSources = workerEvidence.workerSources;
+	const missingTranscripts = workerEvidence.missingTranscripts;
 	const publicationSources = revisions({
 		version: 1,
 		sessionId: header.id,
 		source: { path: sessionFile, size: raw.length, sha256: createHash("sha256").update(raw).digest("hex") },
 		createdAt: "",
 		groups,
+		workerSources,
+		missingTranscripts,
 	});
 	// A missing child file cannot erase facts already conserved against this parent's receipts.
 	// Discovery revisions are capture fences; already conserved parent facts remain durable.
@@ -338,6 +399,8 @@ export async function reconcileSessionAccounting(
 		createdAt: new Date().toISOString(),
 		source: { path: sessionFile, size: raw.length, sha256: createHash("sha256").update(raw).digest("hex") },
 		groups,
+		workerSources,
+		missingTranscripts,
 	});
 	projectHistoricalAccounting(entries, projection);
 	const serialized = JSON.stringify(projection);
@@ -358,6 +421,14 @@ export async function reconcileSessionAccounting(
 				!matchesBytes(source, readBoundedFileSync(source.path, MAX_ACCOUNTING_SOURCE_BYTES, "Accounting evidence"))
 			)
 				throw new FileSnapshotChangedError("Accounting evidence changed before publication.");
+		}
+		for (const absentPath of missingTranscripts) {
+			try {
+				statSync(absentPath);
+				throw new FileSnapshotChangedError("Worker transcript appeared before publication.");
+			} catch (error) {
+				if (!isMissingFileError(error)) throw error;
+			}
 		}
 		writeFileAtomicSync(accountingProjectionPath(sessionFile), serialized);
 	});

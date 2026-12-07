@@ -1158,14 +1158,14 @@ export class ContinuousChatSpendMeter {
 							until: this.timers.now() + CONTINUOUS_CHAT_ACCOUNTING_COOLDOWN_MS,
 							pendingAck,
 						};
-			} else if (physicalAttempted) {
+			} else if (physicalAttempted && metered) {
 				state.circuits[key] = {
 					status: "unknown",
 					token,
 					...(circuit.identity ? { identity: circuit.identity } : {}),
 				};
 			} else {
-				cancelIdentity = circuit.identity;
+				cancelIdentity = physicalAttempted ? undefined : circuit.identity;
 				state.circuits[key] = {
 					status: "held",
 					token,

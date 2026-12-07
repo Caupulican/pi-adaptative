@@ -2,6 +2,123 @@
 import type { ShellCommandDialect } from "../tools/shell-command-parser.ts";
 
 const SAFE_SET_LONG_OPTIONS = new Set(["errexit", "nounset", "pipefail"]);
+const POSIX_TYPE_FLAGS_RE = /^-[afpPt]+$/u;
+
+const READ_ONLY_GIT_SUBCOMMANDS = new Set([
+	"blame",
+	"cat-file",
+	"check-ignore",
+	"describe",
+	"diff",
+	"diff-tree",
+	"for-each-ref",
+	"grep",
+	"log",
+	"ls-files",
+	"ls-tree",
+	"merge-base",
+	"name-rev",
+	"rev-list",
+	"rev-parse",
+	"shortlog",
+	"show",
+	"show-ref",
+	"status",
+	"version",
+]);
+/** `git branch` and `git tag` list refs, but a positional name or a ref-changing flag creates, moves or deletes one. */
+const GIT_REF_LISTING_SUBCOMMANDS = new Set(["branch", "tag"]);
+const GIT_REF_MUTATING_FLAG_RE =
+	/^(?:-[dDmMcCfu]|--delete|--move|--copy|--force|--set-upstream-to(?:=.*)?|--unset-upstream|--edit-description|-a|--annotate|-s|--sign|-F|--file(?:=.*)?)$/u;
+/** Ref-listing options that take the next word as their value (a commit, a sort key, a format). */
+const GIT_REF_LISTING_VALUE_OPTIONS = new Set([
+	"--contains",
+	"--no-contains",
+	"--merged",
+	"--no-merged",
+	"--points-at",
+	"--sort",
+	"--format",
+]);
+const GIT_CONFIG_READ_OPTIONS = new Set(["--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list"]);
+const GIT_CONFIG_WRITE_OPTION_RE =
+	/^(?:--add|--replace-all|--unset|--unset-all|--rename-section|--remove-section|-e|--edit|--fixed-value)$/u;
+
+function gitRefListingViolation(subcommand: string, rest: readonly string[]): string | undefined {
+	let listing = false;
+	let positionals = 0;
+	for (let index = 0; index < rest.length; index++) {
+		const arg = rest[index]!;
+		if (arg === "-l" || arg === "--list") listing = true;
+		else if (subcommand === "branch" && (arg === "-a" || arg === "--all")) continue;
+		else if (GIT_REF_MUTATING_FLAG_RE.test(arg)) return `git ${subcommand} ${arg} creates, moves or deletes a ref`;
+		else if (GIT_REF_LISTING_VALUE_OPTIONS.has(arg)) {
+			if (!/^--(?:sort|format)$/u.test(arg)) listing = true;
+			const value = rest[index + 1];
+			if (value !== undefined && !value.startsWith("-")) index++;
+		} else if (arg.startsWith("-")) {
+			if (/^--(?:contains|no-contains|merged|no-merged|points-at)=/u.test(arg)) listing = true;
+		} else positionals++;
+	}
+	return positionals === 0 || listing ? undefined : `git ${subcommand} with a name creates a ref`;
+}
+
+/** Why a git subcommand and its arguments may change the repository; undefined for a read. */
+export function gitSubcommandViolation(subcommand: string, rest: readonly string[]): string | undefined {
+	if (READ_ONLY_GIT_SUBCOMMANDS.has(subcommand)) return undefined;
+	if (GIT_REF_LISTING_SUBCOMMANDS.has(subcommand)) return gitRefListingViolation(subcommand, rest);
+	const action = rest.find((arg) => !arg.startsWith("-"));
+	switch (subcommand) {
+		case "reflog":
+			return action === "expire" || action === "delete" || action === "write"
+				? `git reflog ${action} changes the reflog`
+				: undefined;
+		case "remote":
+			return action === undefined || action === "get-url"
+				? undefined
+				: `git remote ${action} changes or contacts a remote`;
+		case "submodule":
+			return action === undefined || action === "status"
+				? undefined
+				: `git submodule ${action} changes or runs commands across submodules`;
+		case "worktree":
+			return action === "list" ? undefined : `git worktree ${action ?? ""} changes worktrees`.trimEnd();
+		case "stash":
+			return action === "list" || action === "show"
+				? undefined
+				: `git stash ${action ?? ""} changes the stash`.trimEnd();
+		case "config": {
+			const write = rest.find((arg) => GIT_CONFIG_WRITE_OPTION_RE.test(arg));
+			if (write) return `git config ${write} changes configuration`;
+			if (
+				rest.some((arg) => GIT_CONFIG_READ_OPTIONS.has(arg.replace(/=.*$/su, ""))) ||
+				action === "get" ||
+				action === "list"
+			)
+				return undefined;
+			return "git config without --get, --list or a get/list subcommand may change configuration";
+		}
+		default:
+			return `git ${subcommand} is not a read-only git subcommand`;
+	}
+}
+
+function safePosixType(args: readonly string[]): string | null {
+	let pastDoubleDash = false;
+	let names = 0;
+	for (const arg of args) {
+		if (!pastDoubleDash && arg === "--") {
+			pastDoubleDash = true;
+			continue;
+		}
+		if (!pastDoubleDash && arg.startsWith("-")) {
+			if (!POSIX_TYPE_FLAGS_RE.test(arg)) return "type only accepts -a, -f, -p, -P, or -t flags";
+			continue;
+		}
+		names++;
+	}
+	return names > 0 ? null : "type requires a command name";
+}
 
 /** POSIX shell error-handling options only. Bare `set` and `set -o` print shell state. */
 function safeShellSet(args: readonly string[]): boolean {
@@ -30,6 +147,7 @@ export function limitedShellCommand(
 		return context.dialect === "posix" && args[0] === "set" && safeShellSet(args.slice(1))
 			? null
 			: "set may only enable errexit, nounset or pipefail";
+	if (name === "type" && context.dialect === "posix") return safePosixType(args.slice(1));
 	if (context.admitVerificationChecks && (name === "tsc" || name === "biome")) {
 		const expected = name === "tsc" ? "--noEmit" : "check";
 		return args.length === 2 && args[0] === name && args[1] === expected

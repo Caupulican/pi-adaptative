@@ -445,6 +445,7 @@ export function createSubmitReportTool(
 	return {
 		name: SUBMIT_REPORT_TOOL_NAME,
 		label: "Submit report",
+		readOnly: true,
 		description:
 			"Submit your final report: what you did, the status of each task requirement with its evidence, the command checks you ran (copy the host's receipt citation, or use checks: [] for file tools only), the files you changed, what remains. Calling it ends your task. A plain text answer is also accepted, but it cannot be checked against the host's records.",
 		parameters: submitReportParametersFor(capabilities),

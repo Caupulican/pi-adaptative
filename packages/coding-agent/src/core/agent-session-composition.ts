@@ -413,7 +413,7 @@ export interface SessionAdaptiveRuntimeAttachDeps {
 	getDecisionLedger(): DecisionLedgerStore | undefined;
 	readonly backgroundLanes: Pick<BackgroundLaneController, "getTaskRuntimeSnapshot">;
 	readonly goals: Pick<GoalSessionController, "objectiveRootExecutor" | "getRuntimeSnapshot" | "executionCustody">;
-	chooseObjectiveExecutor(route: ObjectiveRoute): "root" | "worker";
+	chooseObjectiveExecutor(route: ObjectiveRoute, candidate?: { provider: string; modelId: string }): "root" | "worker";
 	retrieveForObjective(
 		route: ObjectiveRoute,
 		signal?: AbortSignal,
@@ -527,7 +527,7 @@ export function attachSessionAdaptiveRuntime(
 				prepareGoalCompletion(id, deps.getGoalStateSnapshot, deps.runtimeBuilder.goalCompletionSources()),
 			executionSignal: (id, activeOnly) =>
 				deps.goals.executionCustody.signalFor(id, deps.getGoalStateSnapshot(), activeOnly),
-			chooseExecutor: (route) => deps.chooseObjectiveExecutor(route),
+			chooseExecutor: (route, candidate) => deps.chooseObjectiveExecutor(route, candidate),
 			runnableRequirements: (objectiveId) => {
 				const goal = deps.getGoalStateSnapshot();
 				if (

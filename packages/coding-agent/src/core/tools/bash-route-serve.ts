@@ -46,8 +46,10 @@ async function readFromReadTool(
 				? { path: route.path }
 				: { path: route.path, offset: route.offset, limit: route.limit, tail: route.tail };
 		const result = await readTool.execute(toolCallId, params, signal);
+		const details = result.details as ReadToolDetails | undefined;
+		if (details?.pastEndOfFile) return undefined;
 		// The read tool caps a listing; a capped listing is not what `ls` prints, so the shell answers.
-		const directory = (result.details as ReadToolDetails | undefined)?.directory;
+		const directory = details?.directory;
 		if (directory && directory.shown < directory.entries) return undefined;
 		const text: string[] = [];
 		for (const part of result.content) {

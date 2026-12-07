@@ -95,6 +95,10 @@ async function eventSourcePaths(store: OrchestrationEventStore): Promise<string[
 	return files.sort();
 }
 
+export async function workerAccountingSourcePaths(home: OrchestrationHome, sessionId: string): Promise<string[]> {
+	return eventSourcePaths(new OrchestrationEventStore({ orchestrationHome: home, sessionId }));
+}
+
 function attemptForReport(
 	reportId: string,
 	sessionId: string,
@@ -217,11 +221,15 @@ async function readTranscript(
  * `homeOf` names the orchestration home that holds a session's store: the session's own, and that of each session whose
  * worker usage its entries inherited (a fork copies its source's entries, and its source may be another home's session).
  */
-export async function collectWorkerAccountingEvidence(
+export async function collectWorkerAccountingEvidenceWithSources(
 	homeOf: (sessionId: string) => OrchestrationHome,
 	sessionId: string,
 	entries: readonly SessionEntry[],
-): Promise<AccountingEvidenceGroup[]> {
+): Promise<{
+	groups: AccountingEvidenceGroup[];
+	workerSources: AccountingSourceRevision[];
+	missingTranscripts: string[];
+}> {
 	const byOrigin = new Map<string, SessionEntry[]>();
 	for (const entry of entries) {
 		if (entry.type !== "custom" || entry.customType !== SPAWNED_USAGE_CUSTOM_TYPE || !isPlainRecord(entry.data))
@@ -234,10 +242,18 @@ export async function collectWorkerAccountingEvidence(
 		owned.push(entry);
 		byOrigin.set(parent, owned);
 	}
-	const groups = await collectSessionWorkerEvidence(homeOf(sessionId), sessionId, byOrigin.get(sessionId) ?? [], true);
+	const own = await collectSessionWorkerEvidence(homeOf(sessionId), sessionId, byOrigin.get(sessionId) ?? [], true);
+	const groups = [...own.groups];
+	const workerSourceMap = new Map<string, AccountingSourceRevision>(
+		own.sources.map((source) => [source.path, source]),
+	);
+	const missingTranscripts = new Set<string>(own.missingTranscripts);
 	for (const [parent, inherited] of byOrigin) {
-		if (parent !== sessionId)
-			groups.push(...(await collectSessionWorkerEvidence(homeOf(parent), parent, inherited, false)));
+		if (parent === sessionId) continue;
+		const inheritedEvidence = await collectSessionWorkerEvidence(homeOf(parent), parent, inherited, false);
+		groups.push(...inheritedEvidence.groups);
+		for (const source of inheritedEvidence.sources) workerSourceMap.set(source.path, source);
+		for (const path of inheritedEvidence.missingTranscripts) missingTranscripts.add(path);
 	}
 	const grouped = new Set(groups.flatMap((group) => group.reportIds));
 	for (const entry of entries) {
@@ -254,7 +270,19 @@ export async function collectWorkerAccountingEvidence(
 			diagnostic: "Retired routing operation: original charge retained; no source model identity is recorded.",
 		});
 	}
-	return groups;
+	return {
+		groups,
+		workerSources: [...workerSourceMap.values()],
+		missingTranscripts: [...missingTranscripts],
+	};
+}
+
+export async function collectWorkerAccountingEvidence(
+	homeOf: (sessionId: string) => OrchestrationHome,
+	sessionId: string,
+	entries: readonly SessionEntry[],
+): Promise<AccountingEvidenceGroup[]> {
+	return (await collectWorkerAccountingEvidenceWithSources(homeOf, sessionId, entries)).groups;
 }
 
 async function collectSessionWorkerEvidence(
@@ -262,7 +290,7 @@ async function collectSessionWorkerEvidence(
 	sessionId: string,
 	entries: readonly SessionEntry[],
 	includePending: boolean,
-): Promise<AccountingEvidenceGroup[]> {
+): Promise<{ groups: AccountingEvidenceGroup[]; sources: AccountingSourceRevision[]; missingTranscripts: string[] }> {
 	const reports = new Map<string, Usage>();
 	for (const entry of entries) {
 		if (entry.type !== "custom" || entry.customType !== SPAWNED_USAGE_CUSTOM_TYPE || !isPlainRecord(entry.data))
@@ -316,6 +344,7 @@ async function collectSessionWorkerEvidence(
 		addUsage(group.usage, usage);
 	}
 	const transcripts = new Map<string, Awaited<ReturnType<typeof readTranscript>>>();
+	const missingTranscripts = new Set<string>();
 	const groups: AccountingEvidenceGroup[] = [];
 	for (const { attempt, reportIds, usage } of byAttempt.values()) {
 		const task = state.tasks.get(attempt.taskId);
@@ -338,23 +367,35 @@ async function collectSessionWorkerEvidence(
 		if (context?.provider === "pi" && context.sessionFile) {
 			const file = assertWorkerConversationFile(home, context.sessionFile, context.sessionId);
 			let transcript = transcripts.get(file);
-			if (!transcript) {
-				transcript = await readTranscript(file, context.sessionId, context.cwd);
-				transcripts.set(file, transcript);
+			if (!transcript && !missingTranscripts.has(file)) {
+				try {
+					transcript = await readTranscript(file, context.sessionId, context.cwd);
+					transcripts.set(file, transcript);
+				} catch (error: unknown) {
+					if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+						missingTranscripts.add(file);
+					} else {
+						throw error;
+					}
+				}
 			}
-			transcriptSource = transcript.source;
-			// Older canonical markers record the exact globally unique attempt ID without a parent field.
-			let candidate =
-				transcript.byAttempt.get(JSON.stringify([sessionId, attempt.attemptId])) ??
-				transcript.byAttempt.get(JSON.stringify([null, attempt.attemptId]));
-			if (!candidate && transcript.byAttempt.size === 1 && transcript.byAttempt.has("")) {
-				const peers = [...state.attempts.values()].filter((item) => item.agentId === attempt.agentId);
-				if (peers.length === 1) candidate = transcript.byAttempt.get("");
+			if (missingTranscripts.has(file) || !transcript) {
+				diagnostic = "Worker transcript is absent; retained parent accounting without component breakdown.";
+			} else {
+				transcriptSource = transcript.source;
+				// Older canonical markers record the exact globally unique attempt ID without a parent field.
+				let candidate =
+					transcript.byAttempt.get(JSON.stringify([sessionId, attempt.attemptId])) ??
+					transcript.byAttempt.get(JSON.stringify([null, attempt.attemptId]));
+				if (!candidate && transcript.byAttempt.size === 1 && transcript.byAttempt.has("")) {
+					const peers = [...state.attempts.values()].filter((item) => item.agentId === attempt.agentId);
+					if (peers.length === 1) candidate = transcript.byAttempt.get("");
+				}
+				const total = createEmptyUsage();
+				for (const component of candidate ?? []) addUsage(total, component.usage);
+				if (candidate && sameTotals(usage, total)) components = candidate;
+				else diagnostic = "Retained worker responses do not conserve the exact parent receipt group.";
 			}
-			const total = createEmptyUsage();
-			for (const component of candidate ?? []) addUsage(total, component.usage);
-			if (candidate && sameTotals(usage, total)) components = candidate;
-			else diagnostic = "Retained worker responses do not conserve the exact parent receipt group.";
 		}
 		groups.push({
 			reportIds,
@@ -387,5 +428,12 @@ async function collectSessionWorkerEvidence(
 		throw new FileSnapshotChangedError(
 			"Historical worker accounting sources changed; retry the read-only projection.",
 		);
-	return groups;
+	return {
+		groups,
+		sources: [
+			...sources.map((source) => source.evidence),
+			...[...transcripts.values()].map((item) => item.source.evidence),
+		],
+		missingTranscripts: [...missingTranscripts],
+	};
 }

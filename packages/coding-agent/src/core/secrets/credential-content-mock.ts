@@ -44,6 +44,17 @@ const SECRET_KEY_WORDS = new Set([
 ]);
 const STRUCTURED_PAIR_RE =
 	/^(\s*["']?)([A-Za-z_][A-Za-z0-9_.-]*)(["']?\s*[:=]\s*)(["']?)([^"',}\]]*)(["']?)(\s*,?\s*)$/u;
+const NON_SECRET_EXACT_KEYS = new Set([
+	"lane_key",
+	"input_tokens",
+	"output_tokens",
+	"cache_read_tokens",
+	"total_tokens",
+	"max_tokens",
+	"prompt_tokens",
+	"completion_tokens",
+]);
+const NON_SECRET_KEY_SUFFIXES = new Set(["source", "path", "name", "names", "count", "type"]);
 const PEM_BEGIN_RE = /^\s*-----BEGIN ([A-Z ]*(?:PRIVATE KEY|CERTIFICATE|KEY))-----/u;
 const PEM_END_RE = /^\s*-----END [A-Z ]*(?:PRIVATE KEY|CERTIFICATE|KEY)-----/u;
 /** A Windows drive letter carries its own colon; the attribution colon is the next one. */
@@ -61,10 +72,10 @@ export function isCredentialSecretKey(key: string): boolean {
 		.toLowerCase()
 		.split(/[^a-z0-9]+/u)
 		.filter((word) => word.length > 0);
-	// A worktree lane key is a public operation selector, carried verbatim between tool results and calls.
-	// Values still pass through the independent known/secret-shaped value redactor.
-	if (words.join("") === "lanekey") return false;
-	if (["source", "path", "name", "names", "count", "type"].includes(words.at(-1) ?? "")) return false;
+	// Allowlisted non-secret operational identifiers and token metrics pass verbatim;
+	// values still pass through the independent known/secret-shaped value redactor.
+	if (NON_SECRET_EXACT_KEYS.has(words.join("_"))) return false;
+	if (NON_SECRET_KEY_SUFFIXES.has(words.at(-1) ?? "")) return false;
 	return words.some((word) => SECRET_KEY_WORDS.has(word)) || SECRET_KEY_WORDS.has(words.join(""));
 }
 

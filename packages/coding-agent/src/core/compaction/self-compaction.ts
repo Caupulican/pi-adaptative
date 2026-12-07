@@ -2,6 +2,9 @@ import type { AssistantMessage } from "@caupulican/pi-ai";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { AgentToolCall } from "../../kernel/types.ts";
 import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
+import type { Expression, Program, SpreadElement } from "../codemode/ast.ts";
+import { parseScript } from "../codemode/parser.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
 import type { SessionEntryIndex } from "../session-entry-index.ts";
 
 export const SELF_COMPACT_TOOL_NAME = "self_compact";
@@ -515,6 +518,95 @@ export function batchSelfCompactCalls(assistantMessage: AssistantMessage): Agent
 	);
 }
 
+type ParsedCodeModeSelfCompaction = { kind: "none" } | { kind: "status" } | { kind: "handoff"; note: string };
+
+function staticStringOf(expr: Expression): string | undefined {
+	if (expr.type === "Literal" && typeof expr.value === "string") return expr.value;
+	if (expr.type === "TemplateLiteral" && expr.expressions.length === 0) return expr.quasis[0] ?? "";
+	if (
+		expr.type === "TaggedTemplateExpression" &&
+		expr.tag.type === "MemberExpression" &&
+		!expr.tag.optional &&
+		!expr.tag.computed &&
+		expr.tag.object.type === "Identifier" &&
+		expr.tag.object.name === "String" &&
+		expr.tag.property === "raw" &&
+		expr.quasi.expressions.length === 0
+	) {
+		return expr.quasi.rawQuasis[0] ?? "";
+	}
+	return undefined;
+}
+
+function staticKeyName(raw: string | Expression, computed: boolean): string | undefined {
+	if (!computed) return typeof raw === "string" ? raw : undefined;
+	return typeof raw !== "string" && raw.type === "Literal" && typeof raw.value === "string" ? raw.value : undefined;
+}
+
+export function parseCodeModeSelfCompaction(toolName: string, args: unknown): ParsedCodeModeSelfCompaction {
+	if (toolName !== CODEMODE_EXECUTE_TOOL_NAME || !isPlainRecord(args) || typeof args.code !== "string") {
+		return { kind: "none" };
+	}
+	let program: Program;
+	try {
+		program = parseScript(args.code);
+	} catch {
+		return { kind: "none" };
+	}
+	const statements = program.body.filter((stmt) => stmt.type !== "EmptyStatement");
+	if (statements.length !== 1) return { kind: "none" };
+	const stmt = statements[0]!;
+	let expr: Expression;
+	if (stmt.type === "ExpressionStatement") expr = stmt.expression;
+	else if (stmt.type === "ReturnStatement" && stmt.argument !== null) expr = stmt.argument;
+	else return { kind: "none" };
+	if (expr.type === "AwaitExpression") expr = expr.argument;
+	if (
+		expr.type !== "CallExpression" ||
+		expr.optional ||
+		expr.callee.type !== "MemberExpression" ||
+		expr.callee.optional ||
+		expr.callee.object.type !== "Identifier" ||
+		expr.callee.object.name !== "tools"
+	) {
+		return { kind: "none" };
+	}
+	const propName = staticKeyName(expr.callee.property, expr.callee.computed);
+	let payloadArg: Expression | SpreadElement | undefined;
+	if (propName === SELF_COMPACT_TOOL_NAME) {
+		if (expr.arguments.length > 1) return { kind: "none" };
+		payloadArg = expr.arguments[0];
+	} else if (propName === "call") {
+		if (expr.arguments.length < 1 || expr.arguments.length > 2) return { kind: "none" };
+		const targetArg = expr.arguments[0]!;
+		if (targetArg.type === "SpreadElement" || staticStringOf(targetArg) !== SELF_COMPACT_TOOL_NAME) {
+			return { kind: "none" };
+		}
+		payloadArg = expr.arguments[1];
+	} else {
+		return { kind: "none" };
+	}
+	if (payloadArg === undefined) return { kind: "status" };
+	if (payloadArg.type !== "ObjectExpression") return { kind: "none" };
+	if (payloadArg.properties.length === 0) return { kind: "status" };
+	if (payloadArg.properties.length !== 1) return { kind: "none" };
+	const prop = payloadArg.properties[0]!;
+	if (prop.type !== "ObjectProperty" || prop.method) return { kind: "none" };
+	const keyName = staticKeyName(prop.key, prop.computed);
+	if (keyName?.toLowerCase() !== "note_to_self") return { kind: "none" };
+	const note = staticStringOf(prop.value);
+	return note === undefined ? { kind: "none" } : { kind: "handoff", note };
+}
+
+export function isCodeModeSelfCompactionCall(toolName: string, args: unknown): boolean {
+	return parseCodeModeSelfCompaction(toolName, args).kind !== "none";
+}
+
+export function isCodeModeSelfCompactionHandoffCall(toolName: string, args: unknown): boolean {
+	const parsed = parseCodeModeSelfCompaction(toolName, args);
+	return parsed.kind === "handoff" && validateSelfCompactionNote(parsed.note).ok;
+}
+
 export function batchSelfCompactionNote(assistantMessage: AssistantMessage): string | undefined {
 	for (const call of batchSelfCompactCalls(assistantMessage)) {
 		const args = call.arguments;
@@ -525,6 +617,13 @@ export function batchSelfCompactionNote(assistantMessage: AssistantMessage): str
 		if (key === undefined) continue;
 		const note = validateSelfCompactionNote(args[key]);
 		if (note.ok) return note.note;
+	}
+	for (const block of assistantMessage.content) {
+		if (block.type !== "toolCall") continue;
+		const parsed = parseCodeModeSelfCompaction(block.name, block.arguments);
+		if (parsed.kind !== "handoff") continue;
+		const validated = validateSelfCompactionNote(parsed.note);
+		if (validated.ok) return validated.note;
 	}
 	return undefined;
 }

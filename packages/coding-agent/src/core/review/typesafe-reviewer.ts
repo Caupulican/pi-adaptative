@@ -4,6 +4,7 @@ import { retryProviderRequest } from "@caupulican/pi-ai/provider-retry";
 import { classifyFailure } from "../../kernel/reliability/index.ts";
 import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
 import { isRequestSpendRefusal, type RequestSpendBudget, RequestSpendRefusal } from "../cost/request-spend-budget.ts";
+import { choiceProbability } from "../decision/thresholds.ts";
 import type { CredentialExposureBoundary } from "../secrets/credential-exposure-guard.ts";
 import { redactCredentialContent } from "../secrets/credential-model-content.ts";
 import { type SystemOneAccessResolver, SystemOneDisabledError } from "../system-one/access.ts";
@@ -305,7 +306,9 @@ export class SystemOneReviewer {
 		const failures = Object.entries(result.response.answers)
 			.filter(
 				([id, answer]) =>
-					answer.type !== "choice" || answer.choice !== expected[id] || answer.confidence < threshold,
+					answer.type !== "choice" ||
+					answer.choice !== expected[id] ||
+					(choiceProbability(answer, expected[id]) ?? 0) < threshold,
 			)
 			.map(([id]) => id);
 		return { ...result, threshold, expected, accepted: failures.length === 0, failures };

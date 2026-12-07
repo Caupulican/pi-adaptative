@@ -36,6 +36,7 @@ import {
 	type OpenTaskStepRef,
 	summarizeGoalState,
 	unusedGoalEvidenceIds,
+	unverifiedEvidenceReason,
 } from "../goals/goal-tool-core.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../goals/goal-tool-names.ts";
 import { type GoalWorkProposal, preservesGoalObjective } from "../goals/goal-work-admission.ts";
@@ -468,25 +469,6 @@ export interface GoalToolDependencies {
 	isCheckCoverageEstablished?: (requirement: GoalState["requirements"][number]) => boolean;
 }
 
-/**
- * Why a recorded evidence entry did not verify, and what would. An unverified entry cannot satisfy
- * a requirement, so saying only "unverified" left the model to guess (measured live: three failed
- * goal calls in a row after a test run recorded with a command string as its locator).
- */
-function unverifiedEvidenceReason(kind: GoalEvidenceKind): string {
-	switch (kind) {
-		case "tool":
-		case "test":
-			return `it cannot satisfy a requirement; set uri to the toolCallId of the call that produced it`;
-		case "file":
-			return "it cannot satisfy a requirement; set uri to a path under cwd that exists";
-		case "worker":
-			return "it cannot satisfy a requirement; set uri to a completed, reviewed worker laneId";
-		default:
-			return "a finding never verifies and cannot satisfy a requirement; cite tool, test, file, or worker evidence instead";
-	}
-}
-
 function generatedGoalRecordId(prefix: "req" | "ev", value: unknown): string {
 	return `${prefix}-${createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16)}`;
 }
@@ -745,9 +727,8 @@ async function executeAmendGoal(
 	if (!state || !isGoalExecutionActive(state.status)) return fail("there is no active goal to amend.");
 	const userGoal = input.userGoal?.trim() ?? "";
 	if (!userGoal) return fail("userGoal must state the amended objective.");
-	if (userGoal.length > MAX_GOAL_OBJECTIVE_LENGTH) {
+	if (userGoal.length > MAX_GOAL_OBJECTIVE_LENGTH)
 		return fail(`userGoal must be at most ${MAX_GOAL_OBJECTIVE_LENGTH} characters.`);
-	}
 	if (!preservesGoalObjective(state.userGoal, userGoal)) {
 		return fail(
 			"an amendment may extend the current goal but cannot replace its existing objective. Preserve the existing objective text and append same-scope changes; handle unrelated work separately without changing this goal or its workers.",
@@ -763,13 +744,28 @@ async function executeAmendGoal(
 		);
 	}
 	signal = objectiveExecutionSignal(deps, goalObjectiveId(state.goalId), signal, true);
-	const admission = await deps.admitWork?.({ objective: userGoal, currentObjective: state.userGoal, quote }, signal);
+	const admission = await deps.admitWork?.(
+		{
+			objective: userGoal,
+			currentObjective: state.userGoal,
+			quote,
+			quotedEntryId: resolved.messageEntryId,
+			standingOwnerSourceId: state.ownerSourceId,
+			standingAmendmentEntryId: state.amendmentOwnerEntryId,
+			allowQuotedStandingAmendment: state.requirements.length === 0,
+		},
+		signal,
+	);
 	if (admission) return fail(admission);
 	signal?.throwIfAborted();
+	const latest = deps.getGoalState();
+	if (!latest || !sameGoalExecution(state, latest) || latest.userGoal !== state.userGoal) {
+		return fail("The standing goal changed while the amendment was reviewed. Retry against its current definition.");
+	}
 	const at = now();
 	const evidenceId = generatedGoalRecordId("ev", { amend: quote, entry: resolved.messageEntryId });
 	const recorded = applyGoalAction(
-		state,
+		latest,
 		{
 			action: "add_evidence",
 			evidenceId,
@@ -788,7 +784,7 @@ async function executeAmendGoal(
 		admittedOwnerEntryId: resolved.messageEntryId,
 		now: at,
 	});
-	deps.saveGoalState(amended, getGoalStateRevision(state));
+	deps.saveGoalState(amended, getGoalStateRevision(latest));
 	return {
 		content: [
 			{

@@ -8,7 +8,7 @@
  */
 
 import type { ExternalCapabilityAcquisitionGate } from "./external-capability-acquisition-gate.ts";
-import { isPackageInstall } from "./external-capability-acquisition-gate.ts";
+import { classifyPackageInstall } from "./external-capability-acquisition-gate.ts";
 import type { AcquisitionDecision } from "./types.ts";
 
 /** Tools whose arguments can start an external acquisition. */
@@ -38,6 +38,7 @@ export interface AcquisitionClassification {
 	readonly command: string;
 	/** What makes it an acquisition, for the record and the operator. */
 	readonly reasons: readonly string[];
+	readonly unresolvedReason?: string;
 }
 
 /**
@@ -53,9 +54,24 @@ export function classifyAcquisition(toolName: string, args: unknown): Acquisitio
 	const reasons: string[] = [];
 	if (FETCH_TO_SHELL_PATTERN.test(command)) reasons.push("fetch_to_shell");
 	if (NETWORK_FETCH_PATTERN.test(command)) reasons.push("network_fetch");
-	if (isPackageInstall({ objectiveId: "", source: command, command })) reasons.push("package_install");
+	const assessment = classifyPackageInstall(
+		{ objectiveId: "", source: command, command },
+		toolName === "powershell" ? "powershell" : "posix",
+	);
+	let unresolvedReason: string | undefined;
+	if (assessment.kind === "package_install") {
+		reasons.push("package_install");
+	} else if (assessment.kind === "unresolved") {
+		reasons.push("unresolved_execution");
+		unresolvedReason = assessment.reason;
+	}
 	if (reasons.length === 0) return undefined;
-	return { isAcquisition: true, command, reasons };
+	return {
+		isAcquisition: true,
+		command,
+		reasons,
+		...(unresolvedReason ? { unresolvedReason } : {}),
+	};
 }
 
 export interface AcquisitionBoundaryDeps {
@@ -70,6 +86,7 @@ export interface AcquisitionBoundaryDeps {
 export interface AcquisitionBlock {
 	readonly block: true;
 	readonly reason: string;
+	readonly failureCode?: string;
 }
 
 /**
@@ -92,6 +109,10 @@ export async function screenAcquisition(
 		request: deps.getRequest(),
 		source: classification.command,
 		command: classification.command,
+		dialect: toolName === "powershell" ? "powershell" : "posix",
+		packageInstall: classification.reasons.includes("package_install"),
+		unresolvedExecution: classification.reasons.includes("unresolved_execution"),
+		...(classification.unresolvedReason ? { unresolvedReason: classification.unresolvedReason } : {}),
 		signal,
 	});
 	deps.onDecision?.(decision, classification);
@@ -102,6 +123,7 @@ export async function screenAcquisition(
 		return {
 			block: true,
 			reason: `External acquisition blocked: ${decision.summaryEvent ?? "not authorized"}. Acquisition record ${decision.record.record_id}.`,
+			failureCode: "owner_authorization_required",
 		};
 	}
 

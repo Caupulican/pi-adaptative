@@ -81,6 +81,8 @@ export interface BackgroundLaneControllerDeps
 	continueGoalLoop(options: GoalContinuationLoopOptions): Promise<GoalContinuationLoopResult>;
 	/** True while the session owns a foreground prompt/retry/follow-up run. */
 	isForegroundBusy(): boolean;
+	/** True while self-compaction is active or holds a pending continuation. */
+	hasActiveSelfCompaction?(): boolean;
 	/** Resolve only after the complete foreground retry/follow-up run releases the session. */
 	waitForForegroundIdle(): Promise<void>;
 	/** Persist an explicit stopped state when the selected surface cannot drive the active goal. */

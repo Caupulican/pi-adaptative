@@ -16,7 +16,14 @@ export class WorkerCompletionProtocolError extends Error {
 	}
 }
 
-function positiveUsageDelta(reported: Usage, accounted: Usage): Required<GatewayUsageDelta> {
+interface ChargedUsageDelta extends Required<GatewayUsageDelta> {
+	inputCostUsd: number;
+	outputCostUsd: number;
+	cacheReadCostUsd: number;
+	cacheWriteCostUsd: number;
+}
+
+function positiveUsageDelta(reported: Usage, accounted: Usage): ChargedUsageDelta {
 	return {
 		inputTokens: Math.max(0, reported.input - accounted.input),
 		outputTokens: Math.max(0, reported.output - accounted.output),
@@ -24,17 +31,25 @@ function positiveUsageDelta(reported: Usage, accounted: Usage): Required<Gateway
 		cacheWriteTokens: Math.max(0, reported.cacheWrite - accounted.cacheWrite),
 		totalTokens: Math.max(0, reported.totalTokens - accounted.totalTokens),
 		costUsd: Math.max(0, reported.cost.total - accounted.cost.total),
+		inputCostUsd: Math.max(0, reported.cost.input - accounted.cost.input),
+		outputCostUsd: Math.max(0, reported.cost.output - accounted.cost.output),
+		cacheReadCostUsd: Math.max(0, reported.cost.cacheRead - accounted.cost.cacheRead),
+		cacheWriteCostUsd: Math.max(0, reported.cost.cacheWrite - accounted.cost.cacheWrite),
 	};
 }
 
-function hasUsage(delta: Required<GatewayUsageDelta>): boolean {
+function hasUsage(delta: ChargedUsageDelta): boolean {
 	return (
 		delta.inputTokens !== 0 ||
 		delta.outputTokens !== 0 ||
 		delta.cacheReadTokens !== 0 ||
 		delta.cacheWriteTokens !== 0 ||
 		delta.totalTokens !== 0 ||
-		delta.costUsd !== 0
+		delta.costUsd !== 0 ||
+		delta.inputCostUsd !== 0 ||
+		delta.outputCostUsd !== 0 ||
+		delta.cacheReadCostUsd !== 0 ||
+		delta.cacheWriteCostUsd !== 0
 	);
 }
 
@@ -231,7 +246,13 @@ export class WorkerProviderTurnProtocol {
 				cacheRead: delta.cacheReadTokens,
 				cacheWrite: delta.cacheWriteTokens,
 				totalTokens: delta.totalTokens,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: delta.costUsd },
+				cost: {
+					input: delta.inputCostUsd,
+					output: delta.outputCostUsd,
+					cacheRead: delta.cacheReadCostUsd,
+					cacheWrite: delta.cacheWriteCostUsd,
+					total: delta.costUsd,
+				},
 			});
 			return this.recordUsage !== undefined;
 		} catch (error) {

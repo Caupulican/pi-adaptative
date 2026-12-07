@@ -144,6 +144,10 @@ export interface NestedCallOutcome extends NestedOutputEvidence {
 	text: string;
 	/** The bare reason of a refusal or a thrown failure. */
 	reason?: string;
+	/** True when an inner tool requested immediate turn termination (e.g. `self_compact` handoff). */
+	readonly terminate?: boolean;
+	/** Handoff disposition requested by an inner tool alongside `terminate`. */
+	readonly handoff?: "resume_after_idle";
 }
 
 /** A sub-call that is admitted and waiting to run, or one already settled. */
@@ -406,7 +410,11 @@ export async function startNestedCall(
 						return refusedNestedOutcome(denial.message, denial.correction);
 					}
 					thrown = outcomeFromThrown(error, signal);
-					result = { content: [{ type: "text", text: thrown.text }], details: undefined, isError: true };
+					result = {
+						content: [{ type: "text", text: thrown.text }],
+						details: readAgentToolExecutionError(error)?.details,
+						isError: true,
+					};
 				}
 				const originalBlocks = result.content.map((block) =>
 					block.type === "text" ? block.text : { data: block.data, mimeType: block.mimeType },
@@ -447,6 +455,9 @@ export async function startNestedCall(
 					bodySucceeded,
 					text: `${contentText(content)}${hookNote}`,
 					...(finishedImages.length > 0 ? { images: finishedImages } : {}),
+					...(!isError && result.terminate === true && result.handoff === "resume_after_idle"
+						? { terminate: true as const, handoff: "resume_after_idle" as const }
+						: {}),
 					...evidence,
 				};
 			} catch (error) {

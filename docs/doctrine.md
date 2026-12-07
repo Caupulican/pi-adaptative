@@ -1277,7 +1277,7 @@ Enforced by: prose only
 
 **Memory and skill admission preserve ownership.** Bounded OKF discovery visits the selected
 project first without crossing symlink boundaries. External memory edits remain protected by
-revision checks. A skill batch validates its entire requested set before one commit; an accepted
+revision checks. A skill batch validates its admissible subset atomically before one commit, returning loaded skills alongside any failed names; an accepted
 batch cannot evict a member of that same batch.
 Enforced by: prose only
 

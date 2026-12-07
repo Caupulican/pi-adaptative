@@ -2,7 +2,7 @@ import { currentStorageRecord } from "../../kernel/session/worker-storage-identi
 import {
 	attemptUsageIncrease,
 	EMPTY_ATTEMPT_USAGE,
-	providerUsageFromAttemptUsage,
+	hasBillableAttemptUsageIncrease,
 	validateAttemptUsageSnapshot,
 } from "../orchestration/attempt-usage.ts";
 import {
@@ -21,7 +21,6 @@ import {
 import { archiveIsCommitted, readRetentionArchives, retentionArchiveDir } from "../orchestration/retention-archive.ts";
 import { retentionArchiveIdsField } from "../orchestration/retention-event.ts";
 import { type WorkerReceiptOrigin, workerReceiptOriginFromValue } from "../orchestration/worker-receipt-origin.ts";
-import { hasReportableUsage } from "../spawned-usage.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 
 export interface HistoricalWorkerReceipt {
@@ -301,7 +300,7 @@ function applyAccountingEvent(
 	const increase = attemptUsageIncrease(accounting.total, previous?.total ?? EMPTY_ATTEMPT_USAGE);
 	attempt.accounting = accounting;
 	attempt.usage = accounting.total;
-	if (hasReportableUsage(providerUsageFromAttemptUsage(increase)))
+	if (hasBillableAttemptUsageIncrease(increase))
 		attempt.usageReceipts.set(event.eventId, {
 			receiptId: event.eventId,
 			kind: previous ? "increase" : "baseline",

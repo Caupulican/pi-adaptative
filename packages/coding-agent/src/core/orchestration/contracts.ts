@@ -543,6 +543,10 @@ export interface AttemptUsageSnapshot {
 	/** Provider-authoritative total; detail categories are not assumed to be additive. */
 	totalTokens: number;
 	costUsd: number;
+	inputCostUsd?: number;
+	outputCostUsd?: number;
+	cacheReadCostUsd?: number;
+	cacheWriteCostUsd?: number;
 	activeWallClockMs: number;
 }
 

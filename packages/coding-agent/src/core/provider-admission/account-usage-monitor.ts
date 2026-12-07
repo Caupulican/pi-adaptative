@@ -39,10 +39,11 @@ import {
 	xaiUsageSnapshot,
 } from "./usage-overview.ts";
 
-export const ACCOUNT_USAGE_TIMEOUT_MS = 10_000;
+export const ACCOUNT_USAGE_TIMEOUT_MS = 15_000;
 export const ACCOUNT_USAGE_FRESH_MS = 60_000;
 export const ACCOUNT_USAGE_CONCURRENCY = 4;
 export const ACCOUNT_USAGE_MIN_INTERVAL_MS = 30_000;
+export const ACCOUNT_USAGE_MAX_BACKOFF_MS = 15 * 60_000;
 
 export class AccountCredentialsUnavailableError extends Error {
 	constructor() {
@@ -243,7 +244,7 @@ export function describeAccountFailure(error: unknown): string {
 
 interface CachedUsage {
 	snapshot?: AccountUsageSnapshot;
-	failure?: { at: number; error: string };
+	failure?: { at: number; error: string; consecutiveFailures: number };
 }
 
 export interface AccountUsageMonitorOptions {
@@ -350,12 +351,14 @@ export class AccountUsageMonitor {
 		registry: UsageOverviewRegistry,
 		options: { force?: boolean; onlyAccountKey?: string; currentAccountKey(provider: string): string },
 	): Promise<void> {
-		const keys = new Set(accounts.map((account) => account.accountKey));
-		const now = this.now();
-		for (const [key, deadline] of this.notBefore) {
-			if (!keys.has(key) && deadline <= now && !this.inflight.has(key)) {
-				this.notBefore.delete(key);
-				this.cache.delete(key);
+		if (options.onlyAccountKey === undefined) {
+			const keys = new Set(accounts.map((account) => account.accountKey));
+			const now = this.now();
+			for (const [key, deadline] of this.notBefore) {
+				if (!keys.has(key) && deadline <= now && !this.inflight.has(key)) {
+					this.notBefore.delete(key);
+					this.cache.delete(key);
+				}
 			}
 		}
 		const pending: Promise<void>[] = [];
@@ -414,20 +417,21 @@ export class AccountUsageMonitor {
 				this.notBefore.set(key, Math.max(this.notBefore.get(key) ?? 0, this.now() + retryAfter));
 			}
 			if (currentAccountKey(request.account.provider) !== key) return;
+			const existingFailure = this.cache.get(key)?.failure;
+			const consecutiveFailures = (existingFailure?.consecutiveFailures ?? 0) + 1;
+			const backoffMs = Math.min(this.minIntervalMs * 2 ** (consecutiveFailures - 1), ACCOUNT_USAGE_MAX_BACKOFF_MS);
+			this.notBefore.set(key, Math.max(this.notBefore.get(key) ?? 0, this.now() + backoffMs));
 			const failure = describeAccountFailure(error);
-			harnessLog.log(
-				this.cache.get(key)?.failure ? "debug" : "warn",
-				"provider",
-				"an account usage fetch failed",
-				() => ({
-					provider: request.account.provider,
-					reason: failure,
-					retryAfterMs: retryAfter,
-				}),
-			);
+			harnessLog.log(existingFailure ? "debug" : "warn", "provider", "an account usage fetch failed", () => ({
+				provider: request.account.provider,
+				reason: failure,
+				consecutiveFailures,
+				backoffMs,
+				retryAfterMs: retryAfter,
+			}));
 			this.cache.set(key, {
 				...(previous ? { snapshot: previous } : {}),
-				failure: { at: this.now(), error: failure },
+				failure: { at: this.now(), error: failure, consecutiveFailures },
 			});
 		}
 	}

@@ -10,9 +10,9 @@ import type { Api, Model } from "@caupulican/pi-ai";
 import { DEFAULT_OWNER_QUOTA_MAX_USED_PERCENT } from "../channels/channel-policy.ts";
 import type { InterfaceText } from "../language/interface-text.ts";
 import { isMeteredSpend } from "../orchestration/risk-budget.ts";
-import type { TimerSource } from "../util/timer-port.ts";
+import { SYSTEM_TIMER_PORT, type TimerSource } from "../util/timer-port.ts";
 import { effectiveAccountKey } from "./account-key.ts";
-import { AccountUsageMonitor } from "./account-usage-monitor.ts";
+import { AccountUsageMonitor, getSharedAccountUsageMonitor } from "./account-usage-monitor.ts";
 import type { ModelExhaustion } from "./gate.ts";
 import {
 	type AccountUsageSnapshot,
@@ -200,13 +200,17 @@ export class SubscriptionAllowanceReader implements SubscriptionAllowancePort {
 		const registry = this.deps.getRegistry();
 		if (!model || isMeteredSpend(model, registry))
 			return { kind: "unknown", cause: "notSubscription", subscription: false };
-		const account = this.accountFor(model);
+		const accounts = listAuthenticatedAccounts(registry);
+		const account = accounts.find((candidate) => candidate.provider === model.provider);
 		if (!account) return { kind: "unknown", cause: "notSignedIn", subscription: true };
 		const state = this.deps.monitor.state(account, registry);
 		if (state.kind === "unsupported") return { kind: "unknown", cause: "unsupported", subscription: true };
 		const snapshot = latestUsageSnapshot(state);
 		void this.deps.monitor
-			.refresh([account], registry, { currentAccountKey: this.deps.currentAccountKey })
+			.refresh(accounts, registry, {
+				onlyAccountKey: account.accountKey,
+				currentAccountKey: this.deps.currentAccountKey,
+			})
 			.then(() => {
 				const next = latestUsageSnapshot(this.deps.monitor.state(account, registry));
 				if (next?.observedAt === snapshot?.observedAt) return;
@@ -236,7 +240,7 @@ export function createSubscriptionAllowanceReader(
 	const now = deps.now ?? (() => Date.now());
 	return new SubscriptionAllowanceReader({
 		...deps,
-		monitor: new AccountUsageMonitor({ now }),
+		monitor: deps.now ? new AccountUsageMonitor({ now }) : getSharedAccountUsageMonitor(deps.getRegistry()),
 		currentAccountKey: (provider) => {
 			const registry = deps.getRegistry();
 			return effectiveAccountKey(registry.authStorage, provider, registry);
@@ -254,12 +258,11 @@ export function openSubscriptionAllowance(
 	},
 	getModel: SubscriptionAllowanceReaderDeps["getModel"],
 ): SubscriptionAllowancePort {
-	return (
-		config.subscriptionAllowance ??
-		createSubscriptionAllowanceReader({
-			getRegistry: () => config.modelRegistry,
-			getModel,
-			now: () => config.timers.port("provider-admission").now(),
-		})
-	);
+	if (config.subscriptionAllowance) return config.subscriptionAllowance;
+	const clock = config.timers.port("provider-admission");
+	return createSubscriptionAllowanceReader({
+		getRegistry: () => config.modelRegistry,
+		getModel,
+		...(clock === SYSTEM_TIMER_PORT ? {} : { now: () => clock.now() }),
+	});
 }

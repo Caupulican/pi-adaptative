@@ -191,8 +191,17 @@ export function parseContinuousChatTreeNode(value: unknown): ContinuousChatTreeN
 	return node;
 }
 
-export function renderContinuousChatViewLine(node: ContinuousChatTreeNode): string {
-	return `${continuousChatNodeLabel(node)}|${node.text.replace(/^(echo: \d+ bytes(?: \(clipped from \d+ characters\))?, auto-summary: zoom for )the exact result\./gm, "$1the retained record.").replaceAll(/\r?\n/g, " ")}`;
+export function renderContinuousChatViewLine(node: ContinuousChatTreeNode, canZoom = true): string {
+	const normalized = canZoom
+		? node.text.replace(
+				/^(echo: \d+ bytes(?: \(clipped from \d+ characters\))?), auto-summary: zoom for (?:the exact result|the retained record)\./gm,
+				"$1, auto-summary: zoom for the retained record.",
+			)
+		: node.text.replace(
+				/^(echo: \d+ bytes(?: \(clipped from \d+ characters\))?), auto-summary: zoom for (?:the exact result|the retained record)\./gm,
+				"$1, auto-summary (retained record).",
+			);
+	return `${continuousChatNodeLabel(node)}|${normalized.replaceAll(/\r?\n/g, " ")}`;
 }
 
 /** Why a coordinate has no line of its own: a message is not summarized yet, or a run of summaries is not merged yet. */
@@ -200,8 +209,14 @@ export const CONTINUOUS_CHAT_NOT_SUMMARIZED = "not summarized yet";
 export const CONTINUOUS_CHAT_NOT_MERGED = "not merged yet";
 
 /** The line of a coordinate that has no node: the messages it covers, and how to open them (zoom). */
-export function renderContinuousChatPendingLine(coordinate: ContinuousChatNodeCoordinate, reason: string): string {
-	return `${continuousChatNodeLabel(coordinate)}|(${reason}: zoom it)`;
+export function renderContinuousChatPendingLine(
+	coordinate: ContinuousChatNodeCoordinate,
+	reason: string,
+	canZoom = true,
+): string {
+	return canZoom
+		? `${continuousChatNodeLabel(coordinate)}|(${reason}: zoom it)`
+		: `${continuousChatNodeLabel(coordinate)}|(${reason})`;
 }
 
 /** Bounded LRU cache for tree nodes and negative lookups of unbuilt node coordinates. */

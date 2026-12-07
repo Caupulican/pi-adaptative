@@ -94,6 +94,8 @@ export interface GoalLoopControllerDeps {
 	endedOnEmptyReply?(): boolean;
 	/** Route consecutive empty continuation replies through the session's runaway-recovery guard. */
 	onEmptyContinuationRunaway?(info: AgentRunawayStopInfo): void;
+	/** Yield goal continuation while a self-compaction handoff is active. */
+	hasActiveSelfCompaction?(): boolean;
 }
 
 export class GoalLoopController {
@@ -106,7 +108,7 @@ export class GoalLoopController {
 	async continueGoalOnce(options: GoalContinuationOnceOptions): Promise<GoalContinuationOnceResult> {
 		const snapshot = this.deps.getGoalRuntimeSnapshot({ maxStallTurns: options.maxStallTurns });
 
-		if (snapshot.continuation.action !== "continue") {
+		if (snapshot.continuation.action !== "continue" || this.deps.hasActiveSelfCompaction?.()) {
 			await this.deps.notifyContinuationEvaluated?.(snapshot);
 			return { submitted: false, snapshot };
 		}
@@ -153,6 +155,9 @@ export class GoalLoopController {
 		}
 
 		while (!hasExplicitTurnLimit || turnsSubmitted < options.maxTurns) {
+			if (this.deps.hasActiveSelfCompaction?.()) {
+				return { turnsSubmitted, stopReason: "continuation_not_allowed", finalSnapshot: snapshot() };
+			}
 			const beforeSnapshot = snapshot();
 			if (beforeSnapshot.continuation.action !== "continue") {
 				return { turnsSubmitted, stopReason: nonContinueStopReason(beforeSnapshot), finalSnapshot: beforeSnapshot };

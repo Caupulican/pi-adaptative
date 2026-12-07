@@ -20,6 +20,10 @@ const CLOUD_CONNECT_PROFILE_MIN_SAMPLES = 3;
 const CLOUD_CONNECT_FLOOR_MS = 30_000;
 const CLOUD_CONNECT_EXPECTED_MULTIPLIER = 6;
 export const DEFAULT_ADAPTIVE_STREAM_IDLE_CEILING_MS = 30 * 60 * 1000;
+export const MIN_PREFILL_DURATION_MS = 10;
+export const MIN_DECODE_DURATION_MS = 100;
+export const MIN_DECODE_TOKENS = 8;
+export const MAX_DECODE_TOKENS_PER_SECOND = 5_000;
 
 export interface ModelPerfStall {
 	elapsedMs: number;
@@ -140,6 +144,10 @@ export function updateModelPerfProfile(
 	if (prefillRate === undefined && decodeRate === undefined && loadMs === undefined) return current;
 
 	const previousSamples = current?.samples ?? 0;
+	const validPreviousDecode =
+		current?.decodeTokensPerSecond !== undefined && current.decodeTokensPerSecond <= MAX_DECODE_TOKENS_PER_SECOND
+			? current.decodeTokensPerSecond
+			: undefined;
 	return {
 		...(prefillRate !== undefined && {
 			prefillTokensPerSecond: updateEwma(current?.prefillTokensPerSecond, prefillRate, previousSamples),
@@ -148,10 +156,10 @@ export function updateModelPerfProfile(
 			? { prefillTokensPerSecond: current.prefillTokensPerSecond }
 			: {}),
 		...(decodeRate !== undefined && {
-			decodeTokensPerSecond: updateEwma(current?.decodeTokensPerSecond, decodeRate, previousSamples),
+			decodeTokensPerSecond: updateEwma(validPreviousDecode, decodeRate, previousSamples),
 		}),
-		...(decodeRate === undefined && current?.decodeTokensPerSecond !== undefined
-			? { decodeTokensPerSecond: current.decodeTokensPerSecond }
+		...(decodeRate === undefined && validPreviousDecode !== undefined
+			? { decodeTokensPerSecond: validPreviousDecode }
 			: {}),
 		...(loadMs !== undefined && { loadMs: updateEwma(current?.loadMs, loadMs, previousSamples) }),
 		...(loadMs === undefined && current?.loadMs !== undefined ? { loadMs: current.loadMs } : {}),
@@ -409,11 +417,19 @@ function prefillRateFromSample(sample: ModelPerfSample): number | undefined {
 	const durationMs = isPositiveFiniteNumber(sample.headersToFirstTokenMs)
 		? sample.headersToFirstTokenMs
 		: sample.requestToFirstTokenMs;
+	if (!isPositiveFiniteNumber(durationMs) || durationMs < MIN_PREFILL_DURATION_MS) return undefined;
 	return tokensPerSecond(sample.promptTokens, durationMs);
 }
 
 function decodeRateFromSample(sample: ModelPerfSample): number | undefined {
-	return tokensPerSecond(sample.completionTokens, sample.firstTokenToDoneMs);
+	if (!isPositiveFiniteNumber(sample.completionTokens) || sample.completionTokens < MIN_DECODE_TOKENS) {
+		return undefined;
+	}
+	if (!isPositiveFiniteNumber(sample.firstTokenToDoneMs) || sample.firstTokenToDoneMs < MIN_DECODE_DURATION_MS) {
+		return undefined;
+	}
+	const rate = tokensPerSecond(sample.completionTokens, sample.firstTokenToDoneMs);
+	return rate !== undefined && rate <= MAX_DECODE_TOKENS_PER_SECOND ? rate : undefined;
 }
 
 function tokensPerSecond(tokens: number | undefined, durationMs: number | undefined): number | undefined {

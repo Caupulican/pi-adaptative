@@ -111,9 +111,21 @@ export type SkillLoadResult =
 			message: string;
 	  };
 
+export type SkillLoadFailure = Exclude<SkillLoadResult, { ok: true }> & {
+	suggestions?: string[];
+};
+
+export interface SkillBatchFailure extends SkillLoadFailure {
+	name: string;
+}
+
 export type SkillBatchLoadResult =
-	| { ok: true; results: Array<Extract<SkillLoadResult, { ok: true }>> }
-	| Exclude<SkillLoadResult, { ok: true }>;
+	| {
+			ok: true;
+			results: Array<Extract<SkillLoadResult, { ok: true }>>;
+			failed?: SkillBatchFailure[];
+	  }
+	| (SkillLoadFailure & { failed?: SkillBatchFailure[] });
 
 export type SkillReadResult =
 	| { ok: true; name: string; description: string; body: string }
@@ -183,6 +195,42 @@ function aggregateBodyBytes(slots: ReadonlyMap<string, SkillSlotState>): number 
 	let total = 0;
 	for (const slot of slots.values()) total += slot.bodyBytes;
 	return total;
+}
+
+function skillNameTokens(name: string): string[] {
+	return name
+		.toLowerCase()
+		.split(/[^a-z0-9]+/)
+		.filter(Boolean);
+}
+
+function closeSkillNameSuggestions(queryName: string, eligibleNames: readonly string[]): string[] {
+	const queryLower = queryName.trim().toLowerCase();
+	if (!queryLower) return [];
+	const queryTokens = skillNameTokens(queryLower);
+	const scored: Array<{ name: string; score: number }> = [];
+	const seen = new Set<string>();
+	for (const candidateName of eligibleNames) {
+		if (seen.has(candidateName)) continue;
+		seen.add(candidateName);
+		const candidateLower = candidateName.toLowerCase();
+		let score = 0;
+		if (candidateLower === queryLower) score += 1000;
+		else if (candidateLower.includes(queryLower) || queryLower.includes(candidateLower)) score += 100;
+		const candidateTokens = skillNameTokens(candidateLower);
+		for (const qt of queryTokens) {
+			if (candidateTokens.includes(qt)) score += 20;
+			else if (candidateTokens.some((ct) => ct.includes(qt) || qt.includes(ct))) score += 10;
+		}
+		if (score > 0) scored.push({ name: candidateName, score });
+	}
+	scored.sort(
+		(a, b) =>
+			b.score - a.score ||
+			Math.abs(a.name.length - queryName.length) - Math.abs(b.name.length - queryName.length) ||
+			a.name.localeCompare(b.name),
+	);
+	return scored.slice(0, 3).map((item) => item.name);
 }
 
 function skillReadFailure(): SkillReadFailure {
@@ -459,7 +507,7 @@ export class SkillVaultController {
 		this.syncExclusions();
 		const inventory = this.getFullSkills?.() ?? this.getSkills();
 		const skill = inventory.find((s) => s.name === name.trim());
-		if (!skill) return this.notFound(name);
+		if (!skill) return this.notFound(name, "user", false);
 		return inspectSkillFile(skill.filePath, skill.name);
 	}
 
@@ -552,12 +600,22 @@ export class SkillVaultController {
 		return sessionId === this.cachedSessionId ? this.getSkills().find(eligible) : undefined;
 	}
 
-	private notFound(name: string): { ok: false; reason: "not_found"; message: string } {
+	private notFound(
+		name: string,
+		requester: SkillVaultRequester = "model",
+		worker = false,
+	): { ok: false; reason: "not_found"; message: string; suggestions?: string[] } {
 		const rescanned = this.refreshSkills ? " after re-scanning the skill roots" : "";
+		const eligibleNames = this.getSkills()
+			.filter((skill) => this.isEligible(skill, requester, worker) && isValidSkillName(skill.name))
+			.map((skill) => skill.name);
+		const suggestions = closeSkillNameSuggestions(name, eligibleNames);
+		const didYouMean = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
 		return {
 			ok: false,
 			reason: "not_found",
-			message: `No eligible skill named ${JSON.stringify(name)}${rescanned}.`,
+			message: `No eligible skill named ${JSON.stringify(name)}${rescanned}.${didYouMean} Use \`skill\` with \`action: "search"\` to discover available skills.`,
+			...(suggestions.length > 0 ? { suggestions } : {}),
 		};
 	}
 
@@ -585,7 +643,7 @@ export class SkillVaultController {
 			return this.exclusionError(name);
 		}
 		const skill = this.findEligible(name, requester, worker);
-		if (!skill) return this.notFound(name);
+		if (!skill) return this.notFound(name, requester, worker);
 		const bodyResult = this.readSkillBody(skill, this.resolveMaxBodyBytes(), "read");
 		if (!bodyResult.ok) return bodyResult;
 		return { ok: true, name: skill.name, description: skill.description, body: bodyResult.body };
@@ -601,10 +659,11 @@ export class SkillVaultController {
 
 	load(name: string, requester: SkillVaultRequester, pin = false): SkillLoadResult {
 		const result = this.loadMany([name], requester, pin);
-		return result.ok ? result.results[0]! : result;
+		if (result.ok) return result.results[0]!;
+		return { ok: false, reason: result.reason, message: result.message };
 	}
 
-	/** Admit the complete requested set before replacing any live slot. Single loads use this path too. */
+	/** Admit the admissible requested subset atomically before replacing any live slot. Single loads use this path too. */
 	loadMany(rawNames: readonly string[], requester: SkillVaultRequester, pin = false): SkillBatchLoadResult {
 		const now = this.now();
 		this.syncExclusions();
@@ -612,11 +671,6 @@ export class SkillVaultController {
 		this.reconcile(now);
 		const names = new Set(rawNames.map((name) => name.trim()).filter(Boolean));
 		if (names.size === 0) return { ok: false, reason: "not_found", message: "skill load requires an exact name" };
-		for (const name of names) {
-			if (this.isExcluded(name)) {
-				return this.exclusionError(name);
-			}
-		}
 		if (names.size > MAX_LOADED_SKILLS) {
 			return {
 				ok: false,
@@ -626,6 +680,7 @@ export class SkillVaultController {
 		}
 		const maxBodyBytes = this.resolveMaxBodyBytes();
 		const prepared = new Map<string, SkillSlotState>();
+		const failed: SkillBatchFailure[] = [];
 		let refreshed = false;
 		const refresh = () => {
 			if (refreshed) return;
@@ -633,15 +688,25 @@ export class SkillVaultController {
 			this.refreshSkills?.();
 		};
 		for (const name of names) {
+			if (this.isExcluded(name)) {
+				failed.push({ name, ...this.exclusionError(name) });
+				continue;
+			}
 			const skill = this.findEligible(name, requester, false, refresh);
-			if (!skill) return this.notFound(name);
+			if (!skill) {
+				failed.push({ name, ...this.notFound(name, requester, false) });
+				continue;
+			}
 			const resident = this.slots.get(name);
 			if (resident?.skill.filePath === skill.filePath && resident.skill.baseDir === skill.baseDir) {
 				prepared.set(name, { ...resident, skill, requester });
 				continue;
 			}
 			const bodyResult = this.readSkillBody(skill, maxBodyBytes, "load");
-			if (!bodyResult.ok) return bodyResult;
+			if (!bodyResult.ok) {
+				failed.push({ name, ...bodyResult });
+				continue;
+			}
 			const { body, bodyBytes, file } = bodyResult;
 			prepared.set(name, {
 				state: "loaded_pending",
@@ -657,6 +722,16 @@ export class SkillVaultController {
 				fileModifiedAtMs: file.mtimeMs,
 				fileChangedAtMs: file.ctimeMs,
 			});
+		}
+		if (prepared.size === 0) {
+			const first = failed[0]!;
+			return {
+				ok: false,
+				reason: first.reason,
+				message:
+					failed.length === 1 ? first.message : failed.map((item) => `${item.name}: ${item.message}`).join(" "),
+				...(failed.length > 0 ? { failed } : {}),
+			};
 		}
 		const admissionLimit = Math.min(maxBodyBytes, this.resolveMaxBodyBytes());
 		if (aggregateBodyBytes(prepared) > admissionLimit) {
@@ -689,9 +764,10 @@ export class SkillVaultController {
 		}
 		const next = new Map(this.slots);
 		for (const [name, slot] of prepared) next.set(name, slot);
+		const preparedNames = new Set(prepared.keys());
 		const evicted: string[] = [];
 		while (next.size > MAX_LOADED_SKILLS || aggregateBodyBytes(next) > admissionLimit) {
-			const victim = evictionVictimName(next, names);
+			const victim = evictionVictimName(next, preparedNames);
 			if (!victim) break;
 			next.delete(victim);
 			evicted.push(victim);
@@ -731,6 +807,7 @@ export class SkillVaultController {
 				...(pinCapReached.has(slot.skill.name) ? { pinCapReached: true as const } : {}),
 				...(index === prepared.size - 1 && evicted.length > 0 ? { evicted } : {}),
 			})),
+			...(failed.length > 0 ? { failed } : {}),
 		};
 	}
 

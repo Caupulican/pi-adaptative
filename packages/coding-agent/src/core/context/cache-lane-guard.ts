@@ -32,13 +32,16 @@ import {
 	idleHolder,
 	messageCachePolicy,
 } from "./cache-observation-recorder.ts";
+import { type CacheResponsePolicy, cacheExpiryBounds } from "./cache-survival.ts";
 
 const MAX_TRACKED_WORKER_CONVERSATIONS = 128;
+const MAX_SANCTIONED_BREAK_REQUESTS = 64;
+const UNEXPECTED_CACHE_MISS_MIN_TOKENS = 4096;
 
-function rememberWorkerValue<T>(map: Map<string, T>, conversation: string, value: T): void {
-	map.delete(conversation);
-	map.set(conversation, value);
-	if (map.size > MAX_TRACKED_WORKER_CONVERSATIONS) map.delete(map.keys().next().value!);
+function rememberBoundedValue<T>(map: Map<string, T>, key: string, value: T, maxSize: number): void {
+	map.delete(key);
+	map.set(key, value);
+	if (map.size > maxSize) map.delete(map.keys().next().value!);
 }
 
 /** The messages a reply's request carried since the previous reply (see `idleHolder`). */
@@ -71,6 +74,7 @@ export class CacheLaneGuard {
 	private readonly observations: CacheObservationRecorder;
 	private readonly workerEarlyVerdicts = new Map<string, string>();
 	private readonly workerEnvelopeTokens = new Map<string, number>();
+	private readonly sanctionedBreakKindByRequestId = new Map<string, string>();
 
 	constructor(deps: CacheLaneGuardDeps) {
 		this.deps = deps;
@@ -99,6 +103,12 @@ export class CacheLaneGuard {
 			const snapshotLane = snapshot ? cacheLaneKey(snapshot.api, snapshot.provider, snapshot.modelId) : undefined;
 			const matched = snapshotLane === lane ? snapshot : undefined;
 			const requestOpenedAt = matched ? request.openedAt : undefined;
+			const sanctionedKind =
+				matched?.requestId !== undefined ? this.sanctionedBreakKindByRequestId.get(matched.requestId) : undefined;
+			const divergenceKind =
+				matched?.prefixIntact === false
+					? (sanctionedKind ?? matched.firstDivergentKind)
+					: matched?.firstDivergentKind;
 			const row = this.observations.observe({
 				sessionId,
 				lane,
@@ -107,11 +117,50 @@ export class CacheLaneGuard {
 				cachePolicy: messageCachePolicy(message),
 				...(requestOpenedAt !== undefined ? { requestOpenedAt } : {}),
 				...(matched?.prefixIntact !== undefined ? { prefixIntact: matched.prefixIntact } : {}),
-				...(matched?.firstDivergentKind ? { divergenceKind: matched.firstDivergentKind } : {}),
+				...(divergenceKind ? { divergenceKind } : {}),
 				lineage: request.lineage,
 				holder: "holder" in request ? request.holder : idleHolder(sincePreviousReply(request.history, message)),
 			});
 			if (row) {
+				const policy = row.measuredCachePolicy;
+				if (
+					policy !== undefined &&
+					row.prefixIntact === "true" &&
+					row.cacheReadTokens === 0 &&
+					row.retained === 0 &&
+					row.promptTokens >= UNEXPECTED_CACHE_MISS_MIN_TOKENS &&
+					row.gapMs !== undefined &&
+					requestOpenedAt !== undefined
+				) {
+					const previous: CacheResponsePolicy = {
+						observedAt: requestOpenedAt - row.gapMs,
+						cachePolicy: policy,
+					};
+					let retentionBasis: "fixed_policy" | "measured_survival" | undefined;
+					if (policy.kind === "fixed") {
+						const warmUntilMs = cacheExpiryBounds(previous)?.warmUntilMs;
+						if (warmUntilMs !== undefined && row.gapMs < warmUntilMs) {
+							retentionBasis = "fixed_policy";
+						}
+					} else if (policy.kind === "automatic") {
+						const expected = this.knowledge.retainedAfter(lane, row.gapMs, requestOpenedAt, previous);
+						if (expected !== undefined && expected.retained - expected.standardError >= 0.5) {
+							retentionBasis = "measured_survival";
+						}
+					}
+					if (retentionBasis !== undefined) {
+						harnessLog.warn("context", "unexpected cache miss on an intact prefix", () => ({
+							sessionId,
+							requestId: matched?.requestId ?? null,
+							lane,
+							promptTokens: row.promptTokens,
+							gapMs: row.gapMs,
+							retentionBasis,
+							lineage: row.lineage ?? null,
+							holder: row.holder ?? null,
+						}));
+					}
+				}
 				const recorded = { ...row, sessionId, cwd: this.deps.getCwd() };
 				this.deps.getDecisionLedger()?.recordCacheObservation(recorded);
 				this.knowledge.noteObservation(recorded);
@@ -159,6 +208,14 @@ export class CacheLaneGuard {
 			...(snapshot.reasoning !== undefined ? { reasoning: snapshot.reasoning } : {}),
 		});
 		if (verdict.classification === "append" || verdict.classification === "first") return;
+		if (verdict.classification === "sanctioned" && snapshot.requestId) {
+			rememberBoundedValue(
+				this.sanctionedBreakKindByRequestId,
+				snapshot.requestId,
+				verdict.kind,
+				MAX_SANCTIONED_BREAK_REQUESTS,
+			);
+		}
 		if (verdict.classification === "unsanctioned") {
 			const { kind, index } = verdict;
 			harnessLog.warn("context", "an unsanctioned cache break: the request prefix changed", () => ({
@@ -238,7 +295,7 @@ export class CacheLaneGuard {
 		}
 		const key = !verdict.proceed && verdict.reason === "insufficient_evidence" ? verdict.detail : verdict.reason;
 		if (verdict.proceed || this.workerEarlyVerdicts.get(conversation) !== key) {
-			rememberWorkerValue(this.workerEarlyVerdicts, conversation, key);
+			rememberBoundedValue(this.workerEarlyVerdicts, conversation, key, MAX_TRACKED_WORKER_CONVERSATIONS);
 			this.recordDecision(
 				compactionVerdictDecision("early_compaction", verdict, now, {
 					conversation,
@@ -260,7 +317,12 @@ export class CacheLaneGuard {
 		const conversation = `${this.deps.getSessionId()}/worker:${agentId}`;
 		this.guardSurface(snapshot, conversation);
 		if (prefixTokens === undefined || !Number.isFinite(prefixTokens) || prefixTokens <= 0) return;
-		rememberWorkerValue(this.workerEnvelopeTokens, conversation, Math.round(prefixTokens));
+		rememberBoundedValue(
+			this.workerEnvelopeTokens,
+			conversation,
+			Math.round(prefixTokens),
+			MAX_TRACKED_WORKER_CONVERSATIONS,
+		);
 		try {
 			this.deps.getDecisionLedger()?.recordWorkerPrefix({
 				sessionId: conversation,

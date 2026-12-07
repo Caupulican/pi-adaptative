@@ -17,6 +17,8 @@ export interface HistoricalAccountingProjection {
 	readonly source: AccountingSourceRevision;
 	readonly createdAt: string;
 	readonly groups: readonly AccountingEvidenceGroup[];
+	readonly workerSources?: readonly AccountingSourceRevision[];
+	readonly missingTranscripts?: readonly string[];
 }
 
 /** Original receipt IDs remain present as ancestry anchors in this read-only projection. */

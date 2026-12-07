@@ -316,13 +316,15 @@ function composeHeadTailResult(
 	tail: string[],
 	omittedLines: number,
 	omittedBytes: number,
+	lastLinePartial = false,
 ): TruncationResult | undefined {
-	if (omittedLines <= 0 || head.length === 0 || tail.length === 0) return undefined;
+	if ((omittedLines <= 0 && !lastLinePartial) || head.length === 0 || tail.length === 0) return undefined;
 	const truncatedBy = measurement.totalBytes > measurement.maxBytes ? "bytes" : "lines";
 	return completedTruncationResult(
 		measurement,
 		[...head, formatMiddleOmissionMarker(omittedLines, omittedBytes), ...tail],
 		truncatedBy,
+		lastLinePartial,
 	);
 }
 
@@ -384,9 +386,20 @@ export function truncateMiddle(content: string, options: TruncationOptions = {})
 		tailCursor = nl;
 	}
 	tail.reverse();
+	let lastLinePartial = false;
+	if (tail.length === 0 && end >= headCursor && budgets.tailByteBudget > 0) {
+		const nl = end > headCursor ? content.lastIndexOf("\n", end - 1) : -1;
+		const lastLineStart = nl >= headCursor ? nl + 1 : headCursor;
+		const slicedTail = truncateStringToBytesFromEnd(content.slice(lastLineStart, end), budgets.tailByteBudget);
+		if (slicedTail.length > 0) {
+			tail.push(slicedTail);
+			tailBytes = Buffer.byteLength(slicedTail, "utf-8");
+			lastLinePartial = true;
+		}
+	}
 
 	const omittedLines = measurement.totalLines - head.length - tail.length;
-	if (omittedLines <= 0) {
+	if (omittedLines <= 0 && !lastLinePartial) {
 		return truncateHead(content, options);
 	}
 
@@ -396,7 +409,10 @@ export function truncateMiddle(content: string, options: TruncationOptions = {})
 		0,
 		measurement.totalBytes - headBytes - tailBytes - trailingNewlineBytes - separatorBytes,
 	);
-	return composeHeadTailResult(measurement, head, tail, omittedLines, omittedBytes) ?? truncateHead(content, options);
+	return (
+		composeHeadTailResult(measurement, head, tail, omittedLines, omittedBytes, lastLinePartial) ??
+		truncateHead(content, options)
+	);
 }
 
 /**
@@ -456,13 +472,21 @@ export function truncateKnownHeadTail(
 		budgets.tailLineBudget,
 		budgets.tailByteBudget,
 	);
+	let lastLinePartial = false;
+	if (tail.length === 0 && tailLines.length > 0 && budgets.tailByteBudget > 0) {
+		const slicedTail = truncateStringToBytesFromEnd(tailLines.at(-1)!, budgets.tailByteBudget);
+		if (slicedTail.length > 0) {
+			tail.push(slicedTail);
+			lastLinePartial = true;
+		}
+	}
 	const omittedLines = Math.max(0, totals.totalLines - head.length - tail.length);
 	const omittedBytes = Math.max(
 		0,
 		totals.totalBytes - Buffer.byteLength(head.join("\n"), "utf-8") - Buffer.byteLength(tail.join("\n"), "utf-8"),
 	);
 	return (
-		composeHeadTailResult(measurement, head, tail, omittedLines, omittedBytes) ??
+		composeHeadTailResult(measurement, head, tail, omittedLines, omittedBytes, lastLinePartial) ??
 		truncateHead([...headLines, ...tailLines].join("\n"), options)
 	);
 }

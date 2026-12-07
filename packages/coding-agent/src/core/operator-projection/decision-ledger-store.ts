@@ -494,17 +494,14 @@ export class DecisionLedgerStore {
 	 */
 	private attributeSession(sessionId: string): void {
 		if (this.attributedSessions.has(sessionId)) return;
+		const isWorker = sessionId.startsWith("worker:") || sessionId.includes("/worker:");
+		const role = isWorker ? "worker" : this.attribution.role;
+		const parentPid = isWorker ? (this.attribution.parentPid ?? process.pid) : (this.attribution.parentPid ?? null);
 		this.database
 			.prepare(
 				"INSERT OR IGNORE INTO session_attribution (session_id, role, lane_key, parent_pid, first_seen_at) VALUES (?, ?, ?, ?, ?)",
 			)
-			.run(
-				sessionId,
-				this.attribution.role,
-				this.attribution.laneKey ?? null,
-				this.attribution.parentPid ?? null,
-				Date.now(),
-			);
+			.run(sessionId, role, this.attribution.laneKey ?? null, parentPid, Date.now());
 		this.attributedSessions.add(sessionId);
 	}
 

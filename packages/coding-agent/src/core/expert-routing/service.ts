@@ -70,10 +70,8 @@ export class ExpertSelectionService {
 		this.outcomeStore = outcomeStore;
 	}
 
-	/**
-	 * Selects the optimal materialized expert(s) for a given WorkerCapabilityRequest.
-	 */
-	async select(
+	/** Computes the primary/team expert selection plan without reserving capacity leases. */
+	async plan(
 		request: WorkerCapabilityRequest,
 		options?: {
 			mode?: ExpertSelectionMode;
@@ -119,22 +117,48 @@ export class ExpertSelectionService {
 		const plan = await this.chooseWithSystemOne(request, scored, ranked, options);
 		await this.validateSelection(request, plan, options?.signal);
 
-		// 6. Capacity reservation
-		const leases = await this.capacity.reserve(plan.bindings, request);
-		try {
-			await this.validateSelection(request, plan, options?.signal);
-		} catch (error) {
-			this.capacity.release(leases);
-			throw error;
-		}
-
-		// 7. Selection trace building
+		// 6. Selection trace building
 		const trace = buildSelectionTrace(request, candidates, rejected, scored, plan, this.ranking.version);
 
 		return {
 			...plan,
 			trace,
 		};
+	}
+
+	/** Reserves capacity leases for a planned selection and revalidates live eligibility. */
+	async reserve(
+		request: WorkerCapabilityRequest,
+		selection: ExpertSelectionResult,
+		signal?: AbortSignal,
+	): Promise<ExpertSelectionResult> {
+		const leases = await this.capacity.reserve(selection.bindings, request);
+		try {
+			await this.validateSelection(request, selection, signal);
+		} catch (error) {
+			this.capacity.release(leases);
+			throw error;
+		}
+		return selection;
+	}
+
+	/**
+	 * Selects the optimal materialized expert(s) for a given WorkerCapabilityRequest.
+	 */
+	async select(
+		request: WorkerCapabilityRequest,
+		options?: {
+			mode?: ExpertSelectionMode;
+			signal?: AbortSignal;
+			requestText?: string;
+			/** A category System One already judged for this request; it is not asked again. */
+			category?: Extract<CategoryOutcome, { kind: "chosen" }>;
+			/** A host-report snapshot already used by the caller while selecting this route. */
+			fitness?: FitnessReportLookup;
+		},
+	): Promise<ExpertSelectionResult> {
+		const planned = await this.plan(request, options);
+		return this.reserve(request, planned, options?.signal);
 	}
 
 	/** Recheck live eligibility after judgment and reservation; a stale binding is never published. */

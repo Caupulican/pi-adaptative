@@ -70,7 +70,7 @@ export async function capturePeerReviewContext(
 		semanticEnabled,
 		candidateId: fingerprint ? fingerprint.digest : `snapshot:${peerReviewDigest([cwd, outcomeEvidence])}`,
 		candidateKind: fingerprint ? "repository" : "snapshot",
-		sourceRevision: fingerprint?.head ?? "unresolved",
+		...(fingerprint?.head ? { sourceRevision: fingerprint.head } : {}),
 	};
 	return {
 		scope,

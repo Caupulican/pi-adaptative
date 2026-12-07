@@ -5,6 +5,8 @@ export interface ShellExpansion {
 	readonly kind: "command" | "process" | "arithmetic" | "parameter";
 	/** What is inside the delimiters. */
 	readonly body: string;
+	/** True when the expansion appeared inside double quotes (suppresses single-quote & process-sub rules). */
+	readonly quoted?: true;
 }
 
 /** A PowerShell script block, subexpression, parenthesized pipeline, array or hashtable written inside a word. */
@@ -23,8 +25,10 @@ export interface ShellToken {
 	groups?: ShellGroup[];
 	/** The word starts with a quoted string: a string literal, never a command name to PowerShell. */
 	literal?: boolean;
-	/** With `compound`: the word holds a quote or an escape, so the shell never reads it as a reserved word. */
+	/** On POSIX: the word holds a quote or an escape, so the shell never reads it as a reserved word. */
 	quoted?: boolean;
+	/** With `compound` on POSIX: the word contains `$'...'` or `$"..."`. */
+	dollarQuoted?: true;
 }
 
 interface TokenizeOptions {
@@ -69,7 +73,14 @@ const WORD_END_RE = /[\s|&;<>()]/u;
  * The index of the delimiter that closes a construct whose body starts at `start`, or -1 when it never closes.
  * Quotes and escapes inside are honoured, so a `)` inside a string does not close it.
  */
-function closingIndex(input: string, start: number, open: string, close: string, dialect: ShellCommandDialect): number {
+function closingIndex(
+	input: string,
+	start: number,
+	open: string,
+	close: string,
+	dialect: ShellCommandDialect,
+	allowComments = false,
+): number {
 	let depth = 1;
 	let quote: "'" | '"' | undefined;
 	const escapeChar = dialect === "powershell" ? "`" : "\\";
@@ -82,6 +93,12 @@ function closingIndex(input: string, start: number, open: string, close: string,
 		if (quote) {
 			if (char === quote) quote = undefined;
 			continue;
+		}
+		if (allowComments && dialect === "posix" && char === "#") {
+			if (index === start || /[\s;&|<>()]/u.test(input[index - 1]!)) {
+				while (index + 1 < input.length && input[index + 1] !== "\n") index++;
+				continue;
+			}
 		}
 		if (char === "'" || char === '"') quote = char;
 		else if (char === open && open !== close) depth++;
@@ -106,6 +123,14 @@ interface WordConstruct {
 	readonly group?: ShellGroup;
 }
 
+function nextPosixCharIndex(input: string, start: number, dialect: ShellCommandDialect): number {
+	let index = start;
+	if (dialect === "posix") {
+		while (input[index] === "\\" && input[index + 1] === "\n") index += 2;
+	}
+	return index;
+}
+
 /**
  * The expansion or group that starts at `index`: undefined when none does, null when it never closes. POSIX: `$(`,
  * `$((`, `${`, `$[` and backticks (also inside double quotes), `<(` and `>(` outside them. PowerShell: `$(` (also inside
@@ -118,35 +143,30 @@ function wordConstructAt(
 	quoted: boolean,
 ): WordConstruct | null | undefined {
 	const char = input[index];
-	const next = input[index + 1];
+	const second = nextPosixCharIndex(input, index + 1, dialect);
+	const next = input[second];
 	const closed = (
 		end: number,
 		bodyStart: number,
 		make: (body: string) => Pick<WordConstruct, "expansion" | "group">,
 	): WordConstruct | null => (end < 0 ? null : { end, ...make(input.slice(bodyStart, end)) });
 	if (dialect === "posix") {
-		if (char === "`")
-			return closed(closingBacktick(input, index + 1), index + 1, (body) => ({
-				expansion: { kind: "command", body },
-			}));
+		const exp = (kind: ShellExpansion["kind"]) => (body: string) => ({
+			expansion: { kind, body, ...(quoted ? { quoted: true as const } : {}) },
+		});
+		const span = (s: number, o: string, c: string, k: ShellExpansion["kind"], comments = false) =>
+			closed(closingIndex(input, s, o, c, dialect, comments), s, exp(k));
+		if (char === "`") return closed(closingBacktick(input, index + 1), index + 1, exp("command"));
 		if (char === "$" && next === "(") {
-			const kind = input[index + 2] === "(" ? "arithmetic" : "command";
-			return closed(closingIndex(input, index + 2, "(", ")", dialect), index + 2, (body) => ({
-				expansion: { kind, body },
-			}));
+			const kind = input[nextPosixCharIndex(input, second + 1, dialect)] === "(" ? "arithmetic" : "command";
+			return span(second + 1, "(", ")", kind, kind === "command");
 		}
-		if (char === "$" && next === "{")
-			return closed(closingIndex(input, index + 2, "{", "}", dialect), index + 2, (body) => ({
-				expansion: { kind: "parameter", body },
-			}));
-		if (char === "$" && next === "[")
-			return closed(closingIndex(input, index + 2, "[", "]", dialect), index + 2, (body) => ({
-				expansion: { kind: "arithmetic", body },
-			}));
-		if (!quoted && (char === "<" || char === ">") && next === "(")
-			return closed(closingIndex(input, index + 2, "(", ")", dialect), index + 2, (body) => ({
-				expansion: { kind: "process", body },
-			}));
+		if (char === "$" && next === "{") {
+			if (/^[ \t\n|]/u.test(input[nextPosixCharIndex(input, second + 1, dialect)] ?? "")) return null;
+			return span(second + 1, "{", "}", "parameter");
+		}
+		if (char === "$" && next === "[") return span(second + 1, "[", "]", "arithmetic");
+		if (!quoted && (char === "<" || char === ">") && next === "(") return span(second + 1, "(", ")", "process", true);
 		return undefined;
 	}
 	if (char === "$" && next === "(")
@@ -181,6 +201,7 @@ export function redirectTakesTarget(value: string): boolean {
 }
 
 function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null {
+	if (input.includes("\0")) return null;
 	const posix = options.dialect === "posix";
 	const tokens: ShellToken[] = [];
 	let current = "";
@@ -191,6 +212,8 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 	let groups: ShellGroup[] = [];
 	let literal = false;
 	let quotedWord = false;
+	let unquotedDollar = false;
+	let dollarQuotedWord = false;
 	const compound = posix && options.compound === true;
 	const pushArgument = () => {
 		if (argumentStarted || current.length > 0) {
@@ -198,7 +221,8 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 			if (expansions.length > 0) token.expansions = expansions;
 			if (groups.length > 0) token.groups = groups;
 			if (literal) token.literal = true;
-			if (compound && quotedWord) token.quoted = true;
+			if (posix && quotedWord) token.quoted = true;
+			if (compound && dollarQuotedWord) token.dollarQuoted = true;
 			tokens.push(token);
 		}
 		current = "";
@@ -207,6 +231,8 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 		groups = [];
 		literal = false;
 		quotedWord = false;
+		unquotedDollar = false;
+		dollarQuotedWord = false;
 	};
 	/** Copies the construct at `index` into the word: the new index, `index` itself when none starts there, -1 when it never closes. */
 	const takeConstruct = (index: number): number => {
@@ -259,6 +285,7 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 			}
 			escaped = true;
 			quotedWord = true;
+			unquotedDollar = false;
 			continue;
 		}
 		if (quote) {
@@ -278,6 +305,8 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 			continue;
 		}
 		if (char === "'" || char === '"') {
+			if (posix && unquotedDollar) dollarQuotedWord = true;
+			unquotedDollar = false;
 			if (current === "" && !argumentStarted) literal = true;
 			argumentStarted = true;
 			quotedWord = true;
@@ -286,6 +315,7 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 		}
 		// An unquoted `#` that starts a word comments out the rest of the line; the line break still ends the command.
 		if (char === "#" && current === "" && !argumentStarted) {
+			unquotedDollar = false;
 			while (index + 1 < input.length && input[index + 1] !== "\n" && input[index + 1] !== "\r") index++;
 			continue;
 		}
@@ -298,44 +328,52 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 		const constructEnd = takeConstruct(index);
 		if (constructEnd < 0) return null;
 		if (constructEnd !== index) {
+			unquotedDollar = false;
 			index = constructEnd;
 			continue;
 		}
 
+		const after = (p: number) => nextPosixCharIndex(input, p, posix && quote !== "'" ? "posix" : "powershell");
 		if (compound && (char === "(" || char === ")")) {
 			pushArgument();
-			const doubled = char === "(" && next === "(";
+			const n1 = after(index + 1);
+			const doubled = char === "(" && input[n1] === "(";
 			tokens.push({ kind: "operator", value: doubled ? "((" : char });
-			if (doubled) index++;
+			if (doubled) index = n1;
 			continue;
 		}
-		if (compound && char === ";" && (next === ";" || next === "&")) {
-			pushArgument();
-			const value = next === ";" && input[index + 2] === "&" ? ";;&" : `;${next}`;
-			tokens.push({ kind: "operator", value });
-			index += value.length - 1;
-			continue;
+		if (compound && char === ";") {
+			const n1 = after(index + 1);
+			if (input[n1] === ";" || input[n1] === "&") {
+				pushArgument();
+				const n2 = after(n1 + 1);
+				const doubled = input[n1] === ";" && input[n2] === "&";
+				tokens.push({ kind: "operator", value: doubled ? ";;&" : `;${input[n1]}` });
+				index = doubled ? n2 : n1;
+				continue;
+			}
 		}
-		if (options.operators && posix && char === "&" && next === ">") {
-			pushArgument();
-			const append = input[index + 2] === ">";
-			tokens.push({ kind: "redirect", value: append ? "&>>" : "&>" });
-			index += append ? 2 : 1;
-			continue;
+		if (options.operators && posix && char === "&") {
+			const n1 = after(index + 1);
+			if (input[n1] === ">") {
+				pushArgument();
+				const n2 = after(n1 + 1);
+				const append = input[n2] === ">";
+				tokens.push({ kind: "redirect", value: append ? "&>>" : "&>" });
+				index = append ? n2 : n1;
+				continue;
+			}
 		}
 		if (options.operators && (char === "|" || char === "&" || char === ";" || char === "\n" || char === "\r")) {
 			pushArgument();
-			if (char === "|" && input[index + 1] === "&") {
+			const n1 = after(index + 1);
+			if (char === "|" && input[n1] === "&") {
 				tokens.push({ kind: "pipe", value: "|&" });
-				index++;
-			} else if ((char === "|" || char === "&") && input[index + 1] === char) {
+				index = n1;
+			} else if ((char === "|" || char === "&") && input[n1] === char) {
 				tokens.push({ kind: "operator", value: `${char}${char}` });
-				index++;
-			} else if (char === "|") {
-				tokens.push({ kind: "pipe", value: char });
-			} else {
-				tokens.push({ kind: "operator", value: char });
-			}
+				index = n1;
+			} else tokens.push({ kind: char === "|" ? "pipe" : "operator", value: char });
 			continue;
 		}
 
@@ -346,30 +384,32 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 				current = "";
 				expansions = [];
 				groups = [];
-			} else {
-				pushArgument();
-			}
+			} else pushArgument();
 			let value = `${fileDescriptor}${char}`;
-			if (input[index + 1] === char) {
+			const nextPos = after(index + 1);
+			const pairChar = char === "<" ? ">" : "|";
+			if (input[nextPos] === char) {
 				value += char;
-				index++;
-				// `<<<` here-string, `<<-` tab-stripping here-document.
-				if (posix && char === "<" && (input[index + 1] === "<" || input[index + 1] === "-"))
-					value += input[++index];
-			} else if (char === "<" && input[index + 1] === ">") {
-				value += input[++index];
-			} else if (char === ">" && input[index + 1] === "|") {
-				value += input[++index];
+				index = nextPos;
+				const afterDouble = posix && char === "<" ? after(index + 1) : -1;
+				if (afterDouble >= 0 && (input[afterDouble] === "<" || input[afterDouble] === "-")) {
+					value += input[afterDouble]!;
+					index = afterDouble;
+				}
+			} else if (input[nextPos] === pairChar) {
+				value += pairChar;
+				index = nextPos;
 			}
-			if (input[index + 1] === "&" && !value.startsWith("<<")) {
+			const afterRedirect = after(index + 1);
+			if (input[afterRedirect] === "&" && !/^\d*<</u.test(value)) {
 				value += "&";
-				index++;
-				// `>&2` duplicates a descriptor only when the digits (or `-`) are the whole word; `>&2file` writes the file `2file`.
-				const descriptor = /^(?:\d+|-)/u.exec(input.slice(index + 1))?.[0];
-				const after = descriptor === undefined ? undefined : input[index + 1 + descriptor.length];
-				if (descriptor !== undefined && (after === undefined || WORD_END_RE.test(after))) {
+				index = afterRedirect;
+				const dupStart = after(index + 1);
+				const descriptor = /^(?:\d+|-)/u.exec(input.slice(dupStart))?.[0];
+				const afterDup = descriptor === undefined ? undefined : input[dupStart + descriptor.length];
+				if (descriptor !== undefined && (afterDup === undefined || WORD_END_RE.test(afterDup))) {
 					value += descriptor;
-					index += descriptor.length;
+					index = dupStart + descriptor.length - 1;
 				}
 			}
 			tokens.push({ kind: "redirect", value });
@@ -381,6 +421,7 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 			continue;
 		}
 		current += char;
+		unquotedDollar = posix && char === "$";
 	}
 
 	if (quote || escaped) return null;
@@ -516,19 +557,17 @@ export interface ParseShellCommandSequenceOptions {
 	redirects?: "reject" | "drop";
 }
 
-export function parseShellCommandSequence(
-	command: string,
-	options?: ParseShellCommandSequenceOptions,
-): ShellCommandSequence | undefined {
-	const tokens = tokenizeShellCommand(command);
-	if (!tokens) return undefined;
+function splitShellTokenSegments(
+	tokens: readonly ShellToken[],
+	options?: { rejectRedirects?: boolean; collectConnectors?: boolean },
+): { invocations: string[][]; connectors: string[] } | undefined {
 	const invocations: string[][] = [];
 	const connectors: string[] = [];
 	let invocation: string[] = [];
 	let dropNextTarget = false;
 	for (const token of tokens) {
 		if (token.kind === "redirect") {
-			if (options?.redirects !== "drop") return undefined;
+			if (options?.rejectRedirects) return undefined;
 			// `2>&1` names its target inline; `>`, `>>`, `2>`, `<`, `>&file` take the next word as the target.
 			dropNextTarget = redirectTakesTarget(token.value);
 			continue;
@@ -542,14 +581,40 @@ export function parseShellCommandSequence(
 			invocation.push(token.value);
 			continue;
 		}
-		if (invocation.length === 0) return undefined;
+		if (invocation.length === 0) {
+			if (options?.collectConnectors) return undefined;
+			continue;
+		}
 		invocations.push(invocation);
-		connectors.push(token.value);
+		if (options?.collectConnectors) connectors.push(token.value);
 		invocation = [];
 	}
-	if (invocation.length === 0) return undefined;
-	invocations.push(invocation);
+	if (invocation.length === 0) {
+		if (options?.collectConnectors) return undefined;
+	} else {
+		invocations.push(invocation);
+	}
 	return { invocations, connectors };
+}
+
+/**
+ * Collect the word vectors of every non-empty command segment in `tokens`, dropping redirect
+ * operators and any single target word immediately following a target-taking redirect.
+ */
+export function collectShellCommandWords(tokens: readonly ShellToken[]): string[][] {
+	return splitShellTokenSegments(tokens)?.invocations ?? [];
+}
+
+export function parseShellCommandSequence(
+	command: string,
+	options?: ParseShellCommandSequenceOptions,
+): ShellCommandSequence | undefined {
+	const tokens = tokenizeShellCommand(command);
+	if (!tokens) return undefined;
+	return splitShellTokenSegments(tokens, {
+		rejectRedirects: options?.redirects !== "drop",
+		collectConnectors: true,
+	});
 }
 
 /** `cd <one path>`: the only stage a filtered run replays into the session before the command. */
@@ -613,7 +678,10 @@ const LIST_SEPARATORS = new Set([";", "&", "&&", "||", "\n", "\r", "|", "|&"]);
  * in place of the program a later command names), an arithmetic command or `for ((...))`, `select`, a here-document
  * (its text is not part of the structure), a construct left open, or nesting deeper than `MAX_COMPOUND_DEPTH`.
  */
-export function parseShellCompound(tokens: readonly ShellToken[]): ShellCompoundNode[] | string {
+export function parseShellCompound(
+	tokens: readonly ShellToken[],
+	options?: { readonly allowHereDocuments?: boolean },
+): ShellCompoundNode[] | string {
 	let index = 0;
 	const reserved = (token: ShellToken | undefined): string | undefined =>
 		token?.kind === "arg" && !token.quoted ? token.value : undefined;
@@ -624,7 +692,8 @@ export function parseShellCompound(tokens: readonly ShellToken[]): ShellCompound
 	};
 	const redirection = (redirections: ShellRedirection[]): string | undefined => {
 		const token = tokens[index]!;
-		if (/^<<-?$/u.test(token.value)) return "it uses a here-document, whose text the gate does not judge";
+		if (!options?.allowHereDocuments && /^\d*<<-?$/u.test(token.value))
+			return "it uses a here-document, whose text the gate does not judge";
 		index++;
 		if (!redirectTakesTarget(token.value)) {
 			redirections.push({ operator: token.value });
@@ -829,4 +898,303 @@ export function parseShellCompound(tokens: readonly ShellToken[]): ShellCompound
 		}
 	};
 	return list(new Set(), 0);
+}
+
+const WRAPPER_OPTION_SPECS =
+	"builtin:|caffeinate:-t -w|chrt:|command:|doas:-u -C|exec:-a|nohup:|setsid:|taskset:|unbuffer:|" +
+	"ionice:-c --class -n --classdata -p --pid -P --pgid -u --uid|nice:-n --adjustment|" +
+	"stdbuf:-i -o -e --input --output --error|strace:-e -o -p -s -u -E -P -I -b -a -X|" +
+	"time:-f --format -o --output|timeout:-s --signal -k --kill-after|" +
+	"sudo:-u --user -g --group -C --close-from -D --chdir -R --chroot " +
+	"-T --command-timeout -U --other-user -h --host -p --prompt -r --role -t --type";
+/** Wrappers that run the rest of their arguments, with the options of theirs that take a value. */
+export const RUNNING_WRAPPER_VALUE_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map(
+	WRAPPER_OPTION_SPECS.split("|").map((entry) => {
+		const [name, flags] = entry.split(":");
+		return [name!, new Set(flags ? flags.split(" ") : [])];
+	}),
+);
+
+/** Wrappers whose first operand is a setting, not the program (`timeout 5 cmd`, `chrt 10 cmd`, `taskset 0x3 cmd`). */
+export const WRAPPERS_WITH_SETTING_OPERAND = new Set(["chrt", "taskset", "timeout"]);
+
+/** Index of the first word after options; `values` take the next word unless the value is attached. */
+export function afterWrapperOptions(args: readonly string[], start: number, values: ReadonlySet<string>): number {
+	let index = start;
+	while (index < args.length) {
+		const arg = args[index]!;
+		if (arg === "--") return index + 1;
+		if (!arg.startsWith("-") || arg === "-") return index;
+		index += values.has(arg) ? 2 : 1;
+	}
+	return index;
+}
+
+export interface StrippedPosixHereDocuments {
+	readonly text: string;
+	readonly unclosed: boolean;
+	readonly unquotedWithCommandSubstitution: boolean;
+	readonly unresolvedReason?: string;
+}
+
+function hasTrailingUnescapedBackslash(line: string): boolean {
+	let count = 0;
+	for (let i = line.length - 1; i >= 0 && line[i] === "\\"; i--) count++;
+	return count % 2 === 1;
+}
+
+/**
+ * Per POSIX 2.7.4, an unquoted here-document body undergoes backslash-newline line folding before
+ * expansion; escaped `\\`, `\$`, and `` \` `` must stay literal so odd/even backslash runs work accurately.
+ */
+function expandableHereDocHasCommandSubstitution(bodyLines: readonly string[]): boolean {
+	const raw = bodyLines.join("\n");
+	let folded = "";
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i]!;
+		const next = raw[i + 1];
+		if (ch === "\\" && next === "\n") i++;
+		else if (ch === "\\" && next !== undefined && "\\$`".includes(next)) {
+			folded += ch + next;
+			i++;
+		} else folded += ch;
+	}
+	for (let i = 0; i < folded.length; i++) {
+		const ch = folded[i]!;
+		const next = folded[i + 1];
+		if (ch === "\\" && next !== undefined && "\\$`".includes(next)) i++;
+		else if (ch === "`" || (ch === "$" && (next === "(" || (next === "{" && /^[ \t\n|]/u.test(folded[i + 2] ?? "")))))
+			return true;
+	}
+	return false;
+}
+
+const MAX_HEREDOC_RESCAN_CHARS = 16_384;
+interface PendingHereDoc {
+	delimiter: string;
+	tabs: boolean;
+	quoted: boolean;
+	bodyLines: string[];
+	logicalLine: string;
+	pendingPhysical: string[];
+}
+
+/**
+ * Strip POSIX here-document body lines using `tokenizeShellCommand` per complete statement so `<<` inside
+ * quotes, escapes, comments, here-strings (`<<<`), and arithmetic `((1 << 2))` never registers a here-document,
+ * while tracking unclosed bodies and command substitutions inside unquoted here-documents.
+ */
+export function stripPosixHereDocumentBodies(command: string): StrippedPosixHereDocuments {
+	const plain = (text = command, unresolvedReason?: string): StrippedPosixHereDocuments => ({
+		text,
+		unclosed: false,
+		unquotedWithCommandSubstitution: false,
+		...(unresolvedReason ? { unresolvedReason } : {}),
+	});
+	if (command.includes("\0")) return plain(command, "POSIX shell command contains NUL bytes.");
+	if (!command.includes("<<") && !command.includes("\\\n")) return plain();
+	if (/[^\S \t\n]/u.test(command) && (command.includes("<<") || command.includes("<")))
+		return plain(command, "POSIX shell command contains non-standard whitespace alongside a here-document marker.");
+	const wholeTokens = tokenizeShellCommand(command, "posix", { compound: true });
+	if (wholeTokens && !wholeTokens.some((token) => token.kind === "redirect" && /^\d*<<-?$/u.test(token.value)))
+		return plain();
+	if (command.includes("\\\n"))
+		return plain(
+			command,
+			"POSIX shell command contains backslash-newline continuations alongside a here-document marker.",
+		);
+	const kept: string[] = [];
+	const pending: PendingHereDoc[] = [];
+	let statementLines: string[] = [];
+	let rescanChars = 0;
+	let unquotedWithCommandSubstitution = false;
+
+	for (const line of command.split("\n")) {
+		if (pending.length > 0 && statementLines.length === 0) {
+			const open = pending[0]!;
+			if (open.quoted) {
+				const candidate = open.tabs ? line.replace(/^\t+/u, "") : line;
+				if (candidate === open.delimiter) pending.shift();
+				else open.bodyLines.push(line);
+				continue;
+			}
+			if (hasTrailingUnescapedBackslash(line)) {
+				open.logicalLine += line.slice(0, -1);
+				open.pendingPhysical.push(line);
+				continue;
+			}
+			const fullLogical = open.logicalLine + line;
+			open.logicalLine = "";
+			const candidate = open.tabs ? fullLogical.replace(/^\t+/u, "") : fullLogical;
+			if (candidate === open.delimiter) {
+				if (expandableHereDocHasCommandSubstitution(open.bodyLines)) unquotedWithCommandSubstitution = true;
+				pending.shift();
+			} else {
+				open.bodyLines.push(...open.pendingPhysical, line);
+				open.pendingPhysical = [];
+			}
+			continue;
+		}
+		kept.push(line);
+		statementLines.push(line);
+		const statementText = statementLines.join("\n");
+		if (statementLines.length > 1) {
+			rescanChars += statementText.length;
+			if (rescanChars > MAX_HEREDOC_RESCAN_CHARS)
+				return plain(command, "Shell command exceeded the here-document prepass scan budget.");
+		}
+		const lineTokens = tokenizeShellCommand(statementText, "posix", { compound: true });
+		if (lineTokens === null) continue;
+		statementLines = [];
+		if (lineTokens.some((token) => token.kind === "operator" && token.value === "((")) continue;
+		for (let j = 0; j < lineTokens.length; j++) {
+			const token = lineTokens[j]!;
+			if (token.kind !== "redirect" || !/^\d*<<-?$/u.test(token.value)) continue;
+			const target = lineTokens[j + 1];
+			if (
+				target?.kind !== "arg" ||
+				target.value.length === 0 ||
+				Boolean(target.expansions?.length) ||
+				target.dollarQuoted
+			)
+				return plain(command, "Here-document delimiter uses unsupported or dynamic shell quoting.");
+			if (target.value.includes("\\") || /(?:^|[ \t;&|()])(?:[A-Za-z]:\\|\\\\)/u.test(statementText))
+				return plain(command, "Here-document opener contains backslash syntax with ambiguous Bash quoting.");
+			pending.push({
+				delimiter: target.value,
+				tabs: token.value.endsWith("-"),
+				quoted: target.quoted === true,
+				bodyLines: [],
+				logicalLine: "",
+				pendingPhysical: [],
+			});
+			j++;
+		}
+	}
+
+	return { text: kept.join("\n"), unclosed: pending.length > 0, unquotedWithCommandSubstitution };
+}
+
+/** The line without the text of its here-documents (`<<EOF` ... `EOF`); the operator and delimiter stay. */
+export function withoutHereDocumentText(command: string): string {
+	return stripPosixHereDocumentBodies(command).text;
+}
+
+export interface NestedExpansionScripts {
+	readonly scripts: readonly string[];
+	readonly unresolved: readonly string[];
+}
+
+function scanBodyForSubstitutions(
+	body: string,
+	depth: number,
+	inDouble: boolean,
+	allowProcessSubst: boolean,
+	out: { scripts: string[]; unresolved: string[] },
+): void {
+	let quote: "'" | '"' | undefined;
+	for (let i = 0; i < body.length; i++) {
+		const ch = body[i]!;
+		if (quote === "'") {
+			if (ch === "'") quote = undefined;
+			continue;
+		}
+		if (ch === "\\") {
+			i++;
+			continue;
+		}
+		if (ch === "'" && !inDouble && quote !== '"') {
+			quote = quote === "'" ? undefined : "'";
+			continue;
+		}
+		if (ch === '"') {
+			quote = quote === '"' ? undefined : quote ? quote : '"';
+			continue;
+		}
+		const isProcessChar = ch === "<" || ch === ">";
+		const allowProcessHere = allowProcessSubst && quote !== '"';
+		if (ch !== "`" && ch !== "$" && (!isProcessChar || !allowProcessHere)) continue;
+		const quotedHere = isProcessChar && allowProcessHere ? false : inDouble || quote === '"';
+		const construct = wordConstructAt(body, i, "posix", quotedHere);
+		if (construct === null) {
+			out.unresolved.push("Shell expansion contains unterminated nested syntax.");
+			return;
+		}
+		if (construct?.expansion) {
+			const nested = extractNestedExpansionScripts([construct.expansion], depth + 1);
+			out.scripts.push(...nested.scripts);
+			out.unresolved.push(...nested.unresolved);
+			i = construct.end;
+		}
+	}
+}
+
+/** Extract nested executable shell scripts and unresolved expansion findings from POSIX word expansions. */
+export function extractNestedExpansionScripts(
+	expansions: readonly ShellExpansion[] | undefined,
+	depth = 0,
+): NestedExpansionScripts {
+	if (!expansions?.length) return { scripts: [], unresolved: [] };
+	if (depth > 8) return { scripts: [], unresolved: ["Shell expansion nesting exceeded inspection limit."] };
+	const out = { scripts: [] as string[], unresolved: [] as string[] };
+	for (const { kind, body, quoted } of expansions) {
+		if (kind === "command" || kind === "process") out.scripts.push(body);
+		else if (kind === "parameter" && /^(?:\\\n)*[ \t\n|]/u.test(body))
+			out.unresolved.push("Bash brace-command substitution cannot be inspected safely.");
+		else if (kind === "parameter" || kind === "arithmetic")
+			scanBodyForSubstitutions(body, depth, Boolean(quoted) || kind === "arithmetic", kind === "parameter", out);
+	}
+	return out;
+}
+
+/** The xargs options both readers know: flags, and options that take a value (`-I {}`, `-n 1`). */
+export const XARGS_FLAGS = new Set(
+	"-0 --null -r --no-run-if-empty -t --verbose -x --exit --show-limits -l -i --replace -e".split(" "),
+);
+const XARGS_VALUE_OPTION_NAMES =
+	"-a --arg-file -d --delimiter -E -e --eof -I -i --replace -L --max-lines -l -n --max-args -P --max-procs -s --max-chars";
+export const XARGS_VALUE_OPTIONS = new Set(XARGS_VALUE_OPTION_NAMES.split(" "));
+
+/** Skip known wrapper options and return the first wrapped operand index, or an error string on unknown/malformed options. */
+export function skipWrapperOptions(
+	args: readonly string[],
+	start: number,
+	flags: ReadonlySet<string>,
+	values: ReadonlySet<string>,
+	onValue?: (option: string, value: string) => string | undefined,
+): number | string {
+	let index = start;
+	const wrapper =
+		(args[0] ?? "")
+			.split(/[\\/]/u)
+			.pop()
+			?.toLowerCase()
+			.replace(/\.(?:exe|cmd|bat)$/u, "") ?? "";
+	while (index < args.length) {
+		const arg = args[index]!;
+		if (arg === "--") return index + 1;
+		if (!arg.startsWith("-") || arg === "-") return index;
+		if (flags.has(arg)) {
+			index++;
+			continue;
+		}
+		const long = /^(--[^=]+)=(.*)$/su.exec(arg);
+		const option = long ? long[1]! : arg.startsWith("--") ? arg : arg.slice(0, 2);
+		if (!values.has(option)) return `${wrapper} ${arg} is not an option the gate judges`;
+		const value = long ? long[2] : !arg.startsWith("--") && arg.length > 2 ? arg.slice(2) : args[++index];
+		if (value === undefined) return `${wrapper} ${arg} names no value`;
+		const violation = onValue?.(option, value);
+		if (violation) return violation;
+		index++;
+	}
+	return index;
+}
+
+/** When `args[index]` is `env -S` / `--split-string`, returns the reassembled inner command line. */
+export function parseEnvSplitString(args: readonly string[], index: number): string | undefined {
+	const split = /^(?:-S|--split-string=?)(.*)$/su.exec(args[index] ?? "");
+	if (!split) return undefined;
+	const text = split[1] || args[index + 1] || "";
+	const tailIndex = split[1] ? index + 1 : index + 2;
+	return [text, ...args.slice(tailIndex)].join(" ").trim();
 }

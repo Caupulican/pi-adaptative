@@ -60,13 +60,16 @@ export function getContinuationTurnOutcome(
 		});
 	}
 	if (!lastAssistant) return { outcome: "interrupted" };
-	if (lastAssistant.stopReason === "error" && lastAssistant.errorMessage) {
-		// Only provider failures block the goal. Harness-owned stops have their own recovery paths.
+	if (lastAssistant.stopReason === "error") {
+		if (!lastAssistant.errorMessage) {
+			return { outcome: "errored", errorMessage: lastAssistant.errorMessage };
+		}
+		// Only provider failures (and unrecognized error stops) block the goal. Harness-owned stops have their own recovery paths.
 		const classified = classifyFailure({
 			message: lastAssistant.errorMessage,
 			provider,
 		});
-		if (isGoalProviderFailure(classified.reason)) {
+		if (isGoalProviderFailure(classified.reason) || classified.reason === "unknown") {
 			return { outcome: "errored", errorMessage: lastAssistant.errorMessage };
 		}
 	}

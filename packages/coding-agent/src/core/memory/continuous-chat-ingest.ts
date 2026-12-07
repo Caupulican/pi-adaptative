@@ -185,7 +185,6 @@ export function continuousChatEntryParts(entry: SessionEntry): ContinuousChatMes
 				? `[${report.name}] [transcript ${report.transcriptReference}] ${report.text}`
 				: `[${report.name}] ${report.text}`,
 			sourceKey: `work:${report.claimId}`,
-			date: new Date(report.timestamp).toISOString(),
 		},
 	];
 }
@@ -351,7 +350,6 @@ export class ContinuousChatIngestor {
 				text: `[Harness background delivery ${input.deliveryId}; not owner-authored evidence] ${input.text}`,
 				sourceKey: `parent:${source.sessionId}:${input.entryId}:0`,
 				sourceEntryId: input.entryId,
-				date: input.timestamp,
 			})),
 		];
 	}

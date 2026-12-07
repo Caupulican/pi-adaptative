@@ -465,6 +465,7 @@ function* searchCredentialRisk(
 			if (!isCredentialSafeGlob(target)) contentRoots.push(root);
 			continue;
 		}
+		if (policies.every((policy) => policy.lexicalOnly)) continue;
 		if (yield* anyDirectory("file", target, policies)) continue;
 		storageRoots.push(target);
 		contentRoots.push(target);
@@ -719,7 +720,7 @@ function* pythonInspectsCredentialPath(
 }
 
 /** Deny mode is the leaf-worker contract: the worker cannot decide this, so its parent does. */
-const DENY_MODE_ESCALATION =
+export const DENY_MODE_ESCALATION =
 	"If the task cannot proceed without it, finish with status blocked and name what you need in blockers; your parent decides.";
 
 const CREDENTIAL_BLOCK_REASONS = {
@@ -879,6 +880,7 @@ function credentialPolicyFor(
 	boundary?: CredentialExposureBoundary,
 	executionContext?: ExecutionContext,
 	pathAuthority?: ExecutionPathAuthority,
+	lexicalOnly = false,
 ): CredentialPathPolicy {
 	return createCredentialPathPolicy(
 		cwd,
@@ -886,6 +888,7 @@ function credentialPolicyFor(
 		executionContext,
 		boundary?.getPathProbe?.(executionContext),
 		pathAuthority,
+		lexicalOnly,
 	).forToolCall(toolName, args);
 }
 
@@ -896,12 +899,25 @@ export function credentialToolBlockReason(
 	boundary?: CredentialExposureBoundary,
 	executionContext?: ExecutionContext,
 	pathAuthority?: ExecutionPathAuthority,
+	lexicalOnly = false,
 ): string | undefined {
 	if (toolName === "secret_store" || !isRecord(args)) return undefined;
-	const paths = credentialPolicyFor(toolName, args, cwd, boundary, executionContext, pathAuthority);
+	const paths = credentialPolicyFor(toolName, args, cwd, boundary, executionContext, pathAuthority, lexicalOnly);
 	return runCredentialWalk(
 		toolCredentialAssessment(toolName, args, paths, boundary?.grepToolSkipsProtectedFiles === true, false),
 	).reason;
+}
+
+/** Synchronous 0-syscall lexical preflight for lane admission before edge/gateway gates. */
+export function credentialToolLexicalBlockReason(
+	toolName: string,
+	args: unknown,
+	cwd: string,
+	boundary?: CredentialExposureBoundary,
+	executionContext?: ExecutionContext,
+	pathAuthority?: ExecutionPathAuthority,
+): string | undefined {
+	return credentialToolBlockReason(toolName, args, cwd, boundary, executionContext, pathAuthority, true);
 }
 
 export async function assessCredentialExposureAsync(
@@ -949,25 +965,29 @@ export async function assessCredentialCall(
 	},
 ): Promise<CredentialCallExposure> {
 	const { executionContext, pathAuthority } = call;
-	const assessment = await assessCredentialExposureAsync(
-		toolName,
-		args,
-		cwd,
-		boundary,
-		executionContext,
-		pathAuthority,
-		call.signal,
-		call.harnessTool,
-	);
+	let cachedPaths: CredentialPathPolicy | undefined;
+	const getPaths = (): CredentialPathPolicy =>
+		(cachedPaths ??= credentialPolicyFor(toolName, args, cwd, boundary, executionContext, pathAuthority));
+	let assessment: CredentialExposureAssessment;
+	if (toolName === "secret_store" || !isRecord(args)) {
+		assessment = NO_EXPOSURE;
+	} else {
+		call.signal?.throwIfAborted();
+		assessment = await runCredentialWalkAsync(
+			toolCredentialAssessment(
+				toolName,
+				args,
+				getPaths(),
+				boundary?.grepToolSkipsProtectedFiles === true,
+				call.harnessTool,
+			),
+			call.signal,
+		);
+	}
 	return {
 		refusal: mode === "deny" ? assessment.reason : undefined,
 		kind: assessment.kind,
-		mock: createExposureMock(
-			assessment.kind,
-			() => credentialPolicyFor(toolName, args, cwd, boundary, executionContext, pathAuthority),
-			assessment.dialect,
-			assessment.numbered === true,
-		),
+		mock: createExposureMock(assessment.kind, getPaths, assessment.dialect, assessment.numbered === true),
 	};
 }
 
@@ -1082,6 +1102,7 @@ export function wrapToolWithCredentialExposureGuard<TParameters extends TSchema,
 	boundary?: CredentialExposureBoundary,
 	mode: CredentialExposureMode = "deny",
 	harnessTool = false,
+	beforeAuthorizedExecute?: (toolCallId: string, args: unknown, signal?: AbortSignal) => void,
 ): AgentTool<TParameters, TDetails> {
 	return wrapToolExecution(tool, (executor, executionContext, pathAuthority) => ({
 		...executor,
@@ -1104,7 +1125,6 @@ export function wrapToolWithCredentialExposureGuard<TParameters extends TSchema,
 				: undefined;
 			try {
 				signal?.throwIfAborted();
-				sensitiveValues = (await boundary?.getSensitiveValues?.()) ?? [];
 				const exposure = await assessCredentialCall(tool.name, params, cwd, boundary, mode, {
 					executionContext,
 					pathAuthority,
@@ -1119,6 +1139,8 @@ export function wrapToolWithCredentialExposureGuard<TParameters extends TSchema,
 						"tool_failure",
 					);
 				}
+				beforeAuthorizedExecute?.(toolCallId, params, signal);
+				sensitiveValues = (await boundary?.getSensitiveValues?.()) ?? [];
 				const exposureMock = exposure.mock;
 				fragment = exposureMock.fragment;
 				errorMock = errorMaskFor();

@@ -190,10 +190,10 @@ import {
 import { workerBatchHeadroom, workerFleetRoomInput } from "./worker-batch-preflight.ts";
 import { allocateWorkerBirth } from "./worker-birth-allocation.ts";
 import {
-	boundedWorkerClaimStrings,
+	applySettledInconclusiveToClaim,
+	isReadOnlySurveyClaim,
 	isVerificationPending,
 	MAX_WORKER_CLAIM_BLOCKER_CHARS,
-	MAX_WORKER_CLAIM_BLOCKERS,
 	normalizeWorkerClaimForHost,
 	validateWorkerClaim,
 	withoutVerificationPending,
@@ -310,6 +310,7 @@ import { assertQueuedWorkerContextRecoverable } from "./worker-queued-context-re
 import { recordWorkerReceiptAcceptance } from "./worker-receipt-acceptance.ts";
 import { WorkerRecoveryCoordinator, type WorkerRecoveryDispatchResult } from "./worker-recovery-coordinator.ts";
 import { hostVerifiedChecks, reportCapabilitiesOf, workerReportClaimText } from "./worker-report.ts";
+import { stripContinuousChatZoomDirectives } from "./worker-request-planner.ts";
 import { selectWorkerResourcePointers } from "./worker-resource-catalog.ts";
 import { materializeWorkerResourceBundle } from "./worker-resource-materializer.ts";
 import { type WorkerRunOutcome, workerRunTerminalFields } from "./worker-runner.ts";
@@ -2884,6 +2885,7 @@ export class WorkerDelegationController {
 	private workerBirth(
 		request: WorkerDelegationRequest,
 		mode: SanitizedContextForkMode,
+		canZoom = true,
 	): { view: boolean; messages: SanitizedContextForkMessage[] } {
 		const forked =
 			mode.kind === "none"
@@ -2892,10 +2894,24 @@ export class WorkerDelegationController {
 					? selectSanitizedContextFork(this.workerParentForkMessages(request.parentAgentId), mode)
 					: sharedRootWorkerFork(this.deps.getSessionManager(), mode);
 		const chat =
-			request.verificationOfTaskId || request.reviewOf ? undefined : this.deps.getContinuousChatBirthView?.();
-		return chat
-			? { view: true, messages: [{ role: "user", content: chat.view, timestamp: chat.timestamp }, ...forked] }
-			: { view: false, messages: forked };
+			mode.kind === "none" || request.verificationOfTaskId || request.reviewOf
+				? undefined
+				: this.deps.getContinuousChatBirthView?.();
+		if (!chat) return { view: false, messages: forked };
+		const view = canZoom ? chat.view : stripContinuousChatZoomDirectives(chat.view);
+		return { view: true, messages: [{ role: "user", content: view, timestamp: chat.timestamp }, ...forked] };
+	}
+
+	private matchesWorkerBirth(
+		birth: WorkerContextForkSnapshot,
+		forkRequest: string,
+		request: WorkerDelegationRequest,
+		forkMode: SanitizedContextForkMode,
+		executionPlan: WorkerExecutionPlan,
+	): boolean {
+		if (birth.declaration) return birth.declaration.forkMode === forkRequest;
+		const canZoom = executionPlan.readMemory && executionPlan.toolManifests.some((m) => m.toolName === "zoom");
+		return isDeepStrictEqual(birth.messages, this.workerBirth(request, forkMode, canZoom).messages);
 	}
 
 	private workerParentForkMessages(agentId: string): AgentMessage[] {
@@ -3207,7 +3223,10 @@ export class WorkerDelegationController {
 		}
 		const goal = this.goalForWorkerRequest(request);
 		const mode = this.workerContextForkMode(request, admission.executionContract);
-		const birth = request.modelTransfer ? { view: false, messages: [] } : this.workerBirth(request, mode);
+		const canZoom =
+			admission.executionPlan.readMemory &&
+			admission.executionPlan.toolManifests.some((manifest) => manifest.toolName === "zoom");
+		const birth = request.modelTransfer ? { view: false, messages: [] } : this.workerBirth(request, mode, canZoom);
 		const project = this.projectSelections.get(request);
 		const prepare = (birthContextForkReference: WorkerContextForkReference, laneId: string) => {
 			assertWorkerReceiptAdmission(request.receiptOrigin);
@@ -3797,9 +3816,7 @@ export class WorkerDelegationController {
 								// Preserve the unreadable-context refusal instead of allocating a duplicate.
 								return true;
 							}
-							if (birth.declaration) return birth.declaration.forkMode === forkRequest;
-							// A legacy birth declares nothing: only the full birth it was captured with can prove identity.
-							return isDeepStrictEqual(birth.messages, this.workerBirth(request, forkMode).messages);
+							return this.matchesWorkerBirth(birth, forkRequest, request, forkMode, admission.executionPlan);
 						},
 						namespaceKeyOf,
 						// A specialist that was started in its own worktree lane is matched by everything but its directory,
@@ -3892,9 +3909,7 @@ export class WorkerDelegationController {
 							orchestrationHome: this.deps.getOrchestrationHome(),
 							parentSessionId: reference.parentSessionId,
 						}).open({ logicalAgentId: reference.logicalAgentId, reference: birthReference });
-						if (birth.declaration) return birth.declaration.forkMode === forkRequest;
-						// A legacy birth declares nothing: only the full birth it was captured with can prove identity.
-						return isDeepStrictEqual(birth.messages, this.workerBirth(request, forkMode).messages);
+						return this.matchesWorkerBirth(birth, forkRequest, request, forkMode, admission.executionPlan);
 					},
 				});
 			} catch (error) {
@@ -5204,6 +5219,7 @@ export class WorkerDelegationController {
 					this.deps.getOrchestrationHome(),
 					this.deps.getSessionId(),
 					this.deps.getSessionManager().getSessionLineageIds(),
+					() => conversation.getAssistantTurnCount(),
 				),
 				// Workers review through the root's own System One access: its provider pin, keys and transport.
 				...sessionSystemOneReviewerDeps({
@@ -5901,13 +5917,6 @@ export class WorkerDelegationController {
 						});
 					}
 				}
-				// Stop the instant the run returns, before any post-run finalization (finalizeWorkerClaim,
-				// verifier dispatch, handoff persistence —~190 lines) can run: a tick landing in that
-				// window renews an attempt that has already reached a terminal status, throws, and would
-				// otherwise abort a lane whose work already succeeded. The `finally` below still calls
-				// stop() too (idempotent) to cover every other exit path (thrown errors, early returns).
-				leaseHeartbeat.stop();
-				leaseHeartbeat.assertHealthy();
 				const rawOutcome = executionResult.rawOutcome;
 				const reviewMessages =
 					recoveredTerminal?.messages ?? conversation.getRawTranscript().slice(transcriptStart);
@@ -5927,7 +5936,10 @@ export class WorkerDelegationController {
 					!workerSignal.aborted
 				) {
 					const retry = scheduleRetry("completion", rawOutcome);
-					if (retry) return retry;
+					if (retry) {
+						leaseHeartbeat.stop();
+						return retry;
+					}
 				}
 				const verificationRequired =
 					orchestrationProfile.requireIndependentVerification &&
@@ -5942,54 +5954,37 @@ export class WorkerDelegationController {
 					(rawOutcome.claim.report?.inconclusiveRequirements ?? []).map((entry) => entry.item),
 				);
 				const freeInconclusive = inconclusive.filter((item) => !requirementBound.has(item));
-				const ladder =
-					freeInconclusive.length > 0 && this.deps.settleInconclusive
-						? await this.deps
+				const taskScope = {
+					requirementIds: prepared.attempt?.dispatch.requirementIds,
+					acceptanceCriteria: durableTask.task.acceptanceCriterionIds,
+				};
+				const survey = isReadOnlySurveyClaim({ request: workerRequest, claim: rawOutcome.claim, ...taskScope });
+				const [laneFinding, ladder] = await Promise.all([
+					this.laneIsolation?.claimFinding(executionPlan.cwd, agentId),
+					freeInconclusive.length > 0 && !survey && this.deps.settleInconclusive
+						? this.deps
 								.settleInconclusive({
 									items: freeInconclusive,
 									messages: reviewMessages,
 									signal: workerSignal,
 									attemptId: durableHandle.attemptId,
 								})
-								.catch(
-									(
-										error: unknown,
-									): { settled: readonly string[]; unsettled: readonly string[]; ownerFollowUp?: string } => ({
-										settled: [],
-										unsettled: freeInconclusive.map(
-											(item) =>
-												`${item} (ladder failed: ${error instanceof Error ? error.message : String(error)})`,
-										),
-									}),
-								)
-						: undefined;
+								.catch((err: unknown) => ({
+									settled: [] as string[],
+									unsettled: freeInconclusive.map(
+										(item) => `${item} (ladder failed: ${err instanceof Error ? err.message : String(err)})`,
+									),
+								}))
+						: Promise.resolve(undefined),
+				]);
 				for (const entry of ladder?.settled ?? []) this.safeWarn(`Worker ${agentId}: System One settled ${entry}`);
-				for (const entry of ladder?.unsettled ?? inconclusive)
-					this.safeWarn(`Worker ${agentId} could not settle: ${entry}`);
-				const settledOutcome = ladder
-					? rejudgedOutcome(rawOutcome, workerRequest, executionPlan.cwd, {
-							...rawOutcome.claim,
-							// The ladder's lines carry the evidence's own words and can outrun the claim's bound; an unbounded
-							// line failed the whole delegation ("claim.inconclusive[0] exceeds 1000 characters").
-							inconclusive:
-								ladder.unsettled.length > 0
-									? boundedWorkerClaimStrings(
-											ladder.unsettled,
-											MAX_WORKER_CLAIM_BLOCKERS,
-											MAX_WORKER_CLAIM_BLOCKER_CHARS,
-										)
-									: undefined,
-							...(ladder.settled.length > 0
-								? {
-										systemOneSettled: boundedWorkerClaimStrings(
-											ladder.settled,
-											MAX_WORKER_CLAIM_BLOCKERS,
-											MAX_WORKER_CLAIM_BLOCKER_CHARS,
-										),
-									}
-								: {}),
-							...(ladder.ownerFollowUp ? { ownerFollowUp: ladder.ownerFollowUp } : {}),
-						})
+				const remainingUnsettled = [
+					...new Set([...(ladder ? ladder.unsettled : inconclusive), ...requirementBound]),
+				];
+				for (const entry of remainingUnsettled) this.safeWarn(`Worker ${agentId} could not settle: ${entry}`);
+				const settledClaim = ladder ? applySettledInconclusiveToClaim(rawOutcome.claim, ladder) : undefined;
+				const settledOutcome = settledClaim
+					? rejudgedOutcome(rawOutcome, workerRequest, executionPlan.cwd, settledClaim, taskScope)
 					: rawOutcome;
 				// Every completed report is checked against its own receipts, including the ones that already
 				// need parent review because they changed files: those are the reports that matter most.
@@ -6035,13 +6030,17 @@ export class WorkerDelegationController {
 				// What the host itself observed, attributed to this worker and never blocking it: a file another
 				// concurrently running worker also changed, and a change to the harness write-protected set made
 				// while one of its process tools ran. Both reach the parent as blockers and require its review.
-				const laneFinding = await this.laneIsolation?.claimFinding(executionPlan.cwd, agentId);
 				const hostFindings = [
 					...(this.inFlightLedgers.get(startedRecord.laneId)?.getHostFindings() ?? []),
 					...(laneFinding ? [laneFinding] : []),
 				];
 				const reviewedOutcome = applyWorkerHostFindings(reportReviewedOutcome, hostFindings);
-				const resultReceipts = recordWorkerReceiptAcceptance(receiptFacts, reviewedOutcome, verificationRequired);
+				const resultReceipts = recordWorkerReceiptAcceptance(
+					receiptFacts,
+					reviewedOutcome,
+					verificationRequired,
+					survey,
+				);
 				if (resultReceipts.status === "unavailable")
 					this.safeWarn(
 						`Worker receipt evidence ${durableHandle.attemptId} is unavailable: ${resultReceipts.reasonCode}.`,
@@ -6080,6 +6079,9 @@ export class WorkerDelegationController {
 					: undefined;
 				const finalUsage = executionResult.usage;
 				const reportedUsage = providerUsageFromAttemptUsage(finalUsage);
+				// Stop heartbeat right before terminalization so post-run checks never outlive the lease.
+				leaseHeartbeat.stop();
+				leaseHeartbeat.assertHealthy();
 				let record = finalizeWorkerClaim(lifecycle, {
 					reviewOf: resolvedReviewOf(request.reviewOf, prepared.attempt?.dispatch.reviewScope),
 					handle: durableHandle,
@@ -6370,9 +6372,15 @@ export class WorkerDelegationController {
  * The same outcome with a host-revised claim, re-judged by the same gate that judged the original:
  * items System One settled no longer hold the claim in parent review, and an item still open does.
  */
-function rejudgedOutcome(outcome: WorkerRunOutcome, request: WorkerRequest, cwd: string, claim: WorkerClaim) {
+function rejudgedOutcome(
+	outcome: WorkerRunOutcome,
+	request: WorkerRequest,
+	cwd: string,
+	claim: WorkerClaim,
+	taskScope?: { requirementIds?: readonly string[]; acceptanceCriteria?: readonly string[] },
+) {
 	const normalized = normalizeWorkerClaimForHost(claim);
-	const acceptance = validateWorkerClaim({ request, claim: normalized, cwd });
+	const acceptance = validateWorkerClaim({ request, claim: normalized, cwd, ...taskScope });
 	return { ...outcome, claim: normalized, acceptance, accepted: acceptance.outcome === "allow" };
 }
 

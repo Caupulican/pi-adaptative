@@ -48,7 +48,7 @@ import { formatMissingPathLocateEvidence, resolveReadPathAsync, resolveToCwd } f
 import { type ReadLine, readLineWindow } from "./read-line-window.ts";
 import { boundReadResult, type ReadOperationFactory } from "./read-operation-context.ts";
 import { getTextOutput, renderToolPath, replaceTabs, str } from "./render-utils.ts";
-import { type ReadToolDetails, readSchema } from "./schemas/read.ts";
+import { buildPastEndOfFileResult, type ReadToolDetails, readSchema } from "./schemas/read.ts";
 import { isPiSessionJsonlPath, projectPiSessionJsonlLine } from "./session-transcript-read.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -886,6 +886,11 @@ function buildReadToolDefinition(
 							let moreContentRemains = false;
 							let textContentForJsonCheck: string | undefined;
 							let slicedLines: ReadLine[];
+							const finishPastEof = (eofOffset: number, lines?: number) => {
+								const eof = buildPastEndOfFileResult(eofOffset, lines);
+								signal?.removeEventListener("abort", onAbort);
+								if (!aborted) resolve(withDeclaredEncoding(eof.content, eof.details));
+							};
 							if (useSlicedRead && readOperations.readLineSlice) {
 								if (offset !== undefined) {
 									startLine = Math.max(0, offset - 1);
@@ -915,9 +920,7 @@ function buildReadToolDefinition(
 									onEncodingDetected,
 									signal,
 								});
-								if (slice.lines.length === 0 && startLine > 0) {
-									throw new Error(`Offset ${startLine + 1} is beyond end of file`);
-								}
+								if (slice.lines.length === 0 && startLine > 0) return finishPastEof(startLine + 1);
 								slicedLines = slice.lines;
 								moreContentRemains = !slice.reachedEnd;
 							} else {
@@ -942,11 +945,8 @@ function buildReadToolDefinition(
 									}
 								}
 								// Check if offset is out of bounds.
-								if (startLine >= allLines.length && allLines.length > 0) {
-									throw new Error(
-										`Offset ${startLine + 1} is beyond end of file (${allLines.length} lines total)`,
-									);
-								}
+								if (startLine >= allLines.length && allLines.length > 0)
+									return finishPastEof(startLine + 1, allLines.length);
 								slicedLines =
 									userLimitedLines !== undefined
 										? allLines

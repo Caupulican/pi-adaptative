@@ -68,7 +68,7 @@ import {
 import { verificationSubjectAttempt } from "../orchestration/verification-identity.ts";
 import { followedOrchestrationHome, sessionHomeNow, sessionHomes } from "../orchestration-homes.ts";
 import { providerAdmissionDir } from "../provider-admission/ledger.ts";
-import { createSubscriptionAllowanceReader } from "../provider-admission/subscription-allowance.ts";
+import { openSubscriptionAllowance } from "../provider-admission/subscription-allowance.ts";
 import { DefaultResourceLoader } from "../resource-loader.ts";
 import { createAgentSession } from "../sdk.ts";
 import { SettingsManager } from "../settings-manager.ts";
@@ -302,11 +302,7 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 			admissionClock.now(),
 		);
 		// A run's subscription is held by its usage windows, as in the session: its workers wait at the fleet's line.
-		const allowance = createSubscriptionAllowanceReader({
-			getRegistry: () => modelRegistry,
-			getModel: () => undefined,
-			now: () => admissionClock.now(),
-		});
+		const allowance = openSubscriptionAllowance({ modelRegistry, timers: input.timers }, () => undefined);
 		// The same grants the session reads: a standing-only read is the owner's typed grants and `edge.thirdPartyAllow`.
 		const edgeGrantDeps = {
 			getEdgeRecords: () => edgeRecordsOnBranch(readerNow()),

@@ -25,9 +25,6 @@ import {
 } from "./worker-outcome.ts";
 import { type OutcomeMachineState, WORKER_OUTCOME_MACHINE } from "./worker-outcome-machine.ts";
 
-/** Room the nonce fence and its attributes take around one fenced value. */
-const DIGEST_FENCE_CHARS = 320;
-
 /**
  * One outcome observer per session, listed in that session's status view. A session's lifecycles are built often and
  * transiently (setup reads, placement checks), so the observer belongs to the session, not to a lifecycle: a lifecycle
@@ -152,33 +149,58 @@ export class WorkerOutcomeRecorder {
 	): string | undefined {
 		const words = claim?.summary ?? attempt?.result?.summary ?? "";
 		const source = `worker-outcome:${outcome.taskId ?? outcome.nodeId}`;
-		// Each worker value is fenced; the bound covers the fenced value, so the words keep room for the fence.
 		const fenced = (value: string, maxChars: number): string =>
-			wrapUntrustedText(boundedText(value, Math.max(64, maxChars - DIGEST_FENCE_CHARS)), source);
-		const digest: OutcomeDigest = {
+			wrapUntrustedText(boundedText(value, maxChars), source);
+		const summary = words ? fenced(words, OUTCOME_LIMITS.digestSummaryChars) : "";
+		const blockerDetail = claim?.blockers?.[0]
+			? fenced(claim.blockers[0], OUTCOME_LIMITS.digestBlockerDetailChars)
+			: undefined;
+		const allFindings = claim?.evidence?.findings ?? [];
+		const candidateFindings = allFindings.slice(0, OUTCOME_LIMITS.digestFindings).map((finding) => ({
+			summary: fenced(finding.summary, OUTCOME_LIMITS.digestFindingChars),
+			confidence: finding.confidence ?? 0,
+			cites: finding.evidenceIds.slice(0, 8).map((cite) => boundedText(cite, OUTCOME_LIMITS.maxStringChars)),
+		}));
+		const allReceipts = claim?.commandReceipts ?? [];
+		const candidateReceipts = allReceipts.slice(-OUTCOME_LIMITS.digestReceipts).map((receipt) => ({
+			command: boundedText(receipt.command, OUTCOME_LIMITS.digestCommandChars),
+			...(receipt.exitCode !== undefined ? { exitCode: receipt.exitCode } : {}),
+			isError: receipt.isError,
+		}));
+		const buildDigest = (
+			findings: OutcomeDigest["findings"],
+			omittedFindings: number,
+			receipts: NonNullable<OutcomeDigest["receipts"]>,
+			omittedReceipts: number,
+		): OutcomeDigest => ({
 			v: 1,
 			outcomeId: outcome.outcomeId,
-			summary: words ? fenced(words, OUTCOME_LIMITS.digestSummaryChars) : "",
-			...(claim?.blockers?.[0]
-				? {
-						blockerDetail: fenced(claim.blockers[0], OUTCOME_LIMITS.digestBlockerDetailChars),
-					}
-				: {}),
-			findings: (claim?.evidence?.findings ?? []).slice(0, OUTCOME_LIMITS.digestFindings).map((finding) => ({
-				summary: fenced(finding.summary, OUTCOME_LIMITS.digestSummaryChars / 4),
-				confidence: finding.confidence ?? 0,
-				cites: finding.evidenceIds.slice(0, 8).map((cite) => boundedText(cite, OUTCOME_LIMITS.maxStringChars)),
-			})),
-			...(claim?.commandReceipts && claim.commandReceipts.length > 0
-				? {
-						receipts: claim.commandReceipts.slice(-OUTCOME_LIMITS.digestReceipts).map((receipt) => ({
-							command: boundedText(receipt.command, OUTCOME_LIMITS.maxStringChars),
-							...(receipt.exitCode !== undefined ? { exitCode: receipt.exitCode } : {}),
-							isError: receipt.isError,
-						})),
-					}
-				: {}),
-		};
+			summary,
+			...(blockerDetail ? { blockerDetail } : {}),
+			findings,
+			...(omittedFindings > 0 ? { omittedFindings } : {}),
+			...(receipts.length > 0 ? { receipts } : {}),
+			...(omittedReceipts > 0 ? { omittedReceipts } : {}),
+		});
+		const packedFindings: Array<OutcomeDigest["findings"][number]> = [];
+		for (const finding of candidateFindings) {
+			const next = [...packedFindings, finding];
+			const trial = buildDigest(next, allFindings.length - next.length, [], allReceipts.length);
+			if (Buffer.byteLength(JSON.stringify(trial), "utf8") > OUTCOME_LIMITS.digestMaxBytes) break;
+			packedFindings.push(finding);
+		}
+		const omittedFindings = allFindings.length - packedFindings.length;
+		const packedReceiptsReversed: Array<NonNullable<OutcomeDigest["receipts"]>[number]> = [];
+		for (let i = candidateReceipts.length - 1; i >= 0; i--) {
+			const receipt = candidateReceipts[i]!;
+			const next = [receipt, ...packedReceiptsReversed.slice().reverse()];
+			const trial = buildDigest(packedFindings, omittedFindings, next, allReceipts.length - next.length);
+			if (Buffer.byteLength(JSON.stringify(trial), "utf8") > OUTCOME_LIMITS.digestMaxBytes) break;
+			packedReceiptsReversed.push(receipt);
+		}
+		const packedReceipts = packedReceiptsReversed.reverse();
+		const omittedReceipts = allReceipts.length - packedReceipts.length;
+		const digest = buildDigest(packedFindings, omittedFindings, packedReceipts, omittedReceipts);
 		const text = JSON.stringify(digest);
 		if (Buffer.byteLength(text, "utf8") > OUTCOME_LIMITS.digestMaxBytes) {
 			harnessLog.warn("outcomes", "an outcome digest exceeded its bound and was not written", () => ({

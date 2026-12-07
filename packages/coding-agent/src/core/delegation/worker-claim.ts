@@ -741,6 +741,8 @@ export function validateWorkerClaim(args: {
 	 * for callers whose session cwd is the process cwd.
 	 */
 	cwd?: string;
+	requirementIds?: readonly string[];
+	acceptanceCriteria?: readonly string[];
 }): GateOutcome {
 	const { request } = args;
 	let claim: WorkerClaim;
@@ -804,6 +806,7 @@ export function validateWorkerClaim(args: {
 		};
 	}
 
+	const inconclusiveItems = allInconclusiveItems(claim);
 	if (claim.changedFiles.length > 0) {
 		if (!request.envelope.allowedPaths || request.envelope.allowedPaths.length === 0) {
 			return {
@@ -862,7 +865,7 @@ export function validateWorkerClaim(args: {
 			}
 		}
 
-		if (claim.inconclusive && claim.inconclusive.length > 0) return inconclusiveReview(claim.inconclusive);
+		if (inconclusiveItems.length > 0) return inconclusiveReview(inconclusiveItems);
 		// The host checked the submitted report against its own receipts and recorded changes and accepted it: the
 		// files and checks are verified, so an extra explicit review would only latch the parent.
 		if (claim.hostVerdict?.verdict === "accepted") {
@@ -882,12 +885,65 @@ export function validateWorkerClaim(args: {
 		};
 	}
 
-	if (claim.inconclusive && claim.inconclusive.length > 0) return inconclusiveReview(claim.inconclusive);
+	const hasBoundInconclusive = (claim.report?.inconclusiveRequirements?.length ?? 0) > 0;
+	if (hasBoundInconclusive || (inconclusiveItems.length > 0 && !isReadOnlySurveyClaim({ ...args, claim }))) {
+		return inconclusiveReview(inconclusiveItems);
+	}
 	return {
 		outcome: "allow",
 		gate: "worker_claim",
 		reasonCode: "allowed",
 		message: "Worker claim is read-only and allowed.",
+	};
+}
+
+/** All unsettled items a claim carries, combining free `claim.inconclusive` notes and requirement-bound items. */
+export function allInconclusiveItems(claim: Pick<WorkerClaim, "inconclusive" | "report">): string[] {
+	const bound = (claim.report?.inconclusiveRequirements ?? []).map((entry) => entry.item);
+	return [...new Set([...(claim.inconclusive ?? []), ...bound])];
+}
+
+export function isReadOnlySurveyClaim(args: {
+	request: Pick<WorkerRequest, "envelope">;
+	claim: Pick<WorkerClaim, "status" | "changedFiles" | "blockers" | "hostVerdict" | "hostFindings" | "report">;
+	requirementIds?: readonly string[];
+	acceptanceCriteria?: readonly string[];
+}): boolean {
+	const { request, claim } = args;
+	const hasRequirementsOrCriteria =
+		(args.requirementIds?.length ?? 0) > 0 ||
+		(args.acceptanceCriteria?.length ?? 0) > 0 ||
+		(claim.report?.requirements?.length ?? 0) > 0 ||
+		(claim.report?.inconclusiveRequirements?.length ?? 0) > 0;
+	return (
+		claim.status === "completed" &&
+		claim.changedFiles.length === 0 &&
+		!request.envelope.capabilities.includes("filesystem.write") &&
+		(claim.blockers?.length ?? 0) === 0 &&
+		(!claim.hostVerdict || claim.hostVerdict.verdict === "accepted") &&
+		!hasRequirementsOrCriteria &&
+		(claim.hostFindings?.length ?? 0) === 0
+	);
+}
+
+/** Merge settled/unsettled System One ladder items onto a claim within durable string bounds. */
+export function applySettledInconclusiveToClaim(
+	claim: WorkerClaim,
+	ladder: {
+		readonly settled: readonly string[];
+		readonly unsettled: readonly string[];
+		readonly ownerFollowUp?: string;
+	},
+): WorkerClaim {
+	const bound = (items: readonly string[]) =>
+		boundedWorkerClaimStrings(items, MAX_WORKER_CLAIM_BLOCKERS, MAX_WORKER_CLAIM_BLOCKER_CHARS);
+	const boundItems = (claim.report?.inconclusiveRequirements ?? []).map((entry) => entry.item);
+	const remaining = [...new Set([...ladder.unsettled, ...boundItems])];
+	return {
+		...claim,
+		inconclusive: remaining.length > 0 ? bound(remaining) : undefined,
+		...(ladder.settled.length > 0 ? { systemOneSettled: bound(ladder.settled) } : {}),
+		...(ladder.ownerFollowUp ? { ownerFollowUp: ladder.ownerFollowUp } : {}),
 	};
 }
 

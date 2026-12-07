@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Stabilized OpenAI Codex WebSocket transport and Responses fallback with clean connection lifecycle handling and bounded retry/recovery behavior.
+
 ## [0.105.20] - 2026-12-06
 
 ### Added

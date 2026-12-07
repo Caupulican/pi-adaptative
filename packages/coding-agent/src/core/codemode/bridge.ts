@@ -4,6 +4,7 @@
 
 import type { ImageContent } from "@caupulican/pi-ai";
 import { formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
+import { SELF_COMPACT_TOOL_NAME } from "../compaction/self-compaction.ts";
 import { createAssignBatchBinder } from "../tools/assign-batch-context.ts";
 import { type NestedCallHost, type NestedCallOutcome, startNestedCall } from "../tools/nested-tool-call.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
@@ -43,13 +44,23 @@ export interface CodeModeBridgeOptions {
 	readonly maxCalls: number;
 	readonly cwd?: string;
 	readonly signal?: AbortSignal;
+	readonly allowSelfCompactionHandoff?: boolean;
 	readonly onProgress?: (snapshot: () => CodeModeReport) => void;
+}
+
+export function hasDefinedSelfCompactionNote(args: unknown): boolean {
+	if (!isPlainRecord(args)) return false;
+	for (const key of Object.keys(args)) {
+		if (key.toLowerCase() === "note_to_self" && args[key] !== undefined) return true;
+	}
+	return false;
 }
 
 export interface CodeModeBridge {
 	readonly toolsObject: Record<string, unknown>;
 	snapshot(): CodeModeReport;
 	getImages(): readonly ImageContent[];
+	getResumeAfterIdle(): string | undefined;
 	abort(): void;
 	drain(signal?: AbortSignal, graceMs?: number): Promise<void>;
 	close(): CodeModeReport;
@@ -150,6 +161,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 	const bindAssignBatch = createAssignBatchBinder();
 	const inflight = new Set<Promise<void>>();
 	const callTimers = new Set<ReturnType<typeof setTimeout>>();
+	let resumeAfterIdleText: string | undefined;
 
 	const failWith = (
 		n: number,
@@ -180,6 +192,9 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 		callTimedOut: boolean,
 	): unknown => {
 		if (outcome.status === "ok") {
+			if (outcome.terminate === true && outcome.handoff === "resume_after_idle") {
+				resumeAfterIdleText = outcome.text;
+			}
 			ledger.retainImages(outcome.images);
 			ledger.recordSettlement(n, toolName, "ok", startedCallMs, undefined, outcome.producer);
 			return toolResultValue(boundResultText(outcome.text), outcome.data);
@@ -245,6 +260,19 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 				rawRecord = projectToolArgumentScalars(provided);
 			} catch {
 				return failWith(n, toolName, "error", startedCallMs, "tool arguments must contain only data");
+			}
+			if (
+				toolName === SELF_COMPACT_TOOL_NAME &&
+				hasDefinedSelfCompactionNote(rawRecord) &&
+				(options.allowSelfCompactionHandoff === false || n !== 1)
+			) {
+				return failWith(
+					n,
+					toolName,
+					"refused",
+					startedCallMs,
+					"self_compact with note_to_self inside execute must be the sole statement with a literal note_to_self and no sibling tool calls.",
+				);
 			}
 			const callTimeout = new AbortController();
 			const callTimer = setTimeout(() => {
@@ -370,6 +398,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 		toolsObject: createToolsObject(bindings, grantedMap, runSearch, invokeTool),
 		snapshot: () => ledger.snapshot(),
 		getImages: () => ledger.getImages(),
+		getResumeAfterIdle: () => resumeAfterIdleText,
 		abort,
 		drain,
 		close: () => {

@@ -18,6 +18,8 @@ import {
 	captureReleaseEvidence,
 	deriveSelfCompactionState,
 	isActiveSelfCompactionStatus,
+	isCodeModeSelfCompactionCall,
+	isCodeModeSelfCompactionHandoffCall,
 	isSelfCompactionLevelAtLeast,
 	renderSelfCompactionTemplate,
 	resolveSelfCompactionThresholds,
@@ -734,7 +736,11 @@ export class SelfCompactionController {
 		}
 	}
 
-	gateToolCall(toolName: string, assistantMessage: AssistantMessage): BeforeToolCallResult | undefined {
+	gateToolCall(
+		toolName: string,
+		assistantMessage: AssistantMessage,
+		args?: unknown,
+	): BeforeToolCallResult | undefined {
 		if (toolName === SELF_COMPACT_TOOL_NAME) return undefined;
 		const thresholds = this.thresholds();
 		if (!thresholds) return undefined;
@@ -743,7 +749,16 @@ export class SelfCompactionController {
 		const note = batchSelfCompactionNote(assistantMessage);
 		const handsOff = note !== undefined;
 		const terminate = handsOff ? { terminate: true } : {};
-		if (state.status !== "pending" && handsOff && !("reason" in this.refusal(note))) {
+		if (state.status === "pending") {
+			return {
+				block: true,
+				failureCode: "self_compaction_pending",
+				reason: `Tool "${toolName}" is refused: a ${SELF_COMPACT_TOOL_NAME} note is saved and ${this.releaseText()}. Stop here; the note comes back verbatim as the next message.`,
+				terminate: true,
+			};
+		}
+		const isCodeModeHandoff = isCodeModeSelfCompactionHandoffCall(toolName, args);
+		if (!isCodeModeHandoff && handsOff && !("reason" in this.refusal(note))) {
 			return {
 				block: true,
 				failureCode: "self_compaction_pending",
@@ -751,15 +766,10 @@ export class SelfCompactionController {
 				terminate: true,
 			};
 		}
-		if (state.status === "pending") {
-			return {
-				block: true,
-				failureCode: "self_compaction_pending",
-				reason: `Tool "${toolName}" is refused: a ${SELF_COMPACT_TOOL_NAME} note is saved and ${this.releaseText()}. Stop here; the note comes back verbatim as the next message.`,
-				...terminate,
-			};
-		}
 		if (this.toolsLocked(state, level, thresholds)) {
+			if (isCodeModeSelfCompactionCall(toolName, args)) {
+				return undefined;
+			}
 			return {
 				block: true,
 				failureCode: "self_compaction_pending",
@@ -785,6 +795,14 @@ export class SelfCompactionController {
 
 	hasPendingContinuation(): boolean {
 		return this.running !== undefined;
+	}
+
+	isStatusActive(): boolean {
+		return isActiveSelfCompactionStatus(this.state().status);
+	}
+
+	hasActiveSelfCompaction(): boolean {
+		return this.isStatusActive() || this.hasPendingContinuation();
 	}
 
 	async whenSettled(): Promise<void> {
@@ -847,7 +865,8 @@ export class SelfCompactionController {
 						return settled;
 					}
 					if (this.deps.releasesAtTurnEnd()) {
-						if ((await this.releaseTurnContext(request)) === "branch-changed") return "branch-changed";
+						const released = await this.releaseTurnContext(request);
+						if (released === "branch-changed") return "branch-changed";
 						continue;
 					}
 					if (!this.deps.hasCompactableHistory()) {
@@ -935,21 +954,29 @@ export class SelfCompactionController {
 		return undefined;
 	}
 
-	private async releaseTurnContext(request: SelfCompactionRequestRecord): Promise<undefined | "branch-changed"> {
+	private async releaseTurnContext(
+		request: SelfCompactionRequestRecord,
+	): Promise<undefined | "branch-changed" | "busy"> {
 		// The turn's end is the release: wait until the turn holding the note has ended, then record it.
 		const legacyTokens = request.releaseEvidence ? undefined : this.deps.getContextUsage()?.tokens;
 		const manager = this.deps.getSessionManager();
 		const current = this.captureCurrentBranch(manager);
-		await this.deps.waitForForegroundIdle();
+		while (this.deps.isForegroundBusy()) {
+			await this.deps.waitForForegroundIdle();
+			if (!current()) return "branch-changed";
+		}
 		if (!current()) return "branch-changed";
+		let committed = false;
 		try {
 			await awaitSessionMutation(manager, () => {
+				if (this.deps.isForegroundBusy()) return;
 				const after = this.state();
 				if (after.status !== "pending" || after.request?.id !== request.id || !this.continues(after) || !current())
 					return;
 				this.appendTransition(manager, request.id, "compacted", () =>
 					manager.appendCustomEntry(SELF_COMPACTION_RELEASED_CUSTOM_TYPE, { handoffId: request.id }),
 				);
+				committed = true;
 				if (current()) {
 					try {
 						this.publishTurnRelease(request, legacyTokens ?? undefined);
@@ -962,7 +989,7 @@ export class SelfCompactionController {
 			if (!current()) return "branch-changed";
 			throw error;
 		}
-		return undefined;
+		return committed ? undefined : "busy";
 	}
 
 	private publishTurnRelease(request: SelfCompactionRequestRecord, legacyTokens: number | undefined): void {
@@ -985,6 +1012,7 @@ export class SelfCompactionController {
 	}
 
 	private async hostTurn(turn: () => Promise<void>): Promise<boolean> {
+		if (this.deps.isForegroundBusy()) return false;
 		this.hosting = true;
 		try {
 			await turn();

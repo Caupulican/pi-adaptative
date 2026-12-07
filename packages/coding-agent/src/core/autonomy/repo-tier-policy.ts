@@ -594,6 +594,7 @@ export async function enforceRepoTierBoundary(
 	if (!handler) {
 		return {
 			block: true,
+			failureCode: "owner_authorization_required",
 			reason: `Tier 1 gate (${repoTier} repo): ${ops[0]!.operation} — ${ops[0]!.reason}. Explicit owner confirmation is required.`,
 		};
 	}
@@ -603,6 +604,7 @@ export async function enforceRepoTierBoundary(
 		if (decision === "deny") {
 			return {
 				block: true,
+				failureCode: "owner_authorization_required",
 				reason: `Owner denied Tier 1 operation (${repoTier} repo): ${op.operation} (${op.reason}).`,
 			};
 		}

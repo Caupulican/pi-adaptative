@@ -30,6 +30,7 @@ import {
 } from "../comms/host-injection-records.ts";
 import {
 	buildPathAliasLegendDelta,
+	buildResumedPathAliasLegend,
 	collectActiveAliasIds,
 	collectMessageTexts,
 	collectReferencedAliasIds,
@@ -636,25 +637,20 @@ export class PathAliasRuntime {
 				for (const message of visibleMessages) for (const id of this.referencedAliasIds(message)) ids.add(id);
 				for (const id of collectReferencedAliasIds(visibleTexts)) ids.add(id);
 				// A legend record on the wire (a carried frame legend) lists its lines as the history's own records do.
-				const onWire = this.legendHistory(visibleMessages, convState.wireLegendFolds).listed;
+				const wireLegend = this.legendHistory(visibleMessages, convState.wireLegendFolds);
+				const onWire = wireLegend.listed;
 				const listed = onWire.size === 0 ? requestCommitted : new Set([...requestCommitted, ...onWire]);
+				const pauseVisible = projection.pauseVisible || wireLegend.pauseVisible;
+				const showPauseNotice = convState.isForeground && projection.paused && !pauseVisible;
 				const activeTable =
 					projection.legacyIdsSnapshot.size > 0
 						? admitExtraEvidence([...visibleTexts, ...visibleMessages.flatMap(collectWireTexts)])
 						: finalActiveTable;
 				if (activeTable.entries.length > 0)
 					countHistoryWork(rewritten, "auditRowsMaterialized", activeTable.entries.length);
-				const delta = buildPathAliasLegendDelta(activeTable, ids, listed, { paused: projection.paused });
-				const pauseNote = (paused: boolean, entries: PathAliasLegendRecord["entries"]): PathAliasLegendRecord => ({
-					v: COMMS_RECORD_VERSION,
-					k: "path_alias_legend",
-					paused,
-					...(paused ? {} : { resumed: true }),
-					excludesLocalShell: true,
-					entries,
-				});
-				if (projection.paused) return delta !== undefined || projection.pauseVisible ? delta : pauseNote(true, []);
-				return projection.pauseVisible ? pauseNote(false, delta?.entries ?? []) : delta;
+				const delta = buildPathAliasLegendDelta(activeTable, ids, listed, { paused: showPauseNotice });
+				if (projection.paused || !pauseVisible) return delta;
+				return buildResumedPathAliasLegend(delta?.entries ?? []);
 			},
 			frameLegend: (frameTexts) =>
 				this.frameLegendMessage(frameTexts, admitExtraEvidence(frameTexts), convState.isForeground),

@@ -37,11 +37,7 @@ import {
 } from "../steering/index.ts";
 import { readObjectiveWorkClass } from "../steering/programs.ts";
 import { requestsBugFix } from "../system-one/bug-fix.ts";
-import {
-	type CandidateSnapshot,
-	candidateSnapshotIdentity,
-	captureCandidateSnapshotAsync,
-} from "../system-one/candidate-snapshot.ts";
+import { candidateSnapshotIdentity } from "../system-one/candidate-snapshot.ts";
 import {
 	accountRequestDirective,
 	assertVerificationResolved,
@@ -107,7 +103,13 @@ import {
 	type RouteHistoryEntry,
 	type SemanticRouteJudgments,
 } from "./objective-route-projector.ts";
-import { evidenceMarkerOf, type StallEvaluation } from "./objective-stall-fingerprint.ts";
+import {
+	captureOptionalSnapshot,
+	evidenceMarkerOf,
+	type ObjectiveEvidenceProgress,
+	ObjectiveProgressMarkerGuard,
+	type StallEvaluation,
+} from "./objective-stall-fingerprint.ts";
 import { judgeTransition } from "./transition-judgment.ts";
 
 export type ExecutionLoopMode = "legacy_goal" | "objective_shadow" | "objective_primary" | "start_only" | "interactive";
@@ -192,14 +194,14 @@ export interface ObjectiveExecutionControllerDeps {
 		wait(waitContext: unknown, signal?: AbortSignal): Promise<void>;
 	};
 	checkpoints?: {
-		recordRoute(route: ObjectiveRoute): Promise<void>;
+		recordRoute(route: ObjectiveRoute, evidenceMarker?: number): Promise<void>;
 		/** Who ran the route once it ran: root, worker, wait, terminal. */
 		recordRouteOutcome?(route: ObjectiveRoute, executor: string): Promise<void>;
 		/** The objective's recent routes, oldest first, for the judge's history block. */
 		recentRoutes?(objectiveId: string, limit: number): Promise<readonly RouteHistoryEntry[]>;
 	};
 	stalls?: {
-		evaluate(objectiveId: string): Promise<StallEvaluation>;
+		evaluate(objectiveId: string, evidenceMarker?: number): Promise<StallEvaluation>;
 	};
 	retrieval?: {
 		/** Resolves with who gathered (the root or workers), recorded as the route's executor. */
@@ -241,7 +243,8 @@ export interface ObjectiveExecutionControllerDeps {
 	 * Who executes a route the root may take: the root (the talker, on its warm cache) or a worker given
 	 * the route's brief, by what each costs (`priceExecutor`). Absent, the root takes it.
 	 */
-	chooseExecutor?(route: ObjectiveRoute): "root" | "worker";
+	chooseExecutor?(route: ObjectiveRoute, candidate?: { provider: string; modelId: string }): "root" | "worker";
+	getGoalProgress?(): ObjectiveEvidenceProgress | undefined;
 	runnableRequirements?(objectiveId: string): readonly string[] | undefined;
 	/** The owner's authority is what the objective waits on right now: an open question or an operator blocker. */
 	ownerRequired?(objectiveId: string): boolean;
@@ -322,43 +325,14 @@ export interface ObjectiveExecutionControllerDeps {
 	};
 }
 
-function routeStateProjection(
-	deps: ObjectiveExecutionControllerDeps,
-	objectiveId: string,
-	runtime: TaskRuntimeProjection,
-	stall: StallEvaluation,
-	history: readonly RouteHistoryEntry[],
-	initialDigest: string,
-	routeSnapshot: CandidateSnapshot | undefined,
-	afterDigest: string,
-) {
-	return projectBoundedCombinedState(objectiveId, runtime, {
-		stallTurns: stall.stallTurns,
-		strategyFingerprint: stall.fingerprint,
-		history,
-		beforeDigest: initialDigest,
-		afterDigest,
-		systemOneState: deps.systemOne?.snapshot?.(),
-		candidateDigest: routeSnapshot?.digest,
-		integrityState: deps.systemOne?.snapshot ? "available" : "unavailable",
-	});
-}
-
 /** Reason code of a completion route held back because running work exists anywhere in the runtime. */
 export const COMPLETION_FENCED_REASON_CODE = "completion_fenced_by_running_work";
-
-async function captureOptionalSnapshot(repoRoot: string | undefined): Promise<CandidateSnapshot | undefined> {
-	if (!repoRoot) return undefined;
-	try {
-		return await captureCandidateSnapshotAsync(repoRoot);
-	} catch {
-		return undefined;
-	}
-}
 
 export class ObjectiveExecutionController {
 	private readonly deps: ObjectiveExecutionControllerDeps;
 	private readonly localRoutes = new LocalRouteHistory();
+	private readonly progressMarkers = new ObjectiveProgressMarkerGuard();
+	private readonly routeEvidenceMarkers = new WeakMap<ObjectiveRoute, number>();
 	private readonly humanEdgeLedger: DurableHumanEdgeLedger;
 	private readonly authorityBlockLedger: DurableAuthorityBlockLedger;
 	private readonly attemptBindings = new Map<string, { binding: ExpertBinding; route: ObjectiveRoute }>();
@@ -388,7 +362,8 @@ export class ObjectiveExecutionController {
 		if (prior === executor || (prior !== undefined && executor === PENDING_WORKER_EXECUTOR)) return;
 		this.executors.set(route, executor);
 		if (executor === PENDING_WORKER_EXECUTOR) return;
-		if (!this.deps.checkpoints?.recentRoutes) this.localRoutes.record(route, runtime, executor);
+		if (!this.deps.checkpoints?.recentRoutes)
+			this.localRoutes.record(route, runtime, executor, this.routeEvidenceMarkers.get(route));
 		await this.deps.checkpoints?.recordRouteOutcome?.(route, executor);
 	}
 
@@ -466,6 +441,7 @@ export class ObjectiveExecutionController {
 				| "prepareGoalCompletion"
 				| "reviewCorrectedOutcome"
 				| "chooseExecutor"
+				| "getGoalProgress"
 				| "runnableRequirements"
 				| "waiter"
 				| "retrieval"
@@ -604,10 +580,7 @@ export class ObjectiveExecutionController {
 			}
 		}
 
-		return {
-			action,
-			executed: false,
-		};
+		return { action, executed: false };
 	}
 
 	private async recentRouteHistory(objectiveId: string): Promise<readonly RouteHistoryEntry[]> {
@@ -631,8 +604,11 @@ export class ObjectiveExecutionController {
 		await this.deps.evidence?.reconcile?.(objectiveId);
 
 		const history = await this.recentRouteHistory(objectiveId);
-		const judgedMarker = evidenceMarkerOf(runtime, objectiveId);
-		const stall = (await this.deps.stalls?.evaluate(objectiveId)) ?? evaluateRouteHistory(history, judgedMarker);
+		const progress = { ...this.deps.getGoalProgress?.(), workspaceDigest: routeSnapshot?.digest };
+		const judgedMarker = evidenceMarkerOf(runtime, objectiveId, progress);
+		const rawStall =
+			(await this.deps.stalls?.evaluate(objectiveId, judgedMarker)) ?? evaluateRouteHistory(history, judgedMarker);
+		const stall = this.progressMarkers.apply(objectiveId, judgedMarker, rawStall);
 
 		// Evaluate semantic route via SteeringPlane JEV-004 (PH-113: JEV-004 route owner)
 		let semantic: SemanticRouteJudgments = {};
@@ -643,16 +619,17 @@ export class ObjectiveExecutionController {
 
 		if (!verificationPending && this.deps.steeringPlane) {
 			try {
-				const stateProjection = routeStateProjection(
-					this.deps,
-					objectiveId,
-					runtime,
-					stall,
+				const stateProjection = projectBoundedCombinedState(objectiveId, runtime, {
+					stallTurns: stall.stallTurns,
+					strategyFingerprint: stall.fingerprint,
 					history,
-					initialDigest,
-					routeSnapshot,
-					(await captureOptionalSnapshot(this.deps.repoRoot))?.digest ?? "unknown",
-				);
+					beforeDigest: initialDigest,
+					afterDigest: (await captureOptionalSnapshot(this.deps.repoRoot))?.digest ?? "unknown",
+					systemOneState: this.deps.systemOne?.snapshot?.(),
+					candidateDigest: routeSnapshot?.digest,
+					integrityState: this.deps.systemOne?.snapshot ? "available" : "unavailable",
+					evidenceMarker: judgedMarker,
+				});
 				const cert = await this.deps.steeringPlane.requireCertificate("JEV-004", stateProjection, {
 					objectiveId,
 					signal,
@@ -721,7 +698,10 @@ export class ObjectiveExecutionController {
 			? undefined
 			: this.deps.pendingSupervisionRequests?.().find((request) => request.objective_id === objectiveId);
 		const verificationDirective = isSameLaneVerificationDirective(pendingDirective) ? pendingDirective : undefined;
-		const currentEvidenceMarker = evidenceMarkerOf(current, objectiveId);
+		const currentEvidenceMarker = evidenceMarkerOf(current, objectiveId, {
+			...this.deps.getGoalProgress?.(),
+			workspaceDigest: routeSnapshot?.digest,
+		});
 		const sameEvidence = currentEvidenceMarker === judgedMarker;
 		const repeatedSameLaneVerification =
 			verificationDirective !== undefined &&
@@ -823,24 +803,23 @@ export class ObjectiveExecutionController {
 				: undefined;
 
 		validateObjectiveRoute(route);
-		await this.deps.checkpoints?.recordRoute?.(route);
+		this.routeEvidenceMarkers.set(route, currentEvidenceMarker);
+		this.progressMarkers.record(objectiveId, currentEvidenceMarker);
+		await this.deps.checkpoints?.recordRoute?.(route, currentEvidenceMarker);
 		if (adoptedSupervisionSignalId) {
 			this.routeAcknowledgments.set(route, { kind: "supervision", signalId: adoptedSupervisionSignalId });
 		} else if (adoptedDirective) {
 			this.routeAcknowledgments.set(route, { kind: "system_one", directive: adoptedDirective });
 		}
 
-		// Record disagreement telemetry in shadow mode
-		if (options?.legacyActionHint && this.deps.onDisagreementTelemetry) {
-			if (options.legacyActionHint !== route.route) {
-				this.deps.onDisagreementTelemetry({
-					cycleId,
-					objectiveId,
-					legacyAction: options.legacyActionHint,
-					objectiveRoute: route.route,
-					reasonCodes: route.reason_codes,
-				});
-			}
+		if (options?.legacyActionHint && this.deps.onDisagreementTelemetry && options.legacyActionHint !== route.route) {
+			this.deps.onDisagreementTelemetry({
+				cycleId,
+				objectiveId,
+				legacyAction: options.legacyActionHint,
+				objectiveRoute: route.route,
+				reasonCodes: route.reason_codes,
+			});
 		}
 
 		return route;
@@ -1030,22 +1009,20 @@ export class ObjectiveExecutionController {
 			// 2. Join this objective's in-flight workers and any running work that may mutate its repository.
 			// The join is a decided route: composed, checkpointed and current before the loop waits on it.
 			const activeAttempts = objectiveJoinAttempts(runtime, objectiveId, this.deps.repoRoot);
-			if (activeAttempts.length > 0) {
-				if (this.deps.waiter) {
-					const waitRoute = composeObjectiveRoute({
-						cycleId: this.nextCycleId(),
-						objectiveId,
-						requiredWorkerInFlight: true,
-					});
-					await this.deps.checkpoints?.recordRoute?.(waitRoute);
-					this._lastRoute = waitRoute;
-					const waiter = this.deps.waiter;
-					await runAdmittedRoute(
-						() => waiter.wait({ inFlightAttempts: activeAttempts }, signal),
-						() => this._noteExecutor(waitRoute, runtime, waitRoute.route),
-					);
-					continue;
-				}
+			if (activeAttempts.length > 0 && this.deps.waiter) {
+				const waitRoute = composeObjectiveRoute({
+					cycleId: this.nextCycleId(),
+					objectiveId,
+					requiredWorkerInFlight: true,
+				});
+				await this.deps.checkpoints?.recordRoute?.(waitRoute);
+				this._lastRoute = waitRoute;
+				const waiter = this.deps.waiter;
+				await runAdmittedRoute(
+					() => waiter.wait({ inFlightAttempts: activeAttempts }, signal),
+					() => this._noteExecutor(waitRoute, runtime, waitRoute.route),
+				);
+				continue;
 			}
 
 			if (objectiveNeedsCorrectedOutcome(runtime.objectives[objectiveId])) {
@@ -2015,9 +1992,7 @@ export class ObjectiveExecutionController {
 						await this.deps.runtime.ensureRepairTasks(
 							objectiveId,
 							completionFailuresToRepairWork(
-								postflight.violations.map((violation) => ({
-									gate_id: `project_rule:${violation.explanation}`,
-								})),
+								postflight.violations.map((v) => ({ gate_id: `project_rule:${v.explanation}` })),
 								objectiveId,
 							),
 						);
@@ -2026,12 +2001,17 @@ export class ObjectiveExecutionController {
 			}
 
 			// Read actual postflight evidence; a new routing cycle alone is never progress.
-			const stall =
-				(await this.deps.stalls?.evaluate(objectiveId)) ??
-				evaluateRouteHistory(
-					await this.recentRouteHistory(objectiveId),
-					evidenceMarkerOf(await this.deps.runtime.reconcileObjective(objectiveId), objectiveId),
-				);
+			const { stall } = await this.progressMarkers.evaluateWithProgress(
+				objectiveId,
+				await this.deps.runtime.reconcileObjective(objectiveId),
+				{
+					...this.deps.getGoalProgress?.(),
+					workspaceDigest: (await captureOptionalSnapshot(this.deps.repoRoot))?.digest,
+				},
+				async (marker) =>
+					(await this.deps.stalls?.evaluate(objectiveId, marker)) ??
+					evaluateRouteHistory(await this.recentRouteHistory(objectiveId), marker),
+			);
 
 			if (stall.repeatedWithoutNewEvidence) {
 				await this.deps.runtime.requestReplan?.(objectiveId, stall);
@@ -2120,13 +2100,11 @@ export class ObjectiveExecutionController {
 		const evidenceRevision =
 			(await this.deps.evidence?.getEvidenceRevision?.(objectiveId)) ??
 			(await this.deps.runtime.getEvidenceRevision?.(objectiveId)) ??
-			evidenceMarkerOf(runtime, objectiveId);
+			evidenceMarkerOf(runtime, objectiveId, this.deps.getGoalProgress?.());
 		const artifacts = (await this.deps.runtime.getArtifacts?.(objectiveId)) ?? [];
 		const verificationMatrix: Record<string, unknown> = {};
 		for (const e of objRecord?.evidence ?? []) {
-			if (e.kind === "test" || e.kind === "review") {
-				verificationMatrix[e.evidenceId] = e.summary;
-			}
+			if (e.kind === "test" || e.kind === "review") verificationMatrix[e.evidenceId] = e.summary;
 		}
 		return { evidenceRevision, artifacts, verificationMatrix };
 	}

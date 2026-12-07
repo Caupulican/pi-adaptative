@@ -1,4 +1,5 @@
 /** One durable reconciliation of goal metadata and current coverage, preserving independently owned evidence. */
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
 	type GoalObjectiveCursor,
@@ -133,6 +134,20 @@ function reconcileGoalObjective(
 	);
 }
 
+function sameGoalCursorMaterial(
+	left: GoalObjectiveCursor | undefined,
+	right: GoalObjectiveCursor | undefined,
+): boolean {
+	if (left === right) return true;
+	if (!left || !right) return false;
+	return (
+		left.createdAt === right.createdAt &&
+		left.definitionKey === right.definitionKey &&
+		isDeepStrictEqual(left.lastCorrection, right.lastCorrection) &&
+		left.correctedOutcomeProof === right.correctedOutcomeProof
+	);
+}
+
 export function goalObjectiveReconciliationEvent(
 	state: TaskRuntimeProjection,
 	input: CreateObjectiveInput & { objectiveId: string },
@@ -168,26 +183,31 @@ export function goalObjectiveReconciliationEvent(
 	const retained = new Map(current?.evidence.map((item) => [item.evidenceId, item]) ?? []);
 	if (
 		!metadataChanged &&
-		isDeepStrictEqual(current?.goalSource, transition.cursor) &&
+		sameGoalCursorMaterial(current?.goalSource, transition.cursor) &&
 		targetStatus === current?.objective.status &&
 		goalEvidenceMirrorWithdrawals(current?.evidence ?? [], evidence, origin.goalId).length === 0 &&
 		evidence.every((item) => isDeepStrictEqual(item, retained.get(item.evidenceId)))
 	)
 		return undefined;
+	const payload = toJsonObject({
+		objective,
+		coverage: evidence,
+		goalId: source.goalId,
+		goalCreatedAt: source.createdAt,
+		...(transition.cursor ? { goalSource: transition.cursor } : {}),
+		...(current?.goalSource ? { previousGoalEntryId: current.goalSource.goalEntryId } : {}),
+		targetStatus,
+		...(targetStatus === "completed" ? { completionPolicy: origin.completionPolicy ?? "owner_evidence" } : {}),
+	});
+	const digest = createHash("sha256")
+		.update(JSON.stringify({ aggregateId: input.objectiveId, payload }))
+		.digest("hex");
 	return {
 		type: "objective.goal_reconciled",
 		aggregateId: input.objectiveId,
 		actor: "kernel",
-		payload: toJsonObject({
-			objective,
-			coverage: evidence,
-			goalId: source.goalId,
-			goalCreatedAt: source.createdAt,
-			...(transition.cursor ? { goalSource: transition.cursor } : {}),
-			...(current?.goalSource ? { previousGoalEntryId: current.goalSource.goalEntryId } : {}),
-			targetStatus,
-			...(targetStatus === "completed" ? { completionPolicy: origin.completionPolicy ?? "owner_evidence" } : {}),
-		}),
+		idempotencyKey: `goal-reconciled:${digest}`,
+		payload,
 	};
 }
 

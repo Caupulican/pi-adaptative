@@ -435,8 +435,10 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 			fromThinking: pinned.thinkingLevel,
 			toThinking: attempted.thinkingLevel,
 		});
-		throw new Error(
-			`The ICM chat's summaries run only on ${from} at ${pinned.thinkingLevel} thinking, and this one would have run on ${to} at ${attempted.thinkingLevel} thinking, so it was not sent. If ${from} is unavailable, restore it or set contextPolicy.memory.history.summaryModel to another model.`,
+		throw new ContinuousChatAccountingHold(
+			new Error(
+				`The ICM chat's summaries run only on ${from} at ${pinned.thinkingLevel} thinking, and this one would have run on ${to} at ${attempted.thinkingLevel} thinking, so it was not sent. If ${from} is unavailable, restore it or set contextPolicy.memory.history.summaryModel to another model.`,
+			),
 		);
 	}
 

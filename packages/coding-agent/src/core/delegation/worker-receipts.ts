@@ -65,7 +65,7 @@ export function workerCommandEvidence(command: string): Pick<WorkerCommandReceip
 }
 
 /** The shell tool's own status line for a command that ran and exited non-zero. */
-const EXIT_STATUS_LINE = /^Command exited with code (\d+)$/m;
+const EXIT_STATUS_LINE = /^(?:error:\s*)?Command exited with code (\d+)$/m;
 
 function exitCodeOf(result: {
 	content?: readonly { type: string; text?: string }[];

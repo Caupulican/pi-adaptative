@@ -25,7 +25,7 @@ import { assertApprovalRequestTransition, assertApprovalResolutionTransition } f
 import { assertAttemptAgentBinding, nativeAgentIdForAttempt } from "./attempt-agent-identity.ts";
 import { latestAgentAttemptByDurableOrder, selectedTaskAttempt } from "./attempt-ordering.ts";
 import { nextRetryStateFromValue } from "./attempt-retry-state.ts";
-import { attemptUsageIncrease, EMPTY_ATTEMPT_USAGE } from "./attempt-usage.ts";
+import { attemptUsageIncrease, EMPTY_ATTEMPT_USAGE, hasBillableAttemptUsageIncrease } from "./attempt-usage.ts";
 import {
 	type AttemptUsageAccounting,
 	beginAttemptUsageGeneration,
@@ -1657,13 +1657,7 @@ export function reduceOrchestrationEvent(
 				usageAccounting.total,
 				attempt.usageAccounting?.total ?? EMPTY_ATTEMPT_USAGE,
 			);
-			const billable =
-				increase.inputTokens > 0 ||
-				increase.outputTokens > 0 ||
-				increase.cacheReadTokens > 0 ||
-				increase.cacheWriteTokens > 0 ||
-				increase.totalTokens > 0 ||
-				increase.costUsd > 0;
+			const billable = hasBillableAttemptUsageIncrease(increase);
 			const receiptId = dispatchIdentifier(event.eventId, "usage receipt identity");
 			if (billable && attempt.usageReceipts && Object.hasOwn(attempt.usageReceipts, receiptId)) {
 				throw new DurableTaskRuntimeError("Usage receipt identity was reused for another increase.");

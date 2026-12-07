@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { Container, Text, truncateToWidth } from "@caupulican/pi-tui";
@@ -16,6 +16,7 @@ import { truncateToVisualLines } from "../../presentation/visual-truncate.ts";
 import { createPowerShellHostEnvironment, POWERSHELL_7_GUARD } from "../../utils/powershell-session-protocol.ts";
 import { waitForOwnedProcessTreeWithTermination } from "../../utils/process-group-wait.ts";
 import {
+	createShellCompletionMarkerFilter,
 	getPlatformShellToolName,
 	getShellConfig,
 	getShellEnv,
@@ -63,7 +64,8 @@ import {
 import {
 	assessShellSearchScope,
 	BROAD_SEARCH_OUTPUT_ROUTE,
-	expectedContentSearchNoMatch,
+	formatBashExitAnnotations,
+	formatBroadSearchOutput,
 } from "./search-command-guard.ts";
 import { routeShellContract, type ShellContractRoute } from "./shell-contract-router.ts";
 import "./output-reducers.ts";
@@ -136,8 +138,11 @@ function createLocalShellOperations(
 		if (signal?.aborted) throw new Error("aborted");
 
 		const shellEnvironment = env ?? getShellEnv();
+		const token =
+			shellName !== "powershell" && process.platform !== "win32" ? randomBytes(8).toString("hex") : undefined;
+		const filter = token ? createShellCompletionMarkerFilter(token, onData) : undefined;
 		const hostedCommand =
-			shellName === "powershell" ? `${POWERSHELL_7_GUARD}${command}` : buildBashOneShotWire(command);
+			shellName === "powershell" ? `${POWERSHELL_7_GUARD}${command}` : buildBashOneShotWire(command, token);
 		const child = spawn(shell, [...args, hostedCommand], {
 			cwd,
 			detached: process.platform !== "win32",
@@ -160,14 +165,14 @@ function createLocalShellOperations(
 						},
 					})
 				: undefined;
-		const onChunk = (data: Buffer) => {
+		const forward = (sink: (data: Buffer) => void) => (data: Buffer) => {
 			silenceWatchdog?.touch();
-			onData(data);
+			sink(data);
 		};
 
 		try {
-			child.stdout?.on("data", onChunk);
-			child.stderr?.on("data", onChunk);
+			child.stdout?.on("data", forward(onData));
+			child.stderr?.on("data", forward(filter ? filter.push : onData));
 			if (signal) {
 				if (signal.aborted) onAbort();
 				else signal.addEventListener("abort", onAbort, { once: true });
@@ -180,8 +185,10 @@ function createLocalShellOperations(
 			if (signal?.aborted) throw new Error("aborted");
 			if (terminal.reason === "timeout") throw new Error(`timeout:${timeout}`);
 			if (silenceKilled) throw new Error(`silence:${silenceMs / 1000}`);
-			return { exitCode: terminal.code, signal: child.signalCode, initialCwd: cwd };
+			const completionVerified = filter?.isCompleted(terminal.code) ? true : undefined;
+			return { exitCode: terminal.code, signal: child.signalCode, initialCwd: cwd, completionVerified };
 		} finally {
+			filter?.flush();
 			silenceWatchdog?.disarm();
 			untrackDetachedChild(child);
 			if (signal) signal.removeEventListener("abort", onAbort);
@@ -706,6 +713,7 @@ function createShellToolDefinition(
 			onUpdate?,
 			_ctx?,
 		) {
+			if (command.includes("\0")) throw new Error("Shell command cannot contain NUL bytes.");
 			const searchScope = assessShellSearchScope(command, cwd);
 			// A broad scan is not refused: it runs with its output routed to a managed file, exactly as
 			// the explicit broadSearch route does, and the result says why. Refusing it cost a turn and
@@ -834,37 +842,27 @@ function createShellToolDefinition(
 				snapshot: Awaited<ReturnType<typeof finishOutput>>,
 				emptyText = "(no output)",
 				projection?: ShellOutputProjection,
+				isNonZeroFailure = false,
 			) => {
 				const truncation = snapshot.truncation;
 				if (routeBroadSearchOutput) {
-					if (snapshot.fullOutputPath) {
-						const persistenceNotice = snapshot.persistedOutputTruncated
-							? `The managed ${formatSize(BROAD_SEARCH_MAX_PERSISTED_BYTES)} file limit was reached; later output was discarded.`
-							: "";
-						const autoRoutedNotice = autoRoutedReason
-							? `Routed automatically because ${autoRoutedReason}; a narrower search would have returned inline. `
-							: "";
-						const inspectNotice = options?.outputReadableByShellOnly
+					const inspectNotice =
+						snapshot.fullOutputPath && options?.outputReadableByShellOnly
 							? `Inspect it in this shell (sed -n '1,200p' ${shellQuoteArgument(snapshot.fullOutputPath)}, head or grep on that file) or run a narrower search.`
 							: "Inspect it with bounded read offsets or a narrower search.";
-						return {
-							text: `Broad search output routed to ${snapshot.fullOutputPath}. ${autoRoutedNotice}${persistenceNotice} ${inspectNotice}`,
-							details: {
-								...(truncation.truncated ? { truncation } : {}),
-								fullOutputPath: snapshot.fullOutputPath,
-								persistedOutputTruncated: snapshot.persistedOutputTruncated,
-								persistedOutputBytes: snapshot.persistedOutputBytes,
-							},
-						};
-					}
-					const boundedTail = snapshot.content.replace(/\r/g, "") || emptyText;
-					return {
-						text: `Broad search output could not be routed to a managed file${snapshot.fullOutputError ? `: ${snapshot.fullOutputError}` : ""}. Bounded tail:\n${boundedTail}`,
-						details: {
-							...(truncation.truncated ? { truncation } : {}),
-							fullOutputError: snapshot.fullOutputError ?? "managed output file unavailable",
-						},
-					};
+					return formatBroadSearchOutput({
+						content: snapshot.content,
+						emptyText,
+						truncation,
+						fullOutputPath: snapshot.fullOutputPath,
+						fullOutputError: snapshot.fullOutputError,
+						persistedOutputTruncated: snapshot.persistedOutputTruncated,
+						persistedOutputBytes: snapshot.persistedOutputBytes,
+						maxPersistedLabel: formatSize(BROAD_SEARCH_MAX_PERSISTED_BYTES),
+						autoRoutedReason,
+						inspectNotice,
+						isNonZeroFailure,
+					});
 				}
 				let text = (projection?.content ?? snapshot.content).replace(/\r/g, "") || emptyText;
 				let details: BashToolDetails | undefined;
@@ -947,13 +945,14 @@ function createShellToolDefinition(
 				exit: BashExitDetails = exitDetails(exitCode),
 				outputSignature = output.getOutputSignature(),
 			) => {
-				const coverage =
-					/No files were processed in the specified paths/i.test(text) &&
-					classifyCommandFamily(command).family === "diagnostics"
-						? "\nNo files were processed. Inspect path existence and the checker's include/ignore rules."
-						: "";
+				const annotations = formatBashExitAnnotations(
+					command,
+					exitCode,
+					text,
+					classifyCommandFamily(command).family === "diagnostics",
+				);
 				return new AgentToolExecutionError(
-					appendStatus(`${text}${coverage}`, `Command exited with code ${exitCode}\ncwd: ${effectiveCwd}`),
+					appendStatus(`${text}${annotations}`, `Command exited with code ${exitCode}\ncwd: ${effectiveCwd}`),
 					`exit_${exitCode}`,
 					outputSignature,
 					"operation_outcome",
@@ -969,14 +968,7 @@ function createShellToolDefinition(
 				source: string,
 				onData: (data: Buffer) => void,
 				execution?: { detached?: boolean; floorCommand?: string },
-			): Promise<{
-				exitCode: number | null;
-				signal: string | null;
-				cwd?: string;
-				spawnCwd: string;
-				initialCwd?: string;
-				verificationCommand?: string;
-			}> => {
+			) => {
 				const detached = execution?.detached === true;
 				let backendCommand = source;
 				let engineRoute = false;
@@ -1236,20 +1228,9 @@ function createShellToolDefinition(
 						}
 					}
 				}
-				let exitCode: number | null;
-				let exitSignal: string | null = null;
-				let sessionCwd: string | undefined;
-				let spawnCwd = cwd;
-				let initialCwd: string | undefined;
-				let verificationCommand: string | undefined;
+				let runResult: Awaited<ReturnType<typeof runInSession>>;
 				try {
-					const result = await runInSession(command, handleData, { detached: background === true });
-					exitCode = result.exitCode;
-					exitSignal = result.signal;
-					sessionCwd = result.cwd;
-					spawnCwd = result.spawnCwd;
-					initialCwd = result.initialCwd;
-					verificationCommand = result.verificationCommand;
+					runResult = await runInSession(command, handleData, { detached: background === true });
 				} catch (err) {
 					const snapshot = await finishOutput();
 					const { text } = formatOutput(snapshot, "");
@@ -1281,28 +1262,12 @@ function createShellToolDefinition(
 					}
 					throw err;
 				}
+				const { exitCode, signal: exitSignal, cwd: sessionCwd, initialCwd, verificationCommand } = runResult;
 
 				const candidateProjection = boundShellOutputProjection(finishProjection(exitCode));
 				const snapshot = await finishOutput(shellOutputProjectionRequiresRaw(candidateProjection));
 				const projection = settleShellOutputProjection(candidateProjection, snapshot);
-				const expectedNoMatch = expectedContentSearchNoMatch(command, exitCode);
-				const { text: outputText, details } = formatOutput(
-					snapshot,
-					expectedNoMatch ? "(no matches)" : "(no output)",
-					projection,
-				);
-				// Actual backend frames own reported cwd, including detached engine frames. Backends
-				// without a final directory report fall back to their own invocation, never shared state.
-				if (snapshot.truncation.truncated) {
-					harnessLog.warn("tools", "shell output was truncated", {
-						totalBytes: snapshot.truncation.totalBytes,
-						outputBytes: snapshot.truncation.outputBytes,
-						totalLines: snapshot.truncation.totalLines,
-						outputLines: snapshot.truncation.outputLines,
-						limitedBy: snapshot.truncation.truncatedBy,
-					});
-				}
-				const reportedCwd = sessionCwd ?? spawnCwd;
+				const reportedCwd = sessionCwd ?? runResult.spawnCwd;
 				const verification =
 					initialCwd === undefined || verificationCommand === undefined
 						? undefined
@@ -1322,6 +1287,19 @@ function createShellToolDefinition(
 					verification && verificationContextMatches && verificationOutput
 						? verificationOutput.finish(exitCode)
 						: undefined;
+				const isNonZeroFailure = exitCode !== 0 && exitCode !== null;
+				const { text: outputText, details } = formatOutput(snapshot, "(no output)", projection, isNonZeroFailure);
+				// Actual backend frames own reported cwd, including detached engine frames. Backends
+				// without a final directory report fall back to their own invocation, never shared state.
+				if (snapshot.truncation.truncated) {
+					harnessLog.warn("tools", "shell output was truncated", {
+						totalBytes: snapshot.truncation.totalBytes,
+						outputBytes: snapshot.truncation.outputBytes,
+						totalLines: snapshot.truncation.totalLines,
+						outputLines: snapshot.truncation.outputLines,
+						limitedBy: snapshot.truncation.truncatedBy,
+					});
+				}
 				const verificationDetails: BashToolDetails | undefined =
 					verification && verificationContextMatches
 						? {
@@ -1377,17 +1355,6 @@ function createShellToolDefinition(
 					};
 				}
 				if (exitCode !== 0 && exitCode !== null) {
-					if (expectedNoMatch) {
-						return {
-							content: [
-								{
-									type: "text",
-									text: appendStatus(outputText, `Final ${expectedNoMatch} search completed with no matches.`),
-								},
-							],
-							details: { ...details, ...exitDetails(exitCode, exitSignal) },
-						};
-					}
 					if (verification) {
 						return {
 							content: [

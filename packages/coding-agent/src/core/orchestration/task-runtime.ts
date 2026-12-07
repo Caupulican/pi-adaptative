@@ -27,7 +27,7 @@ import {
 	pendingApprovalForTask,
 } from "./approval-transitions.ts";
 import { nextRetryStateFromValue } from "./attempt-retry-state.ts";
-import { beginAttemptUsageGeneration, recordAttemptGenerationUsage } from "./attempt-usage-generations.ts";
+import { attemptUsageRecordedEvent, beginAttemptUsageGeneration } from "./attempt-usage-generations.ts";
 import {
 	type AgentBindingContract,
 	type AgentIdentityContract,
@@ -733,6 +733,7 @@ export class DurableTaskRuntime {
 		handle: Pick<AttemptLease, "attemptId" | "leaseId" | "fencingToken">,
 		usage: AttemptUsageSnapshot,
 		lockOptions?: Readonly<AtomicFileLockOptions>,
+		options?: { final?: boolean },
 	): AttemptUsageSnapshot {
 		this.refresh(lockOptions);
 		const attempt = this.requireAttempt(handle.attemptId);
@@ -742,20 +743,8 @@ export class DurableTaskRuntime {
 			"usage generation",
 		);
 		const reported = usageFromPayload(usage, "usage report");
-		const accounting = recordAttemptGenerationUsage(attempt.usageAccounting, identity, reported);
-		if (accounting !== attempt.usageAccounting) {
-			const digest = createHash("sha256").update(JSON.stringify(reported)).digest("hex");
-			this.commit(
-				{
-					type: "attempt.usage_recorded",
-					aggregateId: handle.attemptId,
-					actor: "runtime",
-					idempotencyKey: `attempt-usage-recorded:${handle.attemptId}:${identity.fencingToken}:${digest}`,
-					payload: toJsonObject({ attemptId: handle.attemptId, ...identity, usage: reported }),
-				},
-				lockOptions,
-			);
-		}
+		const event = attemptUsageRecordedEvent(attempt.usageAccounting, handle.attemptId, identity, reported, options);
+		if (event) this.commit(event, lockOptions);
 		return structuredClone(this.state.attempts[handle.attemptId]!.usageAccounting!.total);
 	}
 

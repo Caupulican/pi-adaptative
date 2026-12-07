@@ -558,6 +558,7 @@ export interface RuntimeBuilderDeps {
 	/** Authorize model-facing goal creation: its exact owner-requested token ceiling and the owner source it records. */
 	goalExecutionSignal?: GoalToolDependencies["executionSignal"];
 	getGoalWorkSource?(): GoalWorkSource | undefined;
+	readonly getTurnIndex?: () => number;
 	authorizeGoalStartFromTool?(input: Pick<GoalToolInput, "userGoal" | "tokenBudget">): string | GoalStartGrant;
 	/** Native task-step state accessors. */
 	getTaskStepsStateSnapshot(): TaskStepsState | undefined;
@@ -1665,6 +1666,7 @@ export class RuntimeBuilder {
 							this.deps.getOrchestrationHome(),
 							this.deps.getSessionManager(),
 							this.deps.getAgentDir(),
+							this.deps.getTurnIndex,
 						)
 					: undefined;
 			if (this.deps.getScopedModelCandidates && toolAccess.allows("peer")) {
@@ -1872,12 +1874,10 @@ export class RuntimeBuilder {
 					getGoalState: () => this.deps.getGoalStateSnapshot(),
 					getAutoContinueNote: () => this.deps.getGoalAutoContinueNote?.(),
 					...(goalClock ? { now: () => new Date(goalClock.now()).toISOString() } : {}),
-					...(systemOneEvidenceStore
-						? {
-								retainCompletionEvidence: (toolCallId, decision) =>
-									systemOneEvidenceStore.save(toolCallId, { completionDecision: decision }),
-							}
-						: {}),
+					...(systemOneEvidenceStore && {
+						retainCompletionEvidence: (toolCallId, decision) =>
+							systemOneEvidenceStore.save(toolCallId, { completionDecision: decision }),
+					}),
 					...this.goalCompletionSources(),
 					executionSignal: this.deps.goalExecutionSignal,
 					getSystemOneController: () => this.deps.getSystemOneController?.(),
@@ -1927,10 +1927,7 @@ export class RuntimeBuilder {
 					resolveToolEvidence: this._goalEvidence.resolve,
 					resolveUserEvidence: (summary, uri) =>
 						resolveSessionUserEvidence(this.deps.getSessionManager(), summary, uri),
-					// kind:"worker" evidence refs verify against the SAME live lane/claim accessors the
-					// delegate action=status uses below -- live wiring (these were declared optional
-					// and read-defensive on the goal-tool deps type).
-
+					// Live lane/claim accessors shared with delegate action=status.
 					getWorkerClaimSnapshots: () => this.deps.getWorkerClaimSnapshots(),
 					getTaskRuntimeSnapshot: () => this.deps.getTaskRuntimeSnapshot?.(),
 					// dispatch_worker's tool-layer side effect for the default (in_process) route: starts a

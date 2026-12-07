@@ -88,7 +88,7 @@ import {
 } from "./goal-runtime-snapshot.ts";
 import { clearSessionGoal, saveSessionGoal } from "./goal-snapshot-admission.ts";
 import { applyGoalEvent, type GoalState, type GoalStopModel, isGoalExecutionActive } from "./goal-state.ts";
-import type { GoalStartGrant } from "./goal-tool-core.ts";
+import { type GoalStartGrant, goalProgressSnapshot } from "./goal-tool-core.ts";
 import { greetingWorkRefusal } from "./goal-work-admission.ts";
 import {
 	type ExplicitChatGoal,
@@ -135,6 +135,8 @@ export interface GoalSessionControllerDeps {
 	describeAutoContinue?(snapshot: GoalRuntimeSnapshot): GoalAutoContinueState;
 	/** The reason automatic continuation is stopped that stays true across requests, for the model's goal context. */
 	getAutoContinueHold?(): GoalAutoContinueHold | undefined;
+	/** True while self-compaction is active or holds a pending continuation. */
+	hasActiveSelfCompaction?(): boolean;
 	/** Route cross-continuation consecutive empty replies through the session's runaway-recovery guard. */
 	onEmptyContinuationRunaway?(info: import("../../kernel/loop-config.ts").AgentRunawayStopInfo): void;
 }
@@ -196,9 +198,8 @@ export class GoalSessionController {
 			recordGoalContinuationPass: (pass) => this.recordContinuationPass(pass),
 			recordGoalContinuationFailure: (error, goalId) => this.recordContinuationFailure(error, goalId),
 			markGoalBudgetLimited: (reason) => this.markBudgetLimited(reason),
-			notifyContinuationEvaluated: async (snapshot) => {
-				await this.evaluateShadowRoute(snapshot.continuation.action);
-			},
+			hasActiveSelfCompaction: deps.hasActiveSelfCompaction?.bind(deps),
+			notifyContinuationEvaluated: (snapshot) => this.evaluateShadowRoute(snapshot.continuation.action),
 			onEmptyContinuationRunaway: deps.onEmptyContinuationRunaway?.bind(deps),
 		});
 	}
@@ -1017,7 +1018,10 @@ export class GoalSessionController {
 	/** The objective controller with this session's executors bound once; undefined outside primary mode. */
 	private bindPrimaryController(controller: ObjectiveExecutionController): ObjectiveExecutionController {
 		if (this.executorsBoundTo !== controller) {
-			controller.bindSessionExecutors({ rootExecutor: this.objectiveRootExecutor() });
+			controller.bindSessionExecutors({
+				rootExecutor: this.objectiveRootExecutor(),
+				getGoalProgress: () => goalProgressSnapshot(this.getState()),
+			});
 			this.executorsBoundTo = controller;
 		}
 		return controller;
@@ -1039,9 +1043,7 @@ export class GoalSessionController {
 		};
 	}
 
-	/**
-	 * Primary mode needs the live objective controller; missing that binding is a reject, not legacy.
-	 */
+	/** Primary mode needs the live objective controller; missing that binding is a reject, not legacy. */
 	private withPrimaryOrLegacy<T>(
 		run: (controller: ObjectiveExecutionController) => Promise<T>,
 		legacy: () => Promise<T>,
@@ -1223,14 +1225,14 @@ export class GoalSessionController {
 			finalSnapshot: this.getRuntimeSnapshot({ maxStallTurns: options.maxStallTurns }),
 		});
 		while (true) {
+			if (this.deps.hasActiveSelfCompaction?.()) return stop("continuation_not_allowed");
 			if (options.maxTurns > 0 && turnsSubmitted >= options.maxTurns) return stop("max_turns_reached");
 			if (maxWallClockMs !== undefined && now() - startedAt >= maxWallClockMs)
 				return stop("wall_clock_budget_reached");
 			const state = this.getState();
 			// An unsupported completion is not a settled goal: the cycle below reopens it first.
-			if (!state || (!isGoalExecutionActive(state.status) && getGoalCompletionRefusal(state) === undefined)) {
+			if (!state || (!isGoalExecutionActive(state.status) && getGoalCompletionRefusal(state) === undefined))
 				return stop("continuation_not_allowed");
-			}
 			const revisionBefore = this.deps.runtimeFacts().taskRuntime?.lastOrdinal;
 			const { result: once, disposed } = await this.runPrimaryCycle(controller, options);
 			if (disposed) return stop("session_disposed");
@@ -1239,9 +1241,8 @@ export class GoalSessionController {
 			if (once.submitted) turnsSubmitted++;
 			if (once.continuationRestartScheduled) return stop("continuation_not_allowed");
 			const after = this.getState();
-			if (!after || !isGoalExecutionActive(after.status)) {
+			if (!after || !isGoalExecutionActive(after.status))
 				return stop(after?.status === "budget_limited" ? "goal_budget_exhausted" : "continuation_not_allowed");
-			}
 			if (once.submitted && emptyPasses.record(once.endedEmpty === true)) {
 				const recovered = this.getState();
 				if (!recovered || !isGoalExecutionActive(recovered.status)) return stop("continuation_not_allowed");
@@ -1314,10 +1315,8 @@ export class GoalSessionController {
 
 		// Watchdog ceiling: allow exactly one automatic resume per transient failure streak.
 		// A repeated failure without intervening trusted progress stays blocked and requires operator assistance.
-		if (isTransient && currentStreak < 1) {
-			if (this.resumeSystemBlockedGoal() !== undefined) {
-				this.deps.scheduleGoalAutoContinueFromIdle();
-			}
+		if (isTransient && currentStreak < 1 && this.resumeSystemBlockedGoal() !== undefined) {
+			this.deps.scheduleGoalAutoContinueFromIdle();
 		}
 	}
 

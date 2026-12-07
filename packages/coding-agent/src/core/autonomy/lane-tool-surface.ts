@@ -7,6 +7,7 @@ import {
 	AgentToolPolicyDeniedError,
 	type BeforeToolCallResult,
 	describeThrownToolError,
+	readAgentToolExecutionError,
 } from "../../kernel/index.ts";
 import { resolveInstalledManagedTool } from "../../utils/tools-manager.ts";
 import type { ToolDecision } from "../autonomy-status/tool-manifest.ts";
@@ -338,6 +339,9 @@ function createLaneTools(
 	shared: SharedLaneToolOptions = {},
 	nestedHost?: NestedCallHost,
 	getNestedTools?: () => readonly AgentTool[],
+	readOnlyBash = false,
+	onCredentialGuardedTool?: (toolName: string) => void,
+	beforeAuthorizedExecute?: (toolCallId: string, args: unknown, signal?: AbortSignal) => void,
 ): AgentTool[] {
 	const packing =
 		shared.artifactStore && names.includes("artifact_retrieve") ? { artifactStore: shared.artifactStore } : {};
@@ -412,16 +416,17 @@ function createLaneTools(
 		);
 	}
 	if (shellSessionKey) {
-		factories.set(STABLE_SHELL_TOOL_NAME, () =>
-			createBashTool(cwd, {
+		factories.set(STABLE_SHELL_TOOL_NAME, () => {
+			const tool = createBashTool(cwd, {
 				...shared.bash,
 				sessionKey: shellSessionKey,
 				mutationScope,
 				mutationAnnouncer: shellSessionKey,
 				forceCwd: true,
 				prewarmWindowsShell: true,
-			}),
-		);
+			});
+			return readOnlyBash ? { ...tool, readOnly: true } : tool;
+		});
 	}
 	if (memoryBroker) {
 		const readOptions = (toolCallId: string, signal: AbortSignal | undefined): WorkerMemoryReadOptions => {
@@ -496,11 +501,14 @@ function createLaneTools(
 			tool = materialized.tool;
 		}
 		// A lane's private-path boundary is authority, not visibility: it denies before running.
+		onCredentialGuardedTool?.(name);
 		const privateGuarded = wrapToolWithCredentialExposureGuard(
 			bindTool ? bindTool(tool) : tool,
 			cwd,
 			privatePathBoundary,
 			"deny",
+			factory !== undefined,
+			beforeAuthorizedExecute,
 		);
 		const guarded = shared.getVerification
 			? wrapToolWithVerification(privateGuarded, shared.getVerification, () => cwd, {
@@ -759,6 +767,8 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 					...(scratchRoots.length > 0 ? { exemptReadPaths: scratchRoots } : {}),
 				};
 
+	const credentialGuardedTools = new Set<string>();
+	const pendingGrantCharges = new Map<string, { readonly charge: () => void; readonly toolName: string }>();
 	const admission = new LaneToolAdmission({
 		cwd: options.cwd,
 		allowedTools: allowedToolSet,
@@ -779,6 +789,12 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 		writeEnvelope,
 		writeProtectionEnvelope,
 		yoloWriteScopeEnvelope,
+		credentialBoundary: laneBoundary,
+		deferGrantCharge: (toolName, toolCallId, charge) => {
+			if (!credentialGuardedTools.has(toolName)) return false;
+			pendingGrantCharges.set(toolCallId, { charge, toolName });
+			return true;
+		},
 		assertOpen: () => toolUsage.assertOpen(),
 		checkEdge: options.checkEdge,
 	});
@@ -840,23 +856,50 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 			const args = getPathAliasTable ? expandParams(getPathAliasTable(), call.args, true) : call.args;
 			// The same checks a standalone call faces (grant, budget, edge, path), with no attribution of the sub-call of its own.
 			const hostTool = attemptTools?.has(call.toolName);
-			const refused = hostTool ? undefined : await admission.admitNested(call.toolName, args, signal);
-			signal?.throwIfAborted();
-			toolUsage.assertOpen();
-			if (hostTool) admission.assertHealthy();
-			else admission.assertAdmittedHealthy();
-			if (refused?.block)
-				return {
-					kind: "refused",
-					reason: refused.reason ?? "refused by this lane's tool policy",
-					correction: refused.correction,
-				};
+			let refused: BeforeToolCallResult | undefined;
+			try {
+				if (!hostTool) {
+					try {
+						refused = await admission.admitNested(
+							call.toolName,
+							args,
+							signal,
+							undefined,
+							call.executionContext,
+							call.pathAuthority,
+							call.id,
+						);
+					} catch (error) {
+						const execution = readAgentToolExecutionError(error);
+						if (execution?.failureCode === "credential_access_blocked") {
+							return { kind: "refused", reason: execution.message };
+						}
+						throw error;
+					}
+				}
+				signal?.throwIfAborted();
+				toolUsage.assertOpen();
+				if (hostTool) admission.assertHealthy();
+				else admission.assertAdmittedHealthy();
+				if (refused?.block) {
+					pendingGrantCharges.delete(call.id);
+					return {
+						kind: "refused",
+						reason: refused.reason ?? "refused by this lane's tool policy",
+						correction: refused.correction,
+					};
+				}
+			} catch (error) {
+				pendingGrantCharges.delete(call.id);
+				throw error;
+			}
 			const observers: LaneToolExecutionObserver[] = [];
 			const settle = (result?: Awaited<ReturnType<AgentTool["execute"]>>): string[] => {
 				const notes: string[] = [];
 				for (const observer of observers.splice(0).reverse()) {
 					observer.end(call.id, result, (text) => notes.push(text));
 				}
+				pendingGrantCharges.delete(call.id);
 				toolUsage.settle(call.id, result?.usage);
 				return notes;
 			};
@@ -910,6 +953,14 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 			sharedToolOptions,
 			nestedHost,
 			getNestedTools,
+			options.readOnly === true && !writeCapable,
+			(toolName) => credentialGuardedTools.add(toolName),
+			(toolCallId, args, signal) => {
+				const pending = pendingGrantCharges.get(toolCallId);
+				if (!pending) return;
+				pendingGrantCharges.delete(toolCallId);
+				admission.chargeOrDeny(pending.charge, pending.toolName, args, signal);
+			},
 		);
 	} catch (error) {
 		runEnvironment?.dispose();
@@ -932,33 +983,40 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 			)
 		: rawTools;
 	const admittedTools = watchedTools.map((tool) =>
-		wrapToolExecution(tool, (executor) => ({
+		wrapToolExecution(tool, (executor, executionContext, pathAuthority) => ({
 			...executor,
 			execute: (toolCallId, args, signal, onUpdate) =>
 				toolUsage.run(toolCallId, async () => {
-					const refused = await admission.admit({ toolCallId, toolName: tool.name, args }, signal);
-					signal?.throwIfAborted();
-					toolUsage.assertOpen();
-					admission.assertAdmittedHealthy();
-					if (refused?.block) {
-						throw new AgentToolPolicyDeniedError(refused.reason, refused.terminate, refused.correction);
-					}
-					const observers = [...executionObservers];
-					let started = 0;
-					let result: Awaited<ReturnType<typeof executor.execute>> | undefined;
 					try {
-						for (const observer of observers) {
-							started++;
-							observer.start(toolCallId, tool.name, args);
+						const refused = await admission.admit(
+							{ toolCallId, toolName: tool.name, args, executionContext, pathAuthority },
+							signal,
+						);
+						signal?.throwIfAborted();
+						toolUsage.assertOpen();
+						admission.assertAdmittedHealthy();
+						if (refused?.block) {
+							throw new AgentToolPolicyDeniedError(refused.reason, refused.terminate, refused.correction);
 						}
-						result = await executor.execute(toolCallId, args, signal, onUpdate);
-						return result;
-					} catch (error) {
-						const { receipt } = describeThrownToolError(error);
-						if (receipt) result = { content: [], details: receipt, isError: true };
-						throw error;
+						const observers = [...executionObservers];
+						let started = 0;
+						let result: Awaited<ReturnType<typeof executor.execute>> | undefined;
+						try {
+							for (const observer of observers) {
+								started++;
+								observer.start(toolCallId, tool.name, args);
+							}
+							result = await executor.execute(toolCallId, args, signal, onUpdate);
+							return result;
+						} catch (error) {
+							const { receipt } = describeThrownToolError(error);
+							if (receipt) result = { content: [], details: receipt, isError: true };
+							throw error;
+						} finally {
+							for (let index = 0; index < started; index++) observers[index]!.end(toolCallId, result);
+						}
 					} finally {
-						for (let index = 0; index < started; index++) observers[index]!.end(toolCallId, result);
+						pendingGrantCharges.delete(toolCallId);
 					}
 				}),
 		})),

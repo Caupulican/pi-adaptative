@@ -19,7 +19,9 @@ import type { CapabilityEnvelope, GateOutcome } from "./autonomy/contracts.ts";
 import { classifyAllEdgeOperations, type EdgeClass } from "./autonomy/edge-policy.ts";
 import { evaluateToolGateAsync } from "./autonomy/gates.ts";
 import { safeRealpathSync } from "./autonomy/path-scope.ts";
+import { hasDefinedSelfCompactionNote } from "./codemode/bridge.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME } from "./codemode/receipt.ts";
+import { isCodeModeSelfCompactionHandoffCall, SELF_COMPACT_TOOL_NAME } from "./compaction/self-compaction.ts";
 import { expandParams, type PathAliasTable } from "./context/path-alias-table.ts";
 import type { ExtensionRunner } from "./extensions/index.ts";
 import { isMutatingToolCall } from "./model-router/tool-escalation.ts";
@@ -87,6 +89,8 @@ interface NestedParentContext {
 	readonly assistantMessage: AssistantMessage;
 	readonly requestId: AgentRequestId | undefined;
 	readonly context: AgentContext;
+	readonly allowNestedSelfCompactionHandoff: boolean;
+	nestedCallCount: number;
 }
 
 type BeforeToolCall = NonNullable<Agent["beforeToolCall"]>;
@@ -130,7 +134,11 @@ export interface ToolGateControllerDeps {
 	 * compaction, router escalation, the local-commit branch rule and project-rule acceptance.
 	 */
 	getExecutionMode?(): "guarded" | "yolo";
-	gateSelfCompaction?(toolName: string, assistantMessage: AssistantMessage): BeforeToolCallResult | undefined;
+	gateSelfCompaction?(
+		toolName: string,
+		assistantMessage: AssistantMessage,
+		args?: unknown,
+	): BeforeToolCallResult | undefined;
 	/** Router escalation: block a tool the active cheap route is not allowed to run. */
 	maybeEscalateToolCall(toolName: string, args: unknown): { block: true; reason: string } | undefined;
 	getCwd(): string;
@@ -433,7 +441,7 @@ export class ToolGateController {
 		await this.deps.settleOwnerPolicy?.(signal);
 		signal?.throwIfAborted();
 		const yolo = this.deps.getExecutionMode?.() === "yolo" && this.deps.runsGuardedRemoteOwner?.() !== true;
-		const selfCompactionBlock = this.deps.gateSelfCompaction?.(toolCall.name, assistantMessage);
+		const selfCompactionBlock = this.deps.gateSelfCompaction?.(toolCall.name, assistantMessage, args);
 		if (selfCompactionBlock) return blockedCall(toolCall.name, "self_compaction", selfCompactionBlock);
 		const blockNonPlainHookArgs = (
 			reason: string,
@@ -454,6 +462,7 @@ export class ToolGateController {
 			preHookArgs = snapped;
 		}
 		const checkedPreHookArgs = preHookArgs ? (materializePlainData(preHookArgs) as Record<string, unknown>) : args;
+		const preHookExclusiveHandoff = isCodeModeSelfCompactionHandoffCall(toolCall.name, checkedPreHookArgs);
 		const scopeCwd = this.deps.getCwd();
 		const effectiveCwd = executionContext?.cwd ?? scopeCwd;
 		const checkSyncArgPolicy = (currentArgs: unknown, checkCwd: string): BeforeToolCallResult | undefined => {
@@ -747,7 +756,14 @@ export class ToolGateController {
 			// A parent that runs sub-calls keeps the context it was admitted under until it is finalized or dropped;
 			// without a cleanup owner nothing would release it, so it keeps none and its sub-calls are refused.
 			if (NESTED_PARENT_TOOL_NAMES.has(toolCall.name) && registerCleanup) {
-				const parent: NestedParentContext = { assistantMessage, requestId, context };
+				const parent: NestedParentContext = {
+					assistantMessage,
+					requestId,
+					context,
+					allowNestedSelfCompactionHandoff:
+						preHookExclusiveHandoff && isCodeModeSelfCompactionHandoffCall(toolCall.name, args),
+					nestedCallCount: 0,
+				};
 				this.nestedParents.set(toolCall.id, parent);
 				registerCleanup(() => {
 					if (this.nestedParents.get(toolCall.id) === parent) this.nestedParents.delete(toolCall.id);
@@ -791,6 +807,19 @@ export class ToolGateController {
 		if (NESTED_ADMISSION_TOOL_NAMES.has(child.toolName)) {
 			return { kind: "refused", reason: `${child.toolName} cannot run as a sub-call of another tool call` };
 		}
+		parent.nestedCallCount++;
+		const checkNestedSelfCompaction = (argsToCheck: unknown) =>
+			child.toolName === SELF_COMPACT_TOOL_NAME &&
+			hasDefinedSelfCompactionNote(argsToCheck) &&
+			(!parent.allowNestedSelfCompactionHandoff || parent.nestedCallCount !== 1)
+				? ({
+						kind: "refused",
+						reason:
+							"self_compact with note_to_self inside execute must be the sole statement with a literal note_to_self and no sibling tool calls.",
+					} as const)
+				: undefined;
+		const preHookSelfCompactionRefusal = checkNestedSelfCompaction(child.args);
+		if (preHookSelfCompactionRefusal) return preHookSelfCompactionRefusal;
 		const toolCall: AgentToolCall = {
 			type: "toolCall",
 			id: child.id,
@@ -846,6 +875,11 @@ export class ToolGateController {
 				reason: decision.reason || "blocked by the session's tool policy",
 				...(decision.correction ? { correction: decision.correction } : {}),
 			};
+		}
+		const postHookSelfCompactionRefusal = checkNestedSelfCompaction(toolCall.arguments);
+		if (postHookSelfCompactionRefusal) {
+			release();
+			return postHookSelfCompactionRefusal;
 		}
 		return {
 			kind: "admitted",

@@ -4,7 +4,7 @@ import { escapeRegExp } from "@caupulican/pi-ai";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { formatPathRelativeToCwdOrAbsolute, resolvePath } from "../../utils/paths.ts";
 import { COMMS_RECORD_VERSION } from "../comms/comms-records.ts";
-import type { PathAliasLegendRecord } from "../comms/host-injection-records.ts";
+import type { PathAliasLegendEntry, PathAliasLegendRecord } from "../comms/host-injection-records.ts";
 
 const MIN_ALIAS_CHARS = 20;
 const MIN_SEPARATORS = 2;
@@ -390,6 +390,11 @@ function addReservation(reservations: Set<string>, token: string): void {
 	reservations.add(token);
 }
 
+/** Default upper bound on new path aliases minted in a single sync call. */
+export const DEFAULT_MAX_INSERT_PER_SYNC = 48;
+/** Default upper bound on cumulative legend bytes across aliases minted in a single sync call. */
+export const DEFAULT_MAX_INSERT_LEGEND_BYTES_PER_SYNC = 4096;
+
 export interface ExtendPathAliasOptions {
 	/**
 	 * Texts to scan for reserved `p/...` tokens. Defaults to `texts`. The runtime passes
@@ -399,6 +404,10 @@ export interface ExtendPathAliasOptions {
 	reservationTexts?: readonly string[];
 	/** Least saving per mention an alias must offer; defaults to `DEFAULT_MIN_ALIAS_SAVING`. */
 	minAliasSaving?: number;
+	/** Maximum new aliases to mint in one sync call; defaults to `DEFAULT_MAX_INSERT_PER_SYNC`. */
+	maxInsertPerSync?: number;
+	/** Maximum cumulative legend bytes across new aliases in one sync call; defaults to `DEFAULT_MAX_INSERT_LEGEND_BYTES_PER_SYNC`. */
+	maxInsertLegendBytesPerSync?: number;
 	isIdTaken?: (aliasId: string) => boolean;
 	/**
 	 * Whether a display path names something that exists from the table's cwd. A candidate that
@@ -418,6 +427,11 @@ export function extendPathAliasTable(
 		return { table, inserted: [] };
 	}
 	const minSaving = options?.minAliasSaving ?? DEFAULT_MIN_ALIAS_SAVING;
+	const maxInsertPerSync = Math.max(0, options?.maxInsertPerSync ?? DEFAULT_MAX_INSERT_PER_SYNC);
+	const maxInsertLegendBytes = Math.max(
+		0,
+		options?.maxInsertLegendBytesPerSync ?? DEFAULT_MAX_INSERT_LEGEND_BYTES_PER_SYNC,
+	);
 	const existingPaths = new Set(table.entries.map((entry) => dedupeKey(entry.path)));
 	const entryIds = new Set(table.entries.map((entry) => entry.id));
 	const reservations = new Set(table.reservedIds ?? []);
@@ -428,32 +442,59 @@ export function extendPathAliasTable(
 			if (!entryIds.has(match[0])) addReservation(reservations, match[0]);
 		}
 	}
-	for (const text of texts) {
-		for (const candidate of extractPathCandidates(text)) {
-			const path = displayPath(candidate, table.cwd);
-			// A display inside the reserved `p/` namespace (a real file under a literal
-			// `p/` directory, reached via an absolute or `./` mention) is never aliased —
-			// it is reserved so no alias can collide with it.
-			if (path.startsWith("p/")) {
-				addReservation(reservations, path);
-				continue;
+	if (maxInsertPerSync > 0 && maxInsertLegendBytes > 0) {
+		for (const text of texts) {
+			if (newPaths.length >= maxInsertPerSync) break;
+			for (const candidate of extractPathCandidates(text)) {
+				const path = displayPath(candidate, table.cwd);
+				// A display inside the reserved `p/` namespace (a real file under a literal
+				// `p/` directory, reached via an absolute or `./` mention) is never aliased —
+				// it is reserved so no alias can collide with it.
+				if (path.startsWith("p/")) {
+					addReservation(reservations, path);
+					continue;
+				}
+				if (newPaths.length >= maxInsertPerSync) continue;
+				const key = dedupeKey(path);
+				if (existingPaths.has(key)) continue;
+				if (!aliasWorthwhile(path, minSaving)) continue;
+				if (options?.candidateExists && !options.candidateExists(path)) continue;
+				existingPaths.add(key);
+				newPaths.push(path);
 			}
-			const key = dedupeKey(path);
-			if (existingPaths.has(key)) continue;
-			if (!aliasWorthwhile(path, minSaving)) continue;
-			if (options?.candidateExists && !options.candidateExists(path)) continue;
-			existingPaths.add(key);
-			newPaths.push(path);
 		}
 	}
-	if (newPaths.length === 0 && reservations.size === priorReservationCount) {
+	const ids =
+		newPaths.length > 0
+			? shortestUniqueSuffixes(newPaths, new Set([...entryIds, ...reservations]), options?.isIdTaken)
+			: new Map<string, string>();
+	const inserted: PathAliasEntry[] = [];
+	let legendBytes = 0;
+	for (const path of newPaths) {
+		const id = ids.get(path) ?? `p/${path}`;
+		const entryBytes = Buffer.byteLength(`${id}=${path}\n`, "utf8");
+		if (legendBytes + entryBytes > maxInsertLegendBytes) break;
+		legendBytes += entryBytes;
+		inserted.push({ id, path });
+	}
+	if (inserted.length === 0 && reservations.size === priorReservationCount) {
 		return { table, inserted: [] };
 	}
-	const ids = shortestUniqueSuffixes(newPaths, new Set([...entryIds, ...reservations]), options?.isIdTaken);
-	const inserted = newPaths.map((path) => ({ id: ids.get(path) ?? `p/${path}`, path }));
 	return {
 		table: { cwd: table.cwd, entries: [...table.entries, ...inserted], reservedIds: [...reservations] },
 		inserted,
+	};
+}
+
+/** Build the clearing legend record emitted when alias minting resumes after a visible pause notice. */
+export function buildResumedPathAliasLegend(entries: readonly PathAliasLegendEntry[]): PathAliasLegendRecord {
+	return {
+		v: COMMS_RECORD_VERSION,
+		k: "path_alias_legend",
+		paused: false,
+		resumed: true,
+		excludesLocalShell: true,
+		entries: [...entries],
 	};
 }
 

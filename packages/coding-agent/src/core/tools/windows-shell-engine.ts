@@ -49,6 +49,7 @@ export interface WindowsShellEngineFrame {
 	cwd: string;
 	envDelta: Record<string, string | null>;
 	unsupported: { code: "unsupported"; construct: string; message: string } | null;
+	shellExited?: boolean;
 }
 
 interface WindowsShellEngineControlFrame extends WindowsShellEngineFrame {
@@ -59,6 +60,7 @@ interface WindowsShellEngineResult {
 	exitCode: number | null;
 	initialCwd: string;
 	cwd: string;
+	completionVerified?: true;
 }
 
 interface WindowsShellEngineRequest {
@@ -153,6 +155,7 @@ function parseControlFrame(buffer: Buffer): ParsedControlFrame | InvalidControlF
 				(raw.unsupported.code === "unsupported" &&
 					typeof raw.unsupported.construct === "string" &&
 					typeof raw.unsupported.message === "string")) &&
+			(raw.shellExited === undefined || typeof raw.shellExited === "boolean") &&
 			Object.values(raw.envDelta).every((value) => value === null || typeof value === "string")
 		) {
 			return {
@@ -412,7 +415,14 @@ class PersistentWindowsShellEngineSession {
 							settle(() => reject(new Error(unsupportedMessage)));
 							return;
 						}
-						settle(() => resolve({ exitCode: frame.exitCode, initialCwd: effectiveCwd, cwd: frame.cwd }));
+						settle(() =>
+							resolve({
+								exitCode: frame.exitCode,
+								initialCwd: effectiveCwd,
+								cwd: frame.cwd,
+								...(frame.shellExited === true ? {} : { completionVerified: true as const }),
+							}),
+						);
 					});
 				};
 

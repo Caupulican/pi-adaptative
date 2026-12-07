@@ -1,3 +1,4 @@
 #!/bin/sh
 # Pin `gh` to origin after clone/checkout so fork-parent resolution cannot steal Actions.
+[ -f .git ] && exit 0
 node scripts/github-origin.mjs

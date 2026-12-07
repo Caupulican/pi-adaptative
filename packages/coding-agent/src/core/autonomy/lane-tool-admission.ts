@@ -1,10 +1,22 @@
 import { statSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
-import type { BeforeToolCallResult } from "../../kernel/index.ts";
+import {
+	AgentToolExecutionError,
+	AgentToolPolicyDeniedError,
+	type BeforeToolCallResult,
+	type ExecutionContext,
+	type ExecutionPathAuthority,
+	readAgentToolExecutionError,
+} from "../../kernel/index.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
 import type { ReadOnlyShellLaneScope } from "../model-router/read-only-shell-policy.ts";
 import { type CapabilityGateway, CapabilityGatewayDeniedError } from "../orchestration/capability-gateway.ts";
 import type { ToolCapabilityManifest } from "../orchestration/contracts.ts";
+import {
+	type CredentialExposureBoundary,
+	credentialToolLexicalBlockReason,
+	DENY_MODE_ESCALATION,
+} from "../secrets/credential-exposure-guard.ts";
 import { requiredEnvelopeCapabilities, type ToolCallFacts } from "../tool-capability-policy.ts";
 import { LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
 import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
@@ -25,6 +37,8 @@ export interface LaneToolAdmissionEvent {
 	readonly toolCallId: string;
 	readonly toolName: string;
 	readonly args: unknown;
+	readonly executionContext?: ExecutionContext;
+	readonly pathAuthority?: ExecutionPathAuthority;
 }
 
 interface LaneToolAdmissionOptions {
@@ -61,6 +75,8 @@ interface LaneToolAdmissionOptions {
 	readonly writeEnvelope: CapabilityEnvelope;
 	readonly writeProtectionEnvelope?: CapabilityEnvelope;
 	readonly yoloWriteScopeEnvelope?: CapabilityEnvelope;
+	readonly credentialBoundary?: CredentialExposureBoundary;
+	readonly deferGrantCharge?: (toolName: string, toolCallId: string, charge: () => void) => boolean;
 	assertOpen(): void;
 	/** `purpose` names what a host call is made for (a watch's check), for the operation gate's notice. */
 	checkEdge?(
@@ -231,11 +247,34 @@ export class LaneToolAdmission {
 		args: unknown,
 		signal?: AbortSignal,
 		purpose?: NestedCallPurpose,
+		executionContext?: ExecutionContext,
+		pathAuthority?: ExecutionPathAuthority,
+		toolCallId?: string,
 	): Promise<BeforeToolCallResult | undefined> {
 		signal?.throwIfAborted();
 		const facts = this.options.callFacts?.(toolName, args);
 		const structural = this.check(toolName, args, facts);
 		if (structural?.block) return structural;
+		const isMetaCarrier =
+			CODEMODE_PROMPT_TOOL_NAMES.some((name) => name === toolName) || toolName === LOOKUP_TOOL_NAME;
+		if (this.options.credentialBoundary && !isMetaCarrier) {
+			const refusal = credentialToolLexicalBlockReason(
+				toolName,
+				args,
+				this.options.cwd,
+				this.options.credentialBoundary,
+				executionContext,
+				pathAuthority,
+			);
+			if (refusal) {
+				throw new AgentToolExecutionError(
+					`${refusal} ${DENY_MODE_ESCALATION}`,
+					"credential_access_blocked",
+					"credential-access-blocked",
+					"tool_failure",
+				);
+			}
+		}
 		const { gateway, manifests, yolo, grantBound, checkEdge, cwd } = this.options;
 		const checksGrant = gateway !== undefined && (!yolo || grantBound === true);
 		const manifest = checksGrant ? manifests.get(toolName) : undefined;
@@ -244,16 +283,32 @@ export class LaneToolAdmission {
 			gateway.checkToolCallEligibility(manifest, toolName, args, facts);
 			gateway.assertBudgetAvailable(toolName);
 		}
-		const isMetaCarrier =
-			CODEMODE_PROMPT_TOOL_NAMES.some((name) => name === toolName) || toolName === LOOKUP_TOOL_NAME;
 		// Carriers hold no direct edge authority; each nested leaf call inside them runs checkEdge on its own admission.
 		const edge = isMetaCarrier ? undefined : await checkEdge?.(toolName, args, cwd, purpose);
 		signal?.throwIfAborted();
 		this.assertHealthy();
 		this.options.assertOpen();
 		if (edge?.block) return edge;
-		if (gateway && manifest) gateway.authorizeToolCall(manifest, toolName, args, facts);
+		if (gateway && manifest) {
+			const charge = () => gateway.authorizeToolCall(manifest, toolName, args, facts);
+			if (!(!isMetaCarrier && toolCallId && this.options.deferGrantCharge?.(toolName, toolCallId, charge))) {
+				charge();
+			}
+		}
 		return undefined;
+	}
+
+	/** Execute a deferred grant charge right before tool execution, projecting any denial. */
+	chargeOrDeny(charge: () => void, toolName: string, args: unknown, signal?: AbortSignal): void {
+		try {
+			charge();
+		} catch (error) {
+			const refused = this.projectFailure(error, signal, toolName, args);
+			if (refused?.block) {
+				throw new AgentToolPolicyDeniedError(refused.reason, refused.terminate, refused.correction);
+			}
+			throw error;
+		}
 	}
 
 	/** A standalone call: the checks of `authorize`, then its attribution to the executor. */
@@ -261,7 +316,15 @@ export class LaneToolAdmission {
 		try {
 			const observer = this.observer;
 			if (this.hadObserver && !observer) throw new Error("Lane tool execution attribution is closed.");
-			const refused = await this.authorize(event.toolName, event.args, signal);
+			const refused = await this.authorize(
+				event.toolName,
+				event.args,
+				signal,
+				undefined,
+				event.executionContext,
+				event.pathAuthority,
+				event.toolCallId,
+			);
 			if (refused) return refused;
 			if (this.observer !== observer) throw new Error("Lane tool execution attribution changed before dispatch.");
 			observer?.(event);
@@ -280,9 +343,12 @@ export class LaneToolAdmission {
 		args: unknown,
 		signal?: AbortSignal,
 		purpose?: NestedCallPurpose,
+		executionContext?: ExecutionContext,
+		pathAuthority?: ExecutionPathAuthority,
+		toolCallId?: string,
 	): Promise<BeforeToolCallResult | undefined> {
 		try {
-			return await this.authorize(toolName, args, signal, purpose);
+			return await this.authorize(toolName, args, signal, purpose, executionContext, pathAuthority, toolCallId);
 		} catch (error) {
 			return this.projectFailure(error, signal, toolName, args);
 		}
@@ -294,6 +360,7 @@ export class LaneToolAdmission {
 		toolName: string,
 		args: unknown,
 	): BeforeToolCallResult {
+		if (readAgentToolExecutionError(error)?.failureCode === "credential_access_blocked") throw error;
 		if (error instanceof CapabilityGatewayDeniedError && error.status !== "budget_exhausted") {
 			const correction = error.reasonCode === "path_outside_scope" ? this.readCorrection(toolName, args) : undefined;
 			return {

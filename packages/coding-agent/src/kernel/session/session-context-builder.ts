@@ -320,32 +320,41 @@ function selectCompactedContext(
 			break;
 		}
 	}
+	const retained = compaction.retention ? restoredGaps : path.slice(firstKeptIdx, compactionIdx);
+	const retainedIds = new Set(retained.map((entry) => entry.id));
 	const tailKinds = new Set<string>();
-	for (let i = firstKeptIdx; i < end; i++) {
-		const entry = path[i];
-		if (entry.type === "custom_message" && classifyTransientRecord(entry.content, entry.details).transient) {
+	for (const entry of retained) {
+		if (entry.type !== "custom_message") continue;
+		const record = classifyTransientRecord(entry.content, entry.details);
+		if (record.transient && !record.cumulative) {
 			tailKinds.add(entry.customType);
 		}
 	}
 	// Select newest-only kinds in reverse, then emit in branch order alongside pending inputs.
 	const seenKinds = new Set<string>();
 	const selected = new Set<SessionEntry>();
-	for (let i = firstKeptIdx - 1; i >= scopeIdx; i--) {
+	for (let i = compactionIdx - 1; i >= scopeIdx; i--) {
 		const entry = path[i];
-		if (entry.type !== "custom_message" || tailKinds.has(entry.customType) || seenKinds.has(entry.customType))
+		if (
+			retainedIds.has(entry.id) ||
+			entry.id === originalUserEntry?.id ||
+			entry.type !== "custom_message" ||
+			tailKinds.has(entry.customType) ||
+			seenKinds.has(entry.customType)
+		) {
 			continue;
+		}
 		const record = classifyTransientRecord(entry.content, entry.details);
 		if (!record.transient) continue;
 		selected.add(entry);
 		if (!record.cumulative) seenKinds.add(entry.customType);
 	}
-	const retained = compaction.retention ? restoredGaps : path.slice(firstKeptIdx, compactionIdx);
-	const preserved = new Set(retained.map((entry) => entry.id));
+	const preserved = new Set(retainedIds);
 	if (originalUserEntry) preserved.add(originalUserEntry.id);
 	const carried: SessionEntry[] = [];
 	for (let i = scopeIdx; i < compactionIdx; i++) {
 		const entry = path[i];
-		if (selected.has(entry) || (pendingInputIds.has(entry.id) && !preserved.has(entry.id))) {
+		if ((selected.has(entry) || pendingInputIds.has(entry.id)) && !preserved.has(entry.id)) {
 			carried.push(entry);
 			preserved.add(entry.id);
 		}

@@ -86,8 +86,11 @@ export class CredentialPathPolicy {
 	private readonly probe: CredentialPathProbe;
 	private readonly protectionCwd: string | undefined;
 	private readonly allowExemptRead: boolean;
+	readonly lexicalOnly: boolean;
 	/** The synchronous protection roots, resolved once per policy (search-output masking asks per output line). */
 	private synchronousRoots: ProtectionRoots | undefined;
+	/** The asynchronous protection roots, resolved once per policy after all canonical-path probes succeed. */
+	private asyncRoots: ProtectionRoots | undefined;
 
 	constructor(options: {
 		cwd: string;
@@ -97,6 +100,7 @@ export class CredentialPathPolicy {
 		protectionCwd?: string;
 		probe: CredentialPathProbe;
 		allowExemptRead?: boolean;
+		lexicalOnly?: boolean;
 	}) {
 		this.cwd = options.cwd;
 		this.protection = options.protection;
@@ -106,6 +110,7 @@ export class CredentialPathPolicy {
 		this.probe = options.probe;
 		this.protectionCwd = options.protectionCwd;
 		this.allowExemptRead = options.allowExemptRead === true;
+		this.lexicalOnly = options.lexicalOnly === true;
 	}
 
 	/** The same policy judging paths from `cwd` instead: a command line that changed directory before naming a path. */
@@ -118,8 +123,10 @@ export class CredentialPathPolicy {
 			protectionCwd: this.protectionCwd,
 			probe: this.probe,
 			allowExemptRead: this.allowExemptRead,
+			lexicalOnly: this.lexicalOnly,
 		});
 		next.synchronousRoots = this.synchronousRoots;
+		next.asyncRoots = this.asyncRoots;
 		return next;
 	}
 
@@ -134,8 +141,10 @@ export class CredentialPathPolicy {
 			protectionCwd: this.protectionCwd,
 			probe: this.probe,
 			allowExemptRead: true,
+			lexicalOnly: this.lexicalOnly,
 		});
 		next.synchronousRoots = this.synchronousRoots;
+		next.asyncRoots = this.asyncRoots;
 		return next;
 	}
 
@@ -246,18 +255,29 @@ export class CredentialPathPolicy {
 	}
 
 	private async rootsAsync(signal?: AbortSignal): Promise<ProtectionRoots> {
+		if (this.asyncRoots !== undefined) return this.asyncRoots;
 		const entries = this.protectionEntries();
+		const seen = new Map<string, string[]>();
 		const canonical = async (values: readonly string[]) => {
 			const collected: string[] = [];
-			for (const value of values) collected.push(...(await this.candidatesAsync([value], signal)));
+			for (const value of values) {
+				let cached = seen.get(value);
+				if (cached === undefined) {
+					cached = await this.candidatesAsync([value], signal);
+					seen.set(value, cached);
+				}
+				collected.push(...cached);
+			}
 			return collected;
 		};
-		return {
+		const resolved: ProtectionRoots = {
 			files: await canonical(entries.files),
 			directories: await canonical(entries.directories),
 			exemptReadDirectories: await canonical(entries.exemptReadDirectories),
 			storage: await canonical(entries.storage),
 		};
+		this.asyncRoots = resolved;
+		return resolved;
 	}
 
 	private hasCredentialFilename(path: string): boolean {

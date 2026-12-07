@@ -73,6 +73,7 @@ export interface ParentInputDeliveryDeps {
 	commitRoutedMessages?(): void;
 	shouldSkipPendingTurnInput?(input: PersistedParentInput): boolean;
 	withWakeExecutionPolicy?<T>(inputs: readonly PersistedParentInput[], run: () => Promise<T>): Promise<T>;
+	hasActiveSelfCompaction?(): boolean;
 }
 
 /**
@@ -359,7 +360,7 @@ export class ParentInputDeliveryController {
 	}
 
 	private schedule(): void {
-		if (!this.active || this.closed || this.blocked || this.wake) return;
+		if (!this.active || this.closed || this.blocked || this.wake || this.deps.hasActiveSelfCompaction?.()) return;
 		try {
 			if (this.deps.getSessionManager().getPendingParentInputs("turn").length === 0) return;
 		} catch (error) {
@@ -413,6 +414,7 @@ export class ParentInputDeliveryController {
 			throw error;
 		}
 		try {
+			if (this.deps.hasActiveSelfCompaction?.()) return;
 			let skippedAny = false;
 			if (!manager.getParentInputWake() && this.deps.shouldSkipPendingTurnInput) {
 				for (const pendingTurn of manager.getPendingParentInputs("turn")) {

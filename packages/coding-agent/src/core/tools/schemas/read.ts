@@ -47,6 +47,22 @@ export interface ReadToolDetails {
 	outline?: { language: string; entries: number; totalLines: number; headFallback: boolean };
 	/** Present when the path was a directory and a bounded listing was returned instead of bytes. */
 	directory?: { entries: number; shown: number };
+	/** Present when `offset` starts past the end of the file. */
+	pastEndOfFile?: { offset: number; totalLines?: number };
 	/** Present when the charset came from metadata, settings, or codec detection instead of the call. */
 	encoding?: { name: string; source: string };
+}
+
+export function buildPastEndOfFileResult(
+	offset: number,
+	totalLines?: number,
+): { content: { type: "text"; text: string }[]; details: ReadToolDetails } {
+	const rangeNote =
+		totalLines !== undefined
+			? `offset ${offset} is beyond end of file (${totalLines} lines total)`
+			: `offset ${offset} is beyond end of file`;
+	return {
+		content: [{ type: "text", text: `[EOF: ${rangeNote}.]` }],
+		details: { pastEndOfFile: { offset, ...(totalLines !== undefined ? { totalLines } : {}) } },
+	};
 }

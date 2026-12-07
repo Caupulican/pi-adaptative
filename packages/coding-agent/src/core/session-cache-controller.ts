@@ -75,7 +75,8 @@ export interface SessionCacheControllerDeps {
 	advancePromptDate(): boolean;
 	refreshBaseSystemPrompt(): boolean;
 	resetSanitizerPrefixHorizon(): void;
-	previewWorkerModel(): Model<Api> | undefined;
+	previewWorkerModel(role?: "explorer" | "implementer"): Model<Api> | undefined;
+	findModel?(provider: string, modelId: string): Model<Api> | undefined;
 	getGoalState(): GoalState | undefined;
 	getObjective(id: string): Pick<ObjectiveContract, "description" | "acceptanceCriteria"> | undefined;
 	executeObjectiveRootRoute(
@@ -350,13 +351,16 @@ export class SessionCacheController {
 	 * its own actual brief and bounded report. The workers are priced on the model admission would use
 	 * now (the owner's pin for the role, account routing, or the session model).
 	 */
-	chooseObjectiveExecutor(route: ObjectiveRoute): "root" | "worker" {
+	chooseObjectiveExecutor(
+		route: ObjectiveRoute,
+		candidate?: { provider: string; modelId: string },
+	): "root" | "worker" {
 		const briefTokens = estimateTokens({
 			role: "user",
 			content: buildObjectiveRoutePrompt(route).text,
 			timestamp: 0,
 		});
-		return this.priceObjectiveExecutor(route, briefTokens, 1);
+		return this.priceObjectiveExecutor(route, briefTokens, 1, { candidate });
 	}
 
 	/** Price a retrieve route against the exact immutable question fan-out execution will consume. */
@@ -367,15 +371,23 @@ export class SessionCacheController {
 				estimateTokens({ role: "user", content: minionInstructions(question), timestamp: 0 }),
 			),
 		);
-		return this.priceObjectiveExecutor(route, briefTokens, questions.length);
+		return this.priceObjectiveExecutor(route, briefTokens, questions.length, { role: "explorer" });
 	}
 
 	/** One cache-economic owner for discretionary root-versus-worker objective execution. */
-	priceObjectiveExecutor(route: ObjectiveRoute, briefTokens: number, workers: number): "root" | "worker" {
+	priceObjectiveExecutor(
+		route: ObjectiveRoute,
+		briefTokens: number,
+		workers: number,
+		options?: { role?: "explorer" | "implementer"; candidate?: { provider: string; modelId: string } },
+	): "root" | "worker" {
 		const model = this.deps.getModel();
 		const prefixTokens = this.deps.getContextUsage()?.tokens ?? 0;
 		const pricing = model ? resolveEffectiveModelPricing(model, prefixTokens) : undefined;
-		const workerModel = this.deps.previewWorkerModel() ?? model;
+		const candidateModel = options?.candidate
+			? this.deps.findModel?.(options.candidate.provider, options.candidate.modelId)
+			: undefined;
+		const workerModel = candidateModel ?? this.deps.previewWorkerModel(options?.role) ?? model;
 		const workerPrefixTokens = this.knowledge.medianWorkerPrefixTokens(Date.now());
 		const verdict = priceExecutor({
 			talkerPrefixTokens: prefixTokens,
@@ -481,9 +493,30 @@ export class SessionCacheController {
 			assertCurrent();
 			if (!run.started || !run.outcome)
 				return { question, accepted: false, reason: run.skipReason ?? "not started" };
-			return run.outcome.accepted
-				? { question, accepted: true, summary: run.outcome.claim.summary }
-				: { question, accepted: false, reason: run.outcome.reasonCode };
+			const { claim } = run.outcome;
+			const inconclusive = claim.inconclusive?.filter((item) => item.trim().length > 0);
+			if (run.outcome.accepted) {
+				return {
+					question,
+					accepted: true,
+					summary: claim.summary,
+					...(inconclusive?.length ? { inconclusive } : {}),
+				};
+			}
+			if (
+				(run.outcome.laneStatus === "succeeded" || claim.status === "completed") &&
+				claim.summary.trim() &&
+				inconclusive?.length
+			) {
+				return {
+					question,
+					accepted: false,
+					reason: run.outcome.reasonCode,
+					summary: claim.summary,
+					inconclusive,
+				};
+			}
+			return { question, accepted: false, reason: run.outcome.reasonCode };
 		});
 		if (!workerAdmitted) return workerPending ? PENDING_WORKER_EXECUTOR : runRoot();
 		await this.deps.sendNextTurnCustomMessage(

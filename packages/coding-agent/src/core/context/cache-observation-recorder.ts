@@ -112,6 +112,7 @@ export class CacheObservationRecorder {
 		const measuredCachePolicy =
 			previous?.cachePolicy?.cacheTouched &&
 			previous.cachePolicy.kind !== "unknown" &&
+			previous.cachePolicy.kind !== "disabled" &&
 			input.cachePolicy &&
 			cacheExpiryPolicyKey(previous.cachePolicy) === cacheExpiryPolicyKey(input.cachePolicy)
 				? previous.cachePolicy

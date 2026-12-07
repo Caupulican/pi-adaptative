@@ -28,26 +28,48 @@ class TypeSafeEvidenceUnavailableError extends Error {
 	}
 }
 
+export interface TypeSafeEvidenceSession {
+	getSessionId(): string;
+	getSessionLineageIds(): readonly string[];
+	getSessionFile(): string | undefined;
+	getTurnIndex?: () => number;
+	getBranch?: () => readonly { type: string; message?: { role?: string } }[];
+	getEntries?: () => readonly { type: string; message?: { role?: string } }[];
+}
+
+export function sessionTurnIndex(
+	session: Pick<TypeSafeEvidenceSession, "getTurnIndex" | "getBranch" | "getEntries">,
+): number {
+	const direct = session.getTurnIndex?.();
+	if (direct !== undefined) return direct;
+	const entries = session.getBranch ? session.getBranch() : (session.getEntries?.() ?? []);
+	return entries.filter((entry) => entry.type === "message" && entry.message?.role === "assistant").length;
+}
+
 /** Lossless evidence storage, independent of live transcript/detail retention. */
 export class TypeSafeEvidenceStore {
 	private readonly artifacts: ArtifactStore;
 	private readonly admit: <T>(operation: () => T) => T;
 	private readonly inherited: readonly TypeSafeEvidenceStore[];
+	private readonly getTurnIndex?: () => number;
 
 	constructor(
 		artifacts: ArtifactStore,
 		admit: <T>(operation: () => T) => T = (operation) => operation(),
 		inherited: readonly TypeSafeEvidenceStore[] = [],
+		getTurnIndex?: () => number,
 	) {
 		this.artifacts = artifacts;
 		this.admit = admit;
 		this.inherited = inherited;
+		this.getTurnIndex = getTurnIndex;
 	}
 
 	static file(
 		home: OrchestrationHome,
 		parentSessionId: string,
 		lineageIds: readonly string[] = [],
+		getTurnIndex?: () => number,
 	): TypeSafeEvidenceStore {
 		return new TypeSafeEvidenceStore(
 			createFileArtifactStore({ baseDir: typeSafeEvidenceDir(home, parentSessionId) }),
@@ -55,6 +77,7 @@ export class TypeSafeEvidenceStore {
 			[...new Set(lineageIds)]
 				.filter((id) => id !== parentSessionId)
 				.map((id) => TypeSafeEvidenceStore.file(home, id)),
+			getTurnIndex,
 		);
 	}
 
@@ -65,14 +88,21 @@ export class TypeSafeEvidenceStore {
 	 */
 	static forSession(
 		home: OrchestrationHome,
-		session: {
-			getSessionId(): string;
-			getSessionLineageIds(): readonly string[];
-			getSessionFile(): string | undefined;
-		},
+		session: TypeSafeEvidenceSession,
 		agentDir: string,
+		getTurnIndex?: () => number,
 	): TypeSafeEvidenceStore {
-		const bundle = TypeSafeEvidenceStore.file(home, session.getSessionId(), session.getSessionLineageIds());
+		const turnIndexProvider =
+			getTurnIndex ??
+			(session.getTurnIndex || session.getBranch || session.getEntries
+				? () => sessionTurnIndex(session)
+				: undefined);
+		const bundle = TypeSafeEvidenceStore.file(
+			home,
+			session.getSessionId(),
+			session.getSessionLineageIds(),
+			turnIndexProvider,
+		);
 		const sessionFile = session.getSessionFile();
 		const legacyDir =
 			sessionFile === undefined
@@ -82,22 +112,26 @@ export class TypeSafeEvidenceStore {
 						sessionStorageRootsOfDir(agentDir, dirname(sessionFile)).orchestrationHome,
 					);
 		if (legacyDir === undefined) return bundle;
-		return new TypeSafeEvidenceStore(bundle.artifacts, bundle.admit, [
-			...bundle.inherited,
-			new TypeSafeEvidenceStore(createFileArtifactStore({ baseDir: legacyDir })),
-		]);
+		return new TypeSafeEvidenceStore(
+			bundle.artifacts,
+			bundle.admit,
+			[...bundle.inherited, new TypeSafeEvidenceStore(createFileArtifactStore({ baseDir: legacyDir }))],
+			turnIndexProvider,
+		);
 	}
 
-	save(toolCallId: string, record: Record<string, unknown>): TypeSafeEvidenceRef {
+	save(toolCallId: string, record: Record<string, unknown>, turnIndex?: number): TypeSafeEvidenceRef {
 		return this.admit(() => {
 			const content = JSON.stringify({ version: 1, toolCallId, record });
 			const sha256 = createHash("sha256").update(content).digest("hex");
+			const rawTurn = turnIndex ?? this.getTurnIndex?.() ?? 0;
+			const createdAtTurn = Number.isInteger(rawTurn) && rawTurn >= 0 ? rawTurn : 0;
 			const stored = this.artifacts.write({
 				kind: "tool_output",
 				toolName: SYSTEM_ONE_TOOL_NAME,
 				command: sha256,
 				content,
-				createdAtTurn: 0,
+				createdAtTurn,
 				reproducible: false,
 			});
 			if (

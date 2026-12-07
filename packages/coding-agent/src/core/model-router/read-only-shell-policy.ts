@@ -8,17 +8,26 @@ import {
 	safeRealpathSync,
 } from "../autonomy/path-scope.ts";
 import {
+	afterWrapperOptions as afterOptions,
+	extractNestedExpansionScripts,
 	MAX_TRACKED_DIRECTORIES,
+	parseEnvSplitString,
 	parseShellCompound,
 	parseShellInvocationPrefixes,
+	RUNNING_WRAPPER_VALUE_OPTIONS,
 	redirectTakesTarget,
 	type ShellCommandDialect,
 	type ShellCompoundNode,
 	type ShellRedirection,
 	type ShellToken,
+	skipWrapperOptions,
+	stripPosixHereDocumentBodies,
 	tokenizeShellCommand,
+	WRAPPERS_WITH_SETTING_OPERAND,
+	XARGS_FLAGS,
+	XARGS_VALUE_OPTIONS,
 } from "../tools/shell-command-parser.ts";
-import { limitedShellCommand } from "./read-only-shell-commands.ts";
+import { gitSubcommandViolation, limitedShellCommand } from "./read-only-shell-commands.ts";
 
 /**
  * The read-only shell line: one structural walk over the shared tokenizer's output that every caller uses (the
@@ -122,45 +131,6 @@ const READ_ONLY_COMMANDS = new Set([
 	"yarn",
 ]);
 
-const READ_ONLY_GIT_SUBCOMMANDS = new Set([
-	"blame",
-	"cat-file",
-	"check-ignore",
-	"describe",
-	"diff",
-	"diff-tree",
-	"for-each-ref",
-	"grep",
-	"log",
-	"ls-files",
-	"ls-tree",
-	"merge-base",
-	"name-rev",
-	"rev-list",
-	"rev-parse",
-	"shortlog",
-	"show",
-	"show-ref",
-	"status",
-	"version",
-]);
-/** `git branch` and `git tag` list refs, but a positional name or a ref-changing flag creates, moves or deletes one. */
-const GIT_REF_LISTING_SUBCOMMANDS = new Set(["branch", "tag"]);
-const GIT_REF_MUTATING_FLAG_RE =
-	/^(?:-[dDmMcCfu]|--delete|--move|--copy|--force|--set-upstream-to(?:=.*)?|--unset-upstream|--edit-description|-a|--annotate|-s|--sign|-F|--file(?:=.*)?)$/u;
-/** Ref-listing options that take the next word as their value (a commit, a sort key, a format). */
-const GIT_REF_LISTING_VALUE_OPTIONS = new Set([
-	"--contains",
-	"--no-contains",
-	"--merged",
-	"--no-merged",
-	"--points-at",
-	"--sort",
-	"--format",
-]);
-const GIT_CONFIG_READ_OPTIONS = new Set(["--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list"]);
-const GIT_CONFIG_WRITE_OPTION_RE =
-	/^(?:--add|--replace-all|--unset|--unset-all|--rename-section|--remove-section|-e|--edit|--fixed-value)$/u;
 const READ_ONLY_SYSTEMCTL_SUBCOMMANDS = new Set([
 	"cat",
 	"is-active",
@@ -1698,6 +1668,10 @@ function expansionViolation(token: ShellToken): string | undefined {
 			return "it runs a command substitution, whose command the gate does not judge";
 		if (expansion.kind === "arithmetic")
 			return "it uses arithmetic expansion, which can assign variables and run commands";
+		const nested = extractNestedExpansionScripts([expansion]);
+		if (nested.scripts.length > 0 || nested.unresolved.length > 0) {
+			return `it nests an expansion inside \${${expansion.body}}, which the gate does not judge`;
+		}
 		const match = PARAMETER_EXPANSION_RE.exec(expansion.body);
 		if (!match)
 			return `it uses the parameter expansion \${${expansion.body}}, which evaluates an offset, subscript or indirection`;
@@ -1780,38 +1754,6 @@ const GIT_GLOBAL_FLAGS = new Set([
  * Reads a wrapper's own options: `values` take the next word (or an attached value), `flags` take none; a string
  * is a refusal. Returns the index of the first word after the options.
  */
-function skipWrapperOptions(
-	args: readonly string[],
-	start: number,
-	flags: ReadonlySet<string>,
-	values: ReadonlySet<string>,
-	onValue?: (option: string, value: string) => string | undefined,
-): number | string {
-	let index = start;
-	const wrapper = executableName(args[0] ?? "");
-	while (index < args.length) {
-		const arg = args[index]!;
-		if (arg === "--") return index + 1;
-		if (!arg.startsWith("-") || arg === "-") return index;
-		if (flags.has(arg)) {
-			index++;
-			continue;
-		}
-		const long = /^(--[^=]+)=(.*)$/su.exec(arg);
-		const option = long ? long[1]! : arg.startsWith("--") ? arg : arg.slice(0, 2);
-		if (!values.has(option)) return `${wrapper} ${arg} is not an option the gate judges`;
-		let value: string | undefined;
-		if (long) value = long[2];
-		else if (!arg.startsWith("--") && arg.length > 2) value = arg.slice(2);
-		else value = args[++index];
-		if (value === undefined) return `${wrapper} ${arg} names no value`;
-		const violation = onValue?.(option, value);
-		if (violation) return violation;
-		index++;
-	}
-	return index;
-}
-
 /** The judgment of the program a wrapper runs, or of the wrapper alone when it runs none and `optional` allows that. */
 function wrappedViolation(
 	args: readonly string[],
@@ -1824,44 +1766,6 @@ function wrappedViolation(
 	if (start >= args.length) return optional ? undefined : `${executableName(args[0] ?? "")} names no program to run`;
 	return programViolation(args.slice(start), cwds, context);
 }
-
-/** The xargs options both readers know: flags, and options that take a value (`-I {}`, `-n 1`). */
-const XARGS_FLAGS = new Set([
-	"-0",
-	"--null",
-	"-r",
-	"--no-run-if-empty",
-	"-t",
-	"--verbose",
-	"-x",
-	"--exit",
-	"--show-limits",
-	"-l",
-	"-i",
-	"--replace",
-	"-e",
-]);
-const XARGS_VALUE_OPTIONS = new Set([
-	"-a",
-	"--arg-file",
-	"-d",
-	"--delimiter",
-	"-E",
-	"-e",
-	"--eof",
-	"-I",
-	"-i",
-	"--replace",
-	"-L",
-	"--max-lines",
-	"-l",
-	"-n",
-	"--max-args",
-	"-P",
-	"--max-procs",
-	"-s",
-	"--max-chars",
-]);
 
 function xargsViolation(args: readonly string[], cwds: WorkingDirectories, context: JudgeContext): string | undefined {
 	// Options left out (`-p`, `-o`, `--process-slot-var`) ask the terminal or set a variable: refused as unjudged.
@@ -2016,61 +1920,6 @@ function sshViolation(args: readonly string[], context: JudgeContext): string | 
 		{ list: [nodePath.sep], unknown: true },
 		{ ...context, dialect: "posix", depth: context.depth + 1, writes: "none", lane: undefined },
 	);
-}
-
-function gitRefListingViolation(subcommand: string, rest: readonly string[]): string | undefined {
-	let listing = false;
-	let positionals = 0;
-	for (let index = 0; index < rest.length; index++) {
-		const arg = rest[index]!;
-		if (arg === "-l" || arg === "--list") listing = true;
-		else if (subcommand === "branch" && (arg === "-a" || arg === "--all")) continue;
-		else if (GIT_REF_MUTATING_FLAG_RE.test(arg)) return `git ${subcommand} ${arg} creates, moves or deletes a ref`;
-		else if (GIT_REF_LISTING_VALUE_OPTIONS.has(arg)) {
-			if (!/^--(?:sort|format)$/u.test(arg)) listing = true;
-			const value = rest[index + 1];
-			if (value !== undefined && !value.startsWith("-")) index++;
-		} else if (arg.startsWith("-")) {
-			if (/^--(?:contains|no-contains|merged|no-merged|points-at)=/u.test(arg)) listing = true;
-		} else positionals++;
-	}
-	return positionals === 0 || listing ? undefined : `git ${subcommand} with a name creates a ref`;
-}
-
-/** Why a git subcommand and its arguments may change the repository; undefined for a read. */
-function gitSubcommandViolation(subcommand: string, rest: readonly string[]): string | undefined {
-	if (READ_ONLY_GIT_SUBCOMMANDS.has(subcommand)) return undefined;
-	if (GIT_REF_LISTING_SUBCOMMANDS.has(subcommand)) return gitRefListingViolation(subcommand, rest);
-	const action = rest.find((arg) => !arg.startsWith("-"));
-	switch (subcommand) {
-		case "reflog":
-			return action === "expire" || action === "delete" || action === "write"
-				? `git reflog ${action} changes the reflog`
-				: undefined;
-		case "remote":
-			return action === undefined || action === "get-url"
-				? undefined
-				: `git remote ${action} changes or contacts a remote`;
-		case "worktree":
-			return action === "list" ? undefined : `git worktree ${action ?? ""} changes worktrees`.trimEnd();
-		case "stash":
-			return action === "list" || action === "show"
-				? undefined
-				: `git stash ${action ?? ""} changes the stash`.trimEnd();
-		case "config": {
-			const write = rest.find((arg) => GIT_CONFIG_WRITE_OPTION_RE.test(arg));
-			if (write) return `git config ${write} changes configuration`;
-			if (
-				rest.some((arg) => GIT_CONFIG_READ_OPTIONS.has(arg.replace(/=.*$/su, ""))) ||
-				action === "get" ||
-				action === "list"
-			)
-				return undefined;
-			return "git config without --get, --list or a get/list subcommand may change configuration";
-		}
-		default:
-			return `git ${subcommand} is not a read-only git subcommand`;
-	}
 }
 
 /** Options of git subcommands whose value is a file git reads. */
@@ -3013,48 +2862,6 @@ export interface ShellExecutions {
 
 /** How deep command text nested in a line (`bash -c`, substitutions, PowerShell blocks) is read. */
 const MAX_EXECUTION_DEPTH = 4;
-
-/** Wrappers that run the rest of their arguments, with the options of theirs that take a value. */
-const RUNNING_WRAPPER_VALUE_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-	["builtin", new Set<string>()],
-	["caffeinate", new Set(["-t", "-w"])],
-	["chrt", new Set<string>()],
-	["command", new Set<string>()],
-	["doas", new Set(["-u", "-C"])],
-	["exec", new Set(["-a"])],
-	["ionice", new Set(["-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"])],
-	["nice", new Set(["-n", "--adjustment"])],
-	["nohup", new Set<string>()],
-	["setsid", new Set<string>()],
-	["stdbuf", new Set(["-i", "-o", "-e", "--input", "--output", "--error"])],
-	["strace", new Set(["-e", "-o", "-p", "-s", "-u", "-E", "-P", "-I", "-b", "-a", "-X"])],
-	[
-		"sudo",
-		new Set([
-			"-u",
-			"--user",
-			"-g",
-			"--group",
-			"-h",
-			"--host",
-			"-p",
-			"--prompt",
-			"-C",
-			"-D",
-			"-R",
-			"-T",
-			"-U",
-			"-r",
-			"-t",
-		]),
-	],
-	["taskset", new Set<string>()],
-	["time", new Set(["-f", "--format", "-o", "--output"])],
-	["timeout", new Set(["-s", "--signal", "-k", "--kill-after"])],
-	["unbuffer", new Set<string>()],
-]);
-/** Wrappers whose first operand is a setting, not the program (`timeout 5 cmd`, `chrt 10 cmd`, `taskset 0x3 cmd`). */
-const WRAPPERS_WITH_SETTING_OPERAND = new Set(["chrt", "taskset", "timeout"]);
 /** Interpreters and the options that hand them program text on the command line. */
 const INLINE_CODE_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 	["bun", new Set(["-e", "--eval", "-p", "--print"])],
@@ -3100,7 +2907,13 @@ function collectLine(command: string, dialect: ShellCommandDialect, depth: numbe
 	}
 	// A here-document is input, not shell syntax: its text and its operator are left out, so the line's structure is read
 	// and an apostrophe in the text hides no later command. Input fed to a shell or interpreter is unjudged below.
-	const read = tokenizeShellCommand(dialect === "posix" ? withoutHereDocumentText(command) : command, dialect, {
+	const stripped = dialect === "posix" ? stripPosixHereDocumentBodies(command) : undefined;
+	if (stripped?.unresolvedReason) out.unjudged.push(stripped.unresolvedReason);
+	if (stripped?.unclosed) out.unjudged.push("it uses an unclosed here-document");
+	if (stripped?.unquotedWithCommandSubstitution) {
+		out.unjudged.push("it uses command substitution inside an expandable here-document");
+	}
+	const read = tokenizeShellCommand(stripped ? stripped.text : command, dialect, {
 		compound: dialect === "posix",
 	});
 	if (!read) {
@@ -3109,8 +2922,8 @@ function collectLine(command: string, dialect: ShellCommandDialect, depth: numbe
 	}
 	const tokens = read.filter(
 		(token, index) =>
-			!(token.kind === "redirect" && /^<<-?$/u.test(token.value)) &&
-			!(read[index - 1]?.kind === "redirect" && /^<<-?$/u.test(read[index - 1]!.value) && token.kind === "arg"),
+			!(token.kind === "redirect" && /^\d*<<-?$/u.test(token.value)) &&
+			!(read[index - 1]?.kind === "redirect" && /^\d*<<-?$/u.test(read[index - 1]!.value) && token.kind === "arg"),
 	);
 	if (dialect === "posix") {
 		const nodes = parseShellCompound(tokens);
@@ -3131,30 +2944,13 @@ function collectLine(command: string, dialect: ShellCommandDialect, depth: numbe
 	);
 }
 
-/** The line without the text of its here-documents (`<<EOF` ... `EOF`); the operator and delimiter stay. */
-function withoutHereDocumentText(command: string): string {
-	const kept: string[] = [];
-	const pending: { delimiter: string; tabs: boolean }[] = [];
-	for (const line of command.split("\n")) {
-		const open = pending[0];
-		if (open) {
-			if ((open.tabs ? line.replace(/^\t+/u, "") : line).replace(/\r$/u, "") === open.delimiter) pending.shift();
-			continue;
-		}
-		kept.push(line);
-		for (const match of line.matchAll(/(?<!<)<<(-?)\s*(['"]?)([A-Za-z_][\w.-]*)\2/gu))
-			pending.push({ delimiter: match[3]!, tabs: match[1] === "-" });
-	}
-	return kept.join("\n");
-}
-
 function collectNodes(nodes: readonly ShellCompoundNode[], depth: number, out: ShellExecutions): void {
 	for (const node of nodes) {
 		if (node.kind === "simple") {
 			collectSimpleCommand(node.words, node.redirections, "posix", depth, out);
 			continue;
 		}
-		collectRedirections(node.redirections, out);
+		collectRedirections(node.redirections, "posix", depth, out);
 		switch (node.kind) {
 			case "group":
 				collectNodes(node.body, depth, out);
@@ -3169,21 +2965,31 @@ function collectNodes(nodes: readonly ShellCompoundNode[], depth: number, out: S
 				break;
 			case "case":
 				collectExpansions(node.word, "posix", depth, out);
+				for (const pattern of node.patterns) collectExpansions(pattern, "posix", depth, out);
 				for (const list of node.lists) collectNodes(list, depth, out);
 				break;
 		}
 	}
 }
 
-function collectRedirections(redirections: readonly ShellRedirection[], out: ShellExecutions): void {
-	for (const { operator, target } of redirections) if (target && operator.includes(">")) out.writes.push(target.value);
+function collectRedirections(
+	redirections: readonly ShellRedirection[],
+	dialect: ShellCommandDialect,
+	depth: number,
+	out: ShellExecutions,
+): void {
+	for (const { operator, target } of redirections) {
+		if (!target) continue;
+		collectExpansions(target, dialect, depth, out);
+		if (operator.includes(">")) out.writes.push(target.value);
+	}
 }
 
 /** Command text inside a word: POSIX command and process substitutions, PowerShell blocks and subexpressions. */
 function collectExpansions(word: ShellToken, dialect: ShellCommandDialect, depth: number, out: ShellExecutions): void {
-	for (const expansion of word.expansions ?? [])
-		if (expansion.kind === "command" || expansion.kind === "process")
-			collectLine(expansion.body, "posix", depth + 1, out);
+	const nested = extractNestedExpansionScripts(word.expansions);
+	for (const reason of nested.unresolved) out.unjudged.push(reason);
+	for (const script of nested.scripts) collectLine(script, "posix", depth + 1, out);
 	for (const group of word.groups ?? [])
 		if (group.kind === "block" || group.kind === "subexpression" || group.kind === "group")
 			collectLine(group.body, dialect, depth + 1, out);
@@ -3197,7 +3003,7 @@ function collectSimpleCommand(
 	out: ShellExecutions,
 ): void {
 	for (const word of words) collectExpansions(word, dialect, depth, out);
-	collectRedirections(redirections, out);
+	collectRedirections(redirections, dialect, depth, out);
 	let args: string[] = words.map((word) => word.value);
 	// A wrapper is listed, then what it runs is read as its own invocation.
 	for (let guard = 0; guard < 16; guard++) {
@@ -3218,18 +3024,6 @@ function collectSimpleCommand(
 	out.unjudged.push("it nests wrappers deeper than the gate reads");
 }
 
-/** Index of the first word after options; `values` take the next word unless the value is attached. */
-function afterOptions(args: readonly string[], start: number, values: ReadonlySet<string>): number {
-	let index = start;
-	while (index < args.length) {
-		const arg = args[index]!;
-		if (arg === "--") return index + 1;
-		if (!arg.startsWith("-") || arg === "-") return index;
-		index += values.has(arg) ? 2 : 1;
-	}
-	return index;
-}
-
 /** What a wrapper runs, read here; undefined when the invocation runs nothing more the line names. */
 function wrappedInvocation(args: readonly string[], depth: number, out: ShellExecutions): string[] | undefined {
 	const name = executableName(args[0]!);
@@ -3245,10 +3039,9 @@ function wrappedInvocation(args: readonly string[], depth: number, out: ShellExe
 			let index = 1;
 			while (index < args.length) {
 				const arg = args[index]!;
-				const split = /^(?:-S|--split-string=?)(.*)$/su.exec(arg);
-				if (split) {
-					const text = split[1] || args[++index] || "";
-					collectLine([text, ...args.slice(index + 1)].join(" "), "posix", depth + 1, out);
+				const splitCommand = parseEnvSplitString(args, index);
+				if (splitCommand !== undefined) {
+					collectLine(splitCommand, "posix", depth + 1, out);
 					return undefined;
 				}
 				if (ASSIGNMENT_RE.test(arg) || (arg.startsWith("-") && arg !== "--")) {

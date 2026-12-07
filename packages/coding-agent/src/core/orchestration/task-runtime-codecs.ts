@@ -27,7 +27,13 @@ import { contextOriginFromValue, optionalPrunedTurns } from "./agent-binding-car
 import { createAgentIdentity } from "./agent-resume.ts";
 import { assertAttemptAgentBinding } from "./attempt-agent-identity.ts";
 import { retryStateFromValue } from "./attempt-retry-state.ts";
-import { addAttemptUsage, EMPTY_ATTEMPT_USAGE, validateAttemptUsageSnapshot } from "./attempt-usage.ts";
+import {
+	ATTEMPT_USAGE_COST_FIELDS,
+	addAttemptUsage,
+	EMPTY_ATTEMPT_USAGE,
+	REQUIRED_ATTEMPT_USAGE_FIELDS,
+	validateAttemptUsageSnapshot,
+} from "./attempt-usage.ts";
 import {
 	type AttemptUsageAccounting,
 	type AttemptUsageGeneration,
@@ -1044,32 +1050,16 @@ function checkpointFromValue(value: unknown, label: string): AttemptCheckpoint {
 
 export function usageFromPayload(value: unknown, label: string): AttemptUsageSnapshot {
 	const usage = record(value, label);
-	const expectedFields = [
-		"toolCalls",
-		"inputTokens",
-		"outputTokens",
-		"cacheReadTokens",
-		"cacheWriteTokens",
-		"totalTokens",
-		"costUsd",
-		"activeWallClockMs",
-	];
+	const expectedFields: readonly string[] = [...REQUIRED_ATTEMPT_USAGE_FIELDS, ...ATTEMPT_USAGE_COST_FIELDS];
 	const unexpected = Object.keys(usage).find((field) => !expectedFields.includes(field));
 	if (unexpected) throw new DurableTaskRuntimeError(`${label}.${unexpected} is unsupported.`);
 	try {
-		return validateAttemptUsageSnapshot(
-			{
-				toolCalls: number(usage.toolCalls, `${label}.toolCalls`),
-				inputTokens: number(usage.inputTokens, `${label}.inputTokens`),
-				outputTokens: number(usage.outputTokens, `${label}.outputTokens`),
-				cacheReadTokens: number(usage.cacheReadTokens, `${label}.cacheReadTokens`),
-				cacheWriteTokens: number(usage.cacheWriteTokens, `${label}.cacheWriteTokens`),
-				totalTokens: number(usage.totalTokens, `${label}.totalTokens`),
-				costUsd: number(usage.costUsd, `${label}.costUsd`),
-				activeWallClockMs: number(usage.activeWallClockMs, `${label}.activeWallClockMs`),
-			},
-			label,
-		);
+		const snapshot = {} as AttemptUsageSnapshot;
+		for (const field of REQUIRED_ATTEMPT_USAGE_FIELDS) snapshot[field] = number(usage[field], `${label}.${field}`);
+		for (const field of ATTEMPT_USAGE_COST_FIELDS) {
+			if (usage[field] !== undefined) snapshot[field] = number(usage[field], `${label}.${field}`);
+		}
+		return validateAttemptUsageSnapshot(snapshot, label);
 	} catch (error) {
 		throw new DurableTaskRuntimeError(error instanceof Error ? error.message : String(error));
 	}
@@ -1198,7 +1188,7 @@ function usageAccountingFromValue(value: unknown, label: string): AttemptUsageAc
 	}
 	const total = usageFromPayload(accounting.total, `${label}.total`);
 	const derived = totalAttemptGenerationUsage(generations);
-	for (const key of Object.keys(total) as Array<keyof AttemptUsageSnapshot>) {
+	for (const key of new Set([...Object.keys(total), ...Object.keys(derived)]) as Set<keyof AttemptUsageSnapshot>) {
 		if (total[key] !== derived[key])
 			throw new DurableTaskRuntimeError(`${label} accounting total does not match its generations.`);
 	}
@@ -1878,10 +1868,10 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 			for (const key of Object.keys(pendingUsage) as Array<keyof AttemptUsageSnapshot>) {
 				// Cumulative floating totals can differ by rounding when their deltas are recombined.
 				const rounding =
-					key === "costUsd" || key === "activeWallClockMs"
-						? Number.EPSILON * Math.max(1, accounting.total[key]) * receipts.length
+					key === "costUsd" || key === "activeWallClockMs" || key.endsWith("CostUsd")
+						? Number.EPSILON * Math.max(1, accounting.total[key] ?? 0) * receipts.length
 						: 0;
-				if (pendingUsage[key] - accounting.total[key] > rounding) {
+				if ((pendingUsage[key] ?? 0) - (accounting.total[key] ?? 0) > rounding) {
 					throw new DurableTaskRuntimeError(`${label} pending usage receipts exceed accounted usage.`);
 				}
 			}

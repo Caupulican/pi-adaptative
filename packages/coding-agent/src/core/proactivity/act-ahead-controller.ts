@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, symlinkSync } from "node:fs";
 import { join, relative } from "node:path";
+import { harnessLog } from "../../kernel/harness-log.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { ExecutionContext } from "../../kernel/utils/paths.ts";
@@ -332,8 +333,14 @@ export class ActAheadController {
 			requirementId: workerReplayKey(base.episode),
 			base: event.headSha,
 		});
-		if (created.code !== "ok")
+		if (created.code !== "ok") {
+			harnessLog.warn("proactivity", "act-ahead lane creation failed", () => ({
+				code: created.code,
+				message: created.message,
+				...(created.gitStderr ? { gitStderr: created.gitStderr.slice(0, 512) } : {}),
+			}));
 			return this.append({ ...base, phase: "abandoned", failureKey, reason: `lane_${created.code}` });
+		}
 		const lane = { laneKey: created.lane.laneKey, lanePath: created.lane.worktreePath };
 		this.append({ ...base, phase: "armed", failureKey, ...lane });
 		linkDependencies(context.topLevel, lane.lanePath);

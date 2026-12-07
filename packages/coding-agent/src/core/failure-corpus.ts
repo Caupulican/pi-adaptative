@@ -1,4 +1,5 @@
 import type { ToolFailurePhase } from "@caupulican/pi-ai/tool-repair-registry";
+import { harnessLog } from "../kernel/harness-log.ts";
 import type { ClassifiedError } from "../kernel/index.ts";
 import { redactKnownSecrets } from "./security/secret-text.ts";
 import { isWorkerSession } from "./session-role.ts";
@@ -143,13 +144,21 @@ export class FailureCorpusRecorder {
 	record(args: { provider?: string; modelId?: string; message: string; classified: ClassifiedError }): void {
 		this.total += 1;
 		if (args.classified.reason === "unknown") this.unknown += 1;
+		const message = redactSecrets(args.message).slice(0, MAX_MESSAGE_CHARS);
+		harnessLog.warn("provider", "a provider turn failed", () => ({
+			provider: args.provider,
+			modelId: args.modelId,
+			reason: args.classified.reason,
+			retryable: args.classified.retryable,
+			message,
+		}));
 		this.appendRecord({
 			ts: this.now().toISOString(),
 			provider: args.provider,
 			modelId: args.modelId,
 			reason: args.classified.reason,
 			retryable: args.classified.retryable,
-			message: redactSecrets(args.message).slice(0, MAX_MESSAGE_CHARS),
+			message,
 		});
 	}
 

@@ -6,6 +6,7 @@ import type { SkillDiscovery } from "../skill-header-discovery.ts";
 import {
 	MAX_LOADED_SKILLS,
 	MAX_PINNED_SKILLS,
+	type SkillBatchFailure,
 	type SkillExcludeResult,
 	type SkillInspectResult,
 	type SkillLoadResult,
@@ -38,7 +39,7 @@ const skillLifecycleProperties = {
 		Type.Array(Type.String({ minLength: 1 }), {
 			minItems: 1,
 			maxItems: MAX_LOADED_SKILLS,
-			description: "exact skill names to load together; the whole set must fit the vault",
+			description: "exact skill names to load together; valid names fitting the vault are admitted",
 		}),
 	),
 	pin: Type.Optional(
@@ -76,7 +77,7 @@ const skillSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
-const SKILL_VAULT_DESCRIPTION = `Skill vault: search with a specific task or exact name. Reuse a matching header already in context. Call load by exact name when you need its instructions. Unload, inspect and exclude are also available. Up to ${MAX_LOADED_SKILLS} stay loaded under one byte budget. A batch load admits every requested skill or none; a load may evict loaded skills, preferring the oldest unpinned, and reports them. A loaded or available skill that conflicts with owner instructions: exclude it at once with its exact name and a reason, then continue authorized work.`;
+const SKILL_VAULT_DESCRIPTION = `Skill vault: search with a specific task or exact name. Reuse a matching header already in context. Call load by exact name when you need its instructions. Unload, inspect and exclude are also available. Up to ${MAX_LOADED_SKILLS} stay loaded under one byte budget. A batch load admits the valid requested skills that fit the vault and reports any missing or failed names; a load may evict loaded skills, preferring the oldest unpinned, and reports them. A loaded or available skill that conflicts with owner instructions: exclude it at once with its exact name and a reason, then continue authorized work.`;
 
 const workerSkillSchema = Type.Object(
 	{
@@ -89,7 +90,7 @@ const workerSkillSchema = Type.Object(
 export type SkillToolInput = Static<typeof skillSchema>;
 export type SkillToolDetails =
 	| { action: "search"; result: SkillSearchResult }
-	| { action: "load"; result: SkillLoadResult; results?: SkillLoadResult[] }
+	| { action: "load"; result: SkillLoadResult; results?: SkillLoadResult[]; failed?: SkillBatchFailure[] }
 	| { action: "unload"; result: { ok: true; unloaded: string[] } }
 	| { action: "status"; result: SkillVaultStatus }
 	| { action: "exclude"; result: SkillExcludeResult; evolution?: { eligible: boolean; reason: string } }
@@ -264,10 +265,21 @@ export function createSkillVaultToolDefinition(
 					}
 					const results = result.results;
 					const lines = results.map(loadText);
+					if (result.failed && result.failed.length > 0) {
+						lines.push("missing / not loaded:");
+						for (const failure of result.failed) {
+							lines.push(`- ${failure.name}: ${failure.message}`);
+						}
+					}
 					const last = results[results.length - 1]!;
 					return {
 						content: [{ type: "text" as const, text: lines.join("\n") }],
-						details: { action: "load" as const, result: last, ...(results.length > 1 ? { results } : {}) },
+						details: {
+							action: "load" as const,
+							result: last,
+							...(results.length > 1 ? { results } : {}),
+							...(result.failed && result.failed.length > 0 ? { failed: result.failed } : {}),
+						},
 						isError: false,
 					};
 				}

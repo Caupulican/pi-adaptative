@@ -158,5 +158,15 @@ export function decodeAccountingProjection(value: unknown): HistoricalAccounting
 			...(raw.diagnostic === undefined ? {} : { diagnostic: text(raw.diagnostic) }),
 		};
 	});
-	return { version: 1, sessionId, createdAt: timestamp(value.createdAt), source: source(value.source), groups };
+	return {
+		version: 1,
+		sessionId,
+		createdAt: timestamp(value.createdAt),
+		source: source(value.source),
+		groups,
+		...(value.workerSources === undefined ? {} : { workerSources: list(value.workerSources, 20_000).map(source) }),
+		...(value.missingTranscripts === undefined
+			? {}
+			: { missingTranscripts: list(value.missingTranscripts, 20_000).map(text) }),
+	};
 }

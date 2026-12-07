@@ -13,10 +13,14 @@ import {
 	boundedFailureCode,
 	classifyToolFailure,
 	firstToolResultText as firstText,
+	inferToolFailurePhase,
 	isLegacySelfCompactionResult,
+	isLifecycleNotStartedRecovery,
 	isSelfCompactionRefusal,
+	isToolFailurePhase,
 	processExitFailureCode,
 	readVisibleToolFailureCode,
+	resolvesOnSingleSameToolSuccess,
 } from "./tool-failure-code.ts";
 
 export { classifyToolFailure, isSelfCompactionRefusal, readVisibleToolFailureCode } from "./tool-failure-code.ts";
@@ -668,7 +672,11 @@ export function restoreToolFailureRecord(
 	// Neither channel can supersede the executor receipt or masquerade as a policy/cancellation.
 	const persisted = operationOutcome ? undefined : readFailureRecord(result.details);
 	if (!persisted && isLegacySelfCompactionResult(result, invocation?.execution)) return undefined;
-	if (!operationOutcome && readFailureDirective(result.details)?.failureCode === "self_compaction_pending")
+	if (
+		!operationOutcome &&
+		(isLifecycleNotStartedRecovery(result.details) ||
+			readFailureDirective(result.details)?.failureCode === "self_compaction_pending")
+	)
 		return undefined;
 	if (persisted && isSelfCompactionRefusal(persisted)) return undefined;
 	const outcomeCode =
@@ -771,18 +779,6 @@ function isFailureStatusLine(line: string): boolean {
 	);
 }
 
-function isToolFailurePhase(value: unknown): value is ToolFailurePhase {
-	return (
-		value === "validation" ||
-		value === "policy" ||
-		value === "preflight" ||
-		value === "execution" ||
-		value === "timeout" ||
-		value === "cancelled" ||
-		value === "provisioning"
-	);
-}
-
 /**
  * Whether this failure result records a CANCELLATION rather than a mistake.
  *
@@ -802,24 +798,6 @@ function isCancelledToolFailure(
 		return record.phase === "cancelled" || inferToolFailurePhase(record.state, record.failureCode) === "cancelled";
 	}
 	return getToolExecutionErrorPolicy(text)?.phase === "cancelled";
-}
-
-function inferToolFailurePhase(state: ToolFailureState, failureCode: string): ToolFailurePhase {
-	if (failureCode === "malformed_call" || failureCode === "unknown_tool" || failureCode === "invalid_arguments") {
-		return "validation";
-	}
-	if (
-		failureCode === "blocked" ||
-		failureCode === "permission_denied" ||
-		failureCode === "owner_authorization_required"
-	) {
-		return "policy";
-	}
-	if (failureCode === "preflight_error") return "preflight";
-	if (failureCode === "aborted" || failureCode === "cancelled") return "cancelled";
-	if (failureCode === "timeout" || failureCode === "etimedout") return "timeout";
-	if (failureCode === "provisioning_failed" || failureCode === "command_not_found") return "provisioning";
-	return state === "rejected" ? "validation" : "execution";
 }
 
 function fallbackFailureGuidance(state: ToolFailureState, hasDiagnostic: boolean, phase: ToolFailurePhase): string {
@@ -1309,9 +1287,13 @@ function foldToolFailureContext(
 
 	for (let index = from; index < to; index++) {
 		const message = messages[index];
-		if (message.role === "user" && !isExternalEvidenceMessage(message)) {
-			// The recovery gate readmits operations on a new prompt. A changed operation that
-			// already succeeded last turn no longer needs a trailing reminder to retry.
+		if (
+			(message.role === "user" && !isExternalEvidenceMessage(message)) ||
+			message.role === "compactionSummary" ||
+			(message.role === "custom" && message.customType === "self_compaction_handoff")
+		) {
+			// The recovery gate readmits operations on a new prompt or compaction handoff. A changed
+			// operation that already succeeded last turn no longer needs a trailing reminder to retry.
 			resolveToolFailures(fold);
 		}
 		if (message.role === "assistant") {
@@ -1372,14 +1354,15 @@ function foldToolFailureContext(
 			if (retained && isSelfCompactionRefusal(retained)) continue;
 			// A cancelled call never reaches the ledger: see isCancelledToolFailure.
 			if (isCancelledToolFailure(retained, textPayload, invocation?.failureCode)) continue;
+			if (isLifecycleNotStartedRecovery(message.details)) continue;
+			const directive = readFailureDirective(message.details);
+			if (directive?.failureCode === "self_compaction_pending") continue;
 			const toolName =
 				retained?.failureCode === UNKNOWN_TOOL_KIND
 					? UNKNOWN_TOOL_KIND
 					: truncate(call?.name ?? message.toolName, MAX_TOOL_NAME_CHARS);
 			const kindCount = (kindMistakesMap.get(toolName) ?? 0) + 1;
 			kindMistakesMap.set(toolName, kindCount);
-
-			const directive = readFailureDirective(message.details);
 			if (directive) {
 				activeDirectives.delete(directive.failureCode);
 				activeDirectives.set(directive.failureCode, directive);
@@ -1534,11 +1517,12 @@ function resolveToolFailures(fold: FailureFoldState, identity?: ToolOperationIde
 			if (!sameTool && !isUncorrectablePolicyBlock(failure.record)) continue;
 			failure.laterCalls++;
 			if (sameTool && succeeded) failure.laterSuccess = true;
-			if (
-				failure.laterCalls < LATER_CALLS_THAT_RESOLVE &&
-				!(sameTool && succeeded && failure.record.correctedExecutionKey === identity.executionKey)
-			)
-				continue;
+			const resolvedBySingleSuccess =
+				sameTool &&
+				succeeded &&
+				(failure.record.correctedExecutionKey === identity.executionKey ||
+					resolvesOnSingleSameToolSuccess(failure.record));
+			if (failure.laterCalls < LATER_CALLS_THAT_RESOLVE && !resolvedBySingleSuccess) continue;
 		} else if (!failure.laterSuccess) {
 			continue;
 		}

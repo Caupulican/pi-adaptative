@@ -43,8 +43,7 @@ export function replayableAliasLegend(
 ): readonly PathAliasLegendEntry[] | undefined {
 	if (message.role !== "custom" || message.customType !== PATH_ALIAS_LEGEND_CUSTOM_TYPE) return undefined;
 	const record = readPathAliasLegendRecord(readTransientRecordPayload(message.details));
-	if (!record || !isPlainRecord(message.details) || message.details.cumulative !== true || record.paused === true)
-		return undefined;
+	if (!record || !isPlainRecord(message.details) || message.details.cumulative !== true) return undefined;
 	if (frame ? record.paused !== undefined || record.resumed !== undefined : record.paused === undefined)
 		return undefined;
 	const expected = frame ? renderPathAliasLegendFrame(record.entries) : renderPathAliasLegend(record);
