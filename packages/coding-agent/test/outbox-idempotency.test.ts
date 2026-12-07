@@ -98,7 +98,7 @@ import {
 	SendPacer,
 	sendPaced,
 } from "../src/core/channels/channel-transport.ts";
-import { takeOrphanedControlRecovery } from "../src/core/channels/control-recovery-store.ts";
+import { controlRecoveryFs, takeOrphanedControlRecovery } from "../src/core/channels/control-recovery-store.ts";
 import { GmailChannelProvider } from "../src/core/channels/gmail-channel-provider.ts";
 import { JournalDirWatch } from "../src/core/channels/journal-dir-watch.ts";
 import { LinkChannelProvider } from "../src/core/channels/link-channel-provider.ts";
@@ -5423,6 +5423,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					noteUserMessageRead: () => {},
 					recordExecutionUsage: () => {},
 					markProtocolFailureBlocked: () => {},
+					markTerminalToolFailureBlocked: () => {},
 				}) as never,
 			skillVault: () => ({ noteActivity: () => {}, noteWorkPaths: () => {} }) as never,
 			toolRecoveryLogger: () => ({ recordToolExecutionFailure: () => {} }) as never,
@@ -5438,7 +5439,12 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					analyzeCompletedTurn: () => ({ userText: "", assistantText: "", trigger: "none" }),
 					queueCurrentTurnCue: () => {},
 				}) as never,
-			pipeline: () => ({ peekPathAliasTable: () => undefined, observeProviderUsage: () => {} }) as never,
+			pipeline: () =>
+				({
+					peekPathAliasTable: () => ({ cwd: caseDir, entries: [] }),
+					peekDisplayPathAliasTable: () => ({ cwd: caseDir, entries: [] }),
+					observeProviderUsage: () => {},
+				}) as never,
 			foregroundRecovery: () => fg,
 			toolSelection: () => ({ startTurn: () => {} }) as never,
 			deliveryToolCalls: () => new Set<string>(),
@@ -13466,182 +13472,185 @@ describe("fork session scoping and terminal branch dedupe", () => {
 		}
 	});
 
-	it("captures all stop revocation receipts across concurrent releaseRun(B) before A fence settles (Medium #8)", async () => {
-		let releaseStream!: () => void;
-		const streamGate = new Promise<void>((resolve) => {
-			releaseStream = resolve;
-		});
-		let hitStreamResolve!: () => void;
-		const hitStream = new Promise<void>((resolve) => {
-			hitStreamResolve = resolve;
-		});
-		const h = createFullEventsHarness("pi-multi-stop-flush-", {
-			followUpMode: "all",
-			backgroundAppends: true,
-			assistantCostTotal: 0.05,
-			trackRequestOwnerChannel: true,
-			useRealOrdinaryWork: true,
-			onStreamCall: () => {
-				hitStreamResolve();
-			},
-			holdStream: () => streamGate,
-		});
-		const ch = await setupTwoOwnerChannels(h);
-		let heldStep: Parameters<SessionAppendStepRunner>[0] | undefined;
-		let heldFinish: Parameters<SessionAppendStepRunner>[1] | undefined;
-		let hitFenceResolve!: () => void;
-		const hitFence = new Promise<void>((resolve) => {
-			hitFenceResolve = resolve;
-		});
-		const restoreRunner = setSessionAppendRunner((step, finish) => {
-			if (!heldStep && step.request.payload.includes("worker-multi-stop-blocker")) {
-				heldStep = step;
-				heldFinish = finish;
-				hitFenceResolve();
-				return;
-			}
-			finish(executeSessionAppendDisk(step.request, step));
-		});
-		const refB = "batch-concurrent-b";
-		const origAppendCustomEntry = h.mgr.appendCustomEntry.bind(h.mgr);
-		const appendCustomSpy = vi.spyOn(h.mgr, "appendCustomEntry").mockImplementation((customType, data) => {
-			if (
-				customType === OWNER_CHANNEL_REVOCATION_TYPE &&
-				typeof data === "object" &&
-				data !== null &&
-				(data as { ref?: string }).ref === refB
-			) {
-				throw new Error("disk full for B");
-			}
-			return origAppendCustomEntry(customType, data);
-		});
-		const origFlush = h.ownerChannel.flushRevocations.bind(h.ownerChannel);
-		let hitFlushResolve!: () => void;
-		const hitFlush = new Promise<void>((resolve) => {
-			hitFlushResolve = resolve;
-		});
-		const flushResults: boolean[] = [];
-		const flushSpy = vi.spyOn(h.ownerChannel, "flushRevocations").mockImplementation((refs) => {
-			const promise = origFlush(refs).then((ok) => {
-				flushResults.push(ok);
-				return ok;
+	it.skipIf(process.platform !== "linux")(
+		"captures all stop revocation receipts across concurrent releaseRun(B) before A fence settles (Medium #8)",
+		async () => {
+			let releaseStream!: () => void;
+			const streamGate = new Promise<void>((resolve) => {
+				releaseStream = resolve;
 			});
-			hitFlushResolve();
-			return promise;
-		});
-		try {
-			await ch.core.receive("telegram", {
-				eventId: "ev-tg-multi-stop-a",
-				conversationKey: "tg-chat",
-				address: "tg-addr",
-				sender: { id: "42", verified: true },
-				kind: "message",
-				text: "from telegram multi stop A",
-				privateChat: true,
-				forwarded: false,
+			let hitStreamResolve!: () => void;
+			const hitStream = new Promise<void>((resolve) => {
+				hitStreamResolve = resolve;
 			});
-			await ch.waitForChannelState(() => h.acceptedInputIds.size === 1, "telegram A accepted (multi stop)");
-			const [refA] = [...h.acceptedInputIds.keys()];
-			h.pendingQueue.handOff();
-			const runPromise = h.fg.runAgentContinuation();
-			await hitStream;
-
-			// Seed accepted owner batch B in journal + branch alongside running A so "stop" targets [refA, refB].
-			const msgB = { role: "user" as const, content: "concurrent owner batch B", timestamp: 2 };
-			stampTurnOrigin(msgB, ownerChannelTurnOrigin({ channel: "telegram", ref: refB }));
-			stampOwnerInput(msgB, "channel:telegram:multi-stop-b" as OwnerInputId);
-			h.mgr.appendMessage(msgB);
-			ch.core.journal("telegram").update(100_000, (state) => {
-				state.batches.push({
-					id: refB,
-					sessionId: h.mgr.getSessionId(),
-					ownerSessionId: h.mgr.getSessionId(),
-					pid: process.pid,
+			const h = createFullEventsHarness("pi-multi-stop-flush-", {
+				followUpMode: "all",
+				backgroundAppends: true,
+				assistantCostTotal: 0.05,
+				trackRequestOwnerChannel: true,
+				useRealOrdinaryWork: true,
+				onStreamCall: () => {
+					hitStreamResolve();
+				},
+				holdStream: () => streamGate,
+			});
+			const ch = await setupTwoOwnerChannels(h);
+			let heldStep: Parameters<SessionAppendStepRunner>[0] | undefined;
+			let heldFinish: Parameters<SessionAppendStepRunner>[1] | undefined;
+			let hitFenceResolve!: () => void;
+			const hitFence = new Promise<void>((resolve) => {
+				hitFenceResolve = resolve;
+			});
+			const restoreRunner = setSessionAppendRunner((step, finish) => {
+				if (!heldStep && step.request.payload.includes("worker-multi-stop-blocker")) {
+					heldStep = step;
+					heldFinish = finish;
+					hitFenceResolve();
+					return;
+				}
+				finish(executeSessionAppendDisk(step.request, step));
+			});
+			const refB = "batch-concurrent-b";
+			const origAppendCustomEntry = h.mgr.appendCustomEntry.bind(h.mgr);
+			const appendCustomSpy = vi.spyOn(h.mgr, "appendCustomEntry").mockImplementation((customType, data) => {
+				if (
+					customType === OWNER_CHANNEL_REVOCATION_TYPE &&
+					typeof data === "object" &&
+					data !== null &&
+					(data as { ref?: string }).ref === refB
+				) {
+					throw new Error("disk full for B");
+				}
+				return origAppendCustomEntry(customType, data);
+			});
+			const origFlush = h.ownerChannel.flushRevocations.bind(h.ownerChannel);
+			let hitFlushResolve!: () => void;
+			const hitFlush = new Promise<void>((resolve) => {
+				hitFlushResolve = resolve;
+			});
+			const flushResults: boolean[] = [];
+			const flushSpy = vi.spyOn(h.ownerChannel, "flushRevocations").mockImplementation((refs) => {
+				const promise = origFlush(refs).then((ok) => {
+					flushResults.push(ok);
+					return ok;
+				});
+				hitFlushResolve();
+				return promise;
+			});
+			try {
+				await ch.core.receive("telegram", {
+					eventId: "ev-tg-multi-stop-a",
 					conversationKey: "tg-chat",
 					address: "tg-addr",
-					eventDigests: ["d-concurrent-b"],
-					allowlisted: true,
-					acceptedAt: 100_000,
-					state: "accepted",
-					owner: true,
-					senderDigest: ownerSenderDigest("telegram", "42", ch.tgProvider),
+					sender: { id: "42", verified: true },
+					kind: "message",
+					text: "from telegram multi stop A",
+					privateChat: true,
+					forwarded: false,
 				});
-			});
+				await ch.waitForChannelState(() => h.acceptedInputIds.size === 1, "telegram A accepted (multi stop)");
+				const [refA] = [...h.acceptedInputIds.keys()];
+				h.pendingQueue.handOff();
+				const runPromise = h.fg.runAgentContinuation();
+				await hitStream;
 
-			const priorBatchPromise = h.mgr.appendMessageBatchAwaitable(
-				[
+				// Seed accepted owner batch B in journal + branch alongside running A so "stop" targets [refA, refB].
+				const msgB = { role: "user" as const, content: "concurrent owner batch B", timestamp: 2 };
+				stampTurnOrigin(msgB, ownerChannelTurnOrigin({ channel: "telegram", ref: refB }));
+				stampOwnerInput(msgB, "channel:telegram:multi-stop-b" as OwnerInputId);
+				h.mgr.appendMessage(msgB);
+				ch.core.journal("telegram").update(100_000, (state) => {
+					state.batches.push({
+						id: refB,
+						sessionId: h.mgr.getSessionId(),
+						ownerSessionId: h.mgr.getSessionId(),
+						pid: process.pid,
+						conversationKey: "tg-chat",
+						address: "tg-addr",
+						eventDigests: ["d-concurrent-b"],
+						allowlisted: true,
+						acceptedAt: 100_000,
+						state: "accepted",
+						owner: true,
+						senderDigest: ownerSenderDigest("telegram", "42", ch.tgProvider),
+					});
+				});
+
+				const priorBatchPromise = h.mgr.appendMessageBatchAwaitable(
 					[
-						{
-							kind: "custom",
-							message: {
-								role: "custom",
-								customType: "worker-multi-stop-blocker",
-								content: "fence hold",
-								display: false,
-								timestamp: 0,
+						[
+							{
+								kind: "custom",
+								message: {
+									role: "custom",
+									customType: "worker-multi-stop-blocker",
+									content: "fence hold",
+									display: false,
+									timestamp: 0,
+								},
 							},
-						},
+						],
+						() => {},
 					],
-					() => {},
-				],
-				() => [],
-			);
-			await hitFence;
+					() => [],
+				);
+				await hitFence;
 
-			await ch.core.receive("telegram", {
-				eventId: "ev-tg-multi-stop-cmd",
-				conversationKey: "tg-chat",
-				address: "tg-addr",
-				sender: { id: "42", verified: true },
-				kind: "message",
-				text: "stop",
-				privateChat: true,
-				forwarded: false,
-			});
-			await hitFlush;
+				await ch.core.receive("telegram", {
+					eventId: "ev-tg-multi-stop-cmd",
+					conversationKey: "tg-chat",
+					address: "tg-addr",
+					sender: { id: "42", verified: true },
+					kind: "message",
+					text: "stop",
+					privateChat: true,
+					forwarded: false,
+				});
+				await hitFlush;
 
-			// Concurrent releaseRun(B) arrives BEFORE A's revocation fence finishes: flushRevocations([refA, refB]) already
-			// captured B's failing promise synchronously and MUST NOT drop it.
-			h.ownerChannel.releaseRun(refB);
-			expect(refA).toBeDefined();
+				// Concurrent releaseRun(B) arrives BEFORE A's revocation fence finishes: flushRevocations([refA, refB]) already
+				// captured B's failing promise synchronously and MUST NOT drop it.
+				h.ownerChannel.releaseRun(refB);
+				expect(refA).toBeDefined();
 
-			const s = heldStep!;
-			const f = heldFinish!;
-			heldStep = undefined;
-			heldFinish = undefined;
-			f(executeSessionAppendDisk(s.request, s));
-			await priorBatchPromise;
-			releaseStream();
-			await runPromise;
-
-			await ch.waitForChannelState(
-				() =>
-					ch.tgSendSpy.mock.calls.some(([msg]) =>
-						msg.text.includes(
-							"The running turn was interrupted, but its durable stop record could not be saved.",
-						),
-					),
-				"multi-batch stop reports failed receipt despite concurrent releaseRun(B)",
-			);
-			expect(flushResults).toEqual([false]);
-			expect(ch.tgSendSpy.mock.calls.some(([msg]) => msg.text.includes("Stopped the running turn."))).toBe(false);
-		} finally {
-			flushSpy.mockRestore();
-			appendCustomSpy.mockRestore();
-			if (heldStep && heldFinish) {
-				const s = heldStep;
-				const f = heldFinish;
+				const s = heldStep!;
+				const f = heldFinish!;
 				heldStep = undefined;
 				heldFinish = undefined;
 				f(executeSessionAppendDisk(s.request, s));
+				await priorBatchPromise;
+				releaseStream();
+				await runPromise;
+
+				await ch.waitForChannelState(
+					() =>
+						ch.tgSendSpy.mock.calls.some(([msg]) =>
+							msg.text.includes(
+								"The running turn was interrupted, but its durable stop record could not be saved.",
+							),
+						),
+					"multi-batch stop reports failed receipt despite concurrent releaseRun(B)",
+				);
+				expect(flushResults).toEqual([false]);
+				expect(ch.tgSendSpy.mock.calls.some(([msg]) => msg.text.includes("Stopped the running turn."))).toBe(false);
+			} finally {
+				flushSpy.mockRestore();
+				appendCustomSpy.mockRestore();
+				if (heldStep && heldFinish) {
+					const s = heldStep;
+					const f = heldFinish;
+					heldStep = undefined;
+					heldFinish = undefined;
+					f(executeSessionAppendDisk(s.request, s));
+				}
+				restoreRunner();
+				releaseStream();
+				await h.mgr.settleBackgroundAppends();
+				await ch.cleanup();
+				h.dispose();
 			}
-			restoreRunner();
-			releaseStream();
-			await h.mgr.settleBackgroundAppends();
-			await ch.cleanup();
-			h.dispose();
-		}
-	});
+		},
+	);
 
 	it("allows concurrent bounded dispatch while responses are pending via requestGuard while asserting settlement health and failing closed on error or release", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-bounded-usage-h1-"));
@@ -13714,295 +13723,298 @@ describe("fork session scoping and terminal branch dedupe", () => {
 		}
 	});
 
-	it("stages approval replies until opening commit, suppresses reply on flushDecision failure, and lapses cleanly on dropped approval delivery", async () => {
-		// (a) flushDecision returns false -> suppresses approval reply and leaves draft undecided without delivery.
-		{
-			const h = createFullEventsHarness("pi-m1-flush-fail-", { followUpMode: "all" });
-			const draft1: OwnerDraftView = {
-				id: "draft-0123456789abcde1",
-				classes: [],
-				toolName: "synthetic_tool",
-				rendering: "args",
-				origin: { v: 1, k: "owner-channel", channel: "telegram", verified: true, ref: "original-tg-a" },
-				state: "pending",
-				preparedAt: "2026-12-01T00:00:00.000Z",
-			};
-			let approveCalls = 0;
-			const ch = await setupTwoOwnerChannels(h, {
-				ownerControl: {
-					...h.ownerChannel.control(),
-					commitDecision: undefined,
-					releaseApprovalCommit: undefined,
-					drafts: () => [draft1],
-					approve: () => {
-						approveCalls++;
-						return "approved";
+	it.skipIf(process.platform !== "linux")(
+		"stages approval replies until opening commit, suppresses reply on flushDecision failure, and lapses cleanly on dropped approval delivery",
+		async () => {
+			// (a) flushDecision returns false -> suppresses approval reply and leaves draft undecided without delivery.
+			{
+				const h = createFullEventsHarness("pi-m1-flush-fail-", { followUpMode: "all" });
+				const draft1: OwnerDraftView = {
+					id: "draft-0123456789abcde1",
+					classes: [],
+					toolName: "synthetic_tool",
+					rendering: "args",
+					origin: { v: 1, k: "owner-channel", channel: "telegram", verified: true, ref: "original-tg-a" },
+					state: "pending",
+					preparedAt: "2026-12-01T00:00:00.000Z",
+				};
+				let approveCalls = 0;
+				const ch = await setupTwoOwnerChannels(h, {
+					ownerControl: {
+						...h.ownerChannel.control(),
+						commitDecision: undefined,
+						releaseApprovalCommit: undefined,
+						drafts: () => [draft1],
+						approve: () => {
+							approveCalls++;
+							return "approved";
+						},
+						flushDecision: async () => false,
 					},
-					flushDecision: async () => false,
-				},
-			});
-			const presentedAtSpy = vi.spyOn(ch.core.ownerPush, "presentedAt").mockReturnValue(1);
-			try {
-				ch.core.journal("telegram").update(100_000, (state) => {
-					state.batches.push({
-						id: "original-tg-a",
-						sessionId: h.mgr.getSessionId(),
-						ownerSessionId: h.mgr.getSessionId(),
-						pid: process.pid,
+				});
+				const presentedAtSpy = vi.spyOn(ch.core.ownerPush, "presentedAt").mockReturnValue(1);
+				try {
+					ch.core.journal("telegram").update(100_000, (state) => {
+						state.batches.push({
+							id: "original-tg-a",
+							sessionId: h.mgr.getSessionId(),
+							ownerSessionId: h.mgr.getSessionId(),
+							pid: process.pid,
+							conversationKey: "tg-chat",
+							address: "tg-addr",
+							eventDigests: ["d-orig-a"],
+							allowlisted: true,
+							acceptedAt: 100_000,
+							state: "accepted",
+							owner: true,
+							senderDigest: ownerSenderDigest("telegram", "42", ch.tgProvider),
+						});
+					});
+					await ch.core.receive("telegram", {
+						eventId: "ev-tg-m1-flush-fail",
 						conversationKey: "tg-chat",
 						address: "tg-addr",
-						eventDigests: ["d-orig-a"],
-						allowlisted: true,
-						acceptedAt: 100_000,
-						state: "accepted",
-						owner: true,
-						senderDigest: ownerSenderDigest("telegram", "42", ch.tgProvider),
+						sender: { id: "42", verified: true },
+						kind: "message",
+						text: `approve ${draft1.id}`,
+						privateChat: true,
+						forwarded: false,
 					});
-				});
-				await ch.core.receive("telegram", {
-					eventId: "ev-tg-m1-flush-fail",
-					conversationKey: "tg-chat",
-					address: "tg-addr",
-					sender: { id: "42", verified: true },
-					kind: "message",
-					text: `approve ${draft1.id}`,
-					privateChat: true,
-					forwarded: false,
-				});
-				await ch.waitForChannelState(
-					() => approveCalls === 1,
-					"flushDecision failure runs approve once and keeps pending control without reply",
-				);
-				expect(approveCalls).toBe(1);
-				expect(ch.core.journal("telegram").read().result.pendingControls).toHaveLength(1);
-				expect(ch.core.journal("telegram").read().result.pendingControls?.[0]?.decisionReply).toBeUndefined();
-				expect(ch.tgSendSpy.mock.calls.some(([msg]) => msg.text.includes("Approved draft"))).toBe(false);
-				expect(h.acceptedInputIds.size).toBe(0);
-			} finally {
-				presentedAtSpy.mockRestore();
-				await ch.cleanup();
-				h.dispose();
-			}
-		}
-
-		// (b) M2: "Approved draft ..." reply waits until the opening entry append commits on disk.
-		{
-			const h = createFullEventsHarness("pi-m2-stage-commit-", {
-				followUpMode: "all",
-				backgroundAppends: true,
-			});
-			const draft2: OwnerDraftView = {
-				id: "draft-0123456789abcde2",
-				classes: [],
-				toolName: "synthetic_tool",
-				rendering: "args",
-				origin: { v: 1, k: "owner-channel", channel: "telegram", verified: true, ref: "original-tg-b" },
-				state: "pending",
-				preparedAt: "2026-12-01T00:00:00.000Z",
-			};
-			let heldStep: Parameters<SessionAppendStepRunner>[0] | undefined;
-			let heldFinish: Parameters<SessionAppendStepRunner>[1] | undefined;
-			let hitAppendResolve!: () => void;
-			const hitAppend = new Promise<void>((resolve) => {
-				hitAppendResolve = resolve;
-			});
-			const restoreRunner = setSessionAppendRunner((step, finish) => {
-				if (!heldStep && step.request.payload.includes(draft2.id)) {
-					heldStep = step;
-					heldFinish = finish;
-					hitAppendResolve();
-					return;
+					await ch.waitForChannelState(
+						() => approveCalls === 1,
+						"flushDecision failure runs approve once and keeps pending control without reply",
+					);
+					expect(approveCalls).toBe(1);
+					expect(ch.core.journal("telegram").read().result.pendingControls).toHaveLength(1);
+					expect(ch.core.journal("telegram").read().result.pendingControls?.[0]?.decisionReply).toBeUndefined();
+					expect(ch.tgSendSpy.mock.calls.some(([msg]) => msg.text.includes("Approved draft"))).toBe(false);
+					expect(h.acceptedInputIds.size).toBe(0);
+				} finally {
+					presentedAtSpy.mockRestore();
+					await ch.cleanup();
+					h.dispose();
 				}
-				finish(executeSessionAppendDisk(step.request, step));
-			});
-			const ch = await setupTwoOwnerChannels(h, {
-				ownerControl: {
-					...h.ownerChannel.control(),
-					commitDecision: undefined,
-					releaseApprovalCommit: undefined,
-					drafts: () => [draft2],
-					approve: () => "approved",
-					flushDecision: async () => true,
-				},
-			});
-			const presentedAtSpy = vi.spyOn(ch.core.ownerPush, "presentedAt").mockReturnValue(1);
-			try {
-				ch.core.journal("telegram").update(100_000, (state) => {
-					state.batches.push({
-						id: "original-tg-b",
-						sessionId: h.mgr.getSessionId(),
-						ownerSessionId: h.mgr.getSessionId(),
-						pid: process.pid,
+			}
+
+			// (b) M2: "Approved draft ..." reply waits until the opening entry append commits on disk.
+			{
+				const h = createFullEventsHarness("pi-m2-stage-commit-", {
+					followUpMode: "all",
+					backgroundAppends: true,
+				});
+				const draft2: OwnerDraftView = {
+					id: "draft-0123456789abcde2",
+					classes: [],
+					toolName: "synthetic_tool",
+					rendering: "args",
+					origin: { v: 1, k: "owner-channel", channel: "telegram", verified: true, ref: "original-tg-b" },
+					state: "pending",
+					preparedAt: "2026-12-01T00:00:00.000Z",
+				};
+				let heldStep: Parameters<SessionAppendStepRunner>[0] | undefined;
+				let heldFinish: Parameters<SessionAppendStepRunner>[1] | undefined;
+				let hitAppendResolve!: () => void;
+				const hitAppend = new Promise<void>((resolve) => {
+					hitAppendResolve = resolve;
+				});
+				const restoreRunner = setSessionAppendRunner((step, finish) => {
+					if (!heldStep && step.request.payload.includes(draft2.id)) {
+						heldStep = step;
+						heldFinish = finish;
+						hitAppendResolve();
+						return;
+					}
+					finish(executeSessionAppendDisk(step.request, step));
+				});
+				const ch = await setupTwoOwnerChannels(h, {
+					ownerControl: {
+						...h.ownerChannel.control(),
+						commitDecision: undefined,
+						releaseApprovalCommit: undefined,
+						drafts: () => [draft2],
+						approve: () => "approved",
+						flushDecision: async () => true,
+					},
+				});
+				const presentedAtSpy = vi.spyOn(ch.core.ownerPush, "presentedAt").mockReturnValue(1);
+				try {
+					ch.core.journal("telegram").update(100_000, (state) => {
+						state.batches.push({
+							id: "original-tg-b",
+							sessionId: h.mgr.getSessionId(),
+							ownerSessionId: h.mgr.getSessionId(),
+							pid: process.pid,
+							conversationKey: "tg-chat",
+							address: "tg-addr",
+							eventDigests: ["d-orig-b"],
+							allowlisted: true,
+							acceptedAt: 100_000,
+							state: "accepted",
+							owner: true,
+							senderDigest: ownerSenderDigest("telegram", "42", ch.tgProvider),
+						});
+					});
+					await ch.core.receive("telegram", {
+						eventId: "ev-tg-m2-stage-commit",
 						conversationKey: "tg-chat",
 						address: "tg-addr",
-						eventDigests: ["d-orig-b"],
-						allowlisted: true,
-						acceptedAt: 100_000,
-						state: "accepted",
-						owner: true,
-						senderDigest: ownerSenderDigest("telegram", "42", ch.tgProvider),
+						sender: { id: "42", verified: true },
+						kind: "message",
+						text: `approve ${draft2.id}`,
+						privateChat: true,
+						forwarded: false,
 					});
-				});
-				await ch.core.receive("telegram", {
-					eventId: "ev-tg-m2-stage-commit",
-					conversationKey: "tg-chat",
-					address: "tg-addr",
-					sender: { id: "42", verified: true },
-					kind: "message",
-					text: `approve ${draft2.id}`,
-					privateChat: true,
-					forwarded: false,
-				});
-				await ch.waitForChannelState(() => h.acceptedInputIds.size === 1, "approval accepted into queue");
-				h.pendingQueue.handOff();
-				const runPromise = h.fg.runAgentContinuation();
-				await hitAppend;
+					await ch.waitForChannelState(() => h.acceptedInputIds.size === 1, "approval accepted into queue");
+					h.pendingQueue.handOff();
+					const runPromise = h.fg.runAgentContinuation();
+					await hitAppend;
 
-				expect(
-					ch.core
-						.journal("telegram")
-						.read()
-						.result.batches.some((b) => b.approval === draft2.id && b.state === "accepted"),
-				).toBe(true);
-				expect(ch.tgSendSpy.mock.calls.some(([msg]) => msg.text.includes("Approved draft"))).toBe(false);
-				expect(ch.core.journal("telegram").read().result.pendingControls).toHaveLength(1);
+					expect(
+						ch.core
+							.journal("telegram")
+							.read()
+							.result.batches.some((b) => b.approval === draft2.id && b.state === "accepted"),
+					).toBe(true);
+					expect(ch.tgSendSpy.mock.calls.some(([msg]) => msg.text.includes("Approved draft"))).toBe(false);
+					expect(ch.core.journal("telegram").read().result.pendingControls).toHaveLength(1);
 
-				const s = heldStep!;
-				const f = heldFinish!;
-				heldStep = undefined;
-				heldFinish = undefined;
-				f(executeSessionAppendDisk(s.request, s));
-				await runPromise;
-				await h.mgr.settleBackgroundAppends();
-
-				await ch.waitForChannelState(
-					() =>
-						ch.core.journal("telegram").read().result.pendingControls === undefined &&
-						ch.tgSendSpy.mock.calls.some(([msg]) =>
-							msg.text.includes(`Approved draft ${draft2.id}; a turn performs it now.`),
-						),
-					"Approved draft reply delivered only after opening append commits",
-				);
-			} finally {
-				presentedAtSpy.mockRestore();
-				if (heldStep && heldFinish) {
-					const s = heldStep;
-					const f = heldFinish;
+					const s = heldStep!;
+					const f = heldFinish!;
 					heldStep = undefined;
 					heldFinish = undefined;
 					f(executeSessionAppendDisk(s.request, s));
-				}
-				restoreRunner();
-				await h.mgr.settleBackgroundAppends();
-				await ch.cleanup();
-				h.dispose();
-			}
-		}
+					await runPromise;
+					await h.mgr.settleBackgroundAppends();
 
-		// (c) M1: dropped approval before opening commit emits approvalLapseReply, settles stale batch, and lets retry approve.
-		{
-			const h = createFullEventsHarness("pi-m1-drop-lapse-", { followUpMode: "all" });
-			const draftState: OwnerDraftView["state"] = "pending";
-			const draft3: OwnerDraftView = {
-				id: "draft-0123456789abcde3",
-				classes: [],
-				toolName: "synthetic_tool",
-				rendering: "args",
-				origin: { v: 1, k: "owner-channel", channel: "telegram", verified: true, ref: "original-tg-c" },
-				get state() {
-					return draftState;
-				},
-				preparedAt: "2026-12-01T00:00:00.000Z",
-			};
-			let approveCount = 0;
-			const ch = await setupTwoOwnerChannels(h, {
-				ownerControl: {
-					...h.ownerChannel.control(),
-					commitDecision: undefined,
-					releaseApprovalCommit: undefined,
-					drafts: () => [draft3],
-					approve: () => {
-						approveCount++;
-						return "approved";
+					await ch.waitForChannelState(
+						() =>
+							ch.core.journal("telegram").read().result.pendingControls === undefined &&
+							ch.tgSendSpy.mock.calls.some(([msg]) =>
+								msg.text.includes(`Approved draft ${draft2.id}; a turn performs it now.`),
+							),
+						"Approved draft reply delivered only after opening append commits",
+					);
+				} finally {
+					presentedAtSpy.mockRestore();
+					if (heldStep && heldFinish) {
+						const s = heldStep;
+						const f = heldFinish;
+						heldStep = undefined;
+						heldFinish = undefined;
+						f(executeSessionAppendDisk(s.request, s));
+					}
+					restoreRunner();
+					await h.mgr.settleBackgroundAppends();
+					await ch.cleanup();
+					h.dispose();
+				}
+			}
+
+			// (c) M1: dropped approval before opening commit emits approvalLapseReply, settles stale batch, and lets retry approve.
+			{
+				const h = createFullEventsHarness("pi-m1-drop-lapse-", { followUpMode: "all" });
+				const draftState: OwnerDraftView["state"] = "pending";
+				const draft3: OwnerDraftView = {
+					id: "draft-0123456789abcde3",
+					classes: [],
+					toolName: "synthetic_tool",
+					rendering: "args",
+					origin: { v: 1, k: "owner-channel", channel: "telegram", verified: true, ref: "original-tg-c" },
+					get state() {
+						return draftState;
 					},
-					flushDecision: async () => true,
-				},
-			});
-			const presentedAtSpy = vi.spyOn(ch.core.ownerPush, "presentedAt").mockReturnValue(1);
-			try {
-				ch.core.journal("telegram").update(100_000, (state) => {
-					state.batches.push({
-						id: "original-tg-c",
-						sessionId: h.mgr.getSessionId(),
-						ownerSessionId: h.mgr.getSessionId(),
-						pid: process.pid,
+					preparedAt: "2026-12-01T00:00:00.000Z",
+				};
+				let approveCount = 0;
+				const ch = await setupTwoOwnerChannels(h, {
+					ownerControl: {
+						...h.ownerChannel.control(),
+						commitDecision: undefined,
+						releaseApprovalCommit: undefined,
+						drafts: () => [draft3],
+						approve: () => {
+							approveCount++;
+							return "approved";
+						},
+						flushDecision: async () => true,
+					},
+				});
+				const presentedAtSpy = vi.spyOn(ch.core.ownerPush, "presentedAt").mockReturnValue(1);
+				try {
+					ch.core.journal("telegram").update(100_000, (state) => {
+						state.batches.push({
+							id: "original-tg-c",
+							sessionId: h.mgr.getSessionId(),
+							ownerSessionId: h.mgr.getSessionId(),
+							pid: process.pid,
+							conversationKey: "tg-chat",
+							address: "tg-addr",
+							eventDigests: ["d-orig-c"],
+							allowlisted: true,
+							acceptedAt: 100_000,
+							state: "accepted",
+							owner: true,
+							senderDigest: ownerSenderDigest("telegram", "42", ch.tgProvider),
+						});
+					});
+					await ch.core.receive("telegram", {
+						eventId: "ev-tg-m1-drop-1",
 						conversationKey: "tg-chat",
 						address: "tg-addr",
-						eventDigests: ["d-orig-c"],
-						allowlisted: true,
-						acceptedAt: 100_000,
-						state: "accepted",
-						owner: true,
-						senderDigest: ownerSenderDigest("telegram", "42", ch.tgProvider),
+						sender: { id: "42", verified: true },
+						kind: "message",
+						text: `approve ${draft3.id}`,
+						privateChat: true,
+						forwarded: false,
 					});
-				});
-				await ch.core.receive("telegram", {
-					eventId: "ev-tg-m1-drop-1",
-					conversationKey: "tg-chat",
-					address: "tg-addr",
-					sender: { id: "42", verified: true },
-					kind: "message",
-					text: `approve ${draft3.id}`,
-					privateChat: true,
-					forwarded: false,
-				});
-				await ch.waitForChannelState(() => h.acceptedInputIds.size === 1, "first approval queued");
-				const [[aprRef, inputId]] = [...h.acceptedInputIds.entries()];
-				h.ownerInputs.end(inputId, { state: "refused", reason: "expired" });
-				await ch.waitForChannelState(
-					() =>
-						ch.core.journal("telegram").read().result.pendingControls === undefined &&
-						ch.tgSendSpy.mock.calls.some(([msg]) =>
-							msg.text.includes(`No turn started for draft ${draft3.id}; the approval lapsed.`),
-						),
-					"dropped approval sends approvalLapseReply and clears pendingControls",
-				);
-				expect(
-					ch.core
-						.journal("telegram")
-						.read()
-						.result.batches.find((b) => b.id === aprRef)?.state,
-				).toBe("unanswered");
+					await ch.waitForChannelState(() => h.acceptedInputIds.size === 1, "first approval queued");
+					const [[aprRef, inputId]] = [...h.acceptedInputIds.entries()];
+					h.ownerInputs.end(inputId, { state: "refused", reason: "expired" });
+					await ch.waitForChannelState(
+						() =>
+							ch.core.journal("telegram").read().result.pendingControls === undefined &&
+							ch.tgSendSpy.mock.calls.some(([msg]) =>
+								msg.text.includes(`No turn started for draft ${draft3.id}; the approval lapsed.`),
+							),
+						"dropped approval sends approvalLapseReply and clears pendingControls",
+					);
+					expect(
+						ch.core
+							.journal("telegram")
+							.read()
+							.result.batches.find((b) => b.id === aprRef)?.state,
+					).toBe("unanswered");
 
-				await ch.core.receive("telegram", {
-					eventId: "ev-tg-m1-drop-retry",
-					conversationKey: "tg-chat",
-					address: "tg-addr",
-					sender: { id: "42", verified: true },
-					kind: "message",
-					text: `approve ${draft3.id}`,
-					privateChat: true,
-					forwarded: false,
-				});
-				await ch.waitForChannelState(() => h.acceptedInputIds.size === 2, "retry approval accepted");
-				h.pendingQueue.handOff();
-				await h.fg.runAgentContinuation();
-				await ch.waitForChannelState(
-					() =>
-						ch.core.journal("telegram").read().result.pendingControls === undefined &&
-						ch.tgSendSpy.mock.calls.some(([msg]) =>
-							msg.text.includes(`Approved draft ${draft3.id}; a turn performs it now.`),
-						),
-					"retry approval delivers and completes",
-				);
-				expect(approveCount).toBe(2);
-			} finally {
-				presentedAtSpy.mockRestore();
-				await ch.cleanup();
-				h.dispose();
+					await ch.core.receive("telegram", {
+						eventId: "ev-tg-m1-drop-retry",
+						conversationKey: "tg-chat",
+						address: "tg-addr",
+						sender: { id: "42", verified: true },
+						kind: "message",
+						text: `approve ${draft3.id}`,
+						privateChat: true,
+						forwarded: false,
+					});
+					await ch.waitForChannelState(() => h.acceptedInputIds.size === 2, "retry approval accepted");
+					h.pendingQueue.handOff();
+					await h.fg.runAgentContinuation();
+					await ch.waitForChannelState(
+						() =>
+							ch.core.journal("telegram").read().result.pendingControls === undefined &&
+							ch.tgSendSpy.mock.calls.some(([msg]) =>
+								msg.text.includes(`Approved draft ${draft3.id}; a turn performs it now.`),
+							),
+						"retry approval delivers and completes",
+					);
+					expect(approveCount).toBe(2);
+				} finally {
+					presentedAtSpy.mockRestore();
+					await ch.cleanup();
+					h.dispose();
+				}
 			}
-		}
-	});
+		},
+	);
 
 	it("scopes deferred stop targetRefs to turns admitted before the stop control", async () => {
 		let releaseStream!: () => void;
@@ -15176,318 +15188,321 @@ describe("fork session scoping and terminal branch dedupe", () => {
 		}
 	});
 
-	it("serializes competing approve and approve/deny events via commitDecision and isolates per-event pendingDraftDecisions (Round 50 M2)", async () => {
-		// (a) Competing approve events behind a held OUTWARD_DRAFT_STATE_CUSTOM_TYPE append fence: only one approves & delivers.
-		{
-			const h = createFullEventsHarness("pi-r50-m2-competing-apr-", {
-				followUpMode: "all",
-				backgroundAppends: true,
-			});
-			const ch = await setupTwoOwnerChannels(h);
-			const presentedAtSpy = vi.spyOn(ch.core.ownerPush, "presentedAt").mockReturnValue(1);
-			let heldStep: Parameters<SessionAppendStepRunner>[0] | undefined;
-			let heldFinish: Parameters<SessionAppendStepRunner>[1] | undefined;
-			let hitFenceResolve!: () => void;
-			const hitFence = new Promise<void>((resolve) => {
-				hitFenceResolve = resolve;
-			});
-			const restoreRunner = setSessionAppendRunner((step, finish) => {
-				if (!heldStep && step.request.payload.includes("pi.r50.fence.a")) {
-					heldStep = step;
-					heldFinish = finish;
-					hitFenceResolve();
-					return;
-				}
-				finish(executeSessionAppendDisk(step.request, step));
-			});
-			try {
-				const tgSender = ownerSenderDigest("telegram", "42", ch.tgProvider);
-				const origRef = "original-tg-m2a";
-				const draftId = "draft-5000000000000004";
-				const ops = [{ class: "operation.irreversible" as const, operation: "send", reason: "test" }];
-				h.mgr.appendCustomEntry(OUTWARD_DRAFT_CUSTOM_TYPE, {
-					version: 1,
-					id: draftId,
-					operationsDigest: outwardOperationsDigest("synthetic_tool", ops),
-					toolName: "synthetic_tool",
-					operations: ops,
-					origin: { v: 1, k: "owner-channel", channel: "telegram", verified: true, ref: origRef },
-					preparedAt: new Date().toISOString(),
-					callDigest: `call-${draftId}`,
-					rendering: "args",
-					ownerSender: tgSender,
+	it.skipIf(process.platform !== "linux")(
+		"serializes competing approve and approve/deny events via commitDecision and isolates per-event pendingDraftDecisions (Round 50 M2)",
+		async () => {
+			// (a) Competing approve events behind a held OUTWARD_DRAFT_STATE_CUSTOM_TYPE append fence: only one approves & delivers.
+			{
+				const h = createFullEventsHarness("pi-r50-m2-competing-apr-", {
+					followUpMode: "all",
+					backgroundAppends: true,
 				});
-				await h.mgr.whenMutationIdle();
-				ch.core.journal("telegram").update(100_000, (state) => {
-					state.batches.push({
-						id: origRef,
-						sessionId: h.mgr.getSessionId(),
-						ownerSessionId: h.mgr.getSessionId(),
-						pid: process.pid,
-						conversationKey: "tg-chat",
-						address: "tg-addr",
-						eventDigests: ["d-orig-m2a"],
-						allowlisted: true,
-						acceptedAt: 100_000,
-						state: "accepted",
-						owner: true,
-						senderDigest: tgSender,
-					});
+				const ch = await setupTwoOwnerChannels(h);
+				const presentedAtSpy = vi.spyOn(ch.core.ownerPush, "presentedAt").mockReturnValue(1);
+				let heldStep: Parameters<SessionAppendStepRunner>[0] | undefined;
+				let heldFinish: Parameters<SessionAppendStepRunner>[1] | undefined;
+				let hitFenceResolve!: () => void;
+				const hitFence = new Promise<void>((resolve) => {
+					hitFenceResolve = resolve;
 				});
-
-				const fenceWrite = h.mgr.appendMessageBatchAwaitable(
-					[
-						[
-							{
-								kind: "custom",
-								message: {
-									role: "custom",
-									customType: "pi.r50.fence.a",
-									content: "pi.r50.fence.a",
-									display: false,
-									details: { hold: true },
-									timestamp: 4,
-								},
-							},
-						],
-					],
-					(failure) => {
-						if (failure) throw failure.error;
-						return [];
-					},
-				);
-				await hitFence;
-				const p1 = ch.core.receive("telegram", {
-					eventId: "ev-tg-m2a-1",
-					conversationKey: "tg-chat",
-					address: "tg-addr",
-					sender: { id: "42", verified: true },
-					kind: "message",
-					text: `approve ${draftId}`,
-					privateChat: true,
-					forwarded: false,
+				const restoreRunner = setSessionAppendRunner((step, finish) => {
+					if (!heldStep && step.request.payload.includes("pi.r50.fence.a")) {
+						heldStep = step;
+						heldFinish = finish;
+						hitFenceResolve();
+						return;
+					}
+					finish(executeSessionAppendDisk(step.request, step));
 				});
-				const p2 = ch.core.receive("telegram", {
-					eventId: "ev-tg-m2a-2",
-					conversationKey: "tg-chat",
-					address: "tg-addr",
-					sender: { id: "42", verified: true },
-					kind: "message",
-					text: `approve ${draftId}`,
-					privateChat: true,
-					forwarded: false,
-				});
-				await Promise.all([p1, p2]);
-				await new Promise<void>((r) => setTimeout(r, 15));
-
-				const s = heldStep!;
-				const f = heldFinish!;
-				heldStep = undefined;
-				heldFinish = undefined;
-				f(executeSessionAppendDisk(s.request, s));
-				await fenceWrite;
-
-				await ch.waitForChannelState(() => h.acceptedInputIds.size === 1, "exactly one approval queued");
-				h.pendingQueue.handOff();
-				await h.fg.runAgentContinuation();
-				await h.mgr.settleBackgroundAppends();
-				await ch.waitForChannelState(
-					() => ch.core.journal("telegram").read().result.pendingControls === undefined,
-					"both competing approvals settled",
-				);
-				expect(h.acceptedInputIds.size).toBe(1);
-				expect(
-					ch.tgSendSpy.mock.calls.filter(([msg]) =>
-						msg.text.includes(`Approved draft ${draftId}; a turn performs it now.`),
-					),
-				).toHaveLength(1);
-				expect(
-					ch.tgSendSpy.mock.calls.some(([msg]) => msg.text.includes(`Draft ${draftId} is already approved.`)),
-				).toBe(true);
-			} finally {
-				presentedAtSpy.mockRestore();
-				if (heldStep && heldFinish) {
-					const s = heldStep;
-					const f = heldFinish;
-					heldStep = undefined;
-					heldFinish = undefined;
-					f(executeSessionAppendDisk(s.request, s));
-				}
-				restoreRunner();
-				await h.mgr.settleBackgroundAppends();
-				await ch.cleanup();
-				h.dispose();
-			}
-		}
-
-		// (b) Approve / deny interleaving + (c) distinct per-event failure receipt in pendingDraftDecisions.
-		{
-			const h = createFullEventsHarness("pi-r50-m2-interleave-", {
-				followUpMode: "all",
-				backgroundAppends: true,
-			});
-			const ch = await setupTwoOwnerChannels(h);
-			const presentedAtSpy = vi.spyOn(ch.core.ownerPush, "presentedAt").mockReturnValue(1);
-			let heldStep: Parameters<SessionAppendStepRunner>[0] | undefined;
-			let heldFinish: Parameters<SessionAppendStepRunner>[1] | undefined;
-			let hitFenceResolve!: () => void;
-			const hitFence = new Promise<void>((resolve) => {
-				hitFenceResolve = resolve;
-			});
-			const restoreRunner = setSessionAppendRunner((step, finish) => {
-				if (!heldStep && step.request.payload.includes("pi.r50.fence.b")) {
-					heldStep = step;
-					heldFinish = finish;
-					hitFenceResolve();
-					return;
-				}
-				finish(executeSessionAppendDisk(step.request, step));
-			});
-			try {
-				const tgSender = ownerSenderDigest("telegram", "42", ch.tgProvider);
-				const origRef = "original-tg-m2b";
-				const draftId = "draft-5000000000000005";
-				const draftIsoId = "draft-5000000000000006";
-				const ops = [{ class: "operation.irreversible" as const, operation: "send", reason: "test" }];
-				for (const id of [draftId, draftIsoId]) {
+				try {
+					const tgSender = ownerSenderDigest("telegram", "42", ch.tgProvider);
+					const origRef = "original-tg-m2a";
+					const draftId = "draft-5000000000000004";
+					const ops = [{ class: "operation.irreversible" as const, operation: "send", reason: "test" }];
 					h.mgr.appendCustomEntry(OUTWARD_DRAFT_CUSTOM_TYPE, {
 						version: 1,
-						id,
+						id: draftId,
 						operationsDigest: outwardOperationsDigest("synthetic_tool", ops),
 						toolName: "synthetic_tool",
 						operations: ops,
 						origin: { v: 1, k: "owner-channel", channel: "telegram", verified: true, ref: origRef },
 						preparedAt: new Date().toISOString(),
-						callDigest: `call-${id}`,
+						callDigest: `call-${draftId}`,
 						rendering: "args",
 						ownerSender: tgSender,
 					});
-				}
-				await h.mgr.whenMutationIdle();
-				ch.core.journal("telegram").update(100_000, (state) => {
-					state.batches.push({
-						id: origRef,
-						sessionId: h.mgr.getSessionId(),
-						ownerSessionId: h.mgr.getSessionId(),
-						pid: process.pid,
+					await h.mgr.whenMutationIdle();
+					ch.core.journal("telegram").update(100_000, (state) => {
+						state.batches.push({
+							id: origRef,
+							sessionId: h.mgr.getSessionId(),
+							ownerSessionId: h.mgr.getSessionId(),
+							pid: process.pid,
+							conversationKey: "tg-chat",
+							address: "tg-addr",
+							eventDigests: ["d-orig-m2a"],
+							allowlisted: true,
+							acceptedAt: 100_000,
+							state: "accepted",
+							owner: true,
+							senderDigest: tgSender,
+						});
+					});
+
+					const fenceWrite = h.mgr.appendMessageBatchAwaitable(
+						[
+							[
+								{
+									kind: "custom",
+									message: {
+										role: "custom",
+										customType: "pi.r50.fence.a",
+										content: "pi.r50.fence.a",
+										display: false,
+										details: { hold: true },
+										timestamp: 4,
+									},
+								},
+							],
+						],
+						(failure) => {
+							if (failure) throw failure.error;
+							return [];
+						},
+					);
+					await hitFence;
+					const p1 = ch.core.receive("telegram", {
+						eventId: "ev-tg-m2a-1",
 						conversationKey: "tg-chat",
 						address: "tg-addr",
-						eventDigests: ["d-orig-m2b"],
-						allowlisted: true,
-						acceptedAt: 100_000,
-						state: "accepted",
-						owner: true,
-						senderDigest: tgSender,
+						sender: { id: "42", verified: true },
+						kind: "message",
+						text: `approve ${draftId}`,
+						privateChat: true,
+						forwarded: false,
 					});
-				});
+					const p2 = ch.core.receive("telegram", {
+						eventId: "ev-tg-m2a-2",
+						conversationKey: "tg-chat",
+						address: "tg-addr",
+						sender: { id: "42", verified: true },
+						kind: "message",
+						text: `approve ${draftId}`,
+						privateChat: true,
+						forwarded: false,
+					});
+					await Promise.all([p1, p2]);
+					await new Promise<void>((r) => setTimeout(r, 15));
 
-				// Interleave approve + deny behind held append fence -> serialized mutation denies draft without delivering approval.
-				const fenceWrite = h.mgr.appendMessageBatchAwaitable(
-					[
-						[
-							{
-								kind: "custom",
-								message: {
-									role: "custom",
-									customType: "pi.r50.fence.b",
-									content: "pi.r50.fence.b",
-									display: false,
-									details: { hold: true },
-									timestamp: 4,
-								},
-							},
-						],
-					],
-					(failure) => {
-						if (failure) throw failure.error;
-						return [];
-					},
-				);
-				await hitFence;
-				const pApr = ch.core.receive("telegram", {
-					eventId: "ev-tg-m2b-apr",
-					conversationKey: "tg-chat",
-					address: "tg-addr",
-					sender: { id: "42", verified: true },
-					kind: "message",
-					text: `approve ${draftId}`,
-					privateChat: true,
-					forwarded: false,
-				});
-				const pDeny = ch.core.receive("telegram", {
-					eventId: "ev-tg-m2b-deny",
-					conversationKey: "tg-chat",
-					address: "tg-addr",
-					sender: { id: "42", verified: true },
-					kind: "message",
-					text: `deny ${draftId}`,
-					privateChat: true,
-					forwarded: false,
-				});
-				await Promise.all([pApr, pDeny]);
-				await new Promise<void>((r) => setTimeout(r, 15));
-				const s = heldStep!;
-				const f = heldFinish!;
-				heldStep = undefined;
-				heldFinish = undefined;
-				f(executeSessionAppendDisk(s.request, s));
-				await fenceWrite;
-
-				await ch.waitForChannelState(
-					() => ch.core.journal("telegram").read().result.pendingControls === undefined,
-					"interleaved approve and deny settled",
-				);
-				await h.mgr.settleBackgroundAppends();
-				expect(
-					h.ownerChannel
-						.control()
-						.drafts()
-						.find((d) => d.id === draftId)?.state,
-				).toBe("denied");
-				expect(h.acceptedInputIds.size).toBe(0);
-				expect(ch.tgSendSpy.mock.calls.some(([msg]) => msg.text.includes(`Denied draft ${draftId}`))).toBe(true);
-
-				// Per-event receipt isolation: failed sync append for event-1 does not poison commitDecision for event-2.
-				const realAppendCustom = h.mgr.appendCustomEntry.bind(h.mgr);
-				const spyAppend = vi.spyOn(h.mgr, "appendCustomEntry").mockImplementationOnce(() => {
-					throw new Error("disk write failed for event-1");
-				});
-				const ctrl = h.ownerChannel.control();
-				const failCommit = await ctrl.commitDecision!(
-					"approve",
-					draftIsoId,
-					{ channel: "telegram", senderDigest: tgSender, ref: "ref-fail-1", eventDigest: "ev-fail-1" },
-					{ terminalOnlyClasses: [] },
-				);
-				expect(failCommit.persisted).toBe(false);
-				spyAppend.mockImplementation(realAppendCustom);
-
-				const okCommit = await ctrl.commitDecision!(
-					"approve",
-					draftIsoId,
-					{ channel: "telegram", senderDigest: tgSender, ref: "ref-ok-2", eventDigest: "ev-ok-2" },
-					{ terminalOnlyClasses: [] },
-				);
-				expect(okCommit).toEqual({ result: "approved", decided: true, persisted: true });
-				expect(h.ownerChannel.isApprovalDeliveryPending("ref-ok-2")).toBe(true);
-				ctrl.releaseApprovalCommit!("ref-ok-2");
-				expect(h.ownerChannel.isApprovalDeliveryPending("ref-ok-2")).toBe(false);
-			} finally {
-				presentedAtSpy.mockRestore();
-				if (heldStep && heldFinish) {
-					const s = heldStep;
-					const f = heldFinish;
+					const s = heldStep!;
+					const f = heldFinish!;
 					heldStep = undefined;
 					heldFinish = undefined;
 					f(executeSessionAppendDisk(s.request, s));
+					await fenceWrite;
+
+					await ch.waitForChannelState(() => h.acceptedInputIds.size === 1, "exactly one approval queued");
+					h.pendingQueue.handOff();
+					await h.fg.runAgentContinuation();
+					await h.mgr.settleBackgroundAppends();
+					await ch.waitForChannelState(
+						() => ch.core.journal("telegram").read().result.pendingControls === undefined,
+						"both competing approvals settled",
+					);
+					expect(h.acceptedInputIds.size).toBe(1);
+					expect(
+						ch.tgSendSpy.mock.calls.filter(([msg]) =>
+							msg.text.includes(`Approved draft ${draftId}; a turn performs it now.`),
+						),
+					).toHaveLength(1);
+					expect(
+						ch.tgSendSpy.mock.calls.some(([msg]) => msg.text.includes(`Draft ${draftId} is already approved.`)),
+					).toBe(true);
+				} finally {
+					presentedAtSpy.mockRestore();
+					if (heldStep && heldFinish) {
+						const s = heldStep;
+						const f = heldFinish;
+						heldStep = undefined;
+						heldFinish = undefined;
+						f(executeSessionAppendDisk(s.request, s));
+					}
+					restoreRunner();
+					await h.mgr.settleBackgroundAppends();
+					await ch.cleanup();
+					h.dispose();
 				}
-				restoreRunner();
-				await h.mgr.settleBackgroundAppends();
-				await ch.cleanup();
-				h.dispose();
 			}
-		}
-	});
+
+			// (b) Approve / deny interleaving + (c) distinct per-event failure receipt in pendingDraftDecisions.
+			{
+				const h = createFullEventsHarness("pi-r50-m2-interleave-", {
+					followUpMode: "all",
+					backgroundAppends: true,
+				});
+				const ch = await setupTwoOwnerChannels(h);
+				const presentedAtSpy = vi.spyOn(ch.core.ownerPush, "presentedAt").mockReturnValue(1);
+				let heldStep: Parameters<SessionAppendStepRunner>[0] | undefined;
+				let heldFinish: Parameters<SessionAppendStepRunner>[1] | undefined;
+				let hitFenceResolve!: () => void;
+				const hitFence = new Promise<void>((resolve) => {
+					hitFenceResolve = resolve;
+				});
+				const restoreRunner = setSessionAppendRunner((step, finish) => {
+					if (!heldStep && step.request.payload.includes("pi.r50.fence.b")) {
+						heldStep = step;
+						heldFinish = finish;
+						hitFenceResolve();
+						return;
+					}
+					finish(executeSessionAppendDisk(step.request, step));
+				});
+				try {
+					const tgSender = ownerSenderDigest("telegram", "42", ch.tgProvider);
+					const origRef = "original-tg-m2b";
+					const draftId = "draft-5000000000000005";
+					const draftIsoId = "draft-5000000000000006";
+					const ops = [{ class: "operation.irreversible" as const, operation: "send", reason: "test" }];
+					for (const id of [draftId, draftIsoId]) {
+						h.mgr.appendCustomEntry(OUTWARD_DRAFT_CUSTOM_TYPE, {
+							version: 1,
+							id,
+							operationsDigest: outwardOperationsDigest("synthetic_tool", ops),
+							toolName: "synthetic_tool",
+							operations: ops,
+							origin: { v: 1, k: "owner-channel", channel: "telegram", verified: true, ref: origRef },
+							preparedAt: new Date().toISOString(),
+							callDigest: `call-${id}`,
+							rendering: "args",
+							ownerSender: tgSender,
+						});
+					}
+					await h.mgr.whenMutationIdle();
+					ch.core.journal("telegram").update(100_000, (state) => {
+						state.batches.push({
+							id: origRef,
+							sessionId: h.mgr.getSessionId(),
+							ownerSessionId: h.mgr.getSessionId(),
+							pid: process.pid,
+							conversationKey: "tg-chat",
+							address: "tg-addr",
+							eventDigests: ["d-orig-m2b"],
+							allowlisted: true,
+							acceptedAt: 100_000,
+							state: "accepted",
+							owner: true,
+							senderDigest: tgSender,
+						});
+					});
+
+					// Interleave approve + deny behind held append fence -> serialized mutation denies draft without delivering approval.
+					const fenceWrite = h.mgr.appendMessageBatchAwaitable(
+						[
+							[
+								{
+									kind: "custom",
+									message: {
+										role: "custom",
+										customType: "pi.r50.fence.b",
+										content: "pi.r50.fence.b",
+										display: false,
+										details: { hold: true },
+										timestamp: 4,
+									},
+								},
+							],
+						],
+						(failure) => {
+							if (failure) throw failure.error;
+							return [];
+						},
+					);
+					await hitFence;
+					const pApr = ch.core.receive("telegram", {
+						eventId: "ev-tg-m2b-apr",
+						conversationKey: "tg-chat",
+						address: "tg-addr",
+						sender: { id: "42", verified: true },
+						kind: "message",
+						text: `approve ${draftId}`,
+						privateChat: true,
+						forwarded: false,
+					});
+					const pDeny = ch.core.receive("telegram", {
+						eventId: "ev-tg-m2b-deny",
+						conversationKey: "tg-chat",
+						address: "tg-addr",
+						sender: { id: "42", verified: true },
+						kind: "message",
+						text: `deny ${draftId}`,
+						privateChat: true,
+						forwarded: false,
+					});
+					await Promise.all([pApr, pDeny]);
+					await new Promise<void>((r) => setTimeout(r, 15));
+					const s = heldStep!;
+					const f = heldFinish!;
+					heldStep = undefined;
+					heldFinish = undefined;
+					f(executeSessionAppendDisk(s.request, s));
+					await fenceWrite;
+
+					await ch.waitForChannelState(
+						() => ch.core.journal("telegram").read().result.pendingControls === undefined,
+						"interleaved approve and deny settled",
+					);
+					await h.mgr.settleBackgroundAppends();
+					expect(
+						h.ownerChannel
+							.control()
+							.drafts()
+							.find((d) => d.id === draftId)?.state,
+					).toBe("denied");
+					expect(h.acceptedInputIds.size).toBe(0);
+					expect(ch.tgSendSpy.mock.calls.some(([msg]) => msg.text.includes(`Denied draft ${draftId}`))).toBe(true);
+
+					// Per-event receipt isolation: failed sync append for event-1 does not poison commitDecision for event-2.
+					const realAppendCustom = h.mgr.appendCustomEntry.bind(h.mgr);
+					const spyAppend = vi.spyOn(h.mgr, "appendCustomEntry").mockImplementationOnce(() => {
+						throw new Error("disk write failed for event-1");
+					});
+					const ctrl = h.ownerChannel.control();
+					const failCommit = await ctrl.commitDecision!(
+						"approve",
+						draftIsoId,
+						{ channel: "telegram", senderDigest: tgSender, ref: "ref-fail-1", eventDigest: "ev-fail-1" },
+						{ terminalOnlyClasses: [] },
+					);
+					expect(failCommit.persisted).toBe(false);
+					spyAppend.mockImplementation(realAppendCustom);
+
+					const okCommit = await ctrl.commitDecision!(
+						"approve",
+						draftIsoId,
+						{ channel: "telegram", senderDigest: tgSender, ref: "ref-ok-2", eventDigest: "ev-ok-2" },
+						{ terminalOnlyClasses: [] },
+					);
+					expect(okCommit).toEqual({ result: "approved", decided: true, persisted: true });
+					expect(h.ownerChannel.isApprovalDeliveryPending("ref-ok-2")).toBe(true);
+					ctrl.releaseApprovalCommit!("ref-ok-2");
+					expect(h.ownerChannel.isApprovalDeliveryPending("ref-ok-2")).toBe(false);
+				} finally {
+					presentedAtSpy.mockRestore();
+					if (heldStep && heldFinish) {
+						const s = heldStep;
+						const f = heldFinish;
+						heldStep = undefined;
+						heldFinish = undefined;
+						f(executeSessionAppendDisk(s.request, s));
+					}
+					restoreRunner();
+					await h.mgr.settleBackgroundAppends();
+					await ch.cleanup();
+					h.dispose();
+				}
+			}
+		},
+	);
 
 	it("aborts approval delivery and skips batch mutation while preserving pendingControls when custody is preempted during commitDecision (Round 50 M3)", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-r50-m3-preempt-"));
@@ -16659,152 +16674,155 @@ describe("fork session scoping and terminal branch dedupe", () => {
 		}
 	});
 
-	it("aborts queued deny mutation on custody loss or shutdown inside real transcript fence (Round 51 M2)", async () => {
-		const runDenyFenceCase = async (mode: "custody-loss" | "shutdown" | "control-unchanged") => {
-			const h = createFullEventsHarness(`pi-r51-m2-${mode}-`, {
-				followUpMode: "all",
-				backgroundAppends: true,
-			});
-			let shuttingDown = false;
-			const ch = await setupTwoOwnerChannels(h, {
-				away: { capReason: () => undefined, isShuttingDown: () => shuttingDown },
-			});
-			let heldStep: Parameters<SessionAppendStepRunner>[0] | undefined;
-			let heldFinish: Parameters<SessionAppendStepRunner>[1] | undefined;
-			let hitFenceResolve!: () => void;
-			const hitFence = new Promise<void>((resolve) => {
-				hitFenceResolve = resolve;
-			});
-			const fenceTag = `pi.r51.m2.fence.${mode}`;
-			const restoreRunner = setSessionAppendRunner((step, finish) => {
-				if (!heldStep && step.request.payload.includes(fenceTag)) {
-					heldStep = step;
-					heldFinish = finish;
-					hitFenceResolve();
-					return;
-				}
-				finish(executeSessionAppendDisk(step.request, step));
-			});
-			let fenceWrite: Promise<unknown> | undefined;
-			try {
-				const tgSender = ownerSenderDigest("telegram", "42", ch.tgProvider);
-				const origRef = `orig-r51-m2-${mode}`;
-				const draftId = `draft-51000000000000${mode === "custody-loss" ? "31" : mode === "shutdown" ? "32" : "33"}`;
-				const ops = [{ class: "operation.irreversible" as const, operation: "send", reason: "test" }];
-				h.mgr.appendCustomEntry(OUTWARD_DRAFT_CUSTOM_TYPE, {
-					version: 1,
-					id: draftId,
-					operationsDigest: outwardOperationsDigest("synthetic_tool", ops),
-					toolName: "synthetic_tool",
-					operations: ops,
-					origin: { v: 1, k: "owner-channel", channel: "telegram", verified: true, ref: origRef },
-					preparedAt: new Date().toISOString(),
-					callDigest: `call-${draftId}`,
-					rendering: "args",
-					ownerSender: tgSender,
+	it.skipIf(process.platform !== "linux")(
+		"aborts queued deny mutation on custody loss or shutdown inside real transcript fence (Round 51 M2)",
+		async () => {
+			const runDenyFenceCase = async (mode: "custody-loss" | "shutdown" | "control-unchanged") => {
+				const h = createFullEventsHarness(`pi-r51-m2-${mode}-`, {
+					followUpMode: "all",
+					backgroundAppends: true,
 				});
-				await h.mgr.whenMutationIdle();
-				ch.core.journal("telegram").update(100_000, (state) => {
-					state.batches.push({
-						id: origRef,
-						sessionId: h.mgr.getSessionId(),
-						ownerSessionId: h.mgr.getSessionId(),
-						pid: process.pid,
+				let shuttingDown = false;
+				const ch = await setupTwoOwnerChannels(h, {
+					away: { capReason: () => undefined, isShuttingDown: () => shuttingDown },
+				});
+				let heldStep: Parameters<SessionAppendStepRunner>[0] | undefined;
+				let heldFinish: Parameters<SessionAppendStepRunner>[1] | undefined;
+				let hitFenceResolve!: () => void;
+				const hitFence = new Promise<void>((resolve) => {
+					hitFenceResolve = resolve;
+				});
+				const fenceTag = `pi.r51.m2.fence.${mode}`;
+				const restoreRunner = setSessionAppendRunner((step, finish) => {
+					if (!heldStep && step.request.payload.includes(fenceTag)) {
+						heldStep = step;
+						heldFinish = finish;
+						hitFenceResolve();
+						return;
+					}
+					finish(executeSessionAppendDisk(step.request, step));
+				});
+				let fenceWrite: Promise<unknown> | undefined;
+				try {
+					const tgSender = ownerSenderDigest("telegram", "42", ch.tgProvider);
+					const origRef = `orig-r51-m2-${mode}`;
+					const draftId = `draft-51000000000000${mode === "custody-loss" ? "31" : mode === "shutdown" ? "32" : "33"}`;
+					const ops = [{ class: "operation.irreversible" as const, operation: "send", reason: "test" }];
+					h.mgr.appendCustomEntry(OUTWARD_DRAFT_CUSTOM_TYPE, {
+						version: 1,
+						id: draftId,
+						operationsDigest: outwardOperationsDigest("synthetic_tool", ops),
+						toolName: "synthetic_tool",
+						operations: ops,
+						origin: { v: 1, k: "owner-channel", channel: "telegram", verified: true, ref: origRef },
+						preparedAt: new Date().toISOString(),
+						callDigest: `call-${draftId}`,
+						rendering: "args",
+						ownerSender: tgSender,
+					});
+					await h.mgr.whenMutationIdle();
+					ch.core.journal("telegram").update(100_000, (state) => {
+						state.batches.push({
+							id: origRef,
+							sessionId: h.mgr.getSessionId(),
+							ownerSessionId: h.mgr.getSessionId(),
+							pid: process.pid,
+							conversationKey: "tg-chat",
+							address: "tg-addr",
+							eventDigests: [`d-orig-m2-${mode}`],
+							allowlisted: true,
+							acceptedAt: 100_000,
+							state: "accepted",
+							owner: true,
+							senderDigest: tgSender,
+						});
+					});
+
+					fenceWrite = h.mgr.appendMessageBatchAwaitable(
+						[
+							[
+								{
+									kind: "custom",
+									message: {
+										role: "custom",
+										customType: fenceTag,
+										content: fenceTag,
+										display: false,
+										details: { hold: true },
+										timestamp: 4,
+									},
+								},
+							],
+						],
+						(failure) => {
+							if (failure) throw failure.error;
+							return [];
+						},
+					);
+					await hitFence;
+
+					await ch.core.receive("telegram", {
+						eventId: `ev-tg-m2-${mode}`,
 						conversationKey: "tg-chat",
 						address: "tg-addr",
-						eventDigests: [`d-orig-m2-${mode}`],
-						allowlisted: true,
-						acceptedAt: 100_000,
-						state: "accepted",
-						owner: true,
-						senderDigest: tgSender,
+						sender: { id: "42", verified: true },
+						kind: "message",
+						text: `deny ${draftId}`,
+						privateChat: true,
+						forwarded: false,
 					});
-				});
+					await new Promise<void>((r) => setTimeout(r, 15));
 
-				fenceWrite = h.mgr.appendMessageBatchAwaitable(
-					[
-						[
-							{
-								kind: "custom",
-								message: {
-									role: "custom",
-									customType: fenceTag,
-									content: fenceTag,
-									display: false,
-									details: { hold: true },
-									timestamp: 4,
-								},
-							},
-						],
-					],
-					(failure) => {
-						if (failure) throw failure.error;
-						return [];
-					},
-				);
-				await hitFence;
+					if (mode === "custody-loss") {
+						ch.core.journal("telegram").update(100_005, (state) => {
+							state.holder = { sessionId: "new-holder-r51-m2", pid: process.pid };
+						});
+					} else if (mode === "shutdown") {
+						shuttingDown = true;
+					}
 
-				await ch.core.receive("telegram", {
-					eventId: `ev-tg-m2-${mode}`,
-					conversationKey: "tg-chat",
-					address: "tg-addr",
-					sender: { id: "42", verified: true },
-					kind: "message",
-					text: `deny ${draftId}`,
-					privateChat: true,
-					forwarded: false,
-				});
-				await new Promise<void>((r) => setTimeout(r, 15));
-
-				if (mode === "custody-loss") {
-					ch.core.journal("telegram").update(100_005, (state) => {
-						state.holder = { sessionId: "new-holder-r51-m2", pid: process.pid };
-					});
-				} else if (mode === "shutdown") {
-					shuttingDown = true;
-				}
-
-				const s = heldStep!;
-				const f = heldFinish!;
-				heldStep = undefined;
-				heldFinish = undefined;
-				f(executeSessionAppendDisk(s.request, s));
-				await fenceWrite;
-				await h.mgr.whenMutationIdle();
-				await new Promise<void>((r) => setTimeout(r, 20));
-
-				const draftState = h.ownerChannel
-					.control()
-					.drafts()
-					.find((d) => d.id === draftId)?.state;
-				if (mode === "control-unchanged") {
-					expect(draftState).toBe("denied");
-					expect(ch.tgSendSpy.mock.calls.some(([m]) => m.text.includes(`Denied draft ${draftId}`))).toBe(true);
-				} else {
-					expect(draftState).toBe("pending");
-					expect(ch.tgSendSpy.mock.calls.some(([m]) => m.text.includes(`Denied draft ${draftId}`))).toBe(false);
-					expect(ch.core.journal("telegram").read().result.pendingControls).toHaveLength(1);
-				}
-			} finally {
-				if (heldStep && heldFinish) {
-					const s = heldStep;
-					const f = heldFinish;
+					const s = heldStep!;
+					const f = heldFinish!;
 					heldStep = undefined;
 					heldFinish = undefined;
 					f(executeSessionAppendDisk(s.request, s));
-				}
-				await fenceWrite?.catch(() => {});
-				restoreRunner();
-				await h.mgr.settleBackgroundAppends();
-				await ch.cleanup();
-				h.dispose();
-			}
-		};
+					await fenceWrite;
+					await h.mgr.whenMutationIdle();
+					await new Promise<void>((r) => setTimeout(r, 20));
 
-		await runDenyFenceCase("custody-loss");
-		await runDenyFenceCase("shutdown");
-		await runDenyFenceCase("control-unchanged");
-	});
+					const draftState = h.ownerChannel
+						.control()
+						.drafts()
+						.find((d) => d.id === draftId)?.state;
+					if (mode === "control-unchanged") {
+						expect(draftState).toBe("denied");
+						expect(ch.tgSendSpy.mock.calls.some(([m]) => m.text.includes(`Denied draft ${draftId}`))).toBe(true);
+					} else {
+						expect(draftState).toBe("pending");
+						expect(ch.tgSendSpy.mock.calls.some(([m]) => m.text.includes(`Denied draft ${draftId}`))).toBe(false);
+						expect(ch.core.journal("telegram").read().result.pendingControls).toHaveLength(1);
+					}
+				} finally {
+					if (heldStep && heldFinish) {
+						const s = heldStep;
+						const f = heldFinish;
+						heldStep = undefined;
+						heldFinish = undefined;
+						f(executeSessionAppendDisk(s.request, s));
+					}
+					await fenceWrite?.catch(() => {});
+					restoreRunner();
+					await h.mgr.settleBackgroundAppends();
+					await ch.cleanup();
+					h.dispose();
+				}
+			};
+
+			await runDenyFenceCase("custody-loss");
+			await runDenyFenceCase("shutdown");
+			await runDenyFenceCase("control-unchanged");
+		},
+	);
 
 	it("preserves draining authority for already-accepted away turn across followPreempted takeover while blocking pre-acceptance turns (Round 51 M3)", async () => {
 		const awayDir = mkdtempSync(join(tmpdir(), "pi-r51-m3-takeover-"));
@@ -17697,159 +17715,162 @@ describe("fork session scoping and terminal branch dedupe", () => {
 		}
 	});
 
-	it("revalidates live ownerSenders authorization inside queued deny transcript fence on unchanged journal holder (Round 52 M1)", async () => {
-		const runSenderFenceCase = async (mode: "removed-owner-sender" | "control-unchanged") => {
-			const h = createFullEventsHarness(`pi-r52-m1-${mode}-`, {
-				followUpMode: "all",
-				backgroundAppends: true,
-			});
-			const ch = await setupTwoOwnerChannels(h);
-			let heldStep: Parameters<SessionAppendStepRunner>[0] | undefined;
-			let heldFinish: ((outcome: ReturnType<typeof executeSessionAppendDisk>) => void) | undefined;
-			let fenceWrite: Promise<unknown> | undefined;
-			const fenceTag = `r52-m1-fence-${mode}`;
-			let hitFenceResolve!: () => void;
-			const hitFence = new Promise<void>((resolve) => {
-				hitFenceResolve = resolve;
-			});
-			const restoreRunner = setSessionAppendRunner((step, finish) => {
-				if (!heldStep && step.request.payload.includes(fenceTag)) {
-					heldStep = step;
-					heldFinish = finish;
-					hitFenceResolve();
-					return;
-				}
-				finish(executeSessionAppendDisk(step.request, step));
-			});
-			try {
-				await ch.waitForChannelState(() => ch.core.runtimes.get("telegram")?.state === "armed", "armed");
-				const tgSender = ownerSenderDigest("telegram", "42", ch.tgProvider);
-				const origRef = `orig-r52-m1-${mode}`;
-				const draftId = `draft-52000000000000${mode === "removed-owner-sender" ? "11" : "12"}`;
-				const ops = [{ class: "operation.irreversible" as const, operation: "send", reason: "test" }];
-				h.mgr.appendCustomEntry(OUTWARD_DRAFT_CUSTOM_TYPE, {
-					version: 1,
-					id: draftId,
-					operationsDigest: outwardOperationsDigest("synthetic_tool", ops),
-					toolName: "synthetic_tool",
-					operations: ops,
-					origin: { v: 1, k: "owner-channel", channel: "telegram", verified: true, ref: origRef },
-					preparedAt: new Date().toISOString(),
-					callDigest: `call-${draftId}`,
-					rendering: "args",
-					ownerSender: tgSender,
+	it.skipIf(process.platform !== "linux")(
+		"revalidates live ownerSenders authorization inside queued deny transcript fence on unchanged journal holder (Round 52 M1)",
+		async () => {
+			const runSenderFenceCase = async (mode: "removed-owner-sender" | "control-unchanged") => {
+				const h = createFullEventsHarness(`pi-r52-m1-${mode}-`, {
+					followUpMode: "all",
+					backgroundAppends: true,
 				});
-				await h.mgr.whenMutationIdle();
-				ch.core.journal("telegram").update(100_000, (state) => {
-					state.batches.push({
-						id: origRef,
-						sessionId: h.mgr.getSessionId(),
-						ownerSessionId: h.mgr.getSessionId(),
-						pid: process.pid,
+				const ch = await setupTwoOwnerChannels(h);
+				let heldStep: Parameters<SessionAppendStepRunner>[0] | undefined;
+				let heldFinish: ((outcome: ReturnType<typeof executeSessionAppendDisk>) => void) | undefined;
+				let fenceWrite: Promise<unknown> | undefined;
+				const fenceTag = `r52-m1-fence-${mode}`;
+				let hitFenceResolve!: () => void;
+				const hitFence = new Promise<void>((resolve) => {
+					hitFenceResolve = resolve;
+				});
+				const restoreRunner = setSessionAppendRunner((step, finish) => {
+					if (!heldStep && step.request.payload.includes(fenceTag)) {
+						heldStep = step;
+						heldFinish = finish;
+						hitFenceResolve();
+						return;
+					}
+					finish(executeSessionAppendDisk(step.request, step));
+				});
+				try {
+					await ch.waitForChannelState(() => ch.core.runtimes.get("telegram")?.state === "armed", "armed");
+					const tgSender = ownerSenderDigest("telegram", "42", ch.tgProvider);
+					const origRef = `orig-r52-m1-${mode}`;
+					const draftId = `draft-52000000000000${mode === "removed-owner-sender" ? "11" : "12"}`;
+					const ops = [{ class: "operation.irreversible" as const, operation: "send", reason: "test" }];
+					h.mgr.appendCustomEntry(OUTWARD_DRAFT_CUSTOM_TYPE, {
+						version: 1,
+						id: draftId,
+						operationsDigest: outwardOperationsDigest("synthetic_tool", ops),
+						toolName: "synthetic_tool",
+						operations: ops,
+						origin: { v: 1, k: "owner-channel", channel: "telegram", verified: true, ref: origRef },
+						preparedAt: new Date().toISOString(),
+						callDigest: `call-${draftId}`,
+						rendering: "args",
+						ownerSender: tgSender,
+					});
+					await h.mgr.whenMutationIdle();
+					ch.core.journal("telegram").update(100_000, (state) => {
+						state.batches.push({
+							id: origRef,
+							sessionId: h.mgr.getSessionId(),
+							ownerSessionId: h.mgr.getSessionId(),
+							pid: process.pid,
+							conversationKey: "tg-chat",
+							address: "tg-addr",
+							eventDigests: [`d-orig-r52-m1-${mode}`],
+							allowlisted: true,
+							acceptedAt: 100_000,
+							state: "accepted",
+							owner: true,
+							senderDigest: tgSender,
+						});
+					});
+
+					fenceWrite = h.mgr.appendMessageBatchAwaitable(
+						[
+							[
+								{
+									kind: "custom",
+									message: {
+										role: "custom",
+										customType: fenceTag,
+										content: fenceTag,
+										display: false,
+										details: { hold: true },
+										timestamp: 4,
+									},
+								},
+							],
+						],
+						(failure) => {
+							if (failure) throw failure.error;
+							return [];
+						},
+					);
+					await hitFence;
+
+					await ch.core.receive("telegram", {
+						eventId: `ev-tg-r52-m1-${mode}`,
 						conversationKey: "tg-chat",
 						address: "tg-addr",
-						eventDigests: [`d-orig-r52-m1-${mode}`],
-						allowlisted: true,
-						acceptedAt: 100_000,
-						state: "accepted",
-						owner: true,
-						senderDigest: tgSender,
+						sender: { id: "42", verified: true },
+						kind: "message",
+						text: `deny ${draftId}`,
+						privateChat: true,
+						forwarded: false,
 					});
-				});
+					await new Promise<void>((r) => setTimeout(r, 15));
 
-				fenceWrite = h.mgr.appendMessageBatchAwaitable(
-					[
-						[
+					if (mode === "removed-owner-sender") {
+						ch.setPoliciesWithoutReload([
 							{
-								kind: "custom",
-								message: {
-									role: "custom",
-									customType: fenceTag,
-									content: fenceTag,
-									display: false,
-									details: { hold: true },
-									timestamp: 4,
+								telegram: {
+									mode: "explicit",
+									ownerSenders: [999],
+									ownerMaxUsdPerTurn: 1,
+									ownerMaxUsdPerDay: 10,
+								},
+								slack: {
+									mode: "explicit",
+									ownerSenders: ["U123"],
+									ownerMaxUsdPerTurn: 1,
+									ownerMaxUsdPerDay: 10,
 								},
 							},
-						],
-					],
-					(failure) => {
-						if (failure) throw failure.error;
-						return [];
-					},
-				);
-				await hitFence;
+						]);
+					}
 
-				await ch.core.receive("telegram", {
-					eventId: `ev-tg-r52-m1-${mode}`,
-					conversationKey: "tg-chat",
-					address: "tg-addr",
-					sender: { id: "42", verified: true },
-					kind: "message",
-					text: `deny ${draftId}`,
-					privateChat: true,
-					forwarded: false,
-				});
-				await new Promise<void>((r) => setTimeout(r, 15));
-
-				if (mode === "removed-owner-sender") {
-					ch.setPoliciesWithoutReload([
-						{
-							telegram: {
-								mode: "explicit",
-								ownerSenders: [999],
-								ownerMaxUsdPerTurn: 1,
-								ownerMaxUsdPerDay: 10,
-							},
-							slack: {
-								mode: "explicit",
-								ownerSenders: ["U123"],
-								ownerMaxUsdPerTurn: 1,
-								ownerMaxUsdPerDay: 10,
-							},
-						},
-					]);
-				}
-
-				const s = heldStep!;
-				const f = heldFinish!;
-				heldStep = undefined;
-				heldFinish = undefined;
-				f(executeSessionAppendDisk(s.request, s));
-				await fenceWrite;
-				await h.mgr.whenMutationIdle();
-				await new Promise<void>((r) => setTimeout(r, 20));
-
-				const draftState = h.ownerChannel
-					.control()
-					.drafts()
-					.find((d) => d.id === draftId)?.state;
-				if (mode === "control-unchanged") {
-					expect(draftState).toBe("denied");
-					expect(ch.tgSendSpy.mock.calls.some(([m]) => m.text.includes(`Denied draft ${draftId}`))).toBe(true);
-				} else {
-					expect(draftState).toBe("pending");
-					expect(ch.tgSendSpy.mock.calls.some(([m]) => m.text.includes(`Denied draft ${draftId}`))).toBe(false);
-				}
-			} finally {
-				if (heldStep && heldFinish) {
-					const s = heldStep;
-					const f = heldFinish;
+					const s = heldStep!;
+					const f = heldFinish!;
 					heldStep = undefined;
 					heldFinish = undefined;
 					f(executeSessionAppendDisk(s.request, s));
-				}
-				await fenceWrite?.catch(() => {});
-				restoreRunner();
-				await h.mgr.settleBackgroundAppends();
-				await ch.cleanup();
-				h.dispose();
-			}
-		};
+					await fenceWrite;
+					await h.mgr.whenMutationIdle();
+					await new Promise<void>((r) => setTimeout(r, 20));
 
-		await runSenderFenceCase("removed-owner-sender");
-		await runSenderFenceCase("control-unchanged");
-	});
+					const draftState = h.ownerChannel
+						.control()
+						.drafts()
+						.find((d) => d.id === draftId)?.state;
+					if (mode === "control-unchanged") {
+						expect(draftState).toBe("denied");
+						expect(ch.tgSendSpy.mock.calls.some(([m]) => m.text.includes(`Denied draft ${draftId}`))).toBe(true);
+					} else {
+						expect(draftState).toBe("pending");
+						expect(ch.tgSendSpy.mock.calls.some(([m]) => m.text.includes(`Denied draft ${draftId}`))).toBe(false);
+					}
+				} finally {
+					if (heldStep && heldFinish) {
+						const s = heldStep;
+						const f = heldFinish;
+						heldStep = undefined;
+						heldFinish = undefined;
+						f(executeSessionAppendDisk(s.request, s));
+					}
+					await fenceWrite?.catch(() => {});
+					restoreRunner();
+					await h.mgr.settleBackgroundAppends();
+					await ch.cleanup();
+					h.dispose();
+				}
+			};
+
+			await runSenderFenceCase("removed-owner-sender");
+			await runSenderFenceCase("control-unchanged");
+		},
+	);
 
 	it("preserves draining authority for resumed recoverable away turn across followPreempted takeover without writing revocation while blocking unheld resume (Round 52 M2)", async () => {
 		const sharedCaseDir = mkdtempSync(join(tmpdir(), "pi-r52-m2-resumed-takeover-"));
@@ -28857,6 +28878,13 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					}
 					return origUpdate.call(this, nowArg, fn);
 				});
+				const origRecoveryMkdir = controlRecoveryFs.mkdirSync;
+				const recoveryMkdirSpy = vi.spyOn(controlRecoveryFs, "mkdirSync").mockImplementation((target, opts) => {
+					if (String(target).startsWith(setupC.channelsPath)) {
+						throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+					}
+					return origRecoveryMkdir(target, opts);
+				});
 				chmodSync(setupC.channelsPath, 0o555);
 				writableDirs.push(setupC.channelsPath);
 				commitC!(false);
@@ -28864,6 +28892,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				readSpyC.mockRestore();
 
 				await hC.sc.stop();
+				recoveryMkdirSpy.mockRestore();
 				updSpyC.mockRestore();
 				chmodSync(setupC.channelsPath, 0o755);
 

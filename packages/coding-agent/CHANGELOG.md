@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Fixed
+
+- Fixed per-channel owner-control fault backoff routing and wake timer cancellation in `SessionChannels` so channel retry deadlines stay aligned across bursts and injected timer ports.
+- Published the first complete standalone release containing the `0.105.21` harness stability, shell framing, worker delegation, wake delivery, and context-custody hardening fixes after resolving cross-platform release-gate regressions.
+
 ## [0.105.21] - 2026-12-07
 
 ### Improved

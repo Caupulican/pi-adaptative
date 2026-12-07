@@ -1357,7 +1357,7 @@ export class SessionChannels {
 
 	private clearWake(): void {
 		if (!this.wake) return;
-		(this.deps.timers ?? SYSTEM_TIMER_PORT).clearTimeout(this.wake.handle);
+		(this.deps.wakeTimers ?? SYSTEM_TIMER_PORT).clearTimeout(this.wake.handle);
 		this.wake = undefined;
 	}
 
@@ -1533,8 +1533,7 @@ export class SessionChannels {
 				() => this.runOwnerControl(name, queuedControl, provider),
 				this.deps.warn,
 				() => {
-					this.noteWorkFault();
-					this.armWake();
+					this.armFaultWake(name);
 				},
 			);
 	}
@@ -2244,8 +2243,7 @@ export class SessionChannels {
 			current = readHeldPendingOwnerControl(journal, expectedHolder, currentOwnerSid, eventDigest, this.now());
 		} catch (error) {
 			this.deps.warn(`Channel ${name}: deferred owner control could not be read (${errText(error)}).`);
-			this.noteWorkFault();
-			this.armWake();
+			this.armFaultWake(name);
 			return false;
 		}
 		if (!current) return true;
@@ -2267,7 +2265,7 @@ export class SessionChannels {
 			if (!isOwnerAuthorized(policy)) return true;
 		} catch (error) {
 			this.deps.warn(`Channel ${name}: deferred owner control custody could not be checked (${errText(error)}).`);
-			this.armFaultWake();
+			this.armFaultWake(name);
 			return false;
 		}
 		const controlKey = `${name}:${eventDigest}`;
@@ -2413,7 +2411,7 @@ export class SessionChannels {
 			return deliveryOk;
 		} catch (error) {
 			this.deps.warn(`Channel ${name}: an owner control word was not carried out (${errText(error)}).`);
-			this.armFaultWake();
+			this.armFaultWake(name);
 			return false;
 		} finally {
 			if (!keepLocked) this.runningControls.delete(controlKey);

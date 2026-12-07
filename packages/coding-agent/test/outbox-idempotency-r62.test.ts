@@ -2114,7 +2114,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					until: clockNow - 1,
 					pendingCancel: {
 						sessionId: `sess-exp-${i}`,
-						sessionFile: join(dir, `${"x".repeat(3788)}-${i}.jsonl`),
+						sessionFile: `/virtual-r63-m5/${"x".repeat(3788)}-${i}.jsonl`,
 						headerTimestamp: "2026-12-05T00:00:00.000Z",
 						persisted: true,
 					},
@@ -2176,7 +2176,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					until: unexpiredUntil,
 					pendingCancel: {
 						sessionId: `sess-act-${i}`,
-						sessionFile: join(dir, `${"y".repeat(3788)}-${i}.jsonl`),
+						sessionFile: `/virtual-r63-m5/${"y".repeat(3788)}-${i}.jsonl`,
 						headerTimestamp: "2026-12-05T00:00:00.000Z",
 						persisted: true,
 					},
@@ -4518,7 +4518,8 @@ describe("outbox idempotency round 62 regressions", () => {
 	it("reattaches child watcher after async error on intact channels/recovery/ directory and wakes on new sidecar (Round 65 Low 3)", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "r65-low3-"));
 		const channelsDir = join(dir, "channels");
-		const recoveryDir = join(channelsDir, "recovery");
+		const recoveryDir = join(dir, "recovery");
+		mkdirSync(channelsDir, { recursive: true });
 		mkdirSync(recoveryDir, { recursive: true });
 		let changes = 0;
 		const failures: string[] = [];
@@ -5490,7 +5491,8 @@ describe("outbox idempotency round 62 regressions", () => {
 	it("triggers single catch-up notification when regular sync(true) completes reattachment before 1s retry timer fires (Round 66 Low 1)", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "r66-low1-"));
 		const channelsDir = join(dir, "channels");
-		const recoveryDir = join(channelsDir, "recovery");
+		const recoveryDir = join(dir, "recovery");
+		mkdirSync(channelsDir, { recursive: true });
 		mkdirSync(recoveryDir, { recursive: true });
 		let changes = 0;
 		const failures: string[] = [];
@@ -7036,7 +7038,8 @@ describe("outbox idempotency round 62 regressions", () => {
 	it("reattaches autonomously after initial synchronous child watch-open EMFILE failure without manual sync (Round 67 Low 2)", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "r67-low2-"));
 		const channelsDir = join(dir, "channels");
-		const recoveryDir = join(channelsDir, "recovery");
+		const recoveryDir = join(dir, "recovery");
+		mkdirSync(channelsDir, { recursive: true });
 		mkdirSync(recoveryDir, { recursive: true });
 		let changes = 0;
 		const failures: string[] = [];
@@ -8303,7 +8306,8 @@ describe("outbox idempotency round 62 regressions", () => {
 	it("fires catch-up immediately on primary watch recovery even while optional recovery dir still fails EACCES (Round 68 Low 1)", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "r68-low1-"));
 		const channelsDir = join(dir, "channels");
-		const recoveryDir = join(channelsDir, "recovery");
+		const recoveryDir = join(dir, "recovery");
+		mkdirSync(channelsDir, { recursive: true });
 		mkdirSync(recoveryDir, { recursive: true });
 		let changes = 0;
 		const failures: string[] = [];
