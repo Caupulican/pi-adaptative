@@ -183,8 +183,6 @@ function describeError(error: unknown): string {
 function outcomeFromThrown(error: unknown, signal?: AbortSignal): NestedCallOutcome {
 	const denial = readAgentToolPolicyDeniedError(error);
 	if (denial) return refusedNestedOutcome(denial.message, denial.correction);
-	const execution = readAgentToolExecutionError(error);
-	if (execution?.failureCode === "credential_access_blocked") return refusedNestedOutcome(execution.message);
 	if (signal?.aborted) {
 		const abortMessage = signal.reason !== undefined ? describeError(signal.reason) : describeError(error);
 		const reason = abortMessage || "aborted";

@@ -1,12 +1,10 @@
 import { statSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
 import {
-	AgentToolExecutionError,
 	AgentToolPolicyDeniedError,
 	type BeforeToolCallResult,
 	type ExecutionContext,
 	type ExecutionPathAuthority,
-	readAgentToolExecutionError,
 } from "../../kernel/index.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
 import type { ReadOnlyShellLaneScope } from "../model-router/read-only-shell-policy.ts";
@@ -267,12 +265,11 @@ export class LaneToolAdmission {
 				pathAuthority,
 			);
 			if (refusal) {
-				throw new AgentToolExecutionError(
-					`${refusal} ${DENY_MODE_ESCALATION}`,
-					"credential_access_blocked",
-					"credential-access-blocked",
-					"tool_failure",
-				);
+				return {
+					block: true,
+					reason: refusal,
+					correction: DENY_MODE_ESCALATION,
+				};
 			}
 		}
 		const { gateway, manifests, yolo, grantBound, checkEdge, cwd } = this.options;
@@ -360,7 +357,6 @@ export class LaneToolAdmission {
 		toolName: string,
 		args: unknown,
 	): BeforeToolCallResult {
-		if (readAgentToolExecutionError(error)?.failureCode === "credential_access_blocked") throw error;
 		if (error instanceof CapabilityGatewayDeniedError && error.status !== "budget_exhausted") {
 			const correction = error.reasonCode === "path_outside_scope" ? this.readCorrection(toolName, args) : undefined;
 			return {

@@ -161,9 +161,9 @@ export async function runJourney8CommandCodeAllowancePhase(world: HarnessWorld):
 	let account = { hold: warmRequest.promise, fiveHourResetIso: resetAtIso, onSummary: () => usageFetched.release() };
 
 	const commandCodeResponse = (pathname: string, fiveHourResetIso: string): Response => {
-		if (pathname === "/alpha/whoami")
+		if (pathname === "/v1/whoami")
 			return jsonResponse({ success: true, user: { id: "u-cc-1", email: "dev@example.com" } });
-		if (pathname === "/alpha/billing/credits") {
+		if (pathname === "/v1/billing/credits") {
 			return jsonResponse({
 				credits: {
 					planId: "pro",
@@ -178,7 +178,7 @@ export async function runJourney8CommandCodeAllowancePhase(world: HarnessWorld):
 				},
 			});
 		}
-		if (pathname === "/alpha/billing/subscriptions") {
+		if (pathname === "/v1/billing/subscriptions") {
 			return jsonResponse({
 				success: true,
 				data: {
@@ -189,7 +189,7 @@ export async function runJourney8CommandCodeAllowancePhase(world: HarnessWorld):
 				},
 			});
 		}
-		if (pathname === "/alpha/usage/summary") {
+		if (pathname === "/v1/usage/summary") {
 			return jsonResponse({
 				totalCost: 8,
 				totalCount: 14,
@@ -205,7 +205,7 @@ export async function runJourney8CommandCodeAllowancePhase(world: HarnessWorld):
 		const parsed = new URL(rawUrl);
 		fetchedPaths.push(`${parsed.pathname}${parsed.search}`);
 		const served = account;
-		if (parsed.pathname === "/alpha/usage/summary") served.onSummary();
+		if (parsed.pathname === "/v1/usage/summary") served.onSummary();
 		return served.hold.then(() => commandCodeResponse(parsed.pathname, served.fiveHourResetIso));
 	};
 	let created: Awaited<ReturnType<typeof world.createRootSession>> | undefined;
@@ -359,10 +359,10 @@ export async function runJourney8CommandCodeAllowancePhase(world: HarnessWorld):
 
 		expect(
 			{
-				whoami: fetchedPaths.includes("/alpha/whoami?limits=1"),
-				credits: fetchedPaths.includes("/alpha/billing/credits"),
-				subscriptions: fetchedPaths.includes("/alpha/billing/subscriptions"),
-				summary: fetchedPaths.some((entry) => entry.startsWith("/alpha/usage/summary")),
+				whoami: fetchedPaths.includes("/v1/whoami?limits=1"),
+				credits: fetchedPaths.includes("/v1/billing/credits"),
+				subscriptions: fetchedPaths.includes("/v1/billing/subscriptions"),
+				summary: fetchedPaths.some((entry) => entry.startsWith("/v1/usage/summary")),
 			},
 			"AccountUsageMonitor fetched all four Command Code account usage endpoints",
 		).toEqual({

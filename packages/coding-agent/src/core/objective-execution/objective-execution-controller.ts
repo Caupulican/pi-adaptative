@@ -243,7 +243,7 @@ export interface ObjectiveExecutionControllerDeps {
 	 * Who executes a route the root may take: the root (the talker, on its warm cache) or a worker given
 	 * the route's brief, by what each costs (`priceExecutor`). Absent, the root takes it.
 	 */
-	chooseExecutor?(route: ObjectiveRoute, candidate?: { provider: string; modelId: string }): "root" | "worker";
+	chooseExecutor?(route: ObjectiveRoute, candidate?: { provider: string; modelId: string } | "any"): "root" | "worker";
 	getGoalProgress?(): ObjectiveEvidenceProgress | undefined;
 	runnableRequirements?(objectiveId: string): readonly string[] | undefined;
 	/** The owner's authority is what the objective waits on right now: an open question or an operator blocker. */

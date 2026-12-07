@@ -34,6 +34,10 @@ export async function runJourney5(): Promise<void> {
 			journey: 5,
 			settings: { codeMode: { surface: "hybrid" } },
 			files: { [LIMITS_PATH]: "export const MAX_RETRIES = 3;\n", [TIMEOUTS_PATH]: ORIGINAL_TIMEOUTS },
+			warningAllowances: [
+				// Plan steps and their verify steps intentionally share the scripted `harness-script/root` track (`enqueueStepWorker`).
+				/^No second distinct model is available; falling back to an isolated subagent on harness-script\/root\.$/,
+			],
 		},
 		async (world) => {
 			const fleet = world.settingsManager.getGlobalSettings().fleet ?? {};

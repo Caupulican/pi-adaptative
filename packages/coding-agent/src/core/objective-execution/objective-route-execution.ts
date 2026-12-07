@@ -153,7 +153,10 @@ export async function dispatchObjectiveRoute(
 		(!dispatcher ||
 			!ports.deps.chooseExecutor ||
 			route.reason_codes.includes(SAME_LANE_VERIFICATION_RECOVERY_REASON_CODE) ||
-			route.reason_codes.includes("requirement_prerequisites_unmet"))
+			route.reason_codes.includes("requirement_prerequisites_unmet") ||
+			(ports.deps.expertSelector
+				? ports.deps.chooseExecutor(route, "any") === "root"
+				: ports.deps.chooseExecutor(route) === "root"))
 	)
 		return runRoot(root);
 
@@ -236,7 +239,7 @@ export async function dispatchObjectiveRoute(
 
 	const candidate = binding ? { provider: binding.provider, modelId: binding.model_id } : undefined;
 	try {
-		if (root && (ports.deps.chooseExecutor?.(route, candidate) ?? "root") === "root") {
+		if (root && ports.deps.expertSelector && (ports.deps.chooseExecutor?.(route, candidate) ?? "root") === "root") {
 			return await runRoot(root);
 		}
 		if (

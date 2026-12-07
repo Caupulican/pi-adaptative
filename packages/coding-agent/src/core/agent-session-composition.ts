@@ -413,7 +413,10 @@ export interface SessionAdaptiveRuntimeAttachDeps {
 	getDecisionLedger(): DecisionLedgerStore | undefined;
 	readonly backgroundLanes: Pick<BackgroundLaneController, "getTaskRuntimeSnapshot">;
 	readonly goals: Pick<GoalSessionController, "objectiveRootExecutor" | "getRuntimeSnapshot" | "executionCustody">;
-	chooseObjectiveExecutor(route: ObjectiveRoute, candidate?: { provider: string; modelId: string }): "root" | "worker";
+	chooseObjectiveExecutor(
+		route: ObjectiveRoute,
+		candidate?: { provider: string; modelId: string } | "any",
+	): "root" | "worker";
 	retrieveForObjective(
 		route: ObjectiveRoute,
 		signal?: AbortSignal,

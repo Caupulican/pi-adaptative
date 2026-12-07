@@ -7,7 +7,6 @@ import {
 	AgentToolPolicyDeniedError,
 	type BeforeToolCallResult,
 	describeThrownToolError,
-	readAgentToolExecutionError,
 } from "../../kernel/index.ts";
 import { resolveInstalledManagedTool } from "../../utils/tools-manager.ts";
 import type { ToolDecision } from "../autonomy-status/tool-manifest.ts";
@@ -859,23 +858,15 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 			let refused: BeforeToolCallResult | undefined;
 			try {
 				if (!hostTool) {
-					try {
-						refused = await admission.admitNested(
-							call.toolName,
-							args,
-							signal,
-							undefined,
-							call.executionContext,
-							call.pathAuthority,
-							call.id,
-						);
-					} catch (error) {
-						const execution = readAgentToolExecutionError(error);
-						if (execution?.failureCode === "credential_access_blocked") {
-							return { kind: "refused", reason: execution.message };
-						}
-						throw error;
-					}
+					refused = await admission.admitNested(
+						call.toolName,
+						args,
+						signal,
+						undefined,
+						call.executionContext,
+						call.pathAuthority,
+						call.id,
+					);
 				}
 				signal?.throwIfAborted();
 				toolUsage.assertOpen();

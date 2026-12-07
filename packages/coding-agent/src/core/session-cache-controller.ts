@@ -15,6 +15,7 @@ import type { WorkerDelegationRunOutcome } from "./agent-session-contracts.ts";
 import type { LaneRecord } from "./autonomy/lane-tracker.ts";
 import { markToolFreeCacheRequest } from "./cache-trace.ts";
 import {
+	type EffectiveModelPricing,
 	priceExecutor,
 	resolveEffectiveModelPricing,
 	switchCostUsd,
@@ -55,6 +56,14 @@ import type { CacheDecisionRow, DecisionLedgerStore } from "./operator-projectio
 import type { ObjectiveContract } from "./orchestration/contracts.ts";
 import { latestRequestSnapshot } from "./request-snapshot-fingerprints.ts";
 import { MAX_DELEGATE_STATUS_OUTPUT_BYTES } from "./tools/delegate-status.ts";
+
+const ZERO_WORKER_PRICING: EffectiveModelPricing = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	tierActive: false,
+};
 
 export interface SessionCacheControllerDeps {
 	getSessionManager(): SessionManager;
@@ -353,7 +362,7 @@ export class SessionCacheController {
 	 */
 	chooseObjectiveExecutor(
 		route: ObjectiveRoute,
-		candidate?: { provider: string; modelId: string },
+		candidate?: { provider: string; modelId: string } | "any",
 	): "root" | "worker" {
 		const briefTokens = estimateTokens({
 			role: "user",
@@ -379,15 +388,17 @@ export class SessionCacheController {
 		route: ObjectiveRoute,
 		briefTokens: number,
 		workers: number,
-		options?: { role?: "explorer" | "implementer"; candidate?: { provider: string; modelId: string } },
+		options?: { role?: "explorer" | "implementer"; candidate?: { provider: string; modelId: string } | "any" },
 	): "root" | "worker" {
 		const model = this.deps.getModel();
 		const prefixTokens = this.deps.getContextUsage()?.tokens ?? 0;
 		const pricing = model ? resolveEffectiveModelPricing(model, prefixTokens) : undefined;
-		const candidateModel = options?.candidate
-			? this.deps.findModel?.(options.candidate.provider, options.candidate.modelId)
-			: undefined;
-		const workerModel = candidateModel ?? this.deps.previewWorkerModel(options?.role) ?? model;
+		const lowerBound = options?.candidate === "any";
+		const candidate = options?.candidate && options.candidate !== "any" ? options.candidate : undefined;
+		const candidateModel = candidate ? this.deps.findModel?.(candidate.provider, candidate.modelId) : undefined;
+		const workerModel = lowerBound
+			? undefined
+			: (candidateModel ?? this.deps.previewWorkerModel(options?.role) ?? model);
 		const workerPrefixTokens = this.knowledge.medianWorkerPrefixTokens(Date.now());
 		const verdict = priceExecutor({
 			talkerPrefixTokens: prefixTokens,
@@ -401,23 +412,27 @@ export class SessionCacheController {
 			requests: this.deps.getDecisionLedger()?.learnedRootRouteRequests(route.route),
 			workerPrefixTokens,
 			talker: pricing,
-			worker: workerModel
-				? resolveEffectiveModelPricing(workerModel, (workerPrefixTokens ?? 0) + briefTokens)
-				: undefined,
+			worker: lowerBound
+				? ZERO_WORKER_PRICING
+				: workerModel
+					? resolveEffectiveModelPricing(workerModel, (workerPrefixTokens ?? 0) + briefTokens)
+					: undefined,
 		});
-		this.recordDecision({
-			kind: "executor",
-			decidedAt: Date.now(),
-			admit: verdict.executor === "worker",
-			reason: verdict.reason,
-			detail: {
-				route: route.route,
-				prefixTokens,
-				briefTokens,
-				workers,
-				...(workerModel ? { workerModel: `${workerModel.provider}/${workerModel.id}` } : {}),
-			},
-		});
+		if (!lowerBound || verdict.executor === "root") {
+			this.recordDecision({
+				kind: "executor",
+				decidedAt: Date.now(),
+				admit: verdict.executor === "worker",
+				reason: verdict.reason,
+				detail: {
+					route: route.route,
+					prefixTokens,
+					briefTokens,
+					workers,
+					...(workerModel ? { workerModel: `${workerModel.provider}/${workerModel.id}` } : {}),
+				},
+			});
+		}
 		return verdict.executor;
 	}
 

@@ -2,7 +2,7 @@ import { minimatch } from "minimatch";
 import type { TSchema } from "typebox";
 import {
 	type AgentTool,
-	AgentToolExecutionError,
+	AgentToolPolicyDeniedError,
 	type AgentToolResult,
 	describeThrownToolError,
 	type ExecutionContext,
@@ -1106,13 +1106,6 @@ export function wrapToolWithCredentialExposureGuard<TParameters extends TSchema,
 ): AgentTool<TParameters, TDetails> {
 	return wrapToolExecution(tool, (executor, executionContext, pathAuthority) => ({
 		...executor,
-		failureRecovery: {
-			...executor.failureRecovery,
-			getFailureCorrection(params, failure) {
-				if (failure.failureCode === "credential_access_blocked") return failure.message;
-				return executor.failureRecovery?.getFailureCorrection?.(params, failure);
-			},
-		},
 		async execute(toolCallId, params, signal, onUpdate) {
 			let fragment: (text: string) => string = mockCredentialFields;
 			let errorMock: (text: string) => string = mockCredentialFields;
@@ -1132,12 +1125,7 @@ export function wrapToolWithCredentialExposureGuard<TParameters extends TSchema,
 					harnessTool,
 				});
 				if (exposure.refusal) {
-					throw new AgentToolExecutionError(
-						`${exposure.refusal} ${DENY_MODE_ESCALATION}`,
-						"credential_access_blocked",
-						"credential-access-blocked",
-						"tool_failure",
-					);
+					throw new AgentToolPolicyDeniedError(exposure.refusal, undefined, DENY_MODE_ESCALATION);
 				}
 				beforeAuthorizedExecute?.(toolCallId, params, signal);
 				sensitiveValues = (await boundary?.getSensitiveValues?.()) ?? [];

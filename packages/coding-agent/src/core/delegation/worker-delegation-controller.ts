@@ -2894,9 +2894,7 @@ export class WorkerDelegationController {
 					? selectSanitizedContextFork(this.workerParentForkMessages(request.parentAgentId), mode)
 					: sharedRootWorkerFork(this.deps.getSessionManager(), mode);
 		const chat =
-			mode.kind === "none" || request.verificationOfTaskId || request.reviewOf
-				? undefined
-				: this.deps.getContinuousChatBirthView?.();
+			request.verificationOfTaskId || request.reviewOf ? undefined : this.deps.getContinuousChatBirthView?.();
 		if (!chat) return { view: false, messages: forked };
 		const view = canZoom ? chat.view : stripContinuousChatZoomDirectives(chat.view);
 		return { view: true, messages: [{ role: "user", content: view, timestamp: chat.timestamp }, ...forked] };

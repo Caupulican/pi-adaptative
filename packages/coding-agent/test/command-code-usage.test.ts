@@ -13,7 +13,7 @@ describe("Command Code usage snapshot projection", () => {
 		const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 			const parsed = new URL(url);
-			if (parsed.pathname === "/alpha/whoami") {
+			if (parsed.pathname === "/v1/whoami") {
 				return Response.json({
 					user: { id: "usr_1", name: "Ada" },
 					org: { id: "org_42", name: "Core Lab" },
@@ -39,7 +39,7 @@ describe("Command Code usage snapshot projection", () => {
 					],
 				});
 			}
-			if (parsed.pathname === "/alpha/billing/credits") {
+			if (parsed.pathname === "/v1/billing/credits") {
 				return Response.json({
 					credits: {
 						planId: "individual_pro_v1",
@@ -54,7 +54,7 @@ describe("Command Code usage snapshot projection", () => {
 					},
 				});
 			}
-			if (parsed.pathname === "/alpha/billing/subscriptions") {
+			if (parsed.pathname === "/v1/billing/subscriptions") {
 				return Response.json({
 					data: {
 						planId: "individual_pro_v1",
@@ -64,7 +64,7 @@ describe("Command Code usage snapshot projection", () => {
 					},
 				});
 			}
-			if (parsed.pathname === "/alpha/usage/summary") {
+			if (parsed.pathname === "/v1/usage/summary") {
 				return Response.json({
 					data: {
 						totalCost: 80,

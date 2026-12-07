@@ -18,6 +18,10 @@ export async function runJourney6(): Promise<void> {
 			settings: { codeMode: { surface: "hybrid" }, defaultTools: [...DEFAULT_ACTIVE_TOOL_NAMES, "worktree_sync"] },
 			files: { [LIMITS_PATH]: ORIGINAL_LIMITS, [TIMEOUTS_PATH]: ORIGINAL_TIMEOUTS },
 			repository: { committed: { "src/limits.ts": ORIGINAL_LIMITS, "src/timeouts.ts": ORIGINAL_TIMEOUTS } },
+			warningAllowances: [
+				// Plan steps and their auto-inserted verify checks intentionally share the scripted `harness-script/root` track (`enqueueStepWorker`).
+				/^No second distinct model is available; falling back to an isolated subagent on harness-script\/root\.$/,
+			],
 		},
 		async (world) => {
 			const { session } = await world.createRootSession("root", { sessionManager: world.createSessionManager() });
