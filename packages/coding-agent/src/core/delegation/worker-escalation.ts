@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { isAbsolute, relative, sep } from "node:path";
+import { dirname, isAbsolute, relative, sep } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	type EscalationPinnedAuthority,
@@ -102,18 +102,47 @@ export function placementOf(
 	};
 }
 
+function isWithinOffset(offset: string): boolean {
+	return offset === "" || (offset !== ".." && !offset.startsWith(`..${sep}`) && !isAbsolute(offset));
+}
+
+function laneRootOf(cwd: string, placement: RerunPlacement): string | undefined {
+	if (placement.location !== "lane") return undefined;
+	if (!placement.laneWorkspace || placement.laneWorkspace === ".") return cwd;
+	const segments = placement.laneWorkspace.split(/[\\/]+/).filter(Boolean);
+	let root = cwd;
+	for (let i = 0; i < segments.length; i += 1) {
+		const parent = dirname(root);
+		if (parent === root) return undefined;
+		root = parent;
+	}
+	const actual = relative(root, cwd)
+		.split(/[\\/]+/)
+		.join("/");
+	const expected = segments.join("/");
+	return actual === expected ? root : undefined;
+}
+
 /**
  * A stable digest of the authority a worker was admitted with and the placement it runs at. Scopes are compared relative to
- * the worker's cwd, so a path under it reads the same wherever the cwd sits; the placement itself is part of the digest, so a
- * rerun that lands elsewhere, or in another isolation, digests differently.
+ * the worker's cwd (or its worktree lane root when inside a focused workspace), so a path inside the lane reads the same
+ * wherever the lane sits; the placement itself is part of the digest, so a rerun that lands elsewhere, or in another
+ * isolation, digests differently.
  */
 export function authorityDigest(authority: WorkerExecutionAuthorityContract, placement: RerunPlacement): string {
 	const cwd = authority.cwd;
+	const laneRoot = cwd !== undefined ? laneRootOf(cwd, placement) : undefined;
 	const location = (path: string): string => {
 		if (cwd === undefined || !isAbsolute(path)) return path;
 		const inside = relative(cwd, path);
 		if (inside === "") return ".";
-		return inside.startsWith("..") || isAbsolute(inside) ? path : inside;
+		if (isWithinOffset(inside)) return inside;
+		if (laneRoot !== undefined) {
+			const insideLane = relative(laneRoot, path);
+			if (insideLane === "") return "lane:.";
+			if (isWithinOffset(insideLane)) return `lane:${insideLane.split(/[\\/]+/).join("/")}`;
+		}
+		return path;
 	};
 	const sorted = (values: readonly string[]) => values.map(location).sort();
 	const material = JSON.stringify({
@@ -135,12 +164,15 @@ export function authorityDigest(authority: WorkerExecutionAuthorityContract, pla
 	return createHash("sha256").update(material).digest("hex").slice(0, 32);
 }
 
-/** Paths relative to a directory, the directory itself as "."; a path outside it stays absolute. */
-function relativeToDirectory(directory: string, paths: readonly string[]): string[] {
+/** Paths relative to a directory, the directory itself as "."; a path outside it (and outside `laneRoot`, if given) stays absolute. */
+function relativeToDirectory(directory: string, paths: readonly string[], laneRoot?: string): string[] {
 	return paths.map((path) => {
+		if (!isAbsolute(path)) return path;
 		const inside = relative(directory, path);
 		if (inside === "") return ".";
-		return inside.startsWith("..") || isAbsolute(inside) ? path : inside;
+		if (isWithinOffset(inside)) return inside;
+		if (laneRoot !== undefined && isWithinOffset(relative(laneRoot, path))) return inside;
+		return path;
 	});
 }
 
@@ -156,6 +188,7 @@ function pinnedAuthorityOf(
 	const profileId = contract.profile.profileId;
 	const adaptive = isAdaptiveProfileId(profileId);
 	const readPaths = contract.profile.readPaths;
+	const laneRoot = laneRootOf(originCwd, placement);
 	return {
 		...(adaptive
 			? {
@@ -172,7 +205,7 @@ function pinnedAuthorityOf(
 		...(laneDirectory !== undefined ? { laneDirectory } : {}),
 		...(freshLaneWorkspace !== undefined ? { freshLaneWorkspace } : {}),
 		...(contract.profile.workspacePath !== undefined ? { workspaceFocused: true as const } : {}),
-		...(readPaths !== undefined ? { readScope: relativeToDirectory(originCwd, readPaths) } : {}),
+		...(readPaths !== undefined ? { readScope: relativeToDirectory(originCwd, readPaths, laneRoot) } : {}),
 		budget: { ...contract.profile.budget },
 		// The rerun keeps who wrote its words and where its results go: a third party's taint is never laundered by a rerun.
 		...(origin.turnOrigin ? { turnOrigin: origin.turnOrigin } : {}),
@@ -505,7 +538,11 @@ export class WorkerEscalation {
 				freshLane,
 			),
 			...(attempt.dispatch.brief ? { brief: attempt.dispatch.brief } : {}),
-			writeScope: relativeToDirectory(originCwd, originContract.authority.writePaths),
+			writeScope: relativeToDirectory(
+				originCwd,
+				originContract.authority.writePaths,
+				laneRootOf(originCwd, placement),
+			),
 			isolation: freshLane ? "worktree" : "shared",
 			requirementIds,
 			dependsOnTaskIds: [],

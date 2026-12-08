@@ -5,21 +5,29 @@ import { describe, expect, it } from "vitest";
 import { createLaneToolSurface, type LaneToolSurface } from "../src/core/autonomy/lane-tool-surface.ts";
 import type { SessionConfinement } from "../src/core/autonomy/session-confinement.ts";
 import type { WorkerDelegationRequest } from "../src/core/delegation/worker-delegation-request.ts";
+import { authorityDigest, placementOf, WorkerEscalation } from "../src/core/delegation/worker-escalation.ts";
 import { buildWorkerExecutionPlan } from "../src/core/delegation/worker-execution-policy.ts";
 import { relocatedInto, WorkerLaneIsolation } from "../src/core/delegation/worker-lane-isolation.ts";
+import type { Outcome } from "../src/core/delegation/worker-outcome-contract.ts";
 import {
 	type WorkerLanePlacement,
 	type WorkerScopeHost,
 	workerCeilingOf,
 	workerHostScope,
 } from "../src/core/delegation/worker-parent-ceiling.ts";
+import { workerRequestForDispatch } from "../src/core/delegation/worker-start-phases.ts";
+import type { FleetDispatch } from "../src/core/fleet/fleet-types.ts";
+import type { HostRequirementChecks } from "../src/core/goals/session-requirement-check.ts";
 import {
 	type ExecutionGrant,
 	ORCHESTRATION_SCHEMA_VERSION,
 	type OrchestrationProfile,
 	type ToolCapabilityManifest,
+	type WorkerExecutionAuthorityContract,
 	type WorkerExecutionContract,
 } from "../src/core/orchestration/contracts.ts";
+import type { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
+import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
 import { resolveWorkerDelegationSettings } from "../src/core/settings/worker-delegation-settings.ts";
 import { releaseLane, type WorktreeSyncEngineDeps } from "../src/core/worktree-sync/git-engine.ts";
 import { readLane, syncStorePaths, writeLane } from "../src/core/worktree-sync/store.ts";
@@ -551,4 +559,223 @@ describe("worker read counterpart guidance", () => {
 			});
 		},
 	);
+});
+
+describe("worktree lane escalation authority digest and read scope", () => {
+	const checkoutRoot = path.resolve(tmpdir(), "pi-lane-escalation-checkout");
+	const worktreesBaseDir = path.resolve(tmpdir(), "pi-lane-escalation-worktrees");
+	const lane1Root = join(worktreesBaseDir, "repo", "adhoc-1");
+	const lane2Root = join(worktreesBaseDir, "repo", "adhoc-2");
+	const lane1Src = join(lane1Root, "src");
+	const lane2Src = join(lane2Root, "src");
+
+	function makeAuthority(cwd: string, readPaths: string[], writePaths: string[]): WorkerExecutionAuthorityContract {
+		return {
+			cwd,
+			capabilities: ["filesystem.read", "filesystem.write"],
+			toolNames: ["read", "write", "edit"],
+			readPaths,
+			writePaths,
+			deniedPaths: [],
+			budget: {},
+		};
+	}
+
+	it("matches authorityDigest across distinct fresh worktree lanes for a focused workspace with lane-root read scope", () => {
+		const placement1 = placementOf(lane1Src, checkoutRoot, { isLane: true, root: lane1Root }, true)!;
+		const placement2 = placementOf(lane2Src, checkoutRoot, { isLane: true, root: lane2Root }, true)!;
+		const digest1 = authorityDigest(makeAuthority(lane1Src, [lane1Src, lane1Root], [lane1Src]), placement1);
+		const digest2 = authorityDigest(makeAuthority(lane2Src, [lane2Src, lane2Root], [lane2Src]), placement2);
+		expect(digest1).toBe(digest2);
+	});
+
+	it("changes authorityDigest when laneWorkspace changes or when a path outside laneRoot is included", () => {
+		const placement1 = placementOf(lane1Src, checkoutRoot, { isLane: true, root: lane1Root }, true)!;
+		const digest1 = authorityDigest(makeAuthority(lane1Src, [lane1Src, lane1Root], [lane1Src]), placement1);
+
+		const lane2Other = join(lane2Root, "other");
+		const redirectedPlacement = placementOf(lane2Other, checkoutRoot, { isLane: true, root: lane2Root }, true)!;
+		const redirectedDigest = authorityDigest(
+			makeAuthority(lane2Other, [lane2Other, lane2Root], [lane2Other]),
+			redirectedPlacement,
+		);
+		expect(redirectedDigest).not.toBe(digest1);
+
+		const placement2 = placementOf(lane2Src, checkoutRoot, { isLane: true, root: lane2Root }, true)!;
+		const outsideLeakDigest = authorityDigest(
+			makeAuthority(lane2Src, [lane2Src, lane2Root, checkoutRoot], [lane2Src]),
+			placement2,
+		);
+		expect(outsideLeakDigest).not.toBe(digest1);
+	});
+
+	it("pins lane-root readScope relatively so a fresh focused lane relocates cleanly and preserves authorityDigest", async () => {
+		const modelBinding = { provider: "openai", modelId: "gpt-4o", thinkingLevel: "off" } as const;
+		const originContract: WorkerExecutionContract = {
+			schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+			worker: {
+				schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+				profile: {
+					schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+					profileId: "focused-worktree-writer",
+					description: "Focused worktree writer",
+					role: "implementer",
+					modelPolicy: { mode: "fixed", candidates: [modelBinding] },
+					capabilityCeiling: ["filesystem.read", "filesystem.write"],
+					toolNames: ["read", "write", "edit"],
+					workspacePath: lane1Src,
+					readPaths: [lane1Src, lane1Root],
+					writePaths: [lane1Src],
+					resourceProfileNames: [],
+					dispatchProfileIds: [],
+					budget: {},
+					maxConcurrent: 1,
+					leaseTtlMs: 60_000,
+					requireIndependentVerification: false,
+					createdAt: "2026-01-01T00:00:00.000Z",
+					updatedAt: "2026-01-01T00:00:00.000Z",
+				},
+				modelBinding,
+				authority: makeAuthority(lane1Src, [lane1Src, lane1Root], [lane1Src]),
+				resourcePointers: [],
+			},
+		};
+		const snapshot = {
+			tasks: {
+				"task-1": {
+					task: {
+						schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+						taskId: "task-1",
+						objectiveId: "obj-1",
+						description: "Focused worktree task",
+						instructions: "Update src files",
+						status: "completed",
+						acceptanceCriterionIds: ["req-1", "req-2"],
+						priority: 1,
+						createdAt: "2026-01-01T00:00:00.000Z",
+						updatedAt: "2026-01-01T00:00:00.000Z",
+					},
+					attemptIds: ["attempt-1"],
+				},
+			},
+			attempts: {
+				"attempt-1": {
+					attemptId: "attempt-1",
+					taskId: "task-1",
+					status: "completed",
+					dispatch: {
+						schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+						objectiveId: "obj-1",
+						taskId: "task-1",
+						attemptId: "attempt-1",
+						profileId: "focused-worktree-writer",
+						instructions: "Update src files",
+						requirementIds: ["req-1", "req-2"],
+						executionContract: originContract,
+					},
+					checkpointIds: [],
+					createdAt: "2026-01-01T00:00:00.000Z",
+					updatedAt: "2026-01-01T00:00:00.000Z",
+				},
+			},
+			agents: {},
+		} as unknown as TaskRuntimeProjection;
+
+		let capturedDispatch: FleetDispatch | undefined;
+		let markPrepared!: () => void;
+		const prepared = new Promise<void>((resolvePromise) => {
+			markPrepared = resolvePromise;
+		});
+		const escalation = new WorkerEscalation({
+			laneAt: async () => ({ isLane: true, root: lane1Root }),
+			runtime: {
+				getSnapshot: () => snapshot,
+				recordEscalationScheduled: () => {},
+			} as unknown as DurableTaskRuntime,
+			fleet: {
+				prepare: async (dispatch) => {
+					capturedDispatch = dispatch;
+					markPrepared();
+					return { kind: "refused", reason: "ceiling", blocker: "capacity_unavailable", detail: "test-stop" };
+				},
+				admit: () => ({
+					kind: "refused",
+					reason: "ceiling",
+					blocker: "capacity_unavailable",
+					detail: "test-stop",
+				}),
+			},
+			goalState: () => undefined,
+			cwd: () => checkoutRoot,
+			recordChecks: () => {},
+			requirementChecks: {} as HostRequirementChecks,
+			recordRefusal: () => {},
+			signal: new AbortController().signal,
+		});
+		const outcome: Outcome = {
+			v: 1,
+			outcomeId: "outcome-task-1-1",
+			scope: "lane",
+			nodeId: "task-1",
+			taskId: "task-1",
+			objectiveId: "obj-1",
+			generation: 1,
+			status: "partial",
+			blocker: "requirement_uncovered",
+			attribution: "model",
+			sourceCodes: ["host_check_failed"],
+			coverage: {
+				required: ["req-1", "req-2"],
+				covered: [{ id: "req-1", by: "requirement_check" }],
+				uncovered: [{ id: "req-2", reason: "evidence_failed" }],
+			},
+			assurance: "host_check",
+			artifacts: [],
+			changedFiles: [],
+			cost: { usd: 0, metered: false, inputTokens: 0, outputTokens: 0 },
+			durationMs: 10,
+			attempts: [
+				{
+					attemptId: "attempt-1",
+					modelRef: "openai/gpt-4o",
+					thinking: "off",
+					rung: 0,
+					laneStatus: "completed",
+					startedAt: "2026-01-01T00:00:00.000Z",
+				},
+			],
+			nextAction: {
+				kind: "rerun_uncovered",
+				requirementIds: ["req-2"],
+				rung: 1,
+				modelRef: "openai/gpt-4o",
+				thinking: "minimal",
+			},
+			ladder: { rung: 0, exit: "E14" },
+			recordedAt: "2026-01-01T00:00:00.000Z",
+		};
+
+		escalation.follow(outcome);
+		await prepared;
+		if (!capturedDispatch?.escalation) throw new Error("expected escalation dispatch to be prepared");
+
+		expect(capturedDispatch.escalation.pinned.freshLaneWorkspace).toBe("src");
+		expect(capturedDispatch.escalation.pinned.readScope).toEqual([".", ".."]);
+
+		const request = workerRequestForDispatch(capturedDispatch, "off", checkoutRoot);
+		const relocated = isolation.relocateRequest(
+			request,
+			checkoutRoot,
+			{ cwd: lane2Root } as ExecutionContext,
+			lane2Root,
+			checkoutRoot,
+		);
+		expect(relocated.authority?.path).toBe(lane2Src);
+		expect(relocated.authority?.readPaths).toEqual([lane2Src, lane2Root]);
+		expect(relocated.authority?.writePaths).toEqual([lane2Src]);
+
+		const placement2 = placementOf(lane2Src, checkoutRoot, { isLane: true, root: lane2Root }, true)!;
+		const digest2 = authorityDigest(makeAuthority(lane2Src, [lane2Src, lane2Root], [lane2Src]), placement2);
+		expect(digest2).toBe(capturedDispatch.escalation.authorityDigest);
+	});
 });
