@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Updated bundled provider compatibility data for Antigravity `1.5.26`, Command Code `1.96.0`, and Grok `1.0.106`, and refreshed the generated text and image model catalogs.
+
 ## [0.105.23] - 2026-12-08
 
 ### Fixed

@@ -29,6 +29,10 @@ export const REVIEWED_XAI_INSTALLATIONS = Object.freeze([
 		version: "1.0.96",
 		sha256: "1b4b99dd057eed06065988c046f3045bb3da27f698cc9a2e5d1f934b08f5ea1f",
 	}),
+	Object.freeze({
+		version: "1.0.106",
+		sha256: "73e6e0dcb737e85ead1f463073fae12662262493e4bbc4df5368042ae0bfa1cd",
+	}),
 ]);
 
 /** Headers shared by Grok inference and billing requests. */

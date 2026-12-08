@@ -76,6 +76,19 @@ can be excluded when unrelated private integration data is outside the requested
 
 `scripts/file-size-ratchet.json` lists every TypeScript source file under `packages/*/src` above 1,200 lines with its line count (generated `*.generated.ts` files are excluded: a generator owns their size), and `scripts/check-file-size.mjs` (in `check:static`) fails when a listed file grows, when a new file crosses the limit, or when a file shrank but its entry still holds the larger number. A split is the only way down: move one responsibility into a module named for it, keep the original file as the thin owner of its state, and run `node scripts/check-file-size.mjs`; the check prints the exact number to write for each file that shrank. Write that number into the json in the same change, and remove the entry when the file falls to 1,200 lines or fewer. Never raise an entry to make a change pass: a change that adds lines to a listed file goes into a module that owns the new behaviour. `packages/coding-agent/src/core/agent-session.ts` carries its own coordinator ceiling in `scripts/check-coordinator-boundaries.mjs`; its entry here only records its size.
 
+## Client identity evidence
+
+Client identity updates use bounded static evidence; do not turn that evidence into a broader compatibility claim. The delivered review scope is the committed Pi source diff. External analysis helpers, comparison JSON, binaries, frame dumps, normalized records and baseline artifacts live outside this repository and do not ship in Pi; their results are not claimed as independently reverified by the release. A release carries only the reviewed constants and exact installation hashes committed here.
+
+For the current Antigravity, Grok CLI and Command Code updates:
+
+- Antigravity 1.5.26 is admitted only as exact image SHA-256 `e3750a6a1ff2fe9270e1ba85fecb3299e425aea6c372b8cc3ae4781803c83d82`. The release makes no claim about OAuth owner slices, normalized digests, ELF range mapping, decoded upstream user-agent references or full upstream user-agent/version construction; `antigravity/cli/1.5.26` is Pi's configured convention.
+- Grok CLI 1.0.106 is admitted only as exact image SHA-256 `73e6e0dcb737e85ead1f463073fae12662262493e4bbc4df5368042ae0bfa1cd`. The release makes no claim about marker-reference ownership, FDE/frame attribution, request construction, version use as a header value, refresh migration or control flow.
+- Command Code 1.96.0 is Pi's configured client version for the existing request adapter and selected route literals. The release makes no claim about upstream function-body parity, binding-aware wire parity, source byte offsets, catalog ownership or uniqueness, retained catalog contents, or helper/global behavior.
+- Claude Code 2.1.339 is not admitted. Literal and module presence did not provide native owner/caller binding, so the reviewed Claude identity remains 2.1.334.
+- Generated model-catalog changes are the committed source delta. The release does not claim that the reported total of 1,735 entries was independently reproduced or that any of the reported 37 removals was independently reconciled. Make either claim only when the release records separate before/after provider inventories and generation logs.
+- This delivery was independently rechecked only through direct current-source reads, exact version/hash searches, the Git diff inventory and `git diff --check`. No local test, client execution, provider request, account request or runtime observation was run; do not imply any of them.
+
 ## Changelog
 
 Location: `packages/*/CHANGELOG.md` (one per package).
