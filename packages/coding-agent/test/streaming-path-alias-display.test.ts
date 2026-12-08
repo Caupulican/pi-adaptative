@@ -37,8 +37,9 @@ it("matches full display expansion across token seams, source replacement and le
 
 it("stops rewriting new messages and suppresses repeated path_alias_legend churn after pause under ICM turn slicing", () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-alias-pause-churn-"));
+	let runtime: PathAliasRuntime | undefined;
 	try {
-		const runtime = new PathAliasRuntime(
+		runtime = new PathAliasRuntime(
 			() => "/project",
 			() => join(dir, "aliases.sqlite"),
 			() => 1,
@@ -132,16 +133,17 @@ it("stops rewriting new messages and suppresses repeated path_alias_legend churn
 		expect(expandParams(runtime.peekTable(), { path: firstAlias }, true)).toEqual({
 			path: `/project/${samplePath}`,
 		});
-		runtime.close();
 	} finally {
-		rmSync(dir, { recursive: true, force: true });
+		runtime?.close();
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	}
 });
 
 it("resets pauseNoticeEmitted when pause clears so a subsequent pause re-emits its notice once", () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-alias-pause-reset-"));
+	let runtime: PathAliasRuntime | undefined;
 	try {
-		const runtime = new PathAliasRuntime(
+		runtime = new PathAliasRuntime(
 			() => "/project",
 			() => join(dir, "aliases.sqlite"),
 			() => 1,
@@ -212,8 +214,8 @@ it("resets pauseNoticeEmitted when pause clears so a subsequent pause re-emits i
 		const pauseLegend = pauseSync.legendFor?.([], []);
 		expect(pauseLegend?.paused).toBe(true);
 		pauseSync.commitTable?.();
-		runtime.close();
 	} finally {
-		rmSync(dir, { recursive: true, force: true });
+		runtime?.close();
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	}
 });

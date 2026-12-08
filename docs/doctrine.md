@@ -1325,8 +1325,10 @@ An admitted runtime mutation retains its extension runner and resource loader un
 Worker shutdown reports the result of its own bounded settlement directly to the session.
 Cleanup started after an in-time producer join keeps its own completion barriers. Context storage
 waits for its users independently of runtime teardown. A slow memory close keeps its usage consumer,
-and the session bundle is released after physical settlement
-even if late cleanup reported a failure. Concurrent session mutations serialize through
+and the session bundle is released asynchronously after physical settlement
+even if late cleanup reported a failure (callers or fixtures removing the orchestration home
+after `disposeAndWait()` must wait for the session's bundle lease to clear first). Concurrent
+session mutations serialize through
 `runOrQueue` and `awaitSessionMutation`.
 Enforced by: packages/coding-agent/src/modes/interactive/signal-lifecycle.ts; packages/coding-agent/src/core/session-shutdown.ts; packages/coding-agent/src/core/session-mutation-queue.ts; packages/coding-agent/test/session-shutdown.test.ts; packages/coding-agent/test/session-background-append.test.ts
 

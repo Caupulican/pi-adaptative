@@ -17,6 +17,8 @@ import {
 	watchSessionActivation,
 } from "../src/core/session-shutdown.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { orchestrationHomeHoldsSession } from "../src/kernel/session/session-bundle-lifecycle.ts";
+import { ownerOrchestrationHome } from "../src/kernel/session/session-bundle-paths.ts";
 import { SIGNAL_SHUTDOWN_DEADLINE_MS } from "../src/modes/interactive/signal-lifecycle.ts";
 
 it("still reports the worker settlement failure after the independent producer grace expires", async () => {
@@ -68,11 +70,17 @@ it("still reports the worker settlement failure after the independent producer g
 			workerSettlement.resolve();
 			vi.useRealTimers();
 			await session.disposeAndWait().catch(() => undefined);
+			await vi.waitFor(
+				() => {
+					expect(orchestrationHomeHoldsSession(ownerOrchestrationHome(agentDir), session.sessionId)).toBe(false);
+				},
+				{ timeout: 5_000 },
+			);
 			abort.mockRestore();
 			warning.mockRestore();
 		}
 	} finally {
-		rmSync(cwd, { recursive: true, force: true });
+		rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	}
 });
 
