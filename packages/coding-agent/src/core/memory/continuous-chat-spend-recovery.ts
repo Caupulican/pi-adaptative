@@ -148,9 +148,9 @@ export function hasCanonicalSummaryCandidate(sessionFile: string, token: string)
 	}
 }
 
-export function readContinuousChatSpendState(file: string, today: string): SpendState {
+export function readContinuousChatSpendState(file: string, getToday: () => string): SpendState {
 	const text = readOptionalBoundedTextFileSync(file, MAX_STATE_BYTES, "Continuous-chat spend");
-	if (text === undefined) return { schemaVersion: 3, day: today, usd: 0, archivedMeasuredUsd: 0, circuits: {} };
+	if (text === undefined) return { schemaVersion: 3, day: getToday(), usd: 0, archivedMeasuredUsd: 0, circuits: {} };
 	const value: unknown = JSON.parse(text);
 	if (!isPlainRecord(value)) throw new Error("Continuous-chat spend state is invalid.");
 	const v = value.schemaVersion;

@@ -144,7 +144,7 @@ export class ContinuousChatSpendMeter {
 		return new Date(this.timers.now()).toISOString().slice(0, 10);
 	}
 	private read(): SpendState {
-		return readContinuousChatSpendState(this.file, this.today());
+		return readContinuousChatSpendState(this.file, () => this.today());
 	}
 
 	private save(state: SpendState): void {

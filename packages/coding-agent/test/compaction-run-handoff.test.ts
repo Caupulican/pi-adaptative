@@ -232,8 +232,12 @@ it.each(["aborted", "error"] as const)(
 			deliverNote: async (message) => {
 				delivered.push(message.content);
 				manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+				manager.appendMessage({
+					...handoffAssistantMessage("", 2, "toolUse"),
+					content: [{ type: "toolCall", id: "sc-2", name: "self_compact", arguments: { note_to_self: "Note 2" } }],
+				});
 				expect(await controller.request("Note 2")).toMatchObject({ accepted: true });
-				manager.appendMessage(handoffAssistantMessage("Interrupted", 2, stopReason));
+				manager.appendMessage(handoffAssistantMessage("Interrupted", 3, stopReason));
 			},
 		});
 
