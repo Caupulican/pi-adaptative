@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
 import { renderPathAliasLegend } from "../src/core/comms/host-injection-records.ts";
 import { expandMessageTextForDisplay, StreamingPathAliasDisplay } from "../src/core/context/path-alias-display.ts";
@@ -131,7 +131,7 @@ it("stops rewriting new messages and suppresses repeated path_alias_legend churn
 
 		// Tool argument decoding for previously minted aliases continues to work while paused.
 		expect(expandParams(runtime.peekTable(), { path: firstAlias }, true)).toEqual({
-			path: `/project/${samplePath}`,
+			path: resolve("/project", samplePath),
 		});
 	} finally {
 		runtime?.close();
