@@ -398,13 +398,17 @@ export class WorkerLaneIsolation {
 		base = root,
 	): Pick<WorkerDelegationRequest, "authority" | "savedIntent"> {
 		const path = request.authority?.path;
+		const readPaths = request.authority?.readPaths;
 		const writePaths = request.authority?.writePaths;
 		return {
-			...(request.authority && (path !== undefined || writePaths !== undefined)
+			...(request.authority && (path !== undefined || readPaths !== undefined || writePaths !== undefined)
 				? {
 						authority: {
 							...request.authority,
 							...(path !== undefined ? { path: relocatedInto(root, laneRoot, path, base) } : {}),
+							...(readPaths !== undefined
+								? { readPaths: readPaths.map((entry) => relocatedInto(root, laneRoot, entry, base)) }
+								: {}),
 							...(writePaths !== undefined
 								? { writePaths: writePaths.map((entry) => relocatedInto(root, laneRoot, entry, base)) }
 								: {}),
@@ -449,6 +453,7 @@ export class WorkerLaneIsolation {
 				profile: {
 					...profile.profile,
 					workspacePath: translate(cwd),
+					...(profile.profile.readPaths ? { readPaths: profile.profile.readPaths.map(translate) } : {}),
 					...(profile.profile.writePaths ? { writePaths: profile.profile.writePaths.map(translate) } : {}),
 				},
 				authority: {

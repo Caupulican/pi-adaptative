@@ -3052,7 +3052,7 @@ export class WorkerDelegationController {
 			executionCwd,
 			foregroundBudget: envelopeCostBudget(this.deps.getCapabilityEnvelope()),
 			workerToolAdapterNames: this.workerToolAdapterNames(),
-			...workerHostScope(this.deps, executionCwd, this.laneIsolation),
+			...workerHostScope(this.deps, executionCwd ?? profile.workspacePath, this.laneIsolation),
 		});
 	}
 

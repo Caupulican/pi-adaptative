@@ -296,6 +296,8 @@ export interface WorkerHostScope {
 	readonly deniedPaths: readonly string[];
 	readonly readRoot?: string;
 	readonly parentCeiling: WorkerCeiling;
+	/** Where the parent checkout's reads anchor for this worker: relocated into its lane, or null when unplaced. */
+	readonly parentReadAnchor?: string | null;
 	readonly memoryEnabled: boolean;
 }
 
@@ -321,12 +323,16 @@ export function workerHostScope(
 	lanes: WorkerLanePlacement | undefined,
 ): WorkerHostScope {
 	const ceiling = host.workerCeiling();
-	const move =
-		ceiling !== "unbounded" && executionCwd !== undefined ? lanes?.laneOf(executionCwd, host.getCwd()) : undefined;
+	const move = executionCwd !== undefined ? lanes?.laneOf(executionCwd, host.getCwd()) : undefined;
 	return {
 		deniedPaths: getPrivateLaneDeniedPaths(host.getCwd(), host.getAgentDir()),
 		...(host.workerReadRoot ? { readRoot: host.workerReadRoot() } : {}),
 		parentCeiling: move && ceiling !== "unbounded" ? ceilingInLane(ceiling, move) : ceiling,
+		...(typeof move === "function"
+			? { parentReadAnchor: move(host.getCwd()) }
+			: move !== undefined
+				? { parentReadAnchor: null }
+				: {}),
 		codeModeEnabled: host.getSharedLaneToolOptions?.()?.codeMode?.enabled !== false,
 		memoryEnabled: host.getSettingsManager().getMemoryRetrievalSettings().enabled && host.servesLaneMemory(),
 	};

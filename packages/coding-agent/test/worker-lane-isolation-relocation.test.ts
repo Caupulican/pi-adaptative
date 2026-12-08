@@ -1,17 +1,30 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import path, { join } from "node:path";
+import path, { join, sep } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createLaneToolSurface, type LaneToolSurface } from "../src/core/autonomy/lane-tool-surface.ts";
 import type { SessionConfinement } from "../src/core/autonomy/session-confinement.ts";
 import type { WorkerDelegationRequest } from "../src/core/delegation/worker-delegation-request.ts";
+import { buildWorkerExecutionPlan } from "../src/core/delegation/worker-execution-policy.ts";
 import { relocatedInto, WorkerLaneIsolation } from "../src/core/delegation/worker-lane-isolation.ts";
-import { workerCeilingOf } from "../src/core/delegation/worker-parent-ceiling.ts";
-import type { ExecutionGrant, ToolCapabilityManifest } from "../src/core/orchestration/contracts.ts";
+import {
+	type WorkerLanePlacement,
+	type WorkerScopeHost,
+	workerCeilingOf,
+	workerHostScope,
+} from "../src/core/delegation/worker-parent-ceiling.ts";
+import {
+	type ExecutionGrant,
+	ORCHESTRATION_SCHEMA_VERSION,
+	type OrchestrationProfile,
+	type ToolCapabilityManifest,
+	type WorkerExecutionContract,
+} from "../src/core/orchestration/contracts.ts";
+import { resolveWorkerDelegationSettings } from "../src/core/settings/worker-delegation-settings.ts";
 import { releaseLane, type WorktreeSyncEngineDeps } from "../src/core/worktree-sync/git-engine.ts";
 import { readLane, syncStorePaths, writeLane } from "../src/core/worktree-sync/store.ts";
 import { findLaneByDirectory } from "../src/core/worktree-sync/worker-lane.ts";
-import { AgentToolPolicyDeniedError, type ExecutionContext } from "../src/kernel/index.ts";
+import { AgentToolPolicyDeniedError, captureExecutionContext, type ExecutionContext } from "../src/kernel/index.ts";
 
 const isolation = new WorkerLaneIsolation({
 	engineDeps: () => undefined,
@@ -66,6 +79,208 @@ describe("worker lane request relocation", () => {
 			path: join(lane, "src"),
 			writePaths: [join(lane, "src", "generated")],
 		});
+	});
+
+	it("relocates authority readPaths alongside path and writePaths", () => {
+		const request: Pick<WorkerDelegationRequest, "authority" | "savedIntent"> = {
+			authority: {
+				path: "src",
+				readPaths: ["src", join(root, "docs"), outside],
+				writePaths: ["src/a.ts"],
+			},
+		};
+		expect(isolation.relocateRequest(request, root, context).authority).toEqual({
+			path: join(lane, "src"),
+			readPaths: [join(lane, "src"), join(lane, "docs"), outside],
+			writePaths: [join(lane, "src", "a.ts")],
+		});
+	});
+
+	it("relocates profile readPaths alongside authority readPaths in saved execution contracts", () => {
+		const worktreesBaseDir = path.resolve(tmpdir(), "pi-lane-contract-worktrees");
+		const checkoutRoot = path.resolve(tmpdir(), "pi-lane-contract-checkout");
+		const laneRoot = join(worktreesBaseDir, "repo", "adhoc-1");
+		const laneSrc = join(laneRoot, "src");
+		const laneDocs = join(laneRoot, "docs");
+		const checkoutSrc = join(checkoutRoot, "src");
+		const checkoutDocs = join(checkoutRoot, "docs");
+		const laneIsolation = new WorkerLaneIsolation({
+			engineDeps: (cwd) => ({
+				cwd,
+				worktreesBaseDir,
+				options: { maxLanes: 4 },
+				exec: async () => ({
+					stdout: "",
+					stderr: "",
+					code: 0,
+					killed: false,
+					stdoutTruncated: false,
+					stderrTruncated: false,
+				}),
+			}),
+			isolateByDefault: () => false,
+			notifyParent: () => {},
+			warn: () => {},
+		});
+		const contractContext = captureExecutionContext({
+			attachment: {
+				workspaceId: "ws-1",
+				attachmentId: "att-1",
+				root: laneRoot,
+				flavor: "posix",
+				caseSensitive: true,
+			},
+			sessionId: "sess-1",
+			generation: 1,
+			cwd: laneSrc,
+		});
+		const modelBinding = { provider: "openai", modelId: "gpt-4o", thinkingLevel: "off" } as const;
+		const contract: WorkerExecutionContract = {
+			schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+			worker: {
+				schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+				profile: {
+					schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+					profileId: "lane-contract-worker",
+					description: "Lane contract worker",
+					role: "implementer",
+					modelPolicy: { mode: "fixed", candidates: [modelBinding] },
+					capabilityCeiling: ["filesystem.read", "filesystem.write"],
+					toolNames: ["read", "write", "edit"],
+					workspacePath: checkoutSrc,
+					readPaths: [checkoutSrc, checkoutDocs, outside],
+					writePaths: [checkoutSrc],
+					resourceProfileNames: [],
+					dispatchProfileIds: [],
+					budget: {},
+					maxConcurrent: 1,
+					leaseTtlMs: 60_000,
+					requireIndependentVerification: false,
+					createdAt: "2026-01-01T00:00:00.000Z",
+					updatedAt: "2026-01-01T00:00:00.000Z",
+				},
+				modelBinding,
+				authority: {
+					cwd: checkoutSrc,
+					capabilities: ["filesystem.read", "filesystem.write"],
+					toolNames: ["read", "write", "edit"],
+					readPaths: [checkoutSrc, checkoutDocs, outside],
+					writePaths: [checkoutSrc],
+					deniedPaths: [],
+					budget: {},
+				},
+				resourcePointers: [],
+			},
+		};
+		const relocated = laneIsolation.relocateContract(contract, contractContext, checkoutRoot, laneRoot);
+		expect(relocated.worker.profile.workspacePath).toBe(laneSrc);
+		expect(relocated.worker.profile.readPaths).toEqual([laneSrc, laneDocs, outside]);
+		expect(relocated.worker.profile.writePaths).toEqual([laneSrc]);
+		expect(relocated.worker.authority.cwd).toBe(laneSrc);
+		expect(relocated.worker.authority.readPaths).toEqual([laneSrc, laneDocs, outside]);
+		expect(relocated.worker.authority.writePaths).toEqual([laneSrc]);
+		expect(relocated.worker.executionContext?.cwd).toBe(laneSrc);
+	});
+});
+
+describe("worker worktree lane readPaths isolation", () => {
+	const baseCheckout = path.resolve(tmpdir(), "pi-lane-read-anchor-base");
+	const agentDir = path.resolve(tmpdir(), "pi-lane-read-anchor-agent");
+	const laneRoot = path.resolve(tmpdir(), "pi-lane-read-anchor-worktrees", "repo", "adhoc-1");
+	const siblingRepo = path.resolve(tmpdir(), "BinaryAnalysis-read-anchor");
+	const settings = resolveWorkerDelegationSettings({});
+
+	function makeHost(): WorkerScopeHost {
+		return {
+			getCwd: () => baseCheckout,
+			getAgentDir: () => agentDir,
+			workerCeiling: () => "unbounded",
+			servesLaneMemory: () => false,
+			getSettingsManager: () => ({ getMemoryRetrievalSettings: () => ({ enabled: false }) }),
+		};
+	}
+
+	function makeProfile(workspacePath: string): OrchestrationProfile {
+		return {
+			schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+			profileId: "worktree-worker",
+			description: "Worktree isolation worker",
+			role: "implementer",
+			modelPolicy: { mode: "fixed", candidates: [{ provider: "openai", modelId: "gpt-4o", thinkingLevel: "off" }] },
+			capabilityCeiling: ["filesystem.read", "filesystem.write", "process.exec"],
+			toolNames: ["read", "write", "edit", "bash"],
+			workspacePath,
+			resourceProfileNames: [],
+			dispatchProfileIds: [],
+			budget: {},
+			maxConcurrent: 1,
+			leaseTtlMs: 60_000,
+			requireIndependentVerification: false,
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		};
+	}
+
+	const lanes: WorkerLanePlacement = {
+		laneOf(directory, sessionCwd) {
+			if (directory === laneRoot || directory.startsWith(`${laneRoot}${sep}`)) {
+				return (entry) => relocatedInto(sessionCwd, laneRoot, entry);
+			}
+			if (directory.includes("unplaced-lane")) {
+				return { unplaced: "lane checkout could not be resolved" };
+			}
+			return undefined;
+		},
+	};
+
+	it("anchors reads to laneRoot without leaking baseCheckout when placed at laneRoot or nested laneRoot/src", () => {
+		const host = makeHost();
+		for (const workspace of [laneRoot, join(laneRoot, "src")]) {
+			const expected = workspace === laneRoot ? [laneRoot] : [join(laneRoot, "src"), laneRoot];
+			for (const executionCwd of [workspace, undefined]) {
+				const profile = makeProfile(workspace);
+				const scope = workerHostScope(host, executionCwd ?? profile.workspacePath, lanes);
+				expect(scope.parentCeiling).toBe("unbounded");
+				expect(scope.parentReadAnchor).toBe(laneRoot);
+				const plan = buildWorkerExecutionPlan({
+					profile,
+					settings,
+					cwd: baseCheckout,
+					executionCwd,
+					...scope,
+				});
+				expect(plan.readPaths).toEqual(expected);
+				expect(plan.readPaths).not.toContain(baseCheckout);
+			}
+		}
+	});
+
+	it("fails closed to [cwd] when a lane is unplaced", () => {
+		const unplacedDir = path.resolve(tmpdir(), "pi-lane-read-anchor-worktrees", "repo", "unplaced-lane", "src");
+		const scope = workerHostScope(makeHost(), unplacedDir, lanes);
+		expect(scope.parentReadAnchor).toBeNull();
+		const plan = buildWorkerExecutionPlan({
+			profile: makeProfile(unplacedDir),
+			settings,
+			cwd: baseCheckout,
+			executionCwd: unplacedDir,
+			...scope,
+		});
+		expect(plan.readPaths).toEqual([unplacedDir]);
+		expect(plan.readPaths).not.toContain(baseCheckout);
+	});
+
+	it("keeps parentCwd readable for a cross-repo worker outside managed lanes", () => {
+		const scope = workerHostScope(makeHost(), siblingRepo, lanes);
+		expect(scope.parentReadAnchor).toBeUndefined();
+		const plan = buildWorkerExecutionPlan({
+			profile: makeProfile(siblingRepo),
+			settings,
+			cwd: baseCheckout,
+			executionCwd: siblingRepo,
+			...scope,
+		});
+		expect(plan.readPaths).toEqual([siblingRepo, baseCheckout]);
 	});
 });
 

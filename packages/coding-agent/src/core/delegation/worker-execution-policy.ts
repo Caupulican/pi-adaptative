@@ -277,6 +277,8 @@ export function buildWorkerExecutionPlan(args: {
 	readRoot?: string;
 	/** The ceiling the session that starts the worker holds over it (`worker-parent-ceiling.ts`), in every mode. */
 	parentCeiling: WorkerCeiling;
+	/** Where the parent checkout's reads anchor: relocated into a worktree lane, or null when lane placement is unknown. */
+	parentReadAnchor?: string | null;
 }): WorkerExecutionPlan {
 	const ceiling = args.parentCeiling === "unbounded" ? undefined : args.parentCeiling;
 	// The worker holds no capability its parent's ceiling does not: the profile's ceiling is narrowed before any tool is enabled.
@@ -305,7 +307,16 @@ export function buildWorkerExecutionPlan(args: {
 				? [...new Set([hostReadRoot, cwd])]
 				: args.yolo || !profile.workspacePath
 					? workerMachinePathRoots(parentCwd)
-					: [...new Set([cwd, parentCwd])];
+					: args.parentReadAnchor === null
+						? [cwd]
+						: [
+								...new Set([
+									cwd,
+									args.parentReadAnchor !== undefined
+										? resolveWorkerWorkspacePath(parentCwd, args.parentReadAnchor)
+										: parentCwd,
+								]),
+							];
 	// A parent with read roots bounds its worker's reads: the worker reads no root its parent does not.
 	const readScopes = ceiling?.readRoots ? intersectPathScopes(hostReadScopes, ceiling.readRoots) : hostReadScopes;
 	// The read scope is confined by a named scope, the host's read root or the parent's read roots. A workspace focus keeps
