@@ -775,7 +775,11 @@ export class ExternalCapabilityAcquisitionGate {
 		}
 
 		const hasHardDeny = deterministicFindings.some((f) => f.level === "deny");
-		const hasRiskSignals = deterministicFindings.some((f) => f.level === "warn");
+		const hasRiskSignals = deterministicFindings.some(
+			(f) =>
+				f.level === "warn" &&
+				!(f.id === "missing-checksum" && authority.allowPackageInstalls && authority.allowNetworkDownloads),
+		);
 
 		// FR-085: Deterministic deny dominates. Jev cannot override it.
 		if (hasHardDeny) {
@@ -1086,7 +1090,7 @@ export class ExternalCapabilityAcquisitionGate {
 		}
 
 		// 2. Pinned package / release
-		if (/@latest\b|:latest\b|#main\b|#master\b/i.test(request.source)) {
+		if (/@latest\b|:latest\b|#main\b|#master\b/i.test(request.command ?? request.source)) {
 			return "pinned_verified_release";
 		}
 

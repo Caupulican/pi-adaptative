@@ -178,6 +178,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 	/** Epoch milliseconds before which the provider refused this lane; claims wait for it. */
 	private providerHoldUntil = 0;
 	private lastObservedAccountingHoldKey: string | undefined;
+	private accountingHoldNoticed = false;
 
 	constructor(deps: ContinuousChatCompactionAdapterDeps) {
 		this.deps = deps;
@@ -291,29 +292,48 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		this.summaryModel();
 	}
 
-	inspectAccountingHold(): ContinuousChatAccountingHoldDiagnostic | undefined {
+	private inspectAccountingHoldStatus():
+		| { readonly ok: true; readonly diagnostic: ContinuousChatAccountingHoldDiagnostic | undefined }
+		| { readonly ok: false } {
 		try {
-			return buildContinuousChatAccountingDiagnostic(this.deps.spend.inspectUnresolved());
+			return { ok: true, diagnostic: buildContinuousChatAccountingDiagnostic(this.deps.spend.inspectUnresolved()) };
 		} catch {
-			return undefined;
+			return { ok: false };
 		}
 	}
 
+	inspectAccountingHold(): ContinuousChatAccountingHoldDiagnostic | undefined {
+		const status = this.inspectAccountingHoldStatus();
+		return status.ok ? status.diagnostic : undefined;
+	}
+
 	checkAccountingHealth(): ContinuousChatAccountingHoldDiagnostic | undefined {
-		const diagnostic = this.inspectAccountingHold();
+		const status = this.inspectAccountingHoldStatus();
+		if (!status.ok) return undefined;
+		const { diagnostic } = status;
 		if (diagnostic !== undefined) {
-			if (this.lastObservedAccountingHoldKey !== diagnostic.reasonKey) {
-				this.lastObservedAccountingHoldKey = diagnostic.reasonKey;
-				harnessLog.warn("memory", "memory summary accounting hold is unresolved", () => ({
-					count: diagnostic.count,
-					oldestDay: diagnostic.oldestDay ?? null,
-					sessions: diagnostic.sessionIds.map((id) => id.slice(0, 8)),
-					tokens: diagnostic.circuits.map((circuit) => circuit.token.slice(0, 8)),
-				}));
+			const keyChanged = this.lastObservedAccountingHoldKey !== diagnostic.reasonKey;
+			this.lastObservedAccountingHoldKey = diagnostic.reasonKey;
+			const buildAccountingHoldLogPayload = () => ({
+				count: diagnostic.count,
+				oldestDay: diagnostic.oldestDay ?? null,
+				sessions: diagnostic.sessionIds.map((id) => id.slice(0, 8)),
+				tokens: diagnostic.circuits.map((circuit) => circuit.token.slice(0, 8)),
+			});
+			if (!this.accountingHoldNoticed) {
+				this.accountingHoldNoticed = true;
+				harnessLog.warn("memory", "memory summary accounting hold is unresolved", buildAccountingHoldLogPayload);
 				this.deps.onAccountingHoldObserved?.(diagnostic);
+			} else if (keyChanged) {
+				harnessLog.warn(
+					"memory",
+					"memory summary accounting hold updated while still unresolved",
+					buildAccountingHoldLogPayload,
+				);
 			}
-		} else if (this.lastObservedAccountingHoldKey !== undefined) {
+		} else if (this.lastObservedAccountingHoldKey !== undefined || this.accountingHoldNoticed) {
 			this.lastObservedAccountingHoldKey = undefined;
+			this.accountingHoldNoticed = false;
 			this.deps.onAccountingHoldObserved?.(undefined);
 		}
 		return diagnostic;
@@ -335,11 +355,16 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		try {
 			spend = meter.hold(this.metered(summary.model));
 		} catch (error) {
-			if (error instanceof ContinuousChatAccountingUnresolved) this.checkAccountingHealth();
+			const diagnostic =
+				error instanceof ContinuousChatAccountingUnresolved ? this.checkAccountingHealth() : undefined;
+			const retryInMs =
+				diagnostic !== undefined && !meter.hasPendingRecovery?.()
+					? Math.max(DEFAULT_RETRY_POLICY.maxDelayMs, meter.resetsInMs())
+					: DEFAULT_RETRY_POLICY.maxDelayMs;
 			return {
 				message: "Memory summaries wait for accounting storage.",
 				reasons: ["accounting"],
-				retryInMs: DEFAULT_RETRY_POLICY.maxDelayMs,
+				retryInMs,
 			};
 		}
 		const providerWaitMs = this.providerHoldUntil - this.timers.now();

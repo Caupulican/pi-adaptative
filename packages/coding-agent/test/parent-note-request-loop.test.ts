@@ -1,0 +1,284 @@
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AssistantMessage } from "@caupulican/pi-ai";
+import { createEmptyUsage } from "@caupulican/pi-ai";
+import { afterEach, describe, expect, it } from "vitest";
+import { HARNESS_NOTICE_CUSTOM_TYPE } from "../src/core/harness-notice.ts";
+import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
+import { projectParentInputs } from "../src/core/parent-input-projection.ts";
+import { convertToLlm } from "../src/kernel/messages.ts";
+import { type OwnerInputId, stampOwnerInput } from "../src/kernel/owner-input-stamp.ts";
+import { resolveParentInputConsumption } from "../src/kernel/session/parent-input-consumption.ts";
+import {
+	PARENT_INPUT_CONSUMED_CUSTOM_TYPE,
+	PARENT_NOTE_REQUEST_CUSTOM_TYPE,
+	parentInputConsumptionOf,
+	parentInputMessage,
+} from "../src/kernel/session/parent-input-ledger.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function createFixture() {
+	const root = mkdtempSync(join(tmpdir(), "pi-parent-note-loop-"));
+	tempDirs.push(root);
+	const manager = SessionManager.create(root, ownerSessionStorageRoots(root), root);
+	const appendSnapshot = (requestId: string, messageEntryIds: string[] = []) => {
+		manager.appendRequestSnapshot({
+			requestId,
+			reason: "initial",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			modelId: "claude-sonnet-4-5",
+			effectiveConfigFingerprint: "cfg",
+			systemFingerprint: "sys",
+			toolsFingerprint: "tools",
+			historyFingerprint: "hist",
+			messageEntryIds,
+		});
+	};
+	const assistantMsg = (stopReason: AssistantMessage["stopReason"], timestamp: number): AssistantMessage => ({
+		role: "assistant",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		content:
+			stopReason === "toolUse"
+				? [{ type: "toolCall", id: `tc-${timestamp}`, name: "self_compact", arguments: {} }]
+				: [{ type: "text", text: "Done." }],
+		usage: createEmptyUsage(),
+		stopReason,
+		timestamp,
+	});
+	return { manager, appendSnapshot, assistantMsg };
+}
+
+describe("next-owner-turn parent_note_request dedupe and toolUse consumption", () => {
+	it("consumes harness-notice on the first toolUse response without looping parent_note_request", async () => {
+		const { manager, appendSnapshot, assistantMsg } = createFixture();
+		const anchorId = manager.appendCustomEntry("anchor", { ok: true });
+		manager.appendParentInput(
+			parentInputMessage(
+				{
+					deliveryId: "notice-1",
+					payloadDigest: createHash("sha256").update("notice-1").digest("hex"),
+					origin: { sessionId: manager.getSessionId(), leafId: anchorId },
+					mode: "next-owner-turn",
+				},
+				{
+					customType: HARNESS_NOTICE_CUSTOM_TYPE,
+					content: "Harness notice: hold active.",
+					display: true,
+					details: {},
+				},
+			),
+		);
+		const ownerMsg = { role: "user" as const, content: "Run check", timestamp: 1 };
+		const ownerInputId = "prompt:notice-1" as OwnerInputId;
+		stampOwnerInput(ownerMsg, ownerInputId);
+		const ownerEntryId = manager.appendMessage(ownerMsg);
+		manager.authorizeParentNoteOwner(ownerInputId, 1);
+
+		const planFn = projectParentInputs(
+			async (req) => ({ messages: req.messages }),
+			manager,
+			() => 1,
+		);
+		const plan1 = await planFn({ messages: manager.buildSessionContext().messages, attempt: 0, sentPrefixCount: 0 });
+		appendSnapshot("req-1", [ownerEntryId]);
+		expect(manager.recordParentNoteRequest("req-1", plan1.messages, convertToLlm(plan1.messages))).toEqual([
+			"notice-1",
+		]);
+
+		const answer1Id = manager.appendMessage(assistantMsg("toolUse", 2));
+		manager.appendProviderRequestTerminal("req-1", "completed", answer1Id);
+
+		// Harness notice was consumed on the completed toolUse turn: no pending note remains for req-2.
+		expect(manager.getPendingParentInputs("next-owner-turn")).toHaveLength(0);
+		const plan2 = await planFn({ messages: manager.buildSessionContext().messages, attempt: 0, sentPrefixCount: 0 });
+		appendSnapshot("req-2", [ownerEntryId, answer1Id]);
+		expect(manager.recordParentNoteRequest("req-2", plan2.messages, convertToLlm(plan2.messages))).toEqual([]);
+
+		const noteRequests = manager
+			.getBranch()
+			.filter((entry) => entry.type === "custom" && entry.customType === PARENT_NOTE_REQUEST_CUSTOM_TYPE);
+		expect(noteRequests).toHaveLength(1);
+
+		const consumedEntries = manager
+			.getBranch()
+			.filter((entry) => entry.type === "custom" && entry.customType === PARENT_INPUT_CONSUMED_CUSTOM_TYPE);
+		expect(consumedEntries).toHaveLength(1);
+		expect(parentInputConsumptionOf(consumedEntries[0]!)?.requestId).toBe("req-1");
+		await expect(
+			resolveParentInputConsumption(consumedEntries[0]!, manager.getParentInputConsumptionSource()),
+		).resolves.toHaveLength(1);
+	});
+
+	it("keeps proactive-note pending across toolUse, dedupes parent_note_request across steps, and settles on stop", async () => {
+		const { manager, appendSnapshot, assistantMsg } = createFixture();
+		const anchorId = manager.appendCustomEntry("anchor", { ok: true });
+		manager.appendParentInput(
+			parentInputMessage(
+				{
+					deliveryId: "proactive-1",
+					payloadDigest: createHash("sha256").update("proactive-1").digest("hex"),
+					origin: { sessionId: manager.getSessionId(), leafId: anchorId },
+					mode: "next-owner-turn",
+				},
+				{ customType: "proactive-note", content: "Actionable proactive reminder.", display: true, details: {} },
+			),
+		);
+		const ownerMsg = { role: "user" as const, content: "Inspect work", timestamp: 1 };
+		const ownerInputId = "prompt:proactive-1" as OwnerInputId;
+		stampOwnerInput(ownerMsg, ownerInputId);
+		const ownerEntryId = manager.appendMessage(ownerMsg);
+		manager.authorizeParentNoteOwner(ownerInputId, 1);
+
+		const planFn = projectParentInputs(
+			async (req) => ({ messages: req.messages }),
+			manager,
+			() => 1,
+		);
+		const plan1 = await planFn({ messages: manager.buildSessionContext().messages, attempt: 0, sentPrefixCount: 0 });
+		appendSnapshot("req-p1", [ownerEntryId]);
+		expect(manager.recordParentNoteRequest("req-p1", plan1.messages, convertToLlm(plan1.messages))).toEqual([
+			"proactive-1",
+		]);
+
+		const answer1Id = manager.appendMessage(assistantMsg("toolUse", 2));
+		manager.appendProviderRequestTerminal("req-p1", "completed", answer1Id);
+		expect(manager.getPendingParentInputs("next-owner-turn")).toHaveLength(1);
+
+		const plan2 = await planFn({ messages: manager.buildSessionContext().messages, attempt: 0, sentPrefixCount: 0 });
+		expect(JSON.stringify(plan2.messages)).toContain("Actionable proactive reminder.");
+		appendSnapshot("req-p2", [ownerEntryId, answer1Id]);
+		expect(manager.recordParentNoteRequest("req-p2", plan2.messages, convertToLlm(plan2.messages))).toEqual([
+			"proactive-1",
+		]);
+
+		// Dedupe: still only 1 parent_note_request entry persisted for the turn.
+		const noteRequests = manager
+			.getBranch()
+			.filter((entry) => entry.type === "custom" && entry.customType === PARENT_NOTE_REQUEST_CUSTOM_TYPE);
+		expect(noteRequests).toHaveLength(1);
+
+		const answer2Id = manager.appendMessage(assistantMsg("stop", 3));
+		manager.appendProviderRequestTerminal("req-p2", "completed", answer2Id);
+		expect(manager.getPendingParentInputs("next-owner-turn")).toHaveLength(0);
+
+		const consumedEntries = manager
+			.getBranch()
+			.filter((entry) => entry.type === "custom" && entry.customType === PARENT_INPUT_CONSUMED_CUSTOM_TYPE);
+		expect(consumedEntries).toHaveLength(1);
+		expect(parentInputConsumptionOf(consumedEntries[0]!)?.requestId).toBe("req-p2");
+		await expect(
+			resolveParentInputConsumption(consumedEntries[0]!, manager.getParentInputConsumptionSource()),
+		).resolves.toHaveLength(1);
+	});
+
+	it("does not consume proactive-note on a custom_message turn after a toolUse turn aborts", async () => {
+		const { manager, appendSnapshot, assistantMsg } = createFixture();
+		const anchorId = manager.appendCustomEntry("anchor", { ok: true });
+		manager.appendParentInput(
+			parentInputMessage(
+				{
+					deliveryId: "proactive-abort-1",
+					payloadDigest: createHash("sha256").update("proactive-abort-1").digest("hex"),
+					origin: { sessionId: manager.getSessionId(), leafId: anchorId },
+					mode: "next-owner-turn",
+				},
+				{ customType: "proactive-note", content: "Survives aborted toolUse.", display: true, details: {} },
+			),
+		);
+		const ownerMsg1 = { role: "user" as const, content: "Start work", timestamp: 1 };
+		const ownerInputId1 = "prompt:proactive-abort-1" as OwnerInputId;
+		stampOwnerInput(ownerMsg1, ownerInputId1);
+		const ownerEntry1Id = manager.appendMessage(ownerMsg1);
+		manager.authorizeParentNoteOwner(ownerInputId1, 1);
+
+		const planFn = projectParentInputs(
+			async (req) => ({ messages: req.messages }),
+			manager,
+			() => 1,
+		);
+		const plan1 = await planFn({ messages: manager.buildSessionContext().messages, attempt: 0, sentPrefixCount: 0 });
+		appendSnapshot("req-a1", [ownerEntry1Id]);
+		expect(manager.recordParentNoteRequest("req-a1", plan1.messages, convertToLlm(plan1.messages))).toEqual([
+			"proactive-abort-1",
+		]);
+
+		const answer1Id = manager.appendMessage(assistantMsg("toolUse", 2));
+		manager.appendProviderRequestTerminal("req-a1", "completed", answer1Id);
+		expect(manager.getPendingParentInputs("next-owner-turn")).toHaveLength(1);
+
+		// Tool execution is cancelled/aborted before the followup request runs, then a non-owner custom_message turn runs.
+		manager.appendForegroundToolStart("req-a1", answer1Id, "tc-2", "self_compact");
+		const toolResultId = manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "tc-2",
+			toolName: "self_compact",
+			content: [{ type: "text", text: "Aborted" }],
+			isError: true,
+			timestamp: 3,
+		});
+		manager.appendForegroundToolTerminal("req-a1", answer1Id, "tc-2", "self_compact", "cancelled", {
+			resultMessageEntryId: toolResultId,
+		});
+		const customTurnId = manager.appendCustomMessageEntry("internal-work", "Internal status update", true);
+
+		const planInternal = await projectParentInputs(
+			async (req) => ({ messages: req.messages }),
+			manager,
+			() => 2,
+		)({ messages: manager.buildSessionContext().messages, attempt: 0, sentPrefixCount: 0 });
+		expect(JSON.stringify(planInternal.messages)).not.toContain("Survives aborted toolUse.");
+		appendSnapshot("req-internal", [ownerEntry1Id, answer1Id, toolResultId, customTurnId]);
+		expect(
+			manager.recordParentNoteRequest("req-internal", planInternal.messages, convertToLlm(planInternal.messages)),
+		).toEqual([]);
+		const internalAnswerId = manager.appendMessage(assistantMsg("stop", 4));
+		manager.appendProviderRequestTerminal("req-internal", "completed", internalAnswerId);
+
+		// The proactive note must remain pending and unconsumed across the internal custom_message turn.
+		expect(manager.getPendingParentInputs("next-owner-turn")).toHaveLength(1);
+		expect(
+			manager
+				.getBranch()
+				.filter((entry) => entry.type === "custom" && entry.customType === PARENT_INPUT_CONSUMED_CUSTOM_TYPE),
+		).toHaveLength(0);
+
+		// A real subsequent owner turn still picks up and consumes the pending proactive note.
+		const ownerMsg2 = { role: "user" as const, content: "Resume work", timestamp: 5 };
+		const ownerInputId2 = "prompt:proactive-abort-2" as OwnerInputId;
+		stampOwnerInput(ownerMsg2, ownerInputId2);
+		const ownerEntry2Id = manager.appendMessage(ownerMsg2);
+		manager.authorizeParentNoteOwner(ownerInputId2, 3);
+		const plan2 = await projectParentInputs(
+			async (req) => ({ messages: req.messages }),
+			manager,
+			() => 3,
+		)({ messages: manager.buildSessionContext().messages, attempt: 0, sentPrefixCount: 0 });
+		expect(JSON.stringify(plan2.messages)).toContain("Survives aborted toolUse.");
+		appendSnapshot("req-a2", [ownerEntry1Id, answer1Id, toolResultId, customTurnId, internalAnswerId, ownerEntry2Id]);
+		expect(manager.recordParentNoteRequest("req-a2", plan2.messages, convertToLlm(plan2.messages))).toEqual([
+			"proactive-abort-1",
+		]);
+		const answer2Id = manager.appendMessage(assistantMsg("stop", 6));
+		manager.appendProviderRequestTerminal("req-a2", "completed", answer2Id);
+		expect(manager.getPendingParentInputs("next-owner-turn")).toHaveLength(0);
+		const consumedEntries = manager
+			.getBranch()
+			.filter((entry) => entry.type === "custom" && entry.customType === PARENT_INPUT_CONSUMED_CUSTOM_TYPE);
+		expect(consumedEntries).toHaveLength(1);
+		expect(parentInputConsumptionOf(consumedEntries[0]!)?.requestId).toBe("req-a2");
+		await expect(
+			resolveParentInputConsumption(consumedEntries[0]!, manager.getParentInputConsumptionSource()),
+		).resolves.toHaveLength(1);
+	});
+});

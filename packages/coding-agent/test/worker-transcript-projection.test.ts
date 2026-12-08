@@ -1,0 +1,184 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type AssistantMessage, createEmptyUsage, getModel, type ToolResultMessage } from "@caupulican/pi-ai";
+import { expect, it } from "vitest";
+import { WorkerConversationStore } from "../src/core/delegation/worker-conversation-store.ts";
+import { projectWorkerTranscriptForInspection } from "../src/core/delegation/worker-transcript-projection.ts";
+import { ownerOrchestrationHome, ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
+
+it("compacts inspection transcript projections without altering raw transcript replay", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-worker-inspection-compact-"));
+	try {
+		const agentDir = join(dir, "agent");
+		const parent = SessionManager.create(dir, ownerSessionStorageRoots(agentDir));
+		const store = new WorkerConversationStore();
+		const conversation = store.ensure({
+			agentDir,
+			orchestrationHome: ownerOrchestrationHome(agentDir),
+			parentSessionId: parent.getSessionId(),
+			logicalAgentId: "compact-inspection-worker",
+			cwd: dir,
+			resourceProfileNames: [],
+			contextPointers: [],
+		});
+		const model = getModel("openai", "gpt-4o");
+		if (!model) throw new Error("Expected the worker fixture model.");
+		const bigThinking = "T".repeat(4_000);
+		const bigArg = "A".repeat(4_000);
+		const bigOutput = "R".repeat(8_000);
+		for (let turn = 0; turn < 32; turn += 1) {
+			const assistant: AssistantMessage = {
+				role: "assistant",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				timestamp: turn * 2 + 1,
+				usage: createEmptyUsage(),
+				stopReason: "toolUse",
+				content: [
+					{ type: "thinking", thinking: bigThinking, thinkingSignature: "sig" },
+					{
+						type: "toolCall",
+						id: `call-${turn}`,
+						name: "write",
+						arguments: { path: `file-${turn}.ts`, content: bigArg },
+						thoughtSignature: "tsig",
+					},
+				],
+			};
+			const result: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: `call-${turn}`,
+				toolName: "write",
+				content: [{ type: "text", text: bigOutput }],
+				details: { diff: "D".repeat(4_000) },
+				usage: createEmptyUsage(),
+				isError: false,
+				timestamp: turn * 2 + 2,
+			};
+			conversation.appendMessage(assistant);
+			conversation.appendMessage(result);
+		}
+		const page = conversation.getRawTranscriptPage({
+			projection: "inspection",
+			maxMessages: 64,
+			maxBytes: 48 * 1024,
+		});
+		expect(page.messages).toHaveLength(64);
+		expect(page.omittedMessages).toBe(0);
+		expect(page.nextCursor).toBeUndefined();
+		const inspectedAssistant = projectWorkerTranscriptForInspection(conversation.getRawTranscript()[0]!);
+		expect("usage" in inspectedAssistant).toBe(false);
+		expect(JSON.stringify(inspectedAssistant)).toContain("[truncated ");
+		const raw = conversation.getRawTranscript();
+		expect(raw).toHaveLength(64);
+		expect((raw[0] as AssistantMessage).usage).toBeDefined();
+		expect((raw[1] as ToolResultMessage).content[0]).toEqual({ type: "text", text: bigOutput });
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("projects oversized >128 KiB messages, multi-toolCall messages, __proto__, non-plain objects, and marker budgets cleanly", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-worker-inspection-budget-"));
+	try {
+		const agentDir = join(dir, "agent");
+		const parent = SessionManager.create(dir, ownerSessionStorageRoots(agentDir));
+		const store = new WorkerConversationStore();
+		const conversation = store.ensure({
+			agentDir,
+			orchestrationHome: ownerOrchestrationHome(agentDir),
+			parentSessionId: parent.getSessionId(),
+			logicalAgentId: "budget-inspection-worker",
+			cwd: dir,
+			resourceProfileNames: [],
+			contextPointers: [],
+		});
+		const model = getModel("openai", "gpt-4o");
+		if (!model) throw new Error("Expected the worker fixture model.");
+
+		const buildLargeArgs = (prefix: string) => {
+			const args: Record<string, unknown> = {};
+			for (let index = 0; index < 45; index += 1) {
+				args[`${prefix}_${index}`] = "X".repeat(380);
+			}
+			return args;
+		};
+		const multiToolAssistant: AssistantMessage = {
+			role: "assistant",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			timestamp: 1,
+			usage: createEmptyUsage(),
+			stopReason: "toolUse",
+			content: [
+				{ type: "toolCall", id: "call-1", name: "bash", arguments: buildLargeArgs("a") },
+				{ type: "toolCall", id: "call-2", name: "bash", arguments: buildLargeArgs("b") },
+				{ type: "toolCall", id: "call-3", name: "bash", arguments: buildLargeArgs("c") },
+			],
+		};
+		const hugeToolResult: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "bash",
+			content: Array.from({ length: 2_500 }, (_, idx) => ({
+				type: "text" as const,
+				text: `line-${idx}-${"Z".repeat(80)}`,
+			})),
+			isError: false,
+			timestamp: 2,
+		};
+		conversation.appendMessage(multiToolAssistant);
+		conversation.appendMessage(hugeToolResult);
+
+		const page = conversation.getRawTranscriptPage({
+			projection: "inspection",
+			maxMessages: 16,
+			maxBytes: 48 * 1024,
+		});
+		expect(page.omittedMessages).toBe(0);
+		expect(page.messages).toHaveLength(2);
+		for (const msg of page.messages) {
+			expect(Buffer.byteLength(JSON.stringify(msg), "utf8")).toBeLessThanOrEqual(48 * 1024 - 2);
+		}
+
+		const protoArgs = JSON.parse('{"__proto__":{"polluted":true},"when":null,"nested":{}}') as Record<
+			string,
+			unknown
+		>;
+		protoArgs.when = new Date("2026-12-08T00:00:00.000Z");
+		protoArgs.map = new Map([["a", 1]]);
+		const projectedSpecial = projectWorkerTranscriptForInspection({
+			role: "assistant",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			timestamp: 3,
+			usage: createEmptyUsage(),
+			stopReason: "toolUse",
+			content: [{ type: "toolCall", id: "call-proto", name: "write", arguments: protoArgs }],
+		}) as AssistantMessage;
+		const toolCall = projectedSpecial.content[0];
+		expect(toolCall?.type).toBe("toolCall");
+		if (toolCall?.type === "toolCall") {
+			expect(Object.getPrototypeOf(toolCall.arguments)).toBe(Object.prototype);
+			expect(Object.hasOwn(toolCall.arguments, "__proto__")).toBe(true);
+			expect(toolCall.arguments.when).toBe("2026-12-08T00:00:00.000Z");
+		}
+
+		const projectedUser = projectWorkerTranscriptForInspection({
+			role: "user",
+			content: "U".repeat(10_000),
+			timestamp: 4,
+		});
+		expect(typeof projectedUser.content === "string").toBe(true);
+		if (typeof projectedUser.content === "string") {
+			expect(Buffer.byteLength(projectedUser.content, "utf8")).toBeLessThanOrEqual(4096);
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

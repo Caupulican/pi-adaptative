@@ -8,8 +8,12 @@ const READ_ONLY_GIT_SUBCOMMANDS = new Set([
 	"blame",
 	"cat-file",
 	"check-ignore",
+	"cherry",
+	"count-objects",
 	"describe",
 	"diff",
+	"diff-files",
+	"diff-index",
 	"diff-tree",
 	"for-each-ref",
 	"grep",
@@ -25,6 +29,7 @@ const READ_ONLY_GIT_SUBCOMMANDS = new Set([
 	"show-ref",
 	"status",
 	"version",
+	"whatchanged",
 ]);
 /** `git branch` and `git tag` list refs, but a positional name or a ref-changing flag creates, moves or deletes one. */
 const GIT_REF_LISTING_SUBCOMMANDS = new Set(["branch", "tag"]);
@@ -69,6 +74,27 @@ export function gitSubcommandViolation(subcommand: string, rest: readonly string
 	if (GIT_REF_LISTING_SUBCOMMANDS.has(subcommand)) return gitRefListingViolation(subcommand, rest);
 	const action = rest.find((arg) => !arg.startsWith("-"));
 	switch (subcommand) {
+		case "ls-remote": {
+			let endOfOptions = false;
+			for (const arg of rest) {
+				if (!endOfOptions && arg === "--") {
+					endOfOptions = true;
+					continue;
+				}
+				if (
+					!endOfOptions &&
+					/^--(?:u(?:p(?:l(?:o(?:a(?:d(?:-p(?:a(?:c(?:k)?)?)?)?)?)?)?)?)?|exe(?:c)?|receive-p(?:a(?:c(?:k)?)?)?)(?:=|$)/u.test(
+						arg,
+					)
+				) {
+					return `git ls-remote ${arg} runs another program`;
+				}
+				if ((endOfOptions || !arg.startsWith("-")) && /^[A-Za-z0-9._-]+::/u.test(arg) && !/^https?::/iu.test(arg)) {
+					return "git ls-remote remote helper runs another program";
+				}
+			}
+			return undefined;
+		}
 		case "reflog":
 			return action === "expire" || action === "delete" || action === "write"
 				? `git reflog ${action} changes the reflog`

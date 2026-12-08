@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
 import { AgentToolPolicyDeniedError } from "../../kernel/types.ts";
 import { classifyOutwardEdgeOperations, type EdgeClass } from "../autonomy/edge-policy.ts";
+import { isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
 import { isNoulProbability } from "../decision/noul.ts";
 import { choiceProbability } from "../decision/thresholds.ts";
 import { PEER_REVIEW_EVIDENCE_SOURCE, peerReportId } from "../expert-routing/peer-review-contract.ts";
@@ -53,8 +56,81 @@ const VERIFICATION_HARD_EDGES: ReadonlySet<EdgeClass> = new Set([
 	"forge.write",
 	"destructive.fs",
 	"settings.authority",
-	"operation.irreversible",
 ]);
+
+function safeRealpath(targetPath: string): string {
+	try {
+		return safeRealpathSync(targetPath);
+	} catch {
+		return targetPath;
+	}
+}
+
+function scopeMatchesPath(targetPath: string, scope: string): boolean {
+	return isPathWithinScope(targetPath, scope) || isPathWithinScope(safeRealpath(targetPath), safeRealpath(scope));
+}
+
+function resolveTargetPath(relBase: string, rawPath: string): string {
+	if (rawPath === "~") return homedir();
+	if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) return resolve(homedir(), rawPath.slice(2));
+	return resolve(relBase, rawPath);
+}
+
+function extractOperationPaths(tool: string, args: unknown, cwd: string): { paths: string[]; explicitCwd?: string } {
+	if (!args || typeof args !== "object") return { paths: [] };
+	const record = args as Record<string, unknown>;
+	const base = cwd || process.cwd();
+	const explicitCwd =
+		typeof record.cwd === "string" && record.cwd.trim() ? resolveTargetPath(base, record.cwd.trim()) : undefined;
+	const anchor = explicitCwd ?? base;
+	const paths: string[] = [];
+	const pushPath = (raw: unknown, relBase = anchor) => {
+		if (typeof raw !== "string") return;
+		const trimmed = raw.trim().replace(/^@/, "");
+		if (trimmed) paths.push(resolveTargetPath(relBase, trimmed));
+	};
+	if (explicitCwd) paths.push(explicitCwd);
+	pushPath(record.path);
+	pushPath(record.file_path);
+	pushPath(record.scriptPath);
+	if (Array.isArray(record.paths)) {
+		for (const entry of record.paths) pushPath(entry);
+	}
+	if (tool === "peer" && record.review && typeof record.review === "object") {
+		const review = record.review as Record<string, unknown>;
+		pushPath(review.cwd, base);
+		pushPath(review.scope, base);
+		if (Array.isArray(review.newlyModifiedFiles)) {
+			for (const file of review.newlyModifiedFiles) pushPath(file, base);
+		}
+	}
+	if ((tool === "bash" || tool === "shell" || tool === "powershell") && typeof record.command === "string") {
+		const executions = shellExecutions(record.command, tool === "powershell" ? "powershell" : "posix");
+		for (const writeTarget of executions.writes) pushPath(writeTarget, base);
+		for (const argv of executions.invocations) {
+			const cmd = (argv[0] ?? "").toLowerCase().replace(/^.*[/\\]/, "");
+			if ((cmd === "cd" || cmd === "pushd" || cmd === "chdir" || cmd === "set-location" || cmd === "sl") && argv[1])
+				pushPath(argv[1], base);
+			if (cmd === "git") {
+				for (let index = 1; index < argv.length; index++) {
+					if (argv[index] === "-C" && argv[index + 1]) pushPath(argv[++index], base);
+					else if (argv[index]!.startsWith("-C") && argv[index]!.length > 2) pushPath(argv[index]!.slice(2), base);
+				}
+			}
+			for (const token of argv.slice(1)) {
+				if (/^(?:\.\.[\\/]|\/|~\/|[A-Za-z]:[\\/])/u.test(token)) pushPath(token, base);
+			}
+		}
+	}
+	return { paths: [...new Set(paths)], explicitCwd };
+}
+
+function matchObligationsByPaths(
+	paths: readonly string[],
+	active: readonly SemanticVerificationObligationView[],
+): SemanticVerificationObligationView[] {
+	return paths.length === 0 ? [] : active.filter((item) => paths.some((path) => scopeMatchesPath(path, item.scope)));
+}
 
 /** Provisional work needs structural proof of local effects, independent of the model's answer. */
 export function isBoundedLocalShellRecovery(tool: string, args: unknown, admitVerificationChecks = false): boolean {
@@ -125,9 +201,7 @@ const NON_PROGRESSING_TOOLS: ReadonlySet<string> = new Set([
 function isVerificationRecoveryOperation(input: { tool: string; args: unknown; readOnly?: boolean }): boolean {
 	if (NON_PROGRESSING_TOOLS.has(input.tool)) return true;
 	if (input.tool === "bash" || input.tool === "shell" || input.tool === "powershell")
-		return (
-			isBoundedLocalShellRecovery(input.tool, input.args) && isProvablyObservationalToolCall(input.tool, input.args)
-		);
+		return isBoundedLocalShellRecovery(input.tool, input.args);
 	if ((GOAL_LIFECYCLE_TOOL_NAMES as readonly string[]).includes(input.tool)) {
 		if (input.tool === GOAL_LIFECYCLE_TOOL_NAMES[2] && input.args && typeof input.args === "object") {
 			const status = "status" in input.args ? input.args.status : undefined;
@@ -143,7 +217,9 @@ function isVerificationRecoveryOperation(input: { tool: string; args: unknown; r
 			action === "status" ||
 			action === "dispose_attempt" ||
 			action === "acknowledge" ||
-			action === "options"
+			action === "options" ||
+			action === "recover_result" ||
+			action === "review"
 		);
 	}
 	if (input.tool === "task_directory" && input.args && typeof input.args === "object") {
@@ -156,11 +232,13 @@ function isVerificationRecoveryOperation(input: { tool: string; args: unknown; r
 	}
 	if (input.tool === "goal" && input.args && typeof input.args === "object") {
 		const action = "action" in input.args ? input.args.action : undefined;
-		// These actions collect/reopen proof or enter the goal's own requirement proof gate. Other
-		// goal mutations remain classified like ordinary affected progress.
+		// These actions start, inspect, collect/reopen proof, or enter the goal's own requirement proof gate.
+		// Other goal mutations remain classified like ordinary affected progress.
 		if (
 			[
+				"start",
 				"get",
+				"status",
 				"add_evidence",
 				"satisfy_requirement",
 				"reopen_requirement",
@@ -174,7 +252,7 @@ function isVerificationRecoveryOperation(input: { tool: string; args: unknown; r
 	// Local candidate edits and bounded worker delegations are how open findings are repaired and rechecked;
 	// outward git publication remains gated by toolCallPushesGitAtCwd + assertResolved().
 	if (
-		(input.tool === "edit" || input.tool === "write" || input.tool === "delegate" || input.tool === "python") &&
+		(input.tool === "edit" || input.tool === "write" || input.tool === "delegate") &&
 		!toolCallPushesGitAtCwd(input.tool, input.args)
 	) {
 		return true;
@@ -354,8 +432,8 @@ export class VerificationCoordinator {
 		string,
 		{
 			receiverId: string;
-			candidateBefore: string;
-			cwd?: string;
+			candidatesBefore: readonly { scope: string; id: string }[];
+			preferredScope?: string;
 			fence: () => boolean;
 			link?: VerificationObservationLink;
 		}
@@ -406,8 +484,12 @@ export class VerificationCoordinator {
 		}
 	}
 
-	requireReport(reportId: string, groups: readonly { source: string; reasons: readonly string[] }[]): void {
-		const candidate = this.host.getCandidate();
+	requireReport(
+		reportId: string,
+		groups: readonly { source: string; reasons: readonly string[] }[],
+		operationCwd?: string,
+	): void {
+		const candidate = this.host.getCandidate(operationCwd);
 		const receiverId = this.host.getReceiverId();
 		this.tracker.openReport(
 			reportId,
@@ -487,9 +569,12 @@ export class VerificationCoordinator {
 	acknowledgePeerFindings(key: string, note: string): readonly SemanticVerificationObligationView[] {
 		const reportId = peerReportId(key);
 		const receiverId = this.host.getReceiverId();
+		const targetScope = this.tracker
+			.active()
+			.find((item) => item.receiverId === receiverId && item.reportId === reportId)?.scope;
 		return this.tracker.close({
 			kind: "superseded",
-			candidateId: this.host.getCandidate().id,
+			candidateId: this.host.getCandidate(targetScope).id,
 			reference: `root-peer-ack-${randomUUID()}`,
 			note: note
 				.replace(/\p{Cc}+/gu, " ")
@@ -568,13 +653,29 @@ export class VerificationCoordinator {
 			if (active.every((item) => item.source === COMPLETION_FINDING_SOURCE)) return;
 			assertOperationResolved();
 		}
+		const { paths, explicitCwd } = extractOperationPaths(input.tool, input.args, input.cwd);
+		const candidateCwd = explicitCwd ?? input.cwd;
+		const fence = this.host.captureFence();
+		const probedCandidate = await this.host.captureCandidate(candidateCwd);
+		const pathMatches = matchObligationsByPaths(paths, active);
+		const scopeMatches = active.filter(
+			(item) => item.scope === probedCandidate.scope || scopeMatchesPath(probedCandidate.scope, item.scope),
+		);
+		const relevantObligations =
+			pathMatches.length > 0
+				? [...new Set([...pathMatches, ...scopeMatches])]
+				: paths.length > 0 && scopeMatches.length === 0
+					? []
+					: scopeMatches;
+		if (relevantObligations.length === 0) return;
 		const edges = classifyOutwardEdgeOperations({
 			toolName: input.tool,
 			args: input.args,
-			cwd: input.cwd,
-			scopeCwd: input.cwd,
+			cwd: candidateCwd,
+			scopeCwd: candidateCwd,
 		});
-		if (edges.some(({ class: edge }) => VERIFICATION_HARD_EDGES.has(edge))) assertOperationResolved();
+		if (edges.some(({ class: edge }) => VERIFICATION_HARD_EDGES.has(edge)))
+			assertOperationResolved(relevantObligations[0]);
 		const pushesGit = toolCallPushesGitAtCwd(input.tool, input.args);
 		// These calls gather evidence or enter the canonical completion/obligation gate themselves.
 		if (!pushesGit && isVerificationRecoveryOperation(input)) return;
@@ -587,11 +688,14 @@ export class VerificationCoordinator {
 			)
 				return;
 		}
-		const fence = this.host.captureFence();
-		const candidate = await this.host.captureCandidate(input.cwd);
-		const finding = active.find((item) => item.scope === candidate.scope);
+		const targetScope = pathMatches[0]?.scope ?? candidateCwd;
+		const candidate = targetScope === candidateCwd ? probedCandidate : await this.host.captureCandidate(targetScope);
+		const finding = relevantObligations.find((item) => item.scope === candidate.scope) ?? relevantObligations[0];
 		if (pushesGit && finding) assertOperationResolved(finding);
-		const localScope = input.nativeTool === true && edges.length === 0 && finding !== undefined;
+		const localScope =
+			input.nativeTool === true &&
+			!edges.some(({ class: edge }) => edge !== "operation.irreversible") &&
+			finding !== undefined;
 		const boundedRead = localScope && isBoundedLocalShellRecovery(input.tool, input.args);
 		const local = {
 			scopeEligible: localScope && (boundedRead || isBoundedLocalShellRecovery(input.tool, input.args, true)),
@@ -606,7 +710,7 @@ export class VerificationCoordinator {
 		signal?.throwIfAborted();
 		let verdict: Awaited<ReturnType<VerificationJudge>>;
 		try {
-			verdict = await this.judge({ obligations: active, operation }, OPERATION_QUESTIONS, signal);
+			verdict = await this.judge({ obligations: relevantObligations, operation }, OPERATION_QUESTIONS, signal);
 		} catch (error) {
 			signal?.throwIfAborted();
 			throw new AgentToolPolicyDeniedError(
@@ -616,7 +720,7 @@ export class VerificationCoordinator {
 			);
 		}
 		signal?.throwIfAborted();
-		const currentCandidate = await this.host.captureCandidate(input.cwd);
+		const currentCandidate = await this.host.captureCandidate(targetScope);
 		signal?.throwIfAborted();
 		if (!fence())
 			throw new AgentToolPolicyDeniedError(
@@ -671,20 +775,46 @@ export class VerificationCoordinator {
 		tool?: string,
 		cwd?: string,
 		link?: VerificationObservationLink,
+		args?: unknown,
 	): Promise<string | undefined> {
 		// Reviews and routing do not create fresh receiving-lane check evidence or a reroll budget.
 		if (tool && ["peer", SYSTEM_ONE_TOOL_NAME, "delegate", "tool_task", "goal"].includes(tool)) return;
-		if (!this.tracker.active().length || this.starts.size >= 64) return;
+		const active = this.tracker.active();
+		if (!active.length || this.starts.size >= 64) return;
 		const fence = this.host.captureFence();
-		const candidate = await this.host.captureCandidate(cwd);
+		const { paths, explicitCwd } = extractOperationPaths(tool ?? "", args, cwd ?? "");
+		const pathMatches = matchObligationsByPaths(paths, active);
+		const activeScopes = [...new Set(active.map((item) => item.scope))];
+		let trackedScopes: string[];
+		if (pathMatches.length > 0) {
+			trackedScopes = [...new Set(pathMatches.map((item) => item.scope))];
+		} else if (paths.length > 0) {
+			const probed = await this.host.captureCandidate(explicitCwd ?? cwd);
+			const matchedScopes = activeScopes.filter(
+				(scope) => scope === probed.scope || scopeMatchesPath(probed.scope, scope),
+			);
+			if (matchedScopes.length === 0) return;
+			trackedScopes = matchedScopes;
+		} else if (activeScopes.length === 1) {
+			trackedScopes = activeScopes;
+		} else {
+			trackedScopes = [...new Set([...(cwd ? [cwd] : []), ...activeScopes])];
+		}
+		const candidatesBefore = await Promise.all(
+			trackedScopes.map(async (scope) => {
+				const candidate = await this.host.captureCandidate(scope);
+				return { scope, id: candidate.id };
+			}),
+		);
+		const linkedMatch = link ? candidatesBefore.find((entry) => entry.id === link.candidateId) : undefined;
 		// Provider tool-call IDs can collide between lanes or turns. Only the host identifies receipts.
 		const callId = randomUUID();
 		this.starts.set(callId, {
 			receiverId: receiverId ?? this.host.getReceiverId(),
-			candidateBefore: candidate.id,
-			...(cwd !== undefined ? { cwd } : {}),
+			candidatesBefore,
+			preferredScope: linkedMatch?.scope ?? candidatesBefore[0]?.scope,
 			fence,
-			...(link?.fence() && link.candidateId === candidate.id ? { link } : {}),
+			...(link?.fence() && linkedMatch ? { link } : {}),
 		});
 		return callId;
 	}
@@ -700,14 +830,25 @@ export class VerificationCoordinator {
 		const start = this.starts.get(input.callId);
 		this.starts.delete(input.callId);
 		if (!start?.fence()) return;
-		const candidate = await this.host.captureCandidate(start.cwd);
+		const snapshots = await Promise.all(
+			start.candidatesBefore.map(async (entry) => ({
+				scope: entry.scope,
+				before: entry.id,
+				after: (await this.host.captureCandidate(entry.scope)).id,
+			})),
+		);
 		if (!start.fence()) return;
+		const chosen =
+			snapshots.find((entry) => entry.before !== entry.after) ??
+			snapshots.find((entry) => entry.scope === start.preferredScope) ??
+			snapshots[0];
+		if (!chosen) return;
 		const receiptId = this.tracker.recordReceipt({
 			...input,
 			callId: input.callId,
 			receiverId: start.receiverId,
-			candidateBefore: start.candidateBefore,
-			candidateAfter: candidate.id,
+			candidateBefore: chosen.before,
+			candidateAfter: chosen.after,
 		});
 		if (start.link?.fence()) start.link.port.attachReceipt(start.link.observationId, receiptId);
 	}
@@ -733,7 +874,8 @@ export class VerificationCoordinator {
 		receiverId?: string,
 		signal?: AbortSignal,
 	) {
-		const candidate = await this.host.captureCandidate();
+		const targetScope = this.tracker.peek(request.id)?.scope;
+		const candidate = await this.host.captureCandidate(targetScope);
 		const input: VerificationResolutionRequest = {
 			...structuredClone(request),
 			receiverId: receiverId ?? this.host.getReceiverId(),
@@ -757,7 +899,7 @@ export class VerificationCoordinator {
 				signal,
 			);
 			signal?.throwIfAborted();
-			const current = await this.host.captureCandidate();
+			const current = await this.host.captureCandidate(targetScope);
 			signal?.throwIfAborted();
 			if (!fence() || current.id !== candidate.id)
 				return {
@@ -850,10 +992,10 @@ export class VerificationCoordinator {
 								}
 							: { reproduction: "exactly one current-candidate reproduction" },
 						nextAction: evidenceGap
-							? "Read the missing source or record a justified narrower claim retaining the limitation. Submit its fresh current-candidate receipt as reproduction evidence."
+							? "With System One on, use peer resolve {id, disposition: 'rejected', evidence: [{receiptId, role: 'reproduction'}]} after collecting fresh same-lane source/check evidence or a narrower claim retaining the limitation. Use peer acknowledge {reviewKey, evidence} only for a root-decision-only report closure when System One is off or receipt-chain validation does not apply."
 							: repaired
-								? "Collect new receiving-lane reproduction, causal repair and successful recheck evidence on the current candidate. Retry resolution; the same proof cannot be judged again."
-								: "Collect new receiving-lane evidence directly refuting this finding on the current candidate. Retry resolution; the same proof cannot be judged again.",
+								? "With System One on, collect fresh same-lane reproduction, causal repair, and passing recheck receipts on the current candidate, then retry peer resolve {id, disposition: 'repaired', evidence}; previously judged proof cannot be reused. Use peer acknowledge {reviewKey, evidence} only for root-decision-only closure without System One validation."
+								: "With System One on, collect fresh same-lane evidence directly refuting this finding on the current candidate, then retry peer resolve {id, disposition: 'rejected', evidence}; previously judged proof cannot be reused. Use peer acknowledge {reviewKey, evidence} only for root-decision-only closure without System One validation.",
 					},
 				};
 			}

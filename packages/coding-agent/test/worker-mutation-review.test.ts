@@ -724,4 +724,22 @@ describe("worker mutation review", () => {
 			rmSync(agentDir, { recursive: true, force: true });
 		}
 	});
+
+	it("does not mark read-only git ls-remote inspection as an uncertain mutation", () => {
+		const conversation = workerConversation(sessionManager());
+		const tracker = new WorkerMutationEvidence({
+			attemptId: "git-ls-remote",
+			cwd: process.cwd(),
+			shellReadOnly: false,
+			store: conversation,
+			onPersistenceFailure: (message) => {
+				throw new Error(message);
+			},
+		});
+		tracker.start("call-ls-remote", "bash", { command: "git ls-remote --exit-code origin refs/heads/main" });
+		tracker.end("call-ls-remote", { content: [], isError: false });
+		tracker.seal();
+		expect(tracker.finding()).toBeUndefined();
+		expect(conversation.getMutationProgress("git-ls-remote").uncertain).toBe(false);
+	});
 });

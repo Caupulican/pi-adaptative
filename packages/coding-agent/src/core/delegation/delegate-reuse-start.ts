@@ -11,10 +11,16 @@ export function reuseRefusal(
 	action: string,
 	skipReason: string | undefined,
 	writePathsGiven: boolean,
+	readPathsGiven = false,
 ) {
-	const widened = writePathsGiven
-		? " A reused worker keeps the write scope it was created with and cannot be widened: start a new worker with `writePaths`."
-		: "";
+	const widened =
+		writePathsGiven && readPathsGiven
+			? " A reused worker keeps the write and read scopes it was created with and cannot be widened: start a new worker with `writePaths` and `readPaths`."
+			: writePathsGiven
+				? " A reused worker keeps the write scope it was created with and cannot be widened: start a new worker with `writePaths`."
+				: readPathsGiven
+					? " A reused worker keeps the read scope it was created with and cannot be widened: start a new worker with `readPaths`."
+					: "";
 	return {
 		message: `delegate start could not apply those options to worker ${agentId}: ${skipReason ?? "not_started"}. They describe different work; start without agentId to run it as its own worker.${widened}`,
 		details: {

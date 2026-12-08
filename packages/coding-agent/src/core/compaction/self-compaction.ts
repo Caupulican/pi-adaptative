@@ -106,8 +106,7 @@ export function resolveSelfCompactionSettings(raw: {
 	if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
 		error = "compaction.selfMonitor.enabled must be true or false";
 	} else if (![notice, warning, forced].every(fraction)) {
-		error =
-			"compaction.selfMonitor notice and warning must be fractions in (0, 1] of the first compaction trigger, and forced a fraction in (0, 1] of the hard trigger";
+		error = "compaction.selfMonitor notice, warning and forced must be fractions in (0, 1] of the hard trigger";
 	} else if ((notice as number) > (warning as number)) {
 		error = "compaction.selfMonitor must satisfy notice <= warning";
 	} else {
@@ -142,9 +141,9 @@ export function resolveSelfCompactionThresholds(
 ): SelfCompactionThresholds | undefined {
 	if (!settings.enabled || !(contextWindow > 0) || hardTokens === undefined || !(hardTokens > 0)) return undefined;
 	const early = earlyTokens !== undefined && earlyTokens > 0 && earlyTokens < hardTokens ? earlyTokens : undefined;
-	const firstTrigger = early ?? hardTokens;
-	const noticeTokens = Math.floor(firstTrigger * settings.notice);
-	const warningTokens = Math.floor(firstTrigger * settings.warning);
+	// Anchor notice and warning to hardTokens so an early trigger fraction never double-discounts them.
+	const noticeTokens = Math.floor(hardTokens * settings.notice);
+	const warningTokens = Math.max(noticeTokens, Math.floor(hardTokens * settings.warning));
 	return {
 		contextWindow,
 		hardTokens,
@@ -543,6 +542,27 @@ function staticKeyName(raw: string | Expression, computed: boolean): string | un
 	return typeof raw !== "string" && raw.type === "Literal" && typeof raw.value === "string" ? raw.value : undefined;
 }
 
+function extractCodeModeCallExpression(stmt: Program["body"][number]): Expression | undefined {
+	let expr: Expression;
+	if (stmt.type === "ExpressionStatement") expr = stmt.expression;
+	else if (stmt.type === "ReturnStatement" && stmt.argument !== null) expr = stmt.argument;
+	else return undefined;
+	return expr.type === "AwaitExpression" ? expr.argument : expr;
+}
+
+function extractStaticConstNoteBinding(
+	stmt: Program["body"][number],
+): { readonly name: string; readonly value: string } | undefined {
+	if (stmt.type !== "VariableDeclaration" || stmt.kind !== "const" || stmt.declarations.length !== 1) {
+		return undefined;
+	}
+	const decl = stmt.declarations[0]!;
+	if (decl.id.type !== "IdentifierPattern" || decl.init === null) return undefined;
+	if (decl.id.name === "tools" || decl.id.name === "String") return undefined;
+	const value = staticStringOf(decl.init);
+	return value === undefined ? undefined : { name: decl.id.name, value };
+}
+
 export function parseCodeModeSelfCompaction(toolName: string, args: unknown): ParsedCodeModeSelfCompaction {
 	if (toolName !== CODEMODE_EXECUTE_TOOL_NAME || !isPlainRecord(args) || typeof args.code !== "string") {
 		return { kind: "none" };
@@ -554,15 +574,12 @@ export function parseCodeModeSelfCompaction(toolName: string, args: unknown): Pa
 		return { kind: "none" };
 	}
 	const statements = program.body.filter((stmt) => stmt.type !== "EmptyStatement");
-	if (statements.length !== 1) return { kind: "none" };
-	const stmt = statements[0]!;
-	let expr: Expression;
-	if (stmt.type === "ExpressionStatement") expr = stmt.expression;
-	else if (stmt.type === "ReturnStatement" && stmt.argument !== null) expr = stmt.argument;
-	else return { kind: "none" };
-	if (expr.type === "AwaitExpression") expr = expr.argument;
+	if (statements.length < 1 || statements.length > 2) return { kind: "none" };
+	const boundNote = statements.length === 2 ? extractStaticConstNoteBinding(statements[0]!) : undefined;
+	if (statements.length === 2 && !boundNote) return { kind: "none" };
+	const expr = extractCodeModeCallExpression(statements[statements.length - 1]!);
 	if (
-		expr.type !== "CallExpression" ||
+		expr?.type !== "CallExpression" ||
 		expr.optional ||
 		expr.callee.type !== "MemberExpression" ||
 		expr.callee.optional ||
@@ -586,15 +603,19 @@ export function parseCodeModeSelfCompaction(toolName: string, args: unknown): Pa
 	} else {
 		return { kind: "none" };
 	}
-	if (payloadArg === undefined) return { kind: "status" };
+	if (payloadArg === undefined) return boundNote ? { kind: "none" } : { kind: "status" };
 	if (payloadArg.type !== "ObjectExpression") return { kind: "none" };
-	if (payloadArg.properties.length === 0) return { kind: "status" };
+	if (payloadArg.properties.length === 0) return boundNote ? { kind: "none" } : { kind: "status" };
 	if (payloadArg.properties.length !== 1) return { kind: "none" };
 	const prop = payloadArg.properties[0]!;
 	if (prop.type !== "ObjectProperty" || prop.method) return { kind: "none" };
 	const keyName = staticKeyName(prop.key, prop.computed);
 	if (keyName?.toLowerCase() !== "note_to_self") return { kind: "none" };
-	const note = staticStringOf(prop.value);
+	const note = boundNote
+		? prop.value.type === "Identifier" && prop.value.name === boundNote.name
+			? boundNote.value
+			: undefined
+		: staticStringOf(prop.value);
 	return note === undefined ? { kind: "none" } : { kind: "handoff", note };
 }
 

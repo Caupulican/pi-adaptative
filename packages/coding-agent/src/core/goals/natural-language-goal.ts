@@ -31,42 +31,96 @@ function ptBrObjective(openers: string): string {
 }
 
 const EXPLICIT_GOAL_PATTERNS = [
-	/^\s*set\s+(?:this\s+as\s+)?a\s+(?:persistent\s+)?goal\s*(?::|to\s+)\s*(.+)$/is,
-	/^\s*my\s+persistent\s+goal\s+is\s+to\s+(.+)$/is,
-	/^\s*(?:the|our)\s+(?:persistent\s+)?goal\s+is\s+to\s+(.+)$/is,
-	/^\s*treat\s+this\s+as\s+my\s+(?:persistent\s+)?goal\s*:\s*(.+)$/is,
-	/^\s*i\s+want\s+this\s+as\s+(?:my\s+)?(?:persistent\s+)?goal\s*:\s*(.+)$/is,
-	/^\s*keep\s+working\s+until\s+this\s+is\s+(?:complete|done)\s*:\s*(.+)$/is,
-	/^\s*instead of .+,\s*i want to (.+)$/is,
-	/^\s*i want to ((?:refactor|rewrite|rebuild|redesign)\b.+)$/is,
+	/(?:^\s*|[.!?\n]\s*)set\s+(?:this\s+as\s+)?a\s+(?:persistent\s+)?goal\s*(?::|to\s+)\s*(.+)$/is,
+	/(?:^\s*|[.!?\n]\s*)my\s+persistent\s+goal\s+is\s+to\s+(.+)$/is,
+	/(?:^\s*|[.!?\n]\s*)(?:the|our)\s+(?:persistent\s+)?goal\s+is\s+to\s+(.+)$/is,
+	/(?:^\s*|[.!?\n]\s*)treat\s+this\s+as\s+my\s+(?:persistent\s+)?goal\s*:\s*(.+)$/is,
+	/(?:^\s*|[.!?\n]\s*)i\s+want\s+this\s+as\s+(?:my\s+)?(?:persistent\s+)?goal\s*:\s*(.+)$/is,
+	/(?:^\s*|[.!?\n]\s*)keep\s+working\s+until\s+this\s+is\s+(?:complete|done)\s*:\s*(.+)$/is,
+	/(?:^\s*|[.!?\n]\s*)instead of [^.!?\n]+,\s*i want to (.+)$/is,
+	/(?:^\s*|[.!?\n]\s*)i want to ((?:refactor|rewrite|rebuild|redesign)\b.+)$/is,
 	// The same statements in pt-BR. Where English reads "is to <verb>", the pt-BR form reads "é <infinitive> <object>".
-	/^\s*(?:defina|definir|estabele[çc]a)\s+(?:isso\s+como\s+)?uma\s+meta(?:\s+persistente)?\s*:\s*(.+)$/is,
-	new RegExp(String.raw`^\s*meta\s*:\s*${ptBrObjective(PT_BR_OBJECT_OPENERS)}`, "is"),
-	new RegExp(String.raw`^\s*minha\s+meta\s+(?:persistente\s+)?é\s+${ptBrObjective(PT_BR_ALL_OBJECT_OPENERS)}`, "is"),
+	/(?:^\s*|[.!?\n]\s*)(?:defina|definir|estabele[çc]a)\s+(?:isso\s+como\s+)?uma\s+meta(?:\s+persistente)?\s*:\s*(.+)$/is,
+	new RegExp(String.raw`(?:^\s*|[.!?\n]\s*)meta\s*:\s*${ptBrObjective(PT_BR_OBJECT_OPENERS)}`, "is"),
 	new RegExp(
-		String.raw`^\s*(?:a|nossa)\s+meta\s+(?:persistente\s+)?é\s+${ptBrObjective(PT_BR_ALL_OBJECT_OPENERS)}`,
+		String.raw`(?:^\s*|[.!?\n]\s*)minha\s+meta\s+(?:persistente\s+)?é\s+${ptBrObjective(PT_BR_ALL_OBJECT_OPENERS)}`,
 		"is",
 	),
-	/^\s*trate\s+isso\s+como\s+(?:minha|uma)\s+meta(?:\s+persistente)?\s*:\s*(.+)$/is,
-	/^\s*(?:eu\s+)?quero\s+isso\s+como\s+(?:minha\s+|uma\s+)?meta(?:\s+persistente)?\s*:\s*(.+)$/is,
-	/^\s*continue\s+trabalhando\s+até\s+(?:isso|isto)\s+(?:estar|ficar)\s+(?:completo|conclu[íi]do|pronto)\s*:\s*(.+)$/is,
-	/^\s*em\s+vez\s+de\s+.+,\s*(?:eu\s+)?quero\s+(.+)$/is,
-	/^\s*(?:eu\s+)?quero\s+((?:refatorar|reescrever|reconstruir|redesenhar)\b.+)$/is,
+	new RegExp(
+		String.raw`(?:^\s*|[.!?\n]\s*)(?:a|nossa)\s+meta\s+(?:persistente\s+)?é\s+${ptBrObjective(PT_BR_ALL_OBJECT_OPENERS)}`,
+		"is",
+	),
+	/(?:^\s*|[.!?\n]\s*)trate\s+isso\s+como\s+(?:minha|uma)\s+meta(?:\s+persistente)?\s*:\s*(.+)$/is,
+	/(?:^\s*|[.!?\n]\s*)(?:eu\s+)?quero\s+isso\s+como\s+(?:minha\s+|uma\s+)?meta(?:\s+persistente)?\s*:\s*(.+)$/is,
+	/(?:^\s*|[.!?\n]\s*)continue\s+trabalhando\s+até\s+(?:isso|isto)\s+(?:estar|ficar)\s+(?:completo|conclu[íi]do|pronto)\s*:\s*(.+)$/is,
+	/(?:^\s*|[.!?\n]\s*)em\s+vez\s+de\s+[^.!?\n]+,\s*(?:eu\s+)?quero\s+(.+)$/is,
+	/(?:^\s*|[.!?\n]\s*)(?:eu\s+)?quero\s+((?:refatorar|reescrever|reconstruir|redesenhar)\b.+)$/is,
 ] as const;
 
 const STANDALONE_GOAL_AUTHORITY_PATTERNS = [
-	// After "goal" require end, whitespace, or punctuation — not a hyphen — so
-	// "this is a goal, use it" authorizes while "this is a goal-oriented design" does not.
-	/^\s*(?:this|that)\s+is\s+(?:now\s+)?a\s+(?:persistent\s+)?goal(?=[\s,.:;!?]|$)/is,
-	/^\s*(?:this|the|that)\s+task\s+is\s+(?:now\s+)?a\s+(?:persistent\s+)?goal(?=[\s,.:;!?]|$)/is,
-	/^\s*(?:make|treat)\s+this\s+(?:as\s+)?(?:my\s+|a\s+)?(?:persistent\s+)?goal(?=[\s,.:;!?]|$)/is,
-	/^\s*(?:make|treat)\s+this\s+task\s+(?:as\s+)?(?:my\s+|a\s+)?(?:persistent\s+)?goal(?=[\s,.:;!?]|$)/is,
+	// After "goal" require end, whitespace, or non-question punctuation — not a hyphen or "?" — so
+	// "this is a goal, use it" authorizes while "this is a goal-oriented design" and "this is a goal?" do not.
+	/(?:^\s*|\n\s*|[.!?]\s+)(?:this|that)\s+is\s+(?:now\s+)?a\s+(?:persistent\s+)?goal(?=[\s,.:;!]|$)(?![^.!?\n]*\?)/is,
+	/(?:^\s*|\n\s*|[.!?]\s+)(?:this|the|that)\s+task\s+is\s+(?:now\s+)?a\s+(?:persistent\s+)?goal(?=[\s,.:;!]|$)(?![^.!?\n]*\?)/is,
+	/(?:^\s*|\n\s*|[.!?]\s+)(?:make|treat)\s+this\s+(?:as\s+)?(?:my\s+|a\s+)?(?:persistent\s+)?goal(?=[\s,.:;!]|$)(?![^.!?\n]*\?)/is,
+	/(?:^\s*|\n\s*|[.!?]\s+)(?:make|treat)\s+this\s+task\s+(?:as\s+)?(?:my\s+|a\s+)?(?:persistent\s+)?goal(?=[\s,.:;!]|$)(?![^.!?\n]*\?)/is,
 	// pt-BR: "isso é uma meta", "esta tarefa é uma meta", "trate isso como (minha) meta", "transforme isso em uma meta".
-	/^\s*(?:isso|isto)\s+(?:agora\s+)?é\s+(?:agora\s+)?uma\s+meta(?:\s+persistente)?(?=[\s,.:;!?]|$)/is,
-	/^\s*(?:esta|essa|a)\s+tarefa\s+(?:agora\s+)?é\s+(?:agora\s+)?uma\s+meta(?:\s+persistente)?(?=[\s,.:;!?]|$)/is,
-	/^\s*trate\s+(?:isso|esta\s+tarefa)\s+como\s+(?:minha\s+|uma\s+)?meta(?:\s+persistente)?(?=[\s,.:;!?]|$)/is,
-	/^\s*transforme\s+(?:isso|esta\s+tarefa)\s+em\s+(?:minha\s+|uma\s+)?meta(?:\s+persistente)?(?=[\s,.:;!?]|$)/is,
+	/(?:^\s*|\n\s*|[.!?]\s+)(?:isso|isto)\s+(?:agora\s+)?é\s+(?:agora\s+)?uma\s+meta(?:\s+persistente)?(?=[\s,.:;!]|$)(?![^.!?\n]*\?)/is,
+	/(?:^\s*|\n\s*|[.!?]\s+)(?:esta|essa|a)\s+tarefa\s+(?:agora\s+)?é\s+(?:agora\s+)?uma\s+meta(?:\s+persistente)?(?=[\s,.:;!]|$)(?![^.!?\n]*\?)/is,
+	/(?:^\s*|\n\s*|[.!?]\s+)trate\s+(?:isso|esta\s+tarefa)\s+como\s+(?:minha\s+|uma\s+)?meta(?:\s+persistente)?(?=[\s,.:;!]|$)(?![^.!?\n]*\?)/is,
+	/(?:^\s*|\n\s*|[.!?]\s+)transforme\s+(?:isso|esta\s+tarefa)\s+em\s+(?:minha\s+|uma\s+)?meta(?:\s+persistente)?(?=[\s,.:;!]|$)(?![^.!?\n]*\?)/is,
 ] as const;
+
+const ABBREVIATION_BOUNDARY_RE =
+	/(?:^|\s|\()(?:[a-z]\.(?:[a-z]\.)+|e\.g\.|i\.e\.|p\.s\.|etc\.|vs\.|cf\.|fig\.|ex\.|obs\.|approx\.|mr\.|mrs\.|ms\.|dr\.|prof\.|sr\.|sra\.|st\.|no\.|vol\.|pp\.)$/i;
+
+function isInsideQuotes(text: string, index: number): boolean {
+	let inDouble = false;
+	let inSingle = false;
+	let smartDoubleDepth = 0;
+	let guillemetDepth = 0;
+	for (let i = 0; i < index; i += 1) {
+		const ch = text[i]!;
+		if (ch === "\\" && i + 1 < index) {
+			i += 1;
+			continue;
+		}
+		if (ch === "\n" && text[i + 1] === "\n") {
+			inDouble = false;
+			inSingle = false;
+			smartDoubleDepth = 0;
+			guillemetDepth = 0;
+			continue;
+		}
+		if (ch === '"' && !inSingle) inDouble = !inDouble;
+		else if (ch === "'" && !inDouble) {
+			const prev = i > 0 ? text[i - 1]! : "";
+			const next = i + 1 < text.length ? text[i + 1]! : "";
+			if (!inSingle && !/[A-Za-zÀ-ú0-9]/.test(prev)) inSingle = true;
+			else if (inSingle && !/[A-Za-zÀ-ú0-9]/.test(next)) inSingle = false;
+		} else if (ch === "“") smartDoubleDepth += 1;
+		else if (ch === "”" && smartDoubleDepth > 0) smartDoubleDepth -= 1;
+		else if (ch === "«") guillemetDepth += 1;
+		else if (ch === "»" && guillemetDepth > 0) guillemetDepth -= 1;
+	}
+	return inDouble || inSingle || smartDoubleDepth > 0 || guillemetDepth > 0;
+}
+
+function matchStandaloneGoalAuthority(text: string): { index: number; end: number } | undefined {
+	for (const pattern of STANDALONE_GOAL_AUTHORITY_PATTERNS) {
+		const globalPattern = new RegExp(pattern.source, `${pattern.flags}g`);
+		for (const match of text.matchAll(globalPattern)) {
+			const matchIndex = match.index ?? 0;
+			if (text[matchIndex] === "." && ABBREVIATION_BOUNDARY_RE.test(text.slice(0, matchIndex + 1))) {
+				continue;
+			}
+			const end = matchIndex + match[0].length;
+			if (isInsideQuotes(text, end)) continue;
+			return { index: matchIndex, end };
+		}
+	}
+	return undefined;
+}
 
 const STANDALONE_GOAL_FILLER =
 	/^(?:use it|please|now|ok|okay|thanks|go|do it|por favor|agora|obrigad[oa]|vai|pode ir|fa[çc]a isso)(?:[.!?])?$/i;
@@ -184,16 +238,13 @@ export function parseRequestedTokenBudget(
  * an outcome to be pursued until it is reached, in any other wording, is judged by System One (`owner-goal-intent.ts`).
  */
 function standaloneGoalRemainder(text: string): string | undefined {
-	for (const pattern of STANDALONE_GOAL_AUTHORITY_PATTERNS) {
-		const match = pattern.exec(text);
-		if (!match) continue;
-		return text
-			.slice(match.index + match[0].length)
-			.replace(/^[\s,.:;!?-]+/, "")
-			.replace(/^(?:and|then|so)\s+/i, "")
-			.trim();
-	}
-	return undefined;
+	const match = matchStandaloneGoalAuthority(text);
+	if (!match) return undefined;
+	return text
+		.slice(match.end)
+		.replace(/^[\s,.:;!?-]+/, "")
+		.replace(/^(?:and|then|so)\s+/i, "")
+		.trim();
 }
 
 function remainderWithoutBudgetPhrase(remainder: string): string {
@@ -359,7 +410,7 @@ export function ownerChatGoal(
 export function parseExplicitGoalStartAuthority(text: string): ExplicitGoalStartAuthority | undefined {
 	const goal = parseExplicitChatGoal(text);
 	if (goal) return goal.tokenBudget === undefined ? {} : { tokenBudget: goal.tokenBudget };
-	if (!STANDALONE_GOAL_AUTHORITY_PATTERNS.some((pattern) => pattern.test(text))) return undefined;
+	if (!matchStandaloneGoalAuthority(text)) return undefined;
 	const tokenBudget = parseRequestedTokenBudget(text);
 	return tokenBudget === undefined ? {} : { tokenBudget };
 }

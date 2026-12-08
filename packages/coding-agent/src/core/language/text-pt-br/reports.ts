@@ -62,7 +62,7 @@ export const REPORTS = {
 			forced: string,
 			forcedSetting: string,
 		) =>
-			`aviso ${notice} (${noticeSetting} do primeiro gatilho), alerta ${warning} (${warningSetting}), forçada ${forced} (${forcedSetting} do limite rígido)`,
+			`aviso ${notice} (${noticeSetting} do limite rígido), alerta ${warning} (${warningSetting} do limite rígido), forçada ${forced} (${forcedSetting} do limite rígido)`,
 		hostCompaction: "Compactação do host:",
 		hostCompactionOff: "desligada",
 		hostCompactionDetail: (early: string, hard: string) => `antecipada ${early}, limite rígido ${hard}`,

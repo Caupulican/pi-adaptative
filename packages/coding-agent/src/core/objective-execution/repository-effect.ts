@@ -20,6 +20,7 @@
  * under path-scope enforcement alone, and a tool the catalogue does not know is opaque.
  */
 import type { HarnessCapability } from "../capability-contract.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME, CODEMODE_SEARCH_TOOL_NAME } from "../codemode/receipt.ts";
 import {
 	getToolCapabilityPolicy,
 	type ToolCallFacts,
@@ -104,8 +105,16 @@ export function repositoryEffectForCall(input: {
 	if (input.hostEffect === "typed_paths") return "typed_owned_write";
 	if (input.hostEffect === "observe") return "observe";
 	const name = input.toolName.toLowerCase();
-	// A lookup only reads, and each of its requests is observed as the call it is (lookup.ts).
-	if (name === "tool_task" || name === "repo_read" || name === LOOKUP_TOOL_NAME) return "none";
+	// Lookup, execute, and search either only read or observe each nested call individually.
+	if (
+		name === "tool_task" ||
+		name === "repo_read" ||
+		name === LOOKUP_TOOL_NAME ||
+		name === CODEMODE_EXECUTE_TOOL_NAME ||
+		name === CODEMODE_SEARCH_TOOL_NAME
+	) {
+		return "none";
+	}
 	if (name === "edit" || name === "write" || name === "edit-diff") return "typed_owned_write";
 	const clauses = toolCapabilityRequirementClauses(name, input.args, input.facts);
 	if (clauses.length === 0) return input.deliveryActive ? "observe" : "none";

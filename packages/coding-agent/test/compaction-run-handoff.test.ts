@@ -1,15 +1,24 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
 import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME } from "../src/core/codemode/receipt.ts";
+import { DEFAULT_SELF_COMPACTION_SETTINGS, deriveSelfCompactionState } from "../src/core/compaction/self-compaction.ts";
+import {
+	SelfCompactionController,
+	type SelfCompactionControllerDeps,
+} from "../src/core/compaction/self-compaction-controller.ts";
 import { FailureCorpusRecorder } from "../src/core/failure-corpus.ts";
 import { ForegroundRecoveryController } from "../src/core/foreground-recovery-controller.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
+import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { RuntimeGenerationAdmission } from "../src/core/runtime-generation-admission.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { Agent } from "../src/kernel/agent.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import type { AgentTool } from "../src/kernel/types.ts";
 import { calls, ScriptedProvider, text } from "./fixtures/harness/scripted-provider.ts";
 
@@ -93,4 +102,171 @@ it("keeps input queued during self-compaction for the run that receives the save
 		await provider.dispose();
 		rmSync(directory, { recursive: true, force: true });
 	}
+});
+
+function handoffAssistantMessage(
+	textContent: string,
+	timestamp: number,
+	stopReason: AssistantMessage["stopReason"] = "stop",
+): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text: textContent }],
+		api: "openai-responses",
+		provider: "openai",
+		model: "gpt-5",
+		usage: createEmptyUsage(),
+		stopReason,
+		timestamp,
+	};
+}
+
+function createSelfCompactionHarness(manager: SessionManager, overrides: Partial<SelfCompactionControllerDeps> = {}) {
+	return new SelfCompactionController({
+		getSessionManager: () => manager,
+		getSettings: () => DEFAULT_SELF_COMPACTION_SETTINGS,
+		isToolActive: () => true,
+		getContextUsage: () => ({ tokens: 70_000, contextWindow: 100_000, percent: 70 }),
+		getCachedTokens: () => null,
+		getHardTriggerTokens: () => 90_000,
+		getEarlyTriggerTokens: () => undefined,
+		hasCompactableHistory: () => true,
+		releasesAtTurnEnd: () => true,
+		turnReleaseFloorTokens: () => 4_000,
+		compact: async () => {
+			throw new Error("Unexpected compaction during ICM release");
+		},
+		deliverNote: async (message) => {
+			manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+			manager.appendMessage(handoffAssistantMessage("Resumed", 2));
+		},
+		askForHandoff: async (message) => {
+			manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+		},
+		continueFromHandoff: async () => undefined,
+		isForegroundBusy: () => false,
+		waitForForegroundIdle: async () => undefined,
+		isDisposed: () => false,
+		isAwaitingOwner: () => false,
+		onHandoffSettled: () => undefined,
+		warn: vi.fn(),
+		...overrides,
+	});
+}
+
+it("delivers consecutive self-compaction handoffs without stalling on the 2nd request", async () => {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
+	const delivered: string[] = [];
+	const onHandoffSettled = vi.fn();
+	let controller!: SelfCompactionController;
+	controller = createSelfCompactionHarness(manager, {
+		onHandoffSettled,
+		deliverNote: async (message) => {
+			delivered.push(message.content);
+			manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+			if (delivered.length === 1) {
+				manager.appendMessage({
+					...handoffAssistantMessage("", 2, "toolUse"),
+					content: [{ type: "toolCall", id: "sc-2", name: "self_compact", arguments: { note_to_self: "Note 2" } }],
+				});
+				expect(await controller.request("Note 2")).toMatchObject({ accepted: true });
+				// Simulates afterRun() at the end of Turn 2 while Turn 1's run() is still active.
+				expect(controller.schedule()).toBe(true);
+				return;
+			}
+			if (delivered.length === 2) {
+				manager.appendMessage({
+					...handoffAssistantMessage("", 3, "toolUse"),
+					content: [{ type: "toolCall", id: "sc-3", name: "self_compact", arguments: { note_to_self: "Note 3" } }],
+				});
+				expect(await controller.request("Note 3")).toMatchObject({ accepted: true });
+				expect(controller.schedule()).toBe(true);
+				return;
+			}
+			manager.appendMessage(handoffAssistantMessage("All 3 done", 4));
+		},
+	});
+
+	expect(await controller.request("Note 1")).toMatchObject({ accepted: true });
+	expect(controller.schedule()).toBe(true);
+	await controller.whenSettled();
+
+	expect(delivered).toEqual(["Note 1", "Note 2", "Note 3"]);
+	expect(deriveSelfCompactionState(manager.getBranch())).toMatchObject({
+		status: "answered",
+		cycles: 3,
+	});
+	expect(onHandoffSettled).toHaveBeenCalledTimes(1);
+});
+
+it("preserves single-attempt-per-request guard when a delivered handoff fails with error", async () => {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
+	const continueFromHandoff = vi.fn(async () => undefined);
+	const deliverNote = vi.fn<SelfCompactionControllerDeps["deliverNote"]>(
+		async (message: Parameters<SelfCompactionControllerDeps["deliverNote"]>[0]) => {
+			manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+			manager.appendMessage(handoffAssistantMessage("Upstream failure", 2, "error"));
+		},
+	);
+	const controller = createSelfCompactionHarness(manager, {
+		deliverNote,
+		continueFromHandoff,
+	});
+
+	expect(await controller.request("Note 1")).toMatchObject({ accepted: true });
+	expect(controller.schedule()).toBe(true);
+	await controller.whenSettled();
+
+	expect(deliverNote).toHaveBeenCalledTimes(1);
+	expect(continueFromHandoff).not.toHaveBeenCalled();
+	expect(deriveSelfCompactionState(manager.getBranch()).status).toBe("delivered");
+});
+
+it.each(["aborted", "error"] as const)(
+	"does not auto-chain a pending request after a hosted turn ends %s",
+	async (stopReason: "aborted" | "error") => {
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
+		const delivered: string[] = [];
+		let controller!: SelfCompactionController;
+		controller = createSelfCompactionHarness(manager, {
+			deliverNote: async (message) => {
+				delivered.push(message.content);
+				manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+				expect(await controller.request("Note 2")).toMatchObject({ accepted: true });
+				manager.appendMessage(handoffAssistantMessage("Interrupted", 2, stopReason));
+			},
+		});
+
+		expect(await controller.request("Note 1")).toMatchObject({ accepted: true });
+		expect(controller.schedule()).toBe(true);
+		await controller.whenSettled();
+
+		expect(delivered).toEqual(["Note 1"]);
+		expect(deriveSelfCompactionState(manager.getBranch())).toMatchObject({
+			status: "pending",
+			request: { note: "Note 2" },
+		});
+	},
+);
+
+it("guides Code Mode callers to invoke self_compact directly or as a single literal statement at the forced line", () => {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
+	const controller = createSelfCompactionHarness(manager, {
+		getContextUsage: () => ({ tokens: 88_000, contextWindow: 100_000, percent: 88 }),
+	});
+	const assistant = handoffAssistantMessage("", 1, "toolUse");
+
+	const blocked = controller.gateToolCall(CODEMODE_EXECUTE_TOOL_NAME, assistant, {
+		code: 'await tools.read({ path: "a.ts" }); await tools.self_compact({ note_to_self: "Note" });',
+	});
+	expect(blocked).toMatchObject({
+		block: true,
+		failureCode: "self_compaction_pending",
+	});
+	expect(blocked?.reason).toContain("Invoke self_compact directly as a top-level tool");
+
+	const allowedBinding = controller.gateToolCall(CODEMODE_EXECUTE_TOOL_NAME, assistant, {
+		code: 'const note = "Goal: finish task";\nawait tools.self_compact({ note_to_self: note });',
+	});
+	expect(allowedBinding).toBeUndefined();
 });

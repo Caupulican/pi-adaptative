@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { TSchema } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";
@@ -47,13 +47,13 @@ export function createSessionVerificationHost(
 		storage: createSessionVerificationStorage(getManager),
 		getReceiverId: () => getManager().getSessionId(),
 		getCandidate: (operationCwd) => {
-			const where = locateCandidate(operationCwd ?? getCwd());
+			const where = locateCandidate(operationCwd ? resolve(getCwd(), operationCwd) : getCwd());
 			return where.kind === "outcome"
 				? outcomeCandidate(getManager().getSessionId(), where.cwd)
 				: { id: captureCandidateSnapshot(where.root).digest, scope: where.root, kind: "repository" };
 		},
 		captureCandidate: async (operationCwd) => {
-			const where = locateCandidate(operationCwd ?? getCwd());
+			const where = locateCandidate(operationCwd ? resolve(getCwd(), operationCwd) : getCwd());
 			return where.kind === "outcome"
 				? outcomeCandidate(getManager().getSessionId(), where.cwd)
 				: { id: (await captureCandidateSnapshotAsync(where.root)).digest, scope: where.root, kind: "repository" };
@@ -121,7 +121,13 @@ export function wrapToolWithVerification<TParameters extends TSchema, TDetails>(
 				signal,
 			);
 			signal?.throwIfAborted();
-			const receiptCallId = await verification.beginCall(invocationReceiverId, tool.name, invocationCwd, link);
+			const receiptCallId = await verification.beginCall(
+				invocationReceiverId,
+				tool.name,
+				invocationCwd,
+				link,
+				input,
+			);
 			try {
 				const result = await executor.execute(callId, input, signal, onUpdate);
 				await verification.finishCall({

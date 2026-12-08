@@ -452,8 +452,8 @@ The checkpoint owns user intent mechanically: `## Active Task` copies the latest
 | `compaction.keepRecentTokens` | number | `20000` | Recent tokens to keep (not summarized) |
 | `compaction.triggerPercent` | number | `0.6` | Context-efficiency and latency trigger as a fraction of the model window; separate from the USD cost guard |
 | `compaction.selfMonitor.enabled` | boolean | `true` | Let the agent watch its context gauge and hand itself off with `self_compact` (see [Compaction](compaction.md#self-monitoring-compaction)). Under ICM the end of the turn releases the context instead of a compaction |
-| `compaction.selfMonitor.notice` | number | `0.7` | Notice line as a fraction of the first compaction trigger (the early trigger when it is below hard, else hard) |
-| `compaction.selfMonitor.warning` | number | `0.85` | Warning line as a fraction of the first compaction trigger; must not be below `notice` |
+| `compaction.selfMonitor.notice` | number | `0.7` | Notice line as a fraction of the hard trigger |
+| `compaction.selfMonitor.warning` | number | `0.85` | Warning line as a fraction of the hard trigger; must not be below `notice` |
 | `compaction.selfMonitor.forced` | number | `0.95` | Forced line as a fraction of the hard trigger (never below the warning line) |
 | `compaction.selfMonitor.prompts` | object | built-in | Optional `notice`, `warning` and `summary` texts with `{{placeholders}}` |
 

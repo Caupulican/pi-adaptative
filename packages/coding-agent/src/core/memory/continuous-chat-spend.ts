@@ -1,16 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
-	isProcessOwnerRecord,
 	judgeOwner,
 	type OwnerStanding,
 	ownProcessOwner,
 	type ProcessOwner,
 } from "../../kernel/reliability/owner-identity.ts";
 import { DEFAULT_RETRY_POLICY } from "../../kernel/reliability/retry.ts";
-import { isSessionIdentity } from "../../kernel/session/session-identity.ts";
 import { readOptionalBoundedTextFileSync } from "../../kernel/storage/bounded-file.ts";
 import { type FaultableFs, nodeFs } from "../../kernel/storage/faultable-fs.ts";
 import { receiptCountsAgainstDollars, type SpendBilling } from "../cost/request-spend-budget.ts";
@@ -24,6 +22,21 @@ import { type SemanticUsageLedgerIdentity, sameIdentity } from "../cost/session-
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import {
+	type Circuit,
+	hasCanonicalSummaryCandidate,
+	isObservationTime,
+	isUtcDay,
+	KEY_PATTERN,
+	MAX_CIRCUITS,
+	MAX_STATE_BYTES,
+	type PendingAck,
+	type PendingCancel,
+	readContinuousChatSpendState,
+	recoveryIdentity,
+	type SpendState,
+	TOKEN_PATTERN,
+} from "./continuous-chat-spend-recovery.ts";
 
 /** What the chat's background summaries may spend per day on metered (API) models when the setting is unset. */
 export const DEFAULT_CONTINUOUS_CHAT_COMPACTION_MAX_USD_PER_DAY = 10;
@@ -46,103 +59,12 @@ export interface ContinuousChatAccountingRepairResult {
 	readonly remaining: number;
 	readonly tokens: readonly string[];
 }
-const MAX_CIRCUITS = 256;
-const MAX_STATE_BYTES = 256 * 1024;
 const SETTLEMENT_HEADROOM_PER_ACTIVE_BYTES = 256;
 const SETTLEMENT_TOTALS_HEADROOM_BYTES = 64;
 const MAX_SCOPE_PENDING_CANCELS = 256;
 const MAX_SCOPE_PENDING_CANCEL_BYTES = 64 * 1024;
 const ZERO_TOKEN = "00000000-0000-0000-0000-000000000000";
-const KEY_PATTERN = /^[a-f0-9]{64}$/;
 const LEGACY_CANCEL_SCOPE = "__legacy__";
-const TOKEN_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-
-function isUtcDay(value: unknown): value is string {
-	if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-	const time = Date.parse(`${value}T00:00:00.000Z`);
-	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
-}
-
-function isObservationTime(value: unknown): value is number {
-	return (
-		typeof value === "number" &&
-		Number.isSafeInteger(value) &&
-		value >= 0 &&
-		Number.isFinite(new Date(value).getTime())
-	);
-}
-
-function recoveryIdentity(value: unknown): SemanticUsageLedgerIdentity | undefined {
-	if (
-		!isPlainRecord(value) ||
-		!hasOnlyKeys(value, ["sessionId", "sessionFile", "headerTimestamp", "persisted"]) ||
-		value.persisted !== true ||
-		typeof value.sessionId !== "string" ||
-		!isSessionIdentity(value.sessionId) ||
-		typeof value.sessionFile !== "string" ||
-		value.sessionFile.length > 4096 ||
-		!isAbsolute(value.sessionFile) ||
-		/[\u0000-\u001f\u007f]/u.test(value.sessionFile) ||
-		typeof value.headerTimestamp !== "string" ||
-		value.headerTimestamp.length === 0 ||
-		value.headerTimestamp.length > 200
-	)
-		return undefined;
-	return {
-		sessionId: value.sessionId,
-		sessionFile: value.sessionFile,
-		headerTimestamp: value.headerTimestamp,
-		persisted: true,
-	};
-}
-
-function pendingAckOf(value: unknown): PendingAck | undefined {
-	if (!isPlainRecord(value) || !hasOnlyKeys(value, ["identity", "costUsd", "observedAtMs", "ackStarted"]))
-		return undefined;
-	const identity = recoveryIdentity(value.identity);
-	if (
-		!identity ||
-		typeof value.costUsd !== "number" ||
-		!Number.isFinite(value.costUsd) ||
-		value.costUsd < 0 ||
-		!isObservationTime(value.observedAtMs) ||
-		typeof value.ackStarted !== "boolean"
-	)
-		return undefined;
-	return { identity, costUsd: value.costUsd, observedAtMs: value.observedAtMs, ackStarted: value.ackStarted };
-}
-
-type Circuit =
-	| {
-			status: "held";
-			until: number;
-			token: string;
-			pendingAck?: PendingAck;
-			pendingCancel?: SemanticUsageLedgerIdentity;
-	  }
-	| { status: "flight"; token: string; owner: ProcessOwner; identity?: SemanticUsageLedgerIdentity }
-	| { status: "reserved"; token: string; owner: ProcessOwner; identity?: SemanticUsageLedgerIdentity }
-	| { status: "unknown"; token: string; identity?: SemanticUsageLedgerIdentity }
-	| { status: "settled"; token: string; pendingAck?: PendingAck };
-interface PendingAck {
-	identity: SemanticUsageLedgerIdentity;
-	costUsd: number;
-	observedAtMs: number;
-	ackStarted: boolean;
-}
-interface PendingCancel {
-	token: string;
-	identity: SemanticUsageLedgerIdentity;
-}
-interface SpendState {
-	schemaVersion: 3;
-	day: string;
-	usd: number;
-	/** Known measured charges outside `day`; not a reconstruction of lifetime provider billing. */
-	archivedMeasuredUsd: number;
-	circuits: Record<string, Circuit>;
-	pendingCancels?: PendingCancel[];
-}
 
 /** A physical request is already outstanding, or its accounting is cooling down. */
 export class ContinuousChatAccountingBusy extends Error {}
@@ -194,6 +116,8 @@ export class ContinuousChatSpendMeter {
 	private readonly journal: ContinuousChatSpendJournalPort;
 	/** The model registry a recovered receipt's model is read by; without it every recovered charge is metered. */
 	private readonly billing: SpendBilling | undefined;
+	private readonly futilePriorDayRecovery = new Map<string, string>();
+	private recoveryPending = false;
 	constructor(
 		file: string,
 		maxUsdPerDay: () => number,
@@ -220,133 +144,9 @@ export class ContinuousChatSpendMeter {
 		return new Date(this.timers.now()).toISOString().slice(0, 10);
 	}
 	private read(): SpendState {
-		const text = readOptionalBoundedTextFileSync(this.file, MAX_STATE_BYTES, "Continuous-chat spend");
-		if (text === undefined)
-			return { schemaVersion: 3, day: this.today(), usd: 0, archivedMeasuredUsd: 0, circuits: {} };
-		const value: unknown = JSON.parse(text);
-		if (
-			!isPlainRecord(value) ||
-			!(
-				(value.schemaVersion === undefined && hasOnlyKeys(value, ["day", "usd"]) && value.circuits === undefined) ||
-				(value.schemaVersion === 1 &&
-					hasOnlyKeys(value, ["schemaVersion", "day", "usd", "circuits"]) &&
-					isPlainRecord(value.circuits)) ||
-				(value.schemaVersion === 2 &&
-					hasOnlyKeys(value, ["schemaVersion", "day", "usd", "archivedMeasuredUsd", "circuits"]) &&
-					isPlainRecord(value.circuits) &&
-					typeof value.archivedMeasuredUsd === "number" &&
-					Number.isFinite(value.archivedMeasuredUsd) &&
-					value.archivedMeasuredUsd >= 0) ||
-				(value.schemaVersion === 3 &&
-					hasOnlyKeys(value, [
-						"schemaVersion",
-						"day",
-						"usd",
-						"archivedMeasuredUsd",
-						"circuits",
-						"pendingCancels",
-					]) &&
-					isPlainRecord(value.circuits) &&
-					typeof value.archivedMeasuredUsd === "number" &&
-					Number.isFinite(value.archivedMeasuredUsd) &&
-					value.archivedMeasuredUsd >= 0)
-			) ||
-			!isUtcDay(value.day) ||
-			typeof value.usd !== "number" ||
-			!Number.isFinite(value.usd) ||
-			value.usd < 0 ||
-			(value.circuits !== undefined && !isPlainRecord(value.circuits))
-		)
-			throw new Error("Continuous-chat spend state is invalid.");
-		const circuits: Record<string, Circuit> = {};
-		const pendingCancels: PendingCancel[] = [];
-		const seenCancelTokens = new Set<string>();
-		const pushPendingCancel = (token: string, identity: SemanticUsageLedgerIdentity): void => {
-			if (seenCancelTokens.has(token)) return;
-			seenCancelTokens.add(token);
-			pendingCancels.push({ token, identity });
-		};
-		if (value.pendingCancels !== undefined) {
-			if (!Array.isArray(value.pendingCancels)) throw new Error("Continuous-chat accounting state is invalid.");
-			for (const entry of value.pendingCancels) {
-				if (
-					!isPlainRecord(entry) ||
-					!hasOnlyKeys(entry, ["token", "identity"]) ||
-					typeof entry.token !== "string" ||
-					!TOKEN_PATTERN.test(entry.token)
-				)
-					throw new Error("Continuous-chat accounting state is invalid.");
-				const cancelIdentity = recoveryIdentity(entry.identity);
-				if (!cancelIdentity) throw new Error("Continuous-chat accounting state is invalid.");
-				pushPendingCancel(entry.token, cancelIdentity);
-			}
-		}
-		const entries = Object.entries(value.circuits ?? {});
-		if (entries.length > MAX_CIRCUITS) throw new Error("Continuous-chat accounting state exceeds its bound.");
-		for (const [key, item] of entries) {
-			if (
-				!KEY_PATTERN.test(key) ||
-				!isPlainRecord(item) ||
-				typeof item.token !== "string" ||
-				!TOKEN_PATTERN.test(item.token)
-			)
-				throw new Error("Continuous-chat accounting state is invalid.");
-			const identity = item.identity === undefined ? undefined : recoveryIdentity(item.identity);
-			const pendingAck = item.pendingAck === undefined ? undefined : pendingAckOf(item.pendingAck);
-			const pendingCancel = item.pendingCancel === undefined ? undefined : recoveryIdentity(item.pendingCancel);
-			if (value.schemaVersion !== 3 && (identity || pendingAck || pendingCancel || item.status === "unknown"))
-				throw new Error("Continuous-chat accounting state is invalid.");
-			if (
-				(item.identity !== undefined && !identity) ||
-				(item.pendingAck !== undefined && !pendingAck) ||
-				(item.pendingCancel !== undefined && !pendingCancel)
-			)
-				throw new Error("Continuous-chat accounting state is invalid.");
-			if (
-				item.status === "held" &&
-				hasOnlyKeys(item, ["status", "token", "until", "pendingAck", "pendingCancel"]) &&
-				typeof item.until === "number" &&
-				Number.isSafeInteger(item.until) &&
-				item.until >= 0
-			) {
-				circuits[key] = {
-					status: "held",
-					token: item.token,
-					until: item.until,
-					...(pendingAck ? { pendingAck } : {}),
-					...(pendingCancel ? { pendingCancel } : {}),
-				};
-			} else if (item.status === "settled" && hasOnlyKeys(item, ["status", "token", "pendingAck"]))
-				circuits[key] = { status: "settled", token: item.token, ...(pendingAck ? { pendingAck } : {}) };
-			else if (
-				(item.status === "flight" || (value.schemaVersion === 3 && item.status === "reserved")) &&
-				hasOnlyKeys(item, ["status", "token", "owner", "identity"]) &&
-				isPlainRecord(item.owner) &&
-				hasOnlyKeys(item.owner, ["pid", "startTime", "hostname", "machineId"]) &&
-				isProcessOwnerRecord(item.owner) &&
-				typeof item.owner.hostname === "string" &&
-				item.owner.hostname.length > 0
-			)
-				circuits[key] = {
-					status: item.status,
-					token: item.token,
-					owner: item.owner,
-					...(identity ? { identity } : {}),
-				};
-			else if (item.status === "unknown" && hasOnlyKeys(item, ["status", "token", "identity"]))
-				circuits[key] = { status: "unknown", token: item.token, ...(identity ? { identity } : {}) };
-			else throw new Error("Continuous-chat accounting state is invalid.");
-		}
-		return {
-			schemaVersion: 3,
-			day: value.day,
-			usd: value.usd,
-			archivedMeasuredUsd:
-				value.schemaVersion === 2 || value.schemaVersion === 3 ? (value.archivedMeasuredUsd as number) : 0,
-			circuits,
-			...(pendingCancels.length > 0 ? { pendingCancels } : {}),
-		};
+		return readContinuousChatSpendState(this.file, this.today());
 	}
+
 	private save(state: SpendState): void {
 		if (state.pendingCancels && state.pendingCancels.length === 0) delete state.pendingCancels;
 		const serialized = JSON.stringify(state);
@@ -764,8 +564,39 @@ export class ContinuousChatSpendMeter {
 			.sort();
 	}
 
+	hasPendingRecovery(): boolean {
+		return this.recoveryPending;
+	}
+
+	private maybeRequestRecovery(
+		identity: SemanticUsageLedgerIdentity,
+		token: string,
+		definitelyDeadOrUnknown: boolean,
+	): void {
+		const sessionDay = identity.headerTimestamp.slice(0, 10);
+		const sessionFile = identity.sessionFile;
+		if (definitelyDeadOrUnknown && sessionFile && isUtcDay(sessionDay) && sessionDay < this.today()) {
+			const cacheKey = `${identity.sessionId}:${token}`;
+			let stamp = "missing";
+			try {
+				const st = statSync(sessionFile);
+				stamp = `${st.mtimeMs}:${st.size}`;
+			} catch (error) {
+				if (!isMissingFileError(error)) stamp = "unreadable";
+			}
+			if (this.futilePriorDayRecovery.get(cacheKey) === stamp) return;
+			if (stamp === "missing" || (stamp !== "unreadable" && !hasCanonicalSummaryCandidate(sessionFile, token))) {
+				this.futilePriorDayRecovery.set(cacheKey, stamp);
+				return;
+			}
+		}
+		this.recoveryPending = true;
+		this.journal.requestRecovery(identity, token);
+	}
+
 	/** Reconcile the exact settlement receipt, or every outstanding receipt before account-wide admission. */
 	private reconcile(only?: { readonly key: string; readonly token: string }): void {
+		this.recoveryPending = false;
 		const includes = (key: string, circuit: Circuit): boolean =>
 			only === undefined || (key === only.key && circuit.token === only.token);
 		const { pendingCancels, abandoned } = this.locked((state) => ({
@@ -851,7 +682,11 @@ export class ContinuousChatSpendMeter {
 							receipt.kind === "unresolved" &&
 							(circuit.status === "unknown" || this.owners.judge(circuit.owner) !== "alive")
 						)
-							this.journal.requestRecovery(circuit.identity, circuit.token);
+							this.maybeRequestRecovery(
+								circuit.identity,
+								circuit.token,
+								circuit.status === "unknown" || this.owners.judge(circuit.owner) === "dead",
+							);
 						if (receipt.kind === "unknown" || receipt.kind === "known") unreadable.set(key, circuit.token);
 						continue;
 					}
@@ -884,7 +719,7 @@ export class ContinuousChatSpendMeter {
 				const pending = circuit.pendingAck;
 				if (!pending) continue;
 				const receipt = this.journal.read(pending.identity, circuit.token, this.billing);
-				if (receipt.kind === "unresolved") this.journal.requestRecovery(pending.identity, circuit.token);
+				if (receipt.kind === "unresolved") this.maybeRequestRecovery(pending.identity, circuit.token, true);
 				if (receipt.kind === "unknown" || receipt.kind === "unresolved") continue;
 				if (
 					receipt.kind === "known" &&

@@ -9,6 +9,8 @@ import { SessionAppendCommittedError } from "../../kernel/session/session-append
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
+import { isInterruptedAssistantStopReason } from "../agent-session-contracts.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
 import type { ContextUsage, ToolDefinition } from "../extensions/types.ts";
 import { IndependentObserverSet } from "../observer-dispatch.ts";
 import { resolveSessionEntryIndex } from "../session-entry-index.ts";
@@ -770,10 +772,14 @@ export class SelfCompactionController {
 			if (isCodeModeSelfCompactionCall(toolName, args)) {
 				return undefined;
 			}
+			const invokeHint =
+				toolName === CODEMODE_EXECUTE_TOOL_NAME
+					? `Invoke ${SELF_COMPACT_TOOL_NAME} directly as a top-level tool (or as a single literal statement inside ${CODEMODE_EXECUTE_TOOL_NAME}) with note_to_self now`
+					: `Write note_to_self and call ${SELF_COMPACT_TOOL_NAME} now`;
 			return {
 				block: true,
 				failureCode: "self_compaction_pending",
-				reason: `Tool "${toolName}" is refused: context is at the forced self-compaction line (${thresholds.forcedTokens.toLocaleString("en-US")} tokens). Write note_to_self and call ${SELF_COMPACT_TOOL_NAME} now; every other tool is refused until ${this.deps.releasesAtTurnEnd() ? "this turn's context is released" : "the context is compacted"}.`,
+				reason: `Tool "${toolName}" is refused: context is at the forced self-compaction line (${thresholds.forcedTokens.toLocaleString("en-US")} tokens). ${invokeHint}; every other tool is refused until ${this.deps.releasesAtTurnEnd() ? "this turn's context is released" : "the context is compacted"}.`,
 				...terminate,
 			};
 		}
@@ -847,9 +853,37 @@ export class SelfCompactionController {
 		return true;
 	}
 
+	private wasHostedTurnInterrupted(leafBeforeTurn: string | null): boolean {
+		const branch = this.deps.getSessionManager().getBranch();
+		let foundLeafBeforeTurn = leafBeforeTurn === null;
+		let lastAssistantAfterLeaf: AssistantMessage | undefined;
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (leafBeforeTurn !== null && entry.id === leafBeforeTurn) {
+				foundLeafBeforeTurn = true;
+				break;
+			}
+			if (entry.type === "message" && entry.message.role === "assistant" && !lastAssistantAfterLeaf) {
+				lastAssistantAfterLeaf = entry.message;
+			}
+		}
+		if (lastAssistantAfterLeaf) {
+			return isInterruptedAssistantStopReason(lastAssistantAfterLeaf.stopReason);
+		}
+		if (!foundLeafBeforeTurn) {
+			for (let index = branch.length - 1; index >= 0; index--) {
+				const entry = branch[index]!;
+				if (entry.type === "message" && entry.message.role === "assistant") {
+					return isInterruptedAssistantStopReason(entry.message.stopReason);
+				}
+			}
+		}
+		return false;
+	}
+
 	private async run(): Promise<boolean | "branch-changed"> {
 		let settled = false;
-		let continued = false;
+		const continuedIds = new Set<string>();
 		try {
 			while (!this.deps.isDisposed()) {
 				if (this.deps.isForegroundBusy()) await this.deps.waitForForegroundIdle();
@@ -899,7 +933,8 @@ export class SelfCompactionController {
 				}
 				// One handoff run per checkpoint: a run that ended before the note was kept (an abort, a bound) is not
 				// started again here; the next idle checkpoint delivers the note.
-				if (state.status === "compacted" && !continued) {
+				if (state.status === "compacted" && !continuedIds.has(request.id)) {
+					const leafBeforeTurn = this.deps.getSessionManager().getLeafId();
 					if (
 						await this.hostTurn(() =>
 							this.deps.deliverNote({
@@ -914,14 +949,17 @@ export class SelfCompactionController {
 							noteChars: request.note.length,
 						}));
 						settled = true;
-						continued = true;
+						continuedIds.add(request.id);
+						if (this.wasHostedTurnInterrupted(leafBeforeTurn)) return settled;
 					}
 					continue;
 				}
-				if (state.status === "delivered" && !continued) {
+				if (state.status === "delivered" && !continuedIds.has(request.id)) {
+					const leafBeforeTurn = this.deps.getSessionManager().getLeafId();
 					if (await this.hostTurn(() => this.deps.continueFromHandoff())) {
 						settled = true;
-						continued = true;
+						continuedIds.add(request.id);
+						if (this.wasHostedTurnInterrupted(leafBeforeTurn)) return settled;
 					}
 					continue;
 				}

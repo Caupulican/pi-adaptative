@@ -168,6 +168,52 @@ export interface WorkerAuthorityResolutionInput {
 	reportsProgress?: boolean;
 }
 
+function resolveReadScopeEntries(base: string, entries: readonly string[]): string[] {
+	return [
+		...new Set(
+			entries.map((entry) => {
+				const trimmed = entry.trim();
+				return trimmed.length > 0 && !entry.includes("\0") ? resolveWorkerWorkspacePath(base, trimmed) : entry;
+			}),
+		),
+	];
+}
+
+/** Normalize optional `delegate start` authority overrides, resolving relative `readPaths` against `dispatchCwd`. */
+export function resolveDelegateAuthorityOverrides(
+	tool: {
+		model?: { provider: string; modelId: string };
+		thinkingLevel?: OrchestrationThinkingLevel;
+		path?: string;
+		writePaths?: readonly string[];
+		readPaths?: readonly string[];
+		toolNames?: readonly string[];
+		readOnly?: boolean;
+	},
+	dispatchCwd?: string,
+): WorkerDelegationAuthorityRequest | undefined {
+	const hasAuthority =
+		tool.model !== undefined ||
+		tool.thinkingLevel !== undefined ||
+		tool.path !== undefined ||
+		tool.writePaths !== undefined ||
+		tool.readPaths !== undefined ||
+		tool.toolNames !== undefined ||
+		tool.readOnly !== undefined;
+	if (!hasAuthority) return undefined;
+	const readPaths =
+		tool.readPaths === undefined ? undefined : resolveReadScopeEntries(dispatchCwd ?? process.cwd(), tool.readPaths);
+	return {
+		...(tool.model ? { model: structuredClone(tool.model) } : {}),
+		...(tool.thinkingLevel ? { thinkingLevel: tool.thinkingLevel } : {}),
+		...(tool.path ? { path: tool.path } : {}),
+		...(tool.writePaths ? { writePaths: [...tool.writePaths] } : {}),
+		...(readPaths !== undefined ? { readPaths } : {}),
+		...(tool.toolNames ? { toolNames: [...tool.toolNames] } : {}),
+		...(tool.readOnly !== undefined ? { readOnly: tool.readOnly } : {}),
+	};
+}
+
 export type WorkerAuthorityResolution =
 	| {
 			ok: true;
@@ -965,9 +1011,17 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 	// readOnly is the caller's promise that this worker edits nothing. It is not a permission check,
 	// so YOLO keeps it: the parent may be relying on it to run workers side by side.
 	const readOnly = input.authority?.readOnly === true || input.base?.profile.readOnly === true;
+	const authorityPathBase = workerAuthorityPathBase(
+		input.cwd ?? process.cwd(),
+		input.authority?.path,
+		input.executionCwd,
+	);
 	// The read scope is a host-owned confinement: a worker confined to roots reads them through a read-only shell, so the
 	// shell's commands cannot reach past the roots the file tools cannot reach either.
-	const readPaths = input.authority?.readPaths ?? input.base?.profile.readPaths;
+	const readPaths =
+		input.authority?.readPaths !== undefined
+			? resolveReadScopeEntries(authorityPathBase, input.authority.readPaths)
+			: input.base?.profile.readPaths;
 	// A read-only shell beside the write tools: the shell keeps `readOnly`'s rules, the file tools stay.
 	const shellReadOnly =
 		!readOnly &&
@@ -1015,18 +1069,14 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 	const reportsProgress = input.reportsProgress === true;
 	const requestedWorkspacePath = input.authority?.path ?? input.base?.profile.workspacePath;
 	const workspacePath = requestedWorkspacePath
-		? resolveWorkerWorkspacePath(
-				workerAuthorityPathBase(input.cwd ?? process.cwd(), input.authority?.path, input.executionCwd),
-				requestedWorkspacePath,
-			)
+		? resolveWorkerWorkspacePath(authorityPathBase, requestedWorkspacePath)
 		: undefined;
 	// Extra write roots are an explicit grant the caller (or an owner profile) names; the worker's own
 	// cwd is always writable, everything else is not unless it appears here.
-	const writeRootBase = workerAuthorityPathBase(input.cwd ?? process.cwd(), input.authority?.path, input.executionCwd);
 	const writePaths = [
 		...new Set([
 			...(input.base?.profile.writePaths ?? []),
-			...(input.authority?.writePaths ?? []).map((entry) => resolveWorkerWorkspacePath(writeRootBase, entry)),
+			...(input.authority?.writePaths ?? []).map((entry) => resolveWorkerWorkspacePath(authorityPathBase, entry)),
 		]),
 	];
 	const now = new Date().toISOString();

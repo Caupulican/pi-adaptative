@@ -86,6 +86,7 @@ const NESTED_PARENT_TOOL_NAMES: ReadonlySet<string> = new Set([
 
 /** What an admitted parent call's sub-calls are admitted under: the real context of that parent. */
 interface NestedParentContext {
+	readonly toolName: string;
 	readonly assistantMessage: AssistantMessage;
 	readonly requestId: AgentRequestId | undefined;
 	readonly context: AgentContext;
@@ -757,6 +758,7 @@ export class ToolGateController {
 			// without a cleanup owner nothing would release it, so it keeps none and its sub-calls are refused.
 			if (NESTED_PARENT_TOOL_NAMES.has(toolCall.name) && registerCleanup) {
 				const parent: NestedParentContext = {
+					toolName: toolCall.name,
 					assistantMessage,
 					requestId,
 					context,
@@ -888,7 +890,7 @@ export class ToolGateController {
 			},
 			finish: async (result, isError, finishSignal) => {
 				try {
-					const finalized = await this.afterToolCall(
+					const finalized = await this.finishToolCall(
 						{
 							toolCall,
 							result,
@@ -896,6 +898,9 @@ export class ToolGateController {
 							...nestedCallScope(parent, child),
 						},
 						finishSignal,
+						// Code Mode scripts parse nested tool strings in-VM; the outer `execute` boundary fences the
+						// combined return value once so inner outputs are neither broken nor double-escaped.
+						{ skipUntrustedFence: parent.toolName === CODEMODE_EXECUTE_TOOL_NAME },
 					);
 					return {
 						content: finalized?.content ?? result.content,
@@ -917,15 +922,13 @@ export class ToolGateController {
 		};
 	};
 
-	readonly afterToolCall: AfterToolCall = async ({
-		toolCall,
-		args,
-		result,
-		isError,
-		executionContext,
-		assistantMessage,
-		context,
-	}) => {
+	readonly afterToolCall: AfterToolCall = (input, signal) => this.finishToolCall(input, signal);
+
+	private async finishToolCall(
+		{ toolCall, args, result, isError, executionContext, assistantMessage, context }: Parameters<AfterToolCall>[0],
+		_signal: Parameters<AfterToolCall>[1],
+		options?: { readonly skipUntrustedFence?: boolean },
+	): ReturnType<AfterToolCall> {
 		// Execution terminal for the emission-order announcement the reservation made: this call can no
 		// longer start a file mutation, so a sibling exclusive run emitted after it must stop waiting.
 		// Retired first and synchronously, before any hook here can throw -- a write rejected by its own
@@ -970,15 +973,16 @@ export class ToolGateController {
 			// Untrusted-content boundary: structurally fence output from attacker-controllable sources
 			// (web/search, subagents, recall, third-party tools) so injection payloads are framed as data.
 			// First-party tools (read/grep/find/ls/edit/write/bash) are trusted and pass through unchanged.
-			content = fenceToolOutput(toolCall.name, content);
+			const fencedContent = fenceToolOutput(toolCall.name, content);
+			if (!options?.skipUntrustedFence) content = fencedContent;
 
-			if (invocation) selection?.complete(invocation.id, !resolvedIsError, content);
+			if (invocation) selection?.complete(invocation.id, !resolvedIsError, fencedContent);
 
 			const systemOne = this.deps.getSystemOneController?.();
 			invocation?.systemOne?.recordToolTerminal({
 				call_id: invocation.id,
 				succeeded: !resolvedIsError,
-				output: content,
+				output: fencedContent,
 			});
 			if (systemOne?.hookCoordinator?.hasExtensions()) {
 				const isMutation = toolCall.name.includes("edit") || toolCall.name.includes("write");
@@ -1088,5 +1092,5 @@ export class ToolGateController {
 			if (invocation) selection?.discard(invocation.id);
 			await this.finishObservation(invocation?.repositoryObservation, finishSucceeded);
 		}
-	};
+	}
 }

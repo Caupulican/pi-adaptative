@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, AssistantMessage, Model, ProviderResponseTicket, Usage } from "@caupulican/pi-ai";
@@ -760,5 +760,111 @@ describe("continuous chat response accounting circuit", () => {
 			expect(state.circuits[keyB]?.pendingCancel).toBeUndefined();
 			expect(state.circuits[keyC]).toMatchObject({ status: "reserved", token: tokenC });
 		}
+	});
+
+	it("emits onAccountingHoldObserved at most once per episode despite transient inspection errors and skips futile prior-day transcript recovery", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-accounting-prior-day-"));
+		directories.push(dir);
+		const spendFile = join(dir, "spend.json");
+		const priorSessionFile = join(dir, "01a236a3.jsonl");
+		writeFileSync(
+			priorSessionFile,
+			`${JSON.stringify({ type: "session", id: "01a236a3-0000-4000-8000-000000000001", timestamp: "2026-12-07T10:00:00.000Z" })}\n`,
+		);
+		const priorTime = new Date("2026-12-07T12:00:00.000Z");
+		utimesSync(priorSessionFile, priorTime, priorTime);
+
+		const key = "a".repeat(64);
+		const token = "11111111-1111-4111-8111-111111111111";
+		const priorIdentity = {
+			sessionId: "01a236a3-0000-4000-8000-000000000001",
+			sessionFile: priorSessionFile,
+			headerTimestamp: "2026-12-07T10:00:00.000Z",
+			persisted: true as const,
+		};
+		writeFileSync(
+			spendFile,
+			JSON.stringify({
+				schemaVersion: 3,
+				day: "2026-12-08",
+				usd: 0,
+				archivedMeasuredUsd: 0,
+				circuits: {
+					[key]: {
+						status: "flight",
+						token,
+						owner: { pid: 999, hostname: "test" },
+						identity: priorIdentity,
+					},
+				},
+			}),
+		);
+
+		let throwInspect = false;
+		const recoveryCalls: string[] = [];
+		const noticed: Array<string | undefined> = [];
+		const timers: TimerPort = {
+			now: () => Date.UTC(2026, 11, 8, 12, 0, 0),
+			setTimeout: () => 1,
+			clearTimeout: () => {},
+		};
+		const meter = new ContinuousChatSpendMeter(
+			spendFile,
+			() => 10,
+			timers,
+			{ own: () => ({ pid: 1000, hostname: "test" }), judge: () => "dead" },
+			undefined,
+			{
+				read: () => ({ kind: "unresolved", reason: "canonical_missing" }),
+				acknowledge: () => {},
+				cancelUndispatched: () => {},
+				requestRecovery: (_id, receiptId) => {
+					recoveryCalls.push(receiptId);
+				},
+			},
+		);
+		const realInspect = meter.inspectUnresolved.bind(meter);
+		meter.inspectUnresolved = () => {
+			if (throwInspect) throw new Error("transient lock error");
+			return realInspect();
+		};
+		const adapter = new ContinuousChatCompactionAdapter({
+			spend: meter,
+			usage: () =>
+				({
+					captureOrigin: () => ({ sessionId: "current-session" }),
+					summarySpendIdentity: () => ({
+						sessionId: "current-session",
+						sessionFile: join(dir, "current.jsonl"),
+						headerTimestamp: "2026-12-08T12:00:00.000Z",
+						persisted: true,
+					}),
+				}) as unknown as SessionSemanticUsageDelivery,
+			summary: () => ({ ok: true, model, reference: "test", thinkingLevel: "minimal" }),
+			prefixHead: () => ({ systemPrompt: "", tools: [], model: undefined }),
+			complete: async () => {
+				throw new Error("unused");
+			},
+			onAccountingHoldObserved: (diag) => noticed.push(diag?.reasonKey),
+		});
+
+		const hold1 = adapter.dispatchHold();
+		expect(hold1?.reasons).toEqual(["accounting"]);
+		expect(hold1?.retryInMs).toBeGreaterThan(120_000);
+		expect(recoveryCalls).toEqual([]);
+		expect(noticed).toHaveLength(1);
+
+		// Transient inspection failures must not emit "clear" and re-emit a duplicate hold notice.
+		throwInspect = true;
+		expect(adapter.checkAccountingHealth()).toBeUndefined();
+		throwInspect = false;
+		const hold2 = adapter.dispatchHold();
+		expect(hold2?.reasons).toEqual(["accounting"]);
+		expect(noticed).toHaveLength(1);
+
+		// Explicit operator repair clears the hold and resets health observation once.
+		const repaired = adapter.acknowledgeAccountingHold();
+		expect(repaired.cleared).toBe(1);
+		expect(noticed).toEqual([expect.any(String), undefined]);
 	});
 });

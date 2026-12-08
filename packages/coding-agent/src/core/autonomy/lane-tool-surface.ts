@@ -10,7 +10,7 @@ import {
 } from "../../kernel/index.ts";
 import { resolveInstalledManagedTool } from "../../utils/tools-manager.ts";
 import type { ToolDecision } from "../autonomy-status/tool-manifest.ts";
-import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
+import { CODEMODE_EXECUTE_TOOL_NAME, CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
 import { codeModeOptions, isWorkerCodeModeChild } from "../codemode/wiring.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { expandParams, type PathAliasTable } from "../context/path-alias-table.ts";
@@ -515,16 +515,7 @@ function createLaneTools(
 					nativeTool: factory !== undefined,
 				})
 			: privateGuarded;
-		return [
-			wrapToolExecution(guarded, (executor) => ({
-				...executor,
-				async execute(...args) {
-					const result = await executor.execute(...args);
-					const content = fenceToolOutput(name, result.content);
-					return content === result.content ? result : { ...result, content };
-				},
-			})),
-		];
+		return [guarded];
 	});
 }
 
@@ -846,12 +837,16 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 	let catalog: readonly AgentTool[] = [];
 	const getNestedTools = () => catalog;
 	const executionObservers = new Set<LaneToolExecutionObserver>();
+	const activeParentToolNames = new Map<string, string>();
 	const nestedHost: NestedCallHost = {
 		resolveTool: (name) => laneToolsByName.get(name),
 		admit: async (parentToolCallId, call, signal) => {
 			if (!isWorkerCodeModeChild(call.toolName)) {
 				return { kind: "refused", reason: `${call.toolName} cannot run as a sub-call of another tool call` };
 			}
+			// Code Mode scripts parse nested tool strings in-VM; the outer `execute` boundary fences the
+			// combined return value once so inner outputs are neither broken nor double-escaped.
+			const skipUntrustedFence = activeParentToolNames.get(parentToolCallId) === CODEMODE_EXECUTE_TOOL_NAME;
 			const args = getPathAliasTable ? expandParams(getPathAliasTable(), call.args, true) : call.args;
 			// The same checks a standalone call faces (grant, budget, edge, path), with no attribution of the sub-call of its own.
 			const hostTool = attemptTools?.has(call.toolName);
@@ -908,11 +903,9 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 				},
 				finish: async (result, isError) => {
 					const notes = settle(result);
+					const content = skipUntrustedFence ? result.content : fenceToolOutput(call.toolName, result.content);
 					return {
-						content: [
-							...fenceToolOutput(call.toolName, result.content),
-							...notes.map((text) => ({ type: "text" as const, text })),
-						],
+						content: [...content, ...notes.map((text) => ({ type: "text" as const, text }))],
 						details: result.details,
 						isError,
 					};
@@ -992,18 +985,22 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 						const observers = [...executionObservers];
 						let started = 0;
 						let result: Awaited<ReturnType<typeof executor.execute>> | undefined;
+						activeParentToolNames.set(toolCallId, tool.name);
 						try {
 							for (const observer of observers) {
 								started++;
 								observer.start(toolCallId, tool.name, args);
 							}
-							result = await executor.execute(toolCallId, args, signal, onUpdate);
+							const rawResult = await executor.execute(toolCallId, args, signal, onUpdate);
+							const content = fenceToolOutput(tool.name, rawResult.content);
+							result = content === rawResult.content ? rawResult : { ...rawResult, content };
 							return result;
 						} catch (error) {
 							const { receipt } = describeThrownToolError(error);
 							if (receipt) result = { content: [], details: receipt, isError: true };
 							throw error;
 						} finally {
+							activeParentToolNames.delete(toolCallId);
 							for (let index = 0; index < started; index++) observers[index]!.end(toolCallId, result);
 						}
 					} finally {

@@ -455,11 +455,11 @@ The root agent sees its own context gauge and can hand itself off at a clean che
 
 | Line | Default | What the agent gets |
 |------|---------|---------------------|
-| notice | `0.7` of the first compaction trigger | one transient notice with the lines; nothing is refused |
-| warning | `0.85` of the first compaction trigger | a transient warning asking it to finish the current step and call `self_compact` |
+| notice | `0.7` of the hard trigger | one transient notice with the lines; nothing is refused |
+| warning | `0.85` of the hard trigger | a transient warning asking it to finish the current step and call `self_compact` |
 | forced | `0.95` of the hard trigger | every tool except `self_compact` is refused while there is history to compact |
 
-The first compaction trigger is the host's cost-priced early trigger (`triggerPercent`) when it is below the hard trigger, otherwise the hard trigger, so notice and warning arrive before the host compacts on its own. Host early, idle and hard compaction keep working unchanged.
+All three lines anchor to the host's hard compaction trigger so an early cost-priced trigger (`triggerPercent`) never double-discounts them (`warning` is clamped to at least `notice`, and `forced` to at least `warning`). Host early, idle and hard compaction keep working unchanged.
 
 `self_compact` without a note returns the live numbers as JSON. With `note_to_self` (up to 24,000 characters: goal, done work with exact paths, in-progress state, decisions, verified results, exact next action last) it saves the note and ends the turn. Other calls in the same batch are refused before any of them runs. When the foreground is idle, the host compacts through its own compaction owner (same summary model, retry and fallback), the exact note comes back as the next message, and the agent continues without a user message. A compaction failure keeps the note and retries up to three attempts; `/compact` or `/self-compact-now` finishes it sooner. Restart, `/resume`, rebind and `/tree` rebuild the handoff from the session; an answered or owner-aborted handoff never replays. A note saved when there is nothing to compact is refused, so the agent keeps working; from the warning line on, the guidance then says why instead of asking for a note, and the forced line refuses no tool.
 

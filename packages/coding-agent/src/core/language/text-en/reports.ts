@@ -63,7 +63,7 @@ export const REPORTS = {
 			forced: string,
 			forcedSetting: string,
 		) =>
-			`notice ${notice} (${noticeSetting} of the first trigger), warning ${warning} (${warningSetting}), forced ${forced} (${forcedSetting} of hard)`,
+			`notice ${notice} (${noticeSetting} of hard), warning ${warning} (${warningSetting} of hard), forced ${forced} (${forcedSetting} of hard)`,
 		hostCompaction: "Host compaction:",
 		hostCompactionOff: "off",
 		hostCompactionDetail: (early: string, hard: string) => `early ${early}, hard ${hard}`,

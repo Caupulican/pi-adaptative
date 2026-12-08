@@ -2214,13 +2214,8 @@ export class SessionManager {
 		const ownerMessage = source.find((message) => this._parentNoteOwnerId(message) === selection.ownerInputId);
 		const ownerEntryId =
 			(ownerMessage && this.getMessageEntryId(messageSourceOf(ownerMessage))) ?? owner?.ownerEntryId;
-		const ownerEntry = ownerEntryId && this.getEntry(ownerEntryId);
-		if (
-			!ownerEntryId ||
-			!ownerEntry ||
-			ownerEntry.type !== "message" ||
-			ownerEntry.ownerInputId !== selection.ownerInputId
-		)
+		const ownerEntry = ownerEntryId ? this.getEntry(ownerEntryId) : undefined;
+		if (!ownerEntryId || ownerEntry?.type !== "message" || ownerEntry.ownerInputId !== selection.ownerInputId)
 			throw new Error("Parent note owner input was not canonically persisted.");
 		assertParentInputVisible(
 			messages,
@@ -2230,6 +2225,10 @@ export class SessionManager {
 				return message.content;
 			}),
 		);
+		if (this._parentInputIndex().hasActiveOwnerNoteBinding(ownerEntryId, selection.inputs)) {
+			if (owner) owner.ownerEntryId = ownerEntryId;
+			return selection.inputs.map((input) => input.deliveryId);
+		}
 		const origin = this._parentInputIndex().find(selection.inputs[0]!.deliveryId)!.metadata.origin;
 		this._withParentInputMutation(origin, () => {
 			const entryId = this.appendCustomEntry(PARENT_NOTE_REQUEST_CUSTOM_TYPE, {

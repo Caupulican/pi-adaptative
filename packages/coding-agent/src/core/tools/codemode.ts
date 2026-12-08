@@ -230,7 +230,14 @@ function classifyExecutionFailure(error: unknown): {
 	if (error instanceof CodeModeRuntimeError) {
 		return { failureCode: "codemode_runtime", errorKind: "operation_outcome", message: error.message };
 	}
-	const message = error instanceof Error ? error.message : String(error);
+	const message =
+		error instanceof Error
+			? error.name && !error.message.startsWith(`${error.name}:`)
+				? error.message
+					? `${error.name}: ${error.message}`
+					: error.name
+				: error.message
+			: String(error);
 	return { failureCode: "codemode_error", errorKind: "tool_failure", message };
 }
 

@@ -456,7 +456,10 @@ function normalizeValidationErrors(errors: TLocalizedValidationError[]): TLocali
 	);
 }
 
-function literalValues(schema: unknown): unknown[] | undefined {
+function literalValues(schema: unknown, depth = 0): unknown[] | undefined {
+	if (depth > 8) {
+		return undefined;
+	}
 	const record = asRecord(schema);
 	if (!record) {
 		return undefined;
@@ -468,16 +471,16 @@ function literalValues(schema: unknown): unknown[] | undefined {
 		return [record.const];
 	}
 	const anyOf = Array.isArray(record.anyOf) ? record.anyOf : Array.isArray(record.oneOf) ? record.oneOf : undefined;
-	if (anyOf) {
+	if (anyOf && anyOf.length > 0) {
 		const values: unknown[] = [];
 		for (const option of anyOf) {
-			const optionRecord = asRecord(option);
-			if (!optionRecord || optionRecord.const === undefined) {
+			const branchValues = literalValues(option, depth + 1);
+			if (!branchValues || branchValues.length === 0) {
 				return undefined;
 			}
-			values.push(optionRecord.const);
+			values.push(...branchValues);
 		}
-		return values;
+		return dedupeSchemas(values);
 	}
 	return undefined;
 }
@@ -584,6 +587,10 @@ function unionDiscriminators(schema: Record<string, unknown>): UnionDiscriminato
  *   carried no information of its own.
  * Nested unions are handled the same way at their own instance path.
  */
+function isSameOrNestedInstancePath(childPath: string, unionPath: string): boolean {
+	return unionPath === "" || childPath === unionPath || childPath.startsWith(`${unionPath}/`);
+}
+
 function consolidateUnionErrors(
 	errors: readonly TLocalizedValidationError[],
 	schema: unknown,
@@ -594,9 +601,32 @@ function consolidateUnionErrors(
 	const rewrite = new Map<TLocalizedValidationError, TLocalizedValidationError[]>();
 	for (const union of unions) {
 		const branchPrefix = `${union.schemaPath}/${union.keyword}/`;
-		const children = errors.filter((error) => error.schemaPath.startsWith(branchPrefix));
+		const children = errors.filter(
+			(error) =>
+				error.schemaPath.startsWith(branchPrefix) &&
+				isSameOrNestedInstancePath(error.instancePath, union.instancePath),
+		);
 		if (children.length === 0) continue;
 		const unionSchema = asRecord(union.schemaPath === "#" ? schema : schemaAtPointer(schema, union.schemaPath));
+		const scalarLiterals = unionSchema ? literalValues(unionSchema) : undefined;
+		if (scalarLiterals?.length) {
+			for (const child of children) {
+				if (child.instancePath === union.instancePath) rewrite.set(child, []);
+			}
+			rewrite.set(union, [
+				{
+					...union,
+					keyword: scalarLiterals.length === 1 ? "const" : "enum",
+					params:
+						scalarLiterals.length === 1 ? { allowedValue: scalarLiterals[0] } : { allowedValues: scalarLiterals },
+					message:
+						scalarLiterals.length === 1
+							? `must equal ${formatAllowedValueList(scalarLiterals)}`
+							: `must be one of ${formatAllowedValueList(scalarLiterals)}`,
+				} as TLocalizedValidationError,
+			]);
+			continue;
+		}
 		const pathSegments = instancePathBase(union) ? instancePathBase(union).split(".") : [];
 		const received = asRecord(receivedValueAtPath(args, pathSegments));
 		if (!received) {

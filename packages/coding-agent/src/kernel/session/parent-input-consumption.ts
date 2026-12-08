@@ -18,6 +18,8 @@ import {
 } from "./parent-input-ledger.ts";
 import type { SessionEntry } from "./session-entries.ts";
 
+const HARNESS_NOTICE_CUSTOM_TYPE = "harness-notice";
+
 export interface ConsumedParentInput extends ParentWakeInput {
 	readonly text: string;
 	readonly timestamp: string;
@@ -101,6 +103,7 @@ async function assertNoteWasPending(
 	source: ParentInputConsumptionSource,
 	before: string,
 	input: ParentWakeInput,
+	allowToolUse: boolean,
 	signal?: AbortSignal,
 ): Promise<void> {
 	const consumed = await source.findAncestors(
@@ -142,7 +145,9 @@ async function assertNoteWasPending(
 				answer.type === "message" &&
 				answer.origin !== "local" &&
 				answer.message.role === "assistant" &&
-				(answer.message.stopReason === "stop" || answer.message.stopReason === "length")
+				(answer.message.stopReason === "stop" ||
+					answer.message.stopReason === "length" ||
+					(allowToolUse && answer.message.stopReason === "toolUse"))
 			)
 				throw new Error("Parent note has an earlier successful request.");
 		}
@@ -221,11 +226,21 @@ async function resolveProjection(
 	const authorization = entries.get(consumption.authorizationEntryId)!;
 	const terminal = entries.get(consumption.terminalEntryId)!;
 	const answer = entries.get(consumption.assistantMessageEntryId)!;
+	const allowToolUseNotice =
+		consumption.mode === "next-owner-turn" &&
+		consumption.inputs.every((input) => {
+			const original = entries.get(input.entryId);
+			return original?.type === "custom_message" && original.customType === HARNESS_NOTICE_CUSTOM_TYPE;
+		});
+	const dedupedOwnerBinding =
+		consumption.mode === "next-owner-turn" &&
+		binding?.kind === "owner" &&
+		binding.requestId !== consumption.requestId;
 	if (
 		snapshot.type !== "request_snapshot" ||
 		snapshot.requestId !== consumption.requestId ||
 		!binding ||
-		binding.requestId !== consumption.requestId ||
+		(binding.requestId !== consumption.requestId && !dedupedOwnerBinding) ||
 		terminal.type !== "provider_request_terminal" ||
 		terminal.outcome !== "completed" ||
 		terminal.requestId !== consumption.requestId ||
@@ -233,16 +248,69 @@ async function resolveProjection(
 		answer.type !== "message" ||
 		answer.origin === "local" ||
 		answer.message.role !== "assistant" ||
-		(answer.message.stopReason !== "stop" && answer.message.stopReason !== "length") ||
+		(answer.message.stopReason !== "stop" &&
+			answer.message.stopReason !== "length" &&
+			(!allowToolUseNotice || answer.message.stopReason !== "toolUse")) ||
 		!bindingEntry.parentId
 	)
 		throw new Error("Parent input work projection has no matching canonical request and answer.");
-	const nearestSnapshot = await source.findAncestors(
+	const nearestSnapshotIds = await source.findAncestors(
 		bindingEntry.parentId,
 		{ type: "request_snapshot", limit: 1 },
 		signal,
 	);
-	if (nearestSnapshot[0] !== snapshot.id) throw new Error("Parent input binding did not follow its current request.");
+	if (dedupedOwnerBinding) {
+		const bindingSnapshotId = nearestSnapshotIds[0];
+		const bindingSnapshot = bindingSnapshotId
+			? (await read(source, [bindingSnapshotId], signal)).get(bindingSnapshotId)
+			: undefined;
+		if (
+			bindingSnapshot?.type !== "request_snapshot" ||
+			bindingSnapshot.requestId !== binding.requestId ||
+			!(await source.isAncestor(bindingEntry.id, snapshot.id, signal))
+		)
+			throw new Error("Parent input binding did not follow its current request.");
+		const priorTerminalIds = snapshot.parentId
+			? await source.findAncestors(snapshot.parentId, { type: "provider_request_terminal", limit: 1 }, signal)
+			: [];
+		const priorTerminal = priorTerminalIds[0]
+			? (await read(source, [priorTerminalIds[0]], signal)).get(priorTerminalIds[0])
+			: undefined;
+		const priorAnswer =
+			priorTerminal?.type === "provider_request_terminal" &&
+			priorTerminal.outcome === "completed" &&
+			priorTerminal.assistantMessageEntryId
+				? (await read(source, [priorTerminal.assistantMessageEntryId], signal)).get(
+						priorTerminal.assistantMessageEntryId,
+					)
+				: undefined;
+		if (
+			!priorTerminal ||
+			!(await source.isAncestor(bindingEntry.id, priorTerminal.id, signal)) ||
+			priorAnswer?.type !== "message" ||
+			priorAnswer.origin === "local" ||
+			priorAnswer.message.role !== "assistant" ||
+			priorAnswer.message.stopReason !== "toolUse"
+		)
+			throw new Error("Deduped parent note did not continue a completed tool-use request.");
+		if (snapshot.messageEntryIds.length > 0 && bindingSnapshot.messageEntryIds.length > 0) {
+			const prefixMatches = bindingSnapshot.messageEntryIds.every(
+				(id, index) => snapshot.messageEntryIds[index] === id,
+			);
+			if (!prefixMatches) throw new Error("Deduped parent note crossed a non-followup history boundary.");
+			const followupIds = snapshot.messageEntryIds.slice(bindingSnapshot.messageEntryIds.length);
+			if (followupIds.length > 0) {
+				const followupEntries = await read(source, followupIds, signal);
+				for (const id of followupIds) {
+					const msg = followupEntries.get(id);
+					if (msg?.type !== "message" || (msg.message.role !== "assistant" && msg.message.role !== "toolResult"))
+						throw new Error("Deduped parent note crossed a non-followup turn boundary.");
+				}
+			}
+		}
+	} else if (nearestSnapshotIds[0] !== snapshot.id) {
+		throw new Error("Parent input binding did not follow its current request.");
+	}
 	let boundInputs: readonly ParentWakeInput[];
 	if (consumption.mode === "next-owner-turn") {
 		if (
@@ -255,7 +323,8 @@ async function resolveProjection(
 		)
 			throw new Error("Parent note work projection has no matching owner authority.");
 		boundInputs = binding.inputs;
-		for (const input of consumption.inputs) await assertNoteWasPending(source, bindingEntry.parentId, input, signal);
+		for (const input of consumption.inputs)
+			await assertNoteWasPending(source, bindingEntry.parentId, input, allowToolUseNotice, signal);
 	} else {
 		const wake = parentWakeOf(authorization);
 		const settlementEntry = parentWakeSettlementOf(entry)
@@ -331,9 +400,17 @@ async function resolveProjection(
 	if (JSON.stringify(boundInputs) !== JSON.stringify(consumption.inputs))
 		throw new Error("Parent input work projection changed its exact selected inputs.");
 	for (const [ancestor, descendant] of [
-		[authorization.id, snapshot.id],
-		[snapshot.id, bindingEntry.id],
-		[bindingEntry.id, answer.id],
+		...(dedupedOwnerBinding
+			? ([
+					[authorization.id, bindingEntry.id],
+					[bindingEntry.id, snapshot.id],
+					[snapshot.id, answer.id],
+				] as const)
+			: ([
+					[authorization.id, snapshot.id],
+					[snapshot.id, bindingEntry.id],
+					[bindingEntry.id, answer.id],
+				] as const)),
 		[answer.id, terminal.id],
 		[terminal.id, entry.id],
 	] as const)

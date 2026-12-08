@@ -287,7 +287,8 @@ export function buildWorkerExecutionPlan(args: {
 	const cwd = profile.workspacePath
 		? resolveWorkerWorkspacePath(parentCwd, profile.workspacePath)
 		: resolveWorkerWorkspacePath(parentCwd, args.executionCwd ?? parentCwd);
-	// Reads keep the host's machine scope unless an explicit workspace focuses them, or the host confines them (in YOLO
+	// Reads keep the host's machine scope unless an explicit workspace focuses them (which still keeps `parentCwd`
+	// readable alongside `cwd` when no narrower explicit read scope was requested), or the host confines them (in YOLO
 	// too: YOLO removes permission prompts, never the host's scope). Writes never default to the machine: a worker
 	// writes inside its own cwd, plus only the extra roots the root's grant names. A confined worker still reads its own
 	// cwd when its profile's workspace lies elsewhere.
@@ -304,7 +305,7 @@ export function buildWorkerExecutionPlan(args: {
 				? [...new Set([hostReadRoot, cwd])]
 				: args.yolo || !profile.workspacePath
 					? workerMachinePathRoots(parentCwd)
-					: [cwd];
+					: [...new Set([cwd, parentCwd])];
 	// A parent with read roots bounds its worker's reads: the worker reads no root its parent does not.
 	const readScopes = ceiling?.readRoots ? intersectPathScopes(hostReadScopes, ceiling.readRoots) : hostReadScopes;
 	// The read scope is confined by a named scope, the host's read root or the parent's read roots. A workspace focus keeps

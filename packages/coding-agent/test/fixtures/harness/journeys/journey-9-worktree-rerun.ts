@@ -289,8 +289,8 @@ async function runSameWorktreeLaneAttemptRerunSubleg(world: HarnessWorld): Promi
 		if (!lane1Cwd || !lane2Cwd) throw new Error("expected worktree lane cwds on both X2 attempts");
 		expect(attempt1?.dispatch.executionContract?.worker.profile.workspacePath).toBe(lane1Cwd);
 		expect(attempt2?.dispatch.executionContract?.worker.profile.workspacePath).toBe(lane2Cwd);
-		expect(attempt1?.dispatch.executionContract?.worker.authority.readPaths).toEqual([lane1Cwd]);
-		expect(attempt2?.dispatch.executionContract?.worker.authority.readPaths).toEqual([lane2Cwd]);
+		expect(attempt1?.dispatch.executionContract?.worker.authority.readPaths).toEqual([lane1Cwd, dirname(lane1Cwd)]);
+		expect(attempt2?.dispatch.executionContract?.worker.authority.readPaths).toEqual([lane2Cwd, dirname(lane2Cwd)]);
 
 		const final = recordedOutcome(session, taskState.task.taskId);
 		expect(
@@ -667,8 +667,14 @@ async function runFreshWorktreeLaneSupersedesRerunSubleg(
 		if (focused) {
 			expect(basename(laneB1Cwd)).toBe("src");
 			expect(basename(laneB2Cwd)).toBe("src");
-			expect(originAttempt?.dispatch.executionContract?.worker.authority.readPaths).toEqual([laneB1Cwd]);
-			expect(successorAttempt?.dispatch.executionContract?.worker.authority.readPaths).toEqual([laneB2Cwd]);
+			expect(originAttempt?.dispatch.executionContract?.worker.authority.readPaths).toEqual([
+				laneB1Cwd,
+				dirname(laneB1Cwd),
+			]);
+			expect(successorAttempt?.dispatch.executionContract?.worker.authority.readPaths).toEqual([
+				laneB2Cwd,
+				dirname(laneB2Cwd),
+			]);
 		}
 
 		expect(

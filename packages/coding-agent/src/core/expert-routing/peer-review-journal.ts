@@ -28,6 +28,7 @@ const receiptSchema = Type.Object({
 	),
 	peer: Type.String(),
 	thinkingLevel: Type.Optional(ORCHESTRATION_THINKING_LEVEL_SCHEMA),
+	operationCwd: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
 	staleReason: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
 	recoveryNote: Type.Optional(Type.String({ minLength: 1, maxLength: 4000 })),
 	summary: Type.String({ maxLength: 2000 }),

@@ -9,22 +9,36 @@ import {
 	type VerificationStoragePort,
 } from "./verification-obligations.ts";
 
-/** A checkpoint and at most 31 deltas bound cold reconstruction to 32 records. */
-const MAX_DELTA_DEPTH = 31;
+/** A checkpoint and at most 255 deltas bound cold reconstruction to 256 records. */
+const MAX_DELTA_DEPTH = 255;
 
-interface VerificationDelta extends Omit<SemanticVerificationSnapshot, "version"> {
+interface VerificationDelta {
 	version: 2;
+	branchKey: string;
 	baseEntryId: string;
 	depth: number;
-	/** Exact resulting receipt order. `receipts` contains only new or changed bodies. */
-	receiptIds: string[];
+	sequence: number;
+	evidenceRevision: number;
+	obligations?: SemanticVerificationSnapshot["obligations"];
+	judgedTokens?: SemanticVerificationSnapshot["judgedTokens"];
+	reportRegistrations?: SemanticVerificationSnapshot["reportRegistrations"];
+	/** Exact resulting receipt order. Omitted when unchanged from previous snapshot. */
+	receiptIds?: string[];
+	/** Only new or changed receipt bodies. */
+	receipts: SemanticVerificationSnapshot["receipts"];
 }
 
 interface DecodedDelta {
+	branchKey: string;
 	baseEntryId: string;
 	depth: number;
-	receiptIds: string[];
-	changes: SemanticVerificationSnapshot;
+	sequence: number;
+	evidenceRevision: number;
+	obligations?: SemanticVerificationSnapshot["obligations"];
+	judgedTokens?: SemanticVerificationSnapshot["judgedTokens"];
+	reportRegistrations?: SemanticVerificationSnapshot["reportRegistrations"];
+	receiptIds?: string[];
+	receipts: unknown[];
 }
 
 interface CachedSnapshot {
@@ -49,27 +63,61 @@ function decodeDelta(value: unknown): DecodedDelta {
 		!Number.isSafeInteger(value.depth) ||
 		value.depth < 1 ||
 		value.depth > MAX_DELTA_DEPTH ||
-		!Array.isArray(value.receiptIds) ||
-		!value.receiptIds.every((id) => typeof id === "string") ||
-		new Set(value.receiptIds).size !== value.receiptIds.length
+		typeof value.sequence !== "number" ||
+		!Number.isSafeInteger(value.sequence) ||
+		value.sequence < 0 ||
+		typeof value.evidenceRevision !== "number" ||
+		!Number.isSafeInteger(value.evidenceRevision) ||
+		value.evidenceRevision < 0 ||
+		value.evidenceRevision > value.sequence ||
+		!Array.isArray(value.receipts)
 	) {
 		return invalidDelta();
 	}
-	const receiptIds = value.receiptIds;
-	// The existing owner validates every field and every changed receipt, including its bounds.
-	const changes = normalizeSnapshot({ ...value, version: 1 }, value.branchKey);
-	if (changes.receipts.some((receipt) => !receiptIds.includes(receipt.id))) return invalidDelta();
+	if (value.receiptIds !== undefined) {
+		if (
+			!Array.isArray(value.receiptIds) ||
+			!value.receiptIds.every((id) => typeof id === "string") ||
+			new Set(value.receiptIds).size !== value.receiptIds.length
+		) {
+			return invalidDelta();
+		}
+	}
+	if (value.obligations !== undefined && !Array.isArray(value.obligations)) return invalidDelta();
+	if (value.judgedTokens !== undefined && !Array.isArray(value.judgedTokens)) return invalidDelta();
+	if (value.reportRegistrations !== undefined && !Array.isArray(value.reportRegistrations)) return invalidDelta();
+	const changedIds = new Set<string>();
+	for (const receipt of value.receipts) {
+		if (!isPlainRecord(receipt) || typeof receipt.id !== "string" || changedIds.has(receipt.id)) {
+			return invalidDelta();
+		}
+		changedIds.add(receipt.id);
+		if (value.receiptIds !== undefined && !value.receiptIds.includes(receipt.id)) return invalidDelta();
+	}
 	return {
+		branchKey: value.branchKey,
 		baseEntryId: value.baseEntryId,
 		depth: value.depth,
-		receiptIds,
-		changes,
+		sequence: value.sequence,
+		evidenceRevision: value.evidenceRevision,
+		...(value.obligations !== undefined
+			? { obligations: value.obligations as SemanticVerificationSnapshot["obligations"] }
+			: {}),
+		...(value.judgedTokens !== undefined
+			? { judgedTokens: value.judgedTokens as SemanticVerificationSnapshot["judgedTokens"] }
+			: {}),
+		...(value.reportRegistrations !== undefined
+			? { reportRegistrations: value.reportRegistrations as SemanticVerificationSnapshot["reportRegistrations"] }
+			: {}),
+		...(value.receiptIds !== undefined ? { receiptIds: value.receiptIds as string[] } : {}),
+		receipts: value.receipts,
 	};
 }
 
 /**
- * Session-journal adapter. Full v1 checkpoints remain readable; v2 deltas avoid copying the retained
- * receipt bodies after every tool call. The tracker still reads and writes complete validated snapshots.
+ * Session-journal adapter. Full v1 checkpoints remain readable; v2 deltas omit unchanged
+ * obligations, judgedTokens, reportRegistrations, receiptIds, and retained receipt bodies after
+ * every tool call. The tracker still reads and writes complete validated snapshots.
  * Old readers reject version 2 rather than silently dropping an active verification obligation.
  */
 export function createSessionVerificationStorage(getManager: () => SessionManager): VerificationStoragePort {
@@ -103,24 +151,40 @@ export function createSessionVerificationStorage(getManager: () => SessionManage
 		let snapshot = normalizeSnapshot(checkpoint.data, checkpoint.data.branchKey);
 		let depth = 0;
 		for (const delta of deltas.reverse()) {
-			const changes = delta.changes;
 			if (
-				changes.branchKey !== snapshot.branchKey ||
-				changes.sequence !== snapshot.sequence + 1 ||
-				changes.evidenceRevision < snapshot.evidenceRevision ||
-				changes.evidenceRevision > snapshot.evidenceRevision + 1 ||
+				delta.branchKey !== snapshot.branchKey ||
+				delta.sequence !== snapshot.sequence + 1 ||
+				delta.evidenceRevision < snapshot.evidenceRevision ||
+				delta.evidenceRevision > snapshot.evidenceRevision + 1 ||
 				delta.depth !== depth + 1
 			) {
 				return invalidDelta();
 			}
-			const receipts = new Map(snapshot.receipts.map((receipt) => [receipt.id, receipt]));
-			for (const receipt of changes.receipts) receipts.set(receipt.id, receipt);
-			const ordered = delta.receiptIds.map((id) => {
+			const receiptIds = delta.receiptIds ?? snapshot.receipts.map((receipt) => receipt.id);
+			const receipts = new Map<string, unknown>(snapshot.receipts.map((receipt) => [receipt.id, receipt]));
+			for (const receipt of delta.receipts) {
+				const id = (receipt as { id: string }).id;
+				if (!receiptIds.includes(id)) return invalidDelta();
+				receipts.set(id, receipt);
+			}
+			const ordered = receiptIds.map((id) => {
 				const receipt = receipts.get(id);
 				if (receipt === undefined) return invalidDelta();
 				return receipt;
 			});
-			snapshot = normalizeSnapshot({ ...changes, receipts: ordered }, changes.branchKey);
+			snapshot = normalizeSnapshot(
+				{
+					version: 1,
+					branchKey: delta.branchKey,
+					sequence: delta.sequence,
+					evidenceRevision: delta.evidenceRevision,
+					obligations: delta.obligations ?? snapshot.obligations,
+					judgedTokens: delta.judgedTokens ?? snapshot.judgedTokens,
+					reportRegistrations: delta.reportRegistrations ?? snapshot.reportRegistrations,
+					receipts: ordered,
+				},
+				delta.branchKey,
+			);
 			depth = delta.depth;
 		}
 		cached = { manager, entry, snapshot, depth };
@@ -144,15 +208,31 @@ export function createSessionVerificationStorage(getManager: () => SessionManage
 			let data: SemanticVerificationSnapshot | VerificationDelta = snapshot;
 			let depth = 0;
 			if (previous && previous.snapshot.branchKey === branch && previous.depth < MAX_DELTA_DEPTH) {
-				const receipts = new Map(previous.snapshot.receipts.map((receipt) => [receipt.id, receipt]));
+				const prev = previous.snapshot;
+				const prevReceipts = new Map(prev.receipts.map((receipt) => [receipt.id, receipt]));
+				const prevReceiptIds = prev.receipts.map((receipt) => receipt.id);
+				const nextReceiptIds = snapshot.receipts.map((receipt) => receipt.id);
 				depth = previous.depth + 1;
 				data = {
-					...snapshot,
 					version: 2,
+					branchKey: snapshot.branchKey,
 					baseEntryId: previous.entry.id,
 					depth,
-					receiptIds: snapshot.receipts.map((receipt) => receipt.id),
-					receipts: snapshot.receipts.filter((receipt) => !isDeepStrictEqual(receipts.get(receipt.id), receipt)),
+					sequence: snapshot.sequence,
+					evidenceRevision: snapshot.evidenceRevision,
+					...(!isDeepStrictEqual(snapshot.obligations, prev.obligations)
+						? { obligations: snapshot.obligations }
+						: {}),
+					...(!isDeepStrictEqual(snapshot.judgedTokens, prev.judgedTokens)
+						? { judgedTokens: snapshot.judgedTokens }
+						: {}),
+					...(!isDeepStrictEqual(snapshot.reportRegistrations ?? [], prev.reportRegistrations ?? [])
+						? { reportRegistrations: snapshot.reportRegistrations }
+						: {}),
+					...(!isDeepStrictEqual(nextReceiptIds, prevReceiptIds) ? { receiptIds: nextReceiptIds } : {}),
+					receipts: snapshot.receipts.filter(
+						(receipt) => !isDeepStrictEqual(prevReceipts.get(receipt.id), receipt),
+					),
 				};
 			}
 			const id = manager.appendCustomEntry(VERIFICATION_OBLIGATIONS_CUSTOM_TYPE, data);

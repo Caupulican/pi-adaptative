@@ -210,7 +210,7 @@ async function writeCollisionWithRetainedPayload(
 ): Promise<Error> {
 	const retargetError = (reference: string): Error =>
 		new Error(
-			`PI_FILE_MUTATION_RETARGET write_collision: ${reference}. Choose only a corrected path; the exact valid write payload is retained.`,
+			`PI_FILE_MUTATION_RETARGET write_collision: ${reference}. write only creates new files; choose a new path (payload retained) or use edit for an existing file.`,
 		);
 	if ("contentRef" in input) {
 		await intentController.assertContentReference(input.contentRef, signal);
@@ -229,7 +229,9 @@ async function writeCollisionWithRetainedPayload(
 	} catch {
 		// The collision remains authoritative when the bounded retry cache is unavailable.
 	}
-	return new Error(`${error.message} The payload could not be retained within the secure retry-cache bound.`);
+	return new Error(
+		`${error.message} write only creates new files; use edit to modify an existing file. The payload could not be retained within the secure retry-cache bound.`,
+	);
 }
 
 function formatWriteResult(

@@ -1,6 +1,10 @@
 import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
-import { formatToolValidationEnrichment, ToolArgumentValidationError } from "../src/utils/validation.ts";
+import {
+	formatToolValidationEnrichment,
+	ToolArgumentValidationError,
+	validateToolArguments,
+} from "../src/utils/validation.ts";
 
 it("keeps validation enrichment lazy and memoizes it when read", () => {
 	const enrichment = vi.fn(() => "schema guidance");
@@ -24,4 +28,51 @@ it("prints only examples that the full tool schema accepts", () => {
 	expect(formatToolValidationEnrichment({ parameters: Type.Object({ id: Type.Integer({ minimum: 2 }) }) })).toContain(
 		'Valid example:\n{"id":2}',
 	);
+});
+
+it("consolidates scalar literal unions into a single error listing every allowed value", () => {
+	const resultUnion = Type.Union([Type.Literal("passed"), Type.Literal("failed"), Type.Literal("not_run")]);
+	const tool = {
+		name: "submit_report",
+		description: "Submit report",
+		parameters: Type.Object({
+			checks: Type.Array(
+				Type.Object(
+					{
+						command: Type.String(),
+						result: resultUnion,
+					},
+					{ additionalProperties: false },
+				),
+			),
+		}),
+	};
+
+	const captureError = (args: Record<string, unknown>): string => {
+		try {
+			validateToolArguments(tool, { type: "toolCall", id: "c1", name: "submit_report", arguments: args });
+			throw new Error("Expected validation failure");
+		} catch (error) {
+			expect(error).toBeInstanceOf(ToolArgumentValidationError);
+			return (error as ToolArgumentValidationError).message;
+		}
+	};
+
+	for (const badResult of ["skipped", 123, { nested: true }]) {
+		const message = captureError({ checks: [{ command: "npm test", result: badResult }] });
+		expect(message).toContain(
+			'  - checks.0.result: must be one of "passed", "failed", "not_run"; Allowed values: "passed", "failed", "not_run"',
+		);
+		expect(message).not.toContain('must equal "passed"');
+		expect(message).not.toContain('Allowed values: "passed";');
+	}
+
+	const multiMessage = captureError({
+		checks: [
+			{ command: "cmd1", result: "unknown" },
+			{ command: "cmd2", result: "bogus" },
+		],
+	});
+	expect(multiMessage).toContain('  - checks.0.result: must be one of "passed", "failed", "not_run"');
+	expect(multiMessage).toContain('  - checks.1.result: must be one of "passed", "failed", "not_run"');
 });

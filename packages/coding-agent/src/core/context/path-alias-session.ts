@@ -217,6 +217,7 @@ interface RenderContext {
 	readonly supportedIds: ReadonlySet<string> | undefined;
 	readonly state: ConversationAliasState;
 	readonly hasAppendContinuity: boolean;
+	readonly paused: boolean;
 }
 
 interface SyncCacheEntry {
@@ -312,6 +313,7 @@ export class PathAliasRuntime {
 	/** Mentions per alias id in rendered text, the savings side of the legend budget. */
 	private readonly mentionsById = new Map<string, number>();
 	private mintingPaused = false;
+	private pauseNoticeEmitted = false;
 	private foregroundState: ConversationAliasState = this.createConversationState("foreground", true);
 	private readonly workerStates = new Map<string, ConversationAliasState>();
 	/**
@@ -445,11 +447,8 @@ export class PathAliasRuntime {
 		const scannedFrom = Math.min(shared, cached?.scanned ?? 0);
 		const unscanned: AgentMessage[] = [];
 		if (!paused) {
-			countHistoryWork(
-				messages,
-				"oldRowsRead",
-				Math.max(0, Math.min(cached?.length ?? 0, messages.length) - scannedFrom),
-			);
+			const priorRead = Math.max(0, Math.min(cached?.length ?? 0, messages.length) - scannedFrom);
+			countHistoryWork(messages, "oldRowsRead", priorRead);
 			for (let index = scannedFrom; index < inputMessages.length; index++) {
 				const message = inputMessages[index]!;
 				if (message.role === "bashExecution" && message.excludeFromContext) continue;
@@ -464,9 +463,8 @@ export class PathAliasRuntime {
 				: textsToScan;
 		this.reservationHistoryScanned = true;
 		const existsMemo = new Map<string, boolean>();
-		if (textsToScan.length > 0 || reservationTexts.length > 0) {
+		if (textsToScan.length > 0 || reservationTexts.length > 0)
 			countHistoryWork(messages, "auditRowsMaterialized", this.table.entries.length);
-		}
 		const extended = extendPathAliasTable(this.table, textsToScan, {
 			reservationTexts,
 			...(this.requireExistingTargets
@@ -495,16 +493,15 @@ export class PathAliasRuntime {
 			this.store?.upsertMany(rows);
 			const reservationsGrew = (extended.table.reservedIds?.length ?? 0) !== (this.table.reservedIds?.length ?? 0);
 			this.table = extended.table;
-			if (reservationsGrew) scanWholeHistoryForReservations = false;
 			if (reservationsGrew) {
+				scanWholeHistoryForReservations = false;
 				this.store?.setMeta(RESERVED_TOKENS_KEY, JSON.stringify(this.table.reservedIds ?? []));
 			}
 		}
 		// The one-time whole-history scan is recorded even when it reserved nothing, so the next
 		// process starts from the persisted set instead of scanning the history again.
-		if (scanWholeHistoryForReservations) {
+		if (scanWholeHistoryForReservations)
 			this.store?.setMeta(RESERVED_TOKENS_KEY, JSON.stringify(this.table.reservedIds ?? []));
-		}
 		if (!paused) {
 			for (const message of unscanned) {
 				const fingerprint = this.scanFingerprint(message);
@@ -513,13 +510,11 @@ export class PathAliasRuntime {
 				this.pendingScanned.push(fingerprint);
 			}
 		}
-		const wroteAliases = extended.inserted.length > 0;
 		if (
 			this.pendingScanned.length > 0 &&
-			(wroteAliases || Date.now() - this.scannedPersistedAt >= SCANNED_PERSIST_INTERVAL_MS)
-		) {
+			(extended.inserted.length > 0 || Date.now() - this.scannedPersistedAt >= SCANNED_PERSIST_INTERVAL_MS)
+		)
 			this.persistScanned();
-		}
 		const requestTable = this.table;
 		let requestRenderTable = requestTable;
 		let baseSupportedIds: Set<string> | undefined;
@@ -547,16 +542,18 @@ export class PathAliasRuntime {
 			convState.lastCommittedLength > 0 &&
 			version !== undefined &&
 			unchangedMessagePrefix(convState.lastCommittedVersion, version) >= convState.lastCommittedLength;
+		const renderCtx: RenderContext = {
+			table: requestRenderTable,
+			legacyIds: legacyIdsSnapshot,
+			supportedIds: baseSupportedIds,
+			state: convState,
+			hasAppendContinuity,
+			paused,
+		};
 		const [rewritten, requestNewPins, pinEndCursor, liveSpellings] = this.renderFrozen(
 			inputMessages,
 			borrowHistory && version !== undefined,
-			{
-				table: requestRenderTable,
-				legacyIds: legacyIdsSnapshot,
-				supportedIds: baseSupportedIds,
-				state: convState,
-				hasAppendContinuity,
-			},
+			renderCtx,
 		);
 		const visible = new Set(convState.visibleAliasFold.fold(rewritten));
 		const projection: SyncProjection = {
@@ -627,28 +624,32 @@ export class PathAliasRuntime {
 			}
 			return finalActiveTable;
 		};
+		let emittedPauseNotice = false;
 		return {
 			preservesToolPolicyIdentity: true,
 			preservesOriginalIdentity: projection.preservesOriginalIdentity,
 			messages: rewritten,
 			verifyPathAliases: (entries) => this.verifyRetainedPaths(requestTable.cwd, entries),
 			legendFor: (visibleMessages, visibleTexts) => {
+				// A legend record on the wire (a carried frame legend) lists its lines as the history's own records do.
+				const wireLegend = this.legendHistory(visibleMessages, convState.wireLegendFolds);
+				const pauseVisible = projection.pauseVisible || wireLegend.pauseVisible;
+				if (convState.isForeground && projection.paused && pauseVisible) this.pauseNoticeEmitted = true;
+				if (convState.isForeground && !projection.paused) this.pauseNoticeEmitted = false;
+				if (convState.isForeground && projection.paused && this.pauseNoticeEmitted) return undefined;
 				const ids = new Set(projection.visible);
 				for (const message of visibleMessages) for (const id of this.referencedAliasIds(message)) ids.add(id);
 				for (const id of collectReferencedAliasIds(visibleTexts)) ids.add(id);
-				// A legend record on the wire (a carried frame legend) lists its lines as the history's own records do.
-				const wireLegend = this.legendHistory(visibleMessages, convState.wireLegendFolds);
 				const onWire = wireLegend.listed;
 				const listed = onWire.size === 0 ? requestCommitted : new Set([...requestCommitted, ...onWire]);
-				const pauseVisible = projection.pauseVisible || wireLegend.pauseVisible;
 				const showPauseNotice = convState.isForeground && projection.paused && !pauseVisible;
+				const textsForEvidence = [...visibleTexts, ...visibleMessages.flatMap(collectWireTexts)];
 				const activeTable =
-					projection.legacyIdsSnapshot.size > 0
-						? admitExtraEvidence([...visibleTexts, ...visibleMessages.flatMap(collectWireTexts)])
-						: finalActiveTable;
-				if (activeTable.entries.length > 0)
-					countHistoryWork(rewritten, "auditRowsMaterialized", activeTable.entries.length);
+					projection.legacyIdsSnapshot.size > 0 ? admitExtraEvidence(textsForEvidence) : finalActiveTable;
+				const tableEntries = activeTable.entries.length;
+				if (tableEntries > 0) countHistoryWork(rewritten, "auditRowsMaterialized", tableEntries);
 				const delta = buildPathAliasLegendDelta(activeTable, ids, listed, { paused: showPauseNotice });
+				if (delta?.paused) emittedPauseNotice = true;
 				if (projection.paused || !pauseVisible) return delta;
 				return buildResumedPathAliasLegend(delta?.entries ?? []);
 			},
@@ -658,6 +659,7 @@ export class PathAliasRuntime {
 			commitTable: () => {
 				if (!isTableCurrent())
 					throw new Error(`Committed path alias table for ${conversationKey} is no longer current`);
+				if (emittedPauseNotice) this.pauseNoticeEmitted = true;
 				this.acceptedTables.set(conversationKey, finalActiveTable);
 				if (convState.lastCommittedProjection === projection) return;
 				if (projection.hasAppendContinuity) {
@@ -930,10 +932,11 @@ export class PathAliasRuntime {
 		const renderTable = this.renderContext?.table ?? this.table;
 		const legacyIds = this.renderContext?.legacyIds ?? this.legacyLoadedIds;
 		const pinnedSpellings = this.pinnedSpellings.get(owner.key);
+		const paused = this.renderContext?.paused === true;
 		const [rewritten] = rewriteAgentMessagesWith([message], (text) => {
 			const key = createHash("sha256").update(text).digest("hex");
 			const frozen = state.live.get(key) ?? owner.frozenSpellings.get(key) ?? pinnedSpellings?.get(key);
-			const spelling = frozen ?? rewriteText(renderTable, text);
+			const spelling = frozen ?? (paused ? text : rewriteText(renderTable, text));
 			state.live.set(key, spelling);
 			spellings.push([key, spelling]);
 			if (spelling !== text || hasPathSeparator(text)) {
@@ -951,7 +954,7 @@ export class PathAliasRuntime {
 		const aliasIds = [...collectActiveAliasIds(collectMessageTexts([output]))].filter(
 			(id) => !legacyIds.has(id) || supportedIds?.has(id),
 		);
-		if (isForeground) {
+		if (isForeground && !paused) {
 			for (const id of aliasIds) {
 				this.legendIds.add(id);
 				this.mentionsById.set(id, (this.mentionsById.get(id) ?? 0) + 1);
@@ -1065,6 +1068,8 @@ export class PathAliasRuntime {
 		this.records = [];
 		this.retainedPaths = undefined;
 		this.loaded = false;
+		this.mintingPaused = false;
+		this.pauseNoticeEmitted = false;
 		this.resetRenderState();
 		this.legacyLoadedIds = new Set();
 		this.persistedIds = new Set();

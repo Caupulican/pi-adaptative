@@ -52,6 +52,7 @@ export interface TypeSafeMaterializedEvidence {
 
 export interface TypeSafeEvidenceMaterializerDeps {
 	getCwd(): string;
+	getAdditionalScopes?: () => readonly string[];
 	artifactStore?: ArtifactStore;
 	credentialBoundary?: CredentialExposureBoundary;
 }
@@ -151,11 +152,11 @@ export class TypeSafeEvidenceMaterializer {
 		signal?.throwIfAborted();
 		try {
 			const cwd = safeRealpathSync(this.deps.getCwd());
-			const canonicalPath = this.canonicalFile(path, cwd);
+			const { canonicalPath, scope } = this.canonicalFileWithScope(path, cwd);
 			return {
 				bytes: readBoundedFile(canonicalPath, maximumBytes),
 				canonicalPath,
-				label: relative(cwd, canonicalPath).split(sep).join("/"),
+				label: relative(scope, canonicalPath).split(sep).join("/"),
 			};
 		} catch {
 			// OS diagnostics can echo private path segments; provenance is projected separately.
@@ -165,13 +166,23 @@ export class TypeSafeEvidenceMaterializer {
 		}
 	}
 
-	private canonicalFile(rawPath: string, cwd: string): string {
+	private canonicalFileWithScope(rawPath: string, cwd: string): { canonicalPath: string; scope: string } {
 		const canonical = safeRealpathSync(resolve(cwd, rawPath));
-		if (!isPathWithinScope(canonical, cwd))
-			throw new Error(`System One evidence path is outside the task directory: ${rawPath}`);
-		if (isProtectedCredentialPath(canonical, cwd, this.deps.credentialBoundary))
+		const additionalScopes = (this.deps.getAdditionalScopes?.() ?? [])
+			.filter((scope) => scope.trim().length > 0)
+			.map((scope) => safeRealpathSync(resolve(cwd, scope)));
+		const matchingScope = [cwd, ...additionalScopes].find((scope) => isPathWithinScope(canonical, scope));
+		if (!matchingScope) throw new Error(`System One evidence path is outside the task directory: ${rawPath}`);
+		if (
+			isProtectedCredentialPath(canonical, cwd, this.deps.credentialBoundary) ||
+			(matchingScope !== cwd && isProtectedCredentialPath(canonical, matchingScope, this.deps.credentialBoundary))
+		)
 			throw new Error(`System One evidence path is a protected credential file: ${rawPath}`);
-		return canonical;
+		return { canonicalPath: canonical, scope: matchingScope };
+	}
+
+	private canonicalFile(rawPath: string, cwd: string): string {
+		return this.canonicalFileWithScope(rawPath, cwd).canonicalPath;
 	}
 
 	private async rawSource(
@@ -220,12 +231,16 @@ export class TypeSafeEvidenceMaterializer {
 			};
 		}
 		if (reference.paths.length === 0) throw new Error("TypeSafe git diff evidence requires at least one path");
-		const canonicalPaths = reference.paths.map((path) => this.canonicalFile(path, cwd));
-		const relativePaths = canonicalPaths.map((path) => relative(cwd, path).split(sep).join("/"));
-		const content = await runGitDiff(cwd, relativePaths, reference.staged === true, signal);
+		const resolved = reference.paths.map((path) => this.canonicalFileWithScope(path, cwd));
+		const canonicalPaths = resolved.map((entry) => entry.canonicalPath);
+		const gitCwd = resolved[0]!.scope;
+		if (resolved.some((entry) => entry.scope !== gitCwd))
+			throw new Error("TypeSafe git diff evidence paths must belong to a single repository scope");
+		const relativePaths = canonicalPaths.map((path) => relative(gitCwd, path).split(sep).join("/"));
+		const content = await runGitDiff(gitCwd, relativePaths, reference.staged === true, signal);
 		return {
 			kind: reference.kind,
-			label: `${reference.staged ? "staged" : "working-tree"} diff: ${relativePaths.join(", ")}`,
+			label: `${reference.staged ? "staged" : "working-tree"} diff: ${relativePaths.map((p, i) => (gitCwd === cwd ? p : relative(cwd, canonicalPaths[i]!).split(sep).join("/"))).join(", ")}`,
 			content,
 			sha256: digest(content),
 			bytes: Buffer.byteLength(content),

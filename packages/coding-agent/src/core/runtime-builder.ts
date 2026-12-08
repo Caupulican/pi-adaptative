@@ -101,7 +101,7 @@ import type { WorkerDelegationRequest, WorkerFanoutAdmissionMember } from "./del
 import { captureWorkerReceiptAnchor } from "./delegation/worker-receipt-origin.ts";
 import { execCommand } from "./exec.ts";
 import { PeerReviewController } from "./expert-routing/peer-review.ts";
-import { capturePeerReviewContext } from "./expert-routing/peer-review-context.ts";
+import { capturePeerReviewContext, filterAdditionalVerificationScopes } from "./expert-routing/peer-review-context.ts";
 import { peerReportFindingGroups } from "./expert-routing/peer-review-contract.ts";
 import { PeerReviewJournal } from "./expert-routing/peer-review-journal.ts";
 import type { ExtensionImportAuthority } from "./extension-import-authority.ts";
@@ -1710,9 +1710,8 @@ export class RuntimeBuilder {
 							this._peerReviewController !== undefined,
 						isSystemOneEnabled: () => this.isSystemOneEnabled(),
 						openVerificationCount: () =>
-							this.isSystemOneEnabled()
-								? this.deps.getSystemOneController?.()?.verification.status().obligations.length
-								: 0,
+							this.isSystemOneEnabled() ? systemOne?.verification.status().obligations.length : 0,
+						getCwd: () => this._taskDirectories.cwd,
 						journal: new PeerReviewJournal(() => this.deps.getSessionManager()),
 						captureContext: (signal, options) =>
 							capturePeerReviewContext(
@@ -1729,10 +1728,10 @@ export class RuntimeBuilder {
 								options,
 							),
 					},
-					requestVerification: (reportId, findings, evidenceGaps) =>
+					requestVerification: (reportId, findings, evidenceGaps, operationCwd) =>
 						withVerification((verification) => {
 							const groups = peerReportFindingGroups(findings, evidenceGaps);
-							if (groups.length > 0) verification.requireReport(reportId, groups);
+							if (groups.length > 0) verification.requireReport(reportId, groups, operationCwd);
 						}),
 					releaseVerification: (reportId) => withVerification((v) => v.releaseReport(reportId)),
 					reconcileVerification: (retainedReportIds, inconsistentReportIds) =>
@@ -1766,6 +1765,8 @@ export class RuntimeBuilder {
 						undefined,
 						new TypeSafeEvidenceMaterializer({
 							getCwd: () => this._taskDirectories.cwd,
+							getAdditionalScopes: () =>
+								filterAdditionalVerificationScopes(systemOne?.verification, this.deps.getSessionManager()),
 							...(toolArtifactStore ? { artifactStore: toolArtifactStore } : {}),
 							credentialBoundary: this._credentialExposureBoundary,
 						}),

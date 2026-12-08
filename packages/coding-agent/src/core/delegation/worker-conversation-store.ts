@@ -1069,14 +1069,14 @@ export class WorkerConversation {
 						return;
 					}
 
-					const inputLimit =
-						options.projection === "inspection" ? MAX_WORKER_TRANSCRIPT_PAGE_BYTES : singleMessageByteLimit;
-					if (
-						(persistedBytes !== undefined && persistedBytes > inputLimit) ||
-						((options.projection !== "inspection" || persistedBytes === undefined) &&
-							boundedTranscriptJsonBytes(message, inputLimit) > inputLimit)
-					)
-						return omit(entryIndex);
+					if (options.projection !== "inspection") {
+						if (
+							(persistedBytes !== undefined && persistedBytes > singleMessageByteLimit) ||
+							(persistedBytes === undefined &&
+								boundedTranscriptJsonBytes(message, singleMessageByteLimit) > singleMessageByteLimit)
+						)
+							return omit(entryIndex);
+					}
 
 					let clonedMessage: Message;
 					let messageBytes: number;

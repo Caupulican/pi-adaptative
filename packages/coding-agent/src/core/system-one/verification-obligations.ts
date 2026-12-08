@@ -13,8 +13,20 @@ const MAX_SOURCE_LENGTH = 100;
 const MAX_REASON_LENGTH = 4_000;
 const MAX_SCOPE_LENGTH = 1_000;
 const MAX_RECEIPT_TOOL_LENGTH = 100;
-const MAX_RECEIPT_ARGUMENTS_LENGTH = 8_000;
-const MAX_RECEIPT_OUTPUT_LENGTH = 12_000;
+const MAX_RECEIPT_ARGUMENTS_LENGTH = 4_000;
+const MAX_RECEIPT_OUTPUT_LENGTH = 4_000;
+const MAX_READ_INSPECTION_OUTPUT_LENGTH = 2_000;
+const READ_INSPECTION_TOOLS: ReadonlySet<string> = new Set([
+	"read",
+	"grep",
+	"find",
+	"ls",
+	"list",
+	"glob",
+	"view_file",
+	"list_dir",
+	"grep_search",
+]);
 const MAX_REMEDIATION_RECEIPTS = 16;
 export const MIN_RESOLUTION_CONFIDENCE = 0.93;
 
@@ -458,6 +470,28 @@ function safeBoundedJson(value: unknown, maxLength: number): { text: string; tru
 	return { text: `${serialized.slice(0, maxLength - 1)}…`, truncated: true };
 }
 
+function compactReceiptOutput(output: unknown): unknown {
+	if (!isRecord(output) || !Array.isArray(output.content)) return output;
+	const textParts: string[] = [];
+	for (const block of output.content) {
+		if (isRecord(block) && block.type === "text" && typeof block.text === "string" && block.text.length > 0) {
+			textParts.push(block.text);
+		}
+	}
+	const text = textParts.join("\n");
+	const details = isRecord(output.details) ? output.details : undefined;
+	const exitCode = details && typeof details.exitCode === "number" ? details.exitCode : undefined;
+	const isError = output.isError === true;
+	const error = details && typeof details.error === "string" ? details.error : undefined;
+	if (!isError && exitCode === undefined && error === undefined) return text;
+	return {
+		...(text ? { text } : {}),
+		...(isError ? { isError: true } : {}),
+		...(exitCode !== undefined ? { exitCode } : {}),
+		...(error !== undefined ? { error } : {}),
+	};
+}
+
 function resolutionProofFingerprint(
 	branchKey: string,
 	snapshot: SemanticVerificationSnapshot,
@@ -866,7 +900,34 @@ export class SemanticVerificationObligationTracker {
 		if (snapshot.receipts.some((item) => item.callId === input.callId))
 			throw new Error("Duplicate verification receipt call id.");
 		const args = safeBoundedJson(input.args, MAX_RECEIPT_ARGUMENTS_LENGTH);
-		const output = safeBoundedJson(input.output, MAX_RECEIPT_OUTPUT_LENGTH);
+		const outputLimit = READ_INSPECTION_TOOLS.has(input.tool.toLowerCase())
+			? MAX_READ_INSPECTION_OUTPUT_LENGTH
+			: MAX_RECEIPT_OUTPUT_LENGTH;
+		const output = safeBoundedJson(compactReceiptOutput(input.output), outputLimit);
+		const truncated = args.truncated || output.truncated;
+		if (input.candidateBefore === input.candidateAfter) {
+			let maxActiveSequence = 0;
+			for (const item of snapshot.obligations) {
+				if (item.status === "active" && item.sequence > maxActiveSequence) maxActiveSequence = item.sequence;
+			}
+			const duplicate = [...snapshot.receipts]
+				.reverse()
+				.find(
+					(item) =>
+						item.sequence > maxActiveSequence &&
+						item.receiverId === input.receiverId &&
+						item.candidateBefore === input.candidateBefore &&
+						item.candidateAfter === input.candidateAfter &&
+						item.succeeded === input.succeeded &&
+						item.tool === input.tool &&
+						item.args === args.text &&
+						item.output === output.text &&
+						item.truncated === truncated,
+				);
+			if (duplicate && (snapshot.judgedTokens.length === 0 || duplicate.sequence === snapshot.sequence)) {
+				return duplicate.id;
+			}
+		}
 		const receipt: SemanticVerificationReceipt = {
 			id: this.createId(),
 			callId: input.callId,
@@ -877,7 +938,7 @@ export class SemanticVerificationObligationTracker {
 			tool: input.tool,
 			args: args.text,
 			output: output.text,
-			truncated: args.truncated || output.truncated,
+			truncated,
 			sequence: snapshot.sequence + 1,
 			createdAt: this.now(),
 		};

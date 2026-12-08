@@ -42,11 +42,13 @@ import {
 	MAX_WORKER_MESSAGE_CHARS,
 	normalizeWorkerMessageContent,
 } from "../delegation/worker-agent-message-options.ts";
+import { resolveDelegateAuthorityOverrides } from "../delegation/worker-authority-resolver.ts";
 import { workerClaimSettlementLines } from "../delegation/worker-claim.ts";
 import { MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES } from "../delegation/worker-conversation-store.ts";
 import { describeWorkerModelMoves, type WorkerModelMove } from "../delegation/worker-credential-health.ts";
 import {
 	MAX_PARALLEL_WORK_JUSTIFICATION_LENGTH,
+	MAX_WORKER_AUTHORITY_READ_PATHS,
 	MAX_WORKER_AUTHORITY_WRITE_PATHS,
 	parseWorkerParallelWorkIntent,
 	type WorkerDelegationRequest,
@@ -236,6 +238,13 @@ function createDelegateSchema(actions: readonly DelegateAction[]) {
 						description: "Extra absolute roots the worker may write besides its cwd.",
 					},
 				),
+			),
+			readPaths: Type.Optional(
+				Type.Array(Type.String({ minLength: 1, maxLength: MAX_WORKER_AUTHORITY_PATH_LENGTH }), {
+					maxItems: MAX_WORKER_AUTHORITY_READ_PATHS,
+					description:
+						"Roots the worker may read; confines reads (including read-only shell) to these roots when set.",
+				}),
 			),
 			toolNames,
 			knowledge: Type.Optional(
@@ -540,8 +549,8 @@ function createDelegateSchema(actions: readonly DelegateAction[]) {
 
 const delegateSchema = createDelegateSchema(DELEGATE_ACTIONS);
 const MAX_DELEGATE_RESULT_CHARS = 16 * 1024;
-const MAX_DELEGATE_CONTROL_RESULT_BYTES = 16 * 1024;
-const MAX_DELEGATE_TRANSCRIPT_MESSAGE_BYTES = 12 * 1024;
+const MAX_DELEGATE_CONTROL_RESULT_BYTES = 64 * 1024;
+const MAX_DELEGATE_TRANSCRIPT_MESSAGE_BYTES = 48 * 1024;
 const MAX_DELEGATE_ERROR_CHARS = 1_900;
 const MAX_DELEGATE_ACK_TOKEN_CHARS = 128;
 const MAX_VISIBLE_ORCHESTRATION_PROFILES = 1;
@@ -566,6 +575,7 @@ const EXACT_ACTION_ALLOWED_FIELDS = {
 		"thinkingLevel",
 		"path",
 		"writePaths",
+		"readPaths",
 		"toolNames",
 		"knowledge",
 		"subscriptions",
@@ -877,7 +887,7 @@ function sanitizeExactActionInput(
 				input: exactInput,
 				violation: {
 					message:
-						"delegate start field authority is not accepted; no worker started. Use only the optional model, thinkingLevel, path, writePaths and toolNames overrides: the host compiles the execution grant.",
+						"delegate start field authority is not accepted; no worker started. Use only the optional model, thinkingLevel, path, writePaths, readPaths and toolNames overrides: the host compiles the execution grant.",
 					skipReason: "action_field_forbidden",
 					overrides: { c: "E_AUTH", f: field, h: "DROP_FIELD" },
 				},
@@ -1539,7 +1549,7 @@ function describeIdleSpecialists(agents: readonly WorkerAgentView[]): string | u
 }
 
 const DELEGATE_DESCRIPTION_CORE =
-	"Coordinate persistent leaf workers. start reuses a compatible idle worker across project sessions; agentId selects one specialist, and busy or ambiguous matches refuse (parallelWork forces a separate context). You own routing: when idle specialists exist, name the recipient with agentId. Reuse keeps grants and history and never widens write scope (start a new worker with writePaths instead). A fresh worker inherits the foreground model, reasoning, compatible tools and machine-wide read access, and writes only inside its cwd plus writePaths; model, thinkingLevel, path and toolNames narrow that base in guarded mode (YOLO ignores them), while readOnly holds in every mode. Completion and replies are event-driven: never poll. Assign work with start or follow_up; broadcast carries common coordination evidence only. The host owns queue, concurrency, budgets, leases and cancellation.";
+	"Coordinate persistent leaf workers. start reuses a compatible idle worker across project sessions; agentId selects one specialist, and busy or ambiguous matches refuse (parallelWork forces a separate context). You own routing: when idle specialists exist, name the recipient with agentId. Reuse keeps grants and history and never widens write or read scope (start a new worker with writePaths or readPaths instead). A fresh worker inherits the foreground model, reasoning, compatible tools and machine-wide read access, and writes only inside its cwd plus writePaths; model, thinkingLevel, path and toolNames narrow that base in guarded mode (YOLO ignores them), while readOnly holds in every mode. Completion and replies are event-driven: never poll. Assign work with start or follow_up; broadcast carries common coordination evidence only. The host owns queue, concurrency, budgets, leases and cancellation.";
 
 // Async wiring (`deps.startWorkerDelegation` present): `execute` starts the lane and returns immediately; the
 // result surfaces later through the event-driven terminal handoff and a bounded transcript/status read. The
@@ -1548,7 +1558,7 @@ const ASYNC_DELEGATE_DESCRIPTION_SUFFIX =
 	"start returns as soon as the lane starts and its terminal handoff wakes the parent: continue independent work or end the turn so you stay free to orchestrate and the terminal handoff wakes you; read the report after the handoff (delegate status; transcript pages on demand, or in full when the handoff says h READ_ALL), and use wait/wait_many only when an in-turn synchronous dependency truly cannot wait for a handoff wake.";
 
 // Fresh-start authority clause; an owner model pin policy replaces it (see createDelegateToolDefinition).
-const DELEGATE_AUTHORITY_CLAUSE = `Fresh start: omit overrides to inherit. Allowed overrides are model, thinkingLevel, path, writePaths, and toolNames. On start, agentId reuses an existing worker. ${delegateCallGuidance(["start"])}`;
+const DELEGATE_AUTHORITY_CLAUSE = `Fresh start: omit overrides to inherit. Allowed overrides are model, thinkingLevel, path, writePaths, readPaths, and toolNames. On start, agentId reuses an existing worker. ${delegateCallGuidance(["start"])}`;
 
 function availableDelegateActions(caller: DelegateCaller, deps: DelegateToolDependencies): readonly DelegateAction[] {
 	const actions: DelegateAction[] = caller.kind === "session_root" ? ["start"] : [];
@@ -1863,6 +1873,7 @@ function buildDelegateStartRequest(input: {
 	/** The structured task `instructions` was rendered from; stored beside it on the dispatch. */
 	brief?: TaskBrief;
 	toolInput: ResolvedDelegateToolInput;
+	dispatchCwd?: string;
 	requirementIds: readonly string[];
 	dependsOnTaskIds?: readonly string[];
 	messageReplayKey?: string;
@@ -1882,13 +1893,7 @@ function buildDelegateStartRequest(input: {
 		);
 	}
 	const profileId = tool.profileId?.trim();
-	const hasAuthority =
-		tool.model !== undefined ||
-		tool.thinkingLevel !== undefined ||
-		tool.path !== undefined ||
-		tool.writePaths !== undefined ||
-		tool.toolNames !== undefined ||
-		tool.readOnly !== undefined;
+	const authority = resolveDelegateAuthorityOverrides(tool, input.dispatchCwd);
 	return {
 		instructions: input.instructions,
 		...(tool.knowledge !== undefined ? { knowledge: parseKnowledgeGrantReferences(tool.knowledge) } : {}),
@@ -1897,18 +1902,7 @@ function buildDelegateStartRequest(input: {
 		...(input.messageReplayKey ? { messageReplayKey: input.messageReplayKey } : {}),
 		...(input.reuseAgentId ? { reuseAgentId: input.reuseAgentId } : {}),
 		...(profileId ? { profileId } : {}),
-		...(hasAuthority
-			? {
-					authority: {
-						...(tool.model ? { model: structuredClone(tool.model) } : {}),
-						...(tool.thinkingLevel ? { thinkingLevel: tool.thinkingLevel } : {}),
-						...(tool.path ? { path: tool.path } : {}),
-						...(tool.writePaths ? { writePaths: [...tool.writePaths] } : {}),
-						...(tool.toolNames ? { toolNames: [...tool.toolNames] } : {}),
-						...(tool.readOnly !== undefined ? { readOnly: tool.readOnly } : {}),
-					},
-				}
-			: {}),
+		...(authority ? { authority } : {}),
 		...(tool.forkTurns ? { forkTurns: tool.forkTurns } : {}),
 		// A named recipient is already the caller's routing decision and runs alongside any other worker;
 		// parallelWork only asks for a separate context when no recipient is named.
@@ -2838,6 +2832,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 							["thinkingLevel", input.thinkingLevel],
 							["path", input.path],
 							["writePaths", input.writePaths],
+							["readPaths", input.readPaths],
 							["toolNames", input.toolNames],
 							["readOnly", input.readOnly],
 							["profileId", input.profileId],
@@ -2871,6 +2866,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 							instructions: reuseInstructions,
 							...(brief ? { brief } : {}),
 							toolInput: input,
+							dispatchCwd: deps.getDispatchCwd?.(),
 							requirementIds: reuseRequirementIds,
 							reuseAgentId,
 							messageReplayKey: messageIdempotencyKey(caller, replayScope, toolCallId, "start", "session"),
@@ -2885,6 +2881,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 								instructions: reuseInstructions,
 								...(brief ? { brief } : {}),
 								toolInput: { ...input, agentId: undefined },
+								dispatchCwd: deps.getDispatchCwd?.(),
 								requirementIds: reuseRequirementIds,
 								...(dependsOnTaskIds ? { dependsOnTaskIds } : {}),
 							},
@@ -2899,6 +2896,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 								action,
 								validated.skipReason,
 								input.writePaths !== undefined,
+								input.readPaths !== undefined,
 							);
 							if (validated.skipReason && isSpecialistStateRefusal(validated.skipReason)) {
 								return refusalResult(
@@ -3049,6 +3047,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 									readOnly:
 										member.slice?.readOnly ?? (member.slice?.files?.length ? undefined : input.readOnly),
 								},
+								dispatchCwd: deps.getDispatchCwd?.(),
 								requirementIds,
 								dependsOnTaskIds: [...(dependsOnTaskIds ?? []), ...dependencies],
 								...(scope
@@ -3077,6 +3076,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 					instructions,
 					...(brief ? { brief } : {}),
 					toolInput: input,
+					dispatchCwd: deps.getDispatchCwd?.(),
 					requirementIds,
 					// Host-owned replay identity for this exact tool call: a replay of the same call must
 					// return the same task, whether it is still running or already settled.

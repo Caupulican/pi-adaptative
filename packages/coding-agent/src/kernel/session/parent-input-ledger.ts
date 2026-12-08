@@ -43,6 +43,7 @@ export const MAX_PENDING_PARENT_INPUTS = 256;
 export const MAX_PARENT_WAKE_CHARS = 64 * 1024;
 export const PARENT_NOTE_REQUEST_CUSTOM_TYPE = "parent_note_request";
 export const PARENT_INPUT_CONSUMED_CUSTOM_TYPE = "parent_input_consumed";
+const HARNESS_NOTICE_CUSTOM_TYPE = "harness-notice";
 
 /** Publish the terminal settlement and its consumption receipt in one ordered batch. */
 export function parentWakeSettlementEntries(
@@ -686,10 +687,30 @@ export class ParentInputIndex {
 	private readonly requestOwnerBindings = new Map<string, { entryId: string; snapshotEntryId: string }>();
 	private readonly requestWakeBindings = new Map<string, { entryId: string; snapshotEntryId: string }>();
 	private readonly expectedConsumptions = new Map<string, ParentInputConsumption>();
+	private activeOwnerNote:
+		| {
+				readonly ownerEntryId: string;
+				readonly inputs: readonly ParentWakeInput[];
+				readonly bindingEntryId: string;
+				requestId: string;
+				awaitingToolFollowup: boolean;
+				lastToolUseAssistantEntryId?: string;
+		  }
+		| undefined;
 	private awaitingImmediateConsumption: { terminalId: string; mode: ParentInputMode } | undefined;
 	private legacyNote: ParentInputConsumption | undefined;
 	private consumptionKey(terminalId: string, mode: ParentInputMode): string {
 		return `${mode}:${terminalId}`;
+	}
+
+	private isHarnessNoticeBatch(
+		inputs: readonly ParentWakeInput[],
+		lookup: (id: string) => SessionEntry | undefined,
+	): boolean {
+		return inputs.every((item) => {
+			const saved = lookup(item.entryId);
+			return saved?.type === "custom_message" && saved.customType === HARNESS_NOTICE_CUSTOM_TYPE;
+		});
 	}
 
 	/** Prepared before the atomic terminal+projection publication; no independent receipt state. */
@@ -705,20 +726,35 @@ export class ParentInputIndex {
 		)
 			return undefined;
 		const wakeId = mode === "turn" ? this.requestWakes.get(terminal.requestId) : undefined;
-		const inputs =
+		let inputs =
 			mode === "turn"
 				? wakeId
 					? this.wakes.get(wakeId)?.inputs
 					: undefined
 				: this.requestNotes.get(terminal.requestId);
-		const binding = (mode === "turn" ? this.requestWakeBindings : this.requestOwnerBindings).get(terminal.requestId);
+		let binding = (mode === "turn" ? this.requestWakeBindings : this.requestOwnerBindings).get(terminal.requestId);
+		if (
+			(!inputs?.length || !binding) &&
+			mode === "next-owner-turn" &&
+			this.activeOwnerNote &&
+			!this.activeOwnerNote.awaitingToolFollowup &&
+			this.activeOwnerNote.requestId === terminal.requestId &&
+			this.currentRequestId === terminal.requestId &&
+			this.currentRequestEntryId !== undefined
+		) {
+			inputs = this.activeOwnerNote.inputs;
+			binding = { entryId: this.activeOwnerNote.bindingEntryId, snapshotEntryId: this.currentRequestEntryId };
+		}
 		if (!inputs?.length || !binding) return undefined;
 		const answer = lookup(terminal.assistantMessageEntryId);
+		const allowToolUse = mode === "next-owner-turn" && this.isHarnessNoticeBatch(inputs, lookup);
 		if (
 			answer?.type !== "message" ||
 			answer.origin === "local" ||
 			answer.message.role !== "assistant" ||
-			(answer.message.stopReason !== "stop" && answer.message.stopReason !== "length")
+			(answer.message.stopReason !== "stop" &&
+				answer.message.stopReason !== "length" &&
+				(!allowToolUse || answer.message.stopReason !== "toolUse"))
 		)
 			return undefined;
 		const bindingEntry = lookup(binding.entryId);
@@ -839,6 +875,7 @@ export class ParentInputIndex {
 			const isAngleWake = wake.inputs.some((item) => this.angleInputIds.has(item.entryId));
 			if (hasForeignInput) {
 				this.foreignWakes.set(wake.wakeId, wake);
+				this.activeOwnerNote = undefined;
 				this.trackAngleWakeStart(entry.id, wake.wakeId, isAngleWake);
 				return;
 			}
@@ -855,8 +892,20 @@ export class ParentInputIndex {
 			}
 			this.wakes.set(wake.wakeId, wake);
 			this.currentWakeId = wake.wakeId;
+			this.activeOwnerNote = undefined;
 			this.trackAngleWakeStart(entry.id, wake.wakeId, isAngleWake);
 			return;
+		}
+		if (
+			(entry.type === "message" &&
+				((entry.message.role === "user" && entry.origin !== "local") ||
+					(entry.message.role === "assistant" &&
+						entry.origin !== "local" &&
+						this.activeOwnerNote?.awaitingToolFollowup))) ||
+			entry.type === "custom_message" ||
+			(entry.type === "foreground_tool_terminal" && entry.outcome === "cancelled")
+		) {
+			this.activeOwnerNote = undefined;
 		}
 		this.trackAngleEntry(entry);
 		if (entry.type === "request_snapshot") {
@@ -865,6 +914,31 @@ export class ParentInputIndex {
 			this.activeAngleRequest = false;
 			this.activeAngleRequestId = undefined;
 			this.inAngleToolFollowup = false;
+			if (this.activeOwnerNote) {
+				const note = this.activeOwnerNote;
+				const ids = entry.messageEntryIds;
+				const lastId = note.lastToolUseAssistantEntryId;
+				const idx = lastId && ids.length > 0 ? ids.indexOf(lastId) : -1;
+				const validFollowup =
+					!lastId ||
+					ids.length === 0 ||
+					(idx >= 0 &&
+						ids.slice(idx + 1).every((id) => {
+							const msg = lookup(id);
+							return msg?.type === "message" && msg.message.role === "toolResult";
+						}));
+				if (
+					!note.awaitingToolFollowup ||
+					(ids.length > 0 && !ids.includes(note.ownerEntryId)) ||
+					!validFollowup ||
+					!note.inputs.every((item) => this.pending.has(item.deliveryId))
+				) {
+					this.activeOwnerNote = undefined;
+				} else {
+					note.awaitingToolFollowup = false;
+					note.requestId = entry.requestId;
+				}
+			}
 		}
 		const requestBinding = parentInputRequestBindingOf(entry);
 		if (requestBinding?.kind === "owner") {
@@ -911,6 +985,13 @@ export class ParentInputIndex {
 				entryId: entry.id,
 				snapshotEntryId: this.currentRequestEntryId!,
 			});
+			this.activeOwnerNote = {
+				ownerEntryId: requestBinding.ownerEntryId,
+				inputs: requestBinding.inputs,
+				bindingEntryId: entry.id,
+				requestId: requestBinding.requestId,
+				awaitingToolFollowup: false,
+			};
 		}
 		if (requestBinding?.kind === "wake") {
 			const isOpenAngleWake = this.openAngleWakeId !== undefined && requestBinding.wakeId === this.openAngleWakeId;
@@ -965,9 +1046,24 @@ export class ParentInputIndex {
 				this.expectedConsumptions.set(this.consumptionKey(entry.id, "next-owner-turn"), note);
 				for (const input of note.inputs) this.pending.delete(input.deliveryId);
 				this.awaitingImmediateConsumption = { terminalId: entry.id, mode: "next-owner-turn" };
+				this.activeOwnerNote = undefined;
+			} else if (
+				answer?.type === "message" &&
+				answer.origin !== "local" &&
+				answer.message.role === "assistant" &&
+				answer.message.stopReason === "toolUse" &&
+				this.activeOwnerNote &&
+				!this.activeOwnerNote.awaitingToolFollowup &&
+				this.activeOwnerNote.requestId === entry.requestId
+			) {
+				this.activeOwnerNote.awaitingToolFollowup = true;
+				this.activeOwnerNote.lastToolUseAssistantEntryId = answer.id;
+			} else {
+				this.activeOwnerNote = undefined;
 			}
 		}
 		if (entry.type === "provider_request_terminal") {
+			if (entry.outcome !== "completed" || !entry.assistantMessageEntryId) this.activeOwnerNote = undefined;
 			const wasAngleRequest = this.activeAngleRequest;
 			this.activeAngleRequest = false;
 			this.activeAngleRequestId = undefined;
@@ -1011,6 +1107,19 @@ export class ParentInputIndex {
 	/** A provider request on this branch carries the input and has not reached its terminal record. */
 	bound(deliveryId: string): boolean {
 		return [...this.requestNotes.values()].some((inputs) => inputs.some((item) => item.deliveryId === deliveryId));
+	}
+	hasActiveOwnerNoteBinding(ownerEntryId: string, inputs: readonly ParentWakeInput[]): boolean {
+		return (
+			this.activeOwnerNote !== undefined &&
+			this.activeOwnerNote.ownerEntryId === ownerEntryId &&
+			this.activeOwnerNote.inputs.length === inputs.length &&
+			this.activeOwnerNote.inputs.every(
+				(item, index) =>
+					item.entryId === inputs[index]?.entryId &&
+					item.deliveryId === inputs[index]?.deliveryId &&
+					item.payloadDigest === inputs[index]?.payloadDigest,
+			)
+		);
 	}
 	skippedInputs(): ReadonlySet<string> {
 		if (this.foreignPending.size === 0) return this.skipped;

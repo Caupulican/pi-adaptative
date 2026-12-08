@@ -1,10 +1,13 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { validateToolArguments } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
+import type { WorkerAgentControlPort } from "../src/core/delegation/worker-agent-control.ts";
+import { buildWorkerExecutionPlan } from "../src/core/delegation/worker-execution-policy.ts";
 import { refusalForSkip } from "../src/core/fleet/local-admit.ts";
+import { ORCHESTRATION_SCHEMA_VERSION, type OrchestrationProfile } from "../src/core/orchestration/contracts.ts";
 import { dispatchForStorage, projectionRecordForStorage } from "../src/core/orchestration/dispatch-storage.ts";
 import { OrchestrationEventStore } from "../src/core/orchestration/event-store.ts";
 import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
@@ -14,6 +17,7 @@ import { carriedPlansFold } from "../src/core/plan/plan-carry.ts";
 import { planRecordFromValue } from "../src/core/plan/plan-codec.ts";
 import { PLAN_RECORD_VERSION } from "../src/core/plan/plan-graph.ts";
 import { MAX_JOB_INSTRUCTIONS_BYTES, MIN_JOB_DEADLINE_MS, parseJobFrame } from "../src/core/remote/job-protocol.ts";
+import { resolveWorkerDelegationSettings } from "../src/core/settings/worker-delegation-settings.ts";
 import { createDelegateToolDefinition } from "../src/core/tools/delegate.ts";
 import { inboxReplyPageJson } from "../src/core/tools/delegate-inbox-page.ts";
 import { delegateValidationCorrection } from "../src/core/tools/delegate-rejections.ts";
@@ -203,4 +207,101 @@ it("keeps legacy linked-job admission byte bounded and rejects local attachments
 	expect(parse("é".repeat(MAX_JOB_INSTRUCTIONS_BYTES / 2 + 1))).toBeUndefined();
 	const dispatch = { taskId: "task-1", profileId: "reader", resourcePointerIds: [], instructions: "z".repeat(24_377) };
 	expect(parse(dispatchForStorage(dispatch).instructions)).toBeUndefined();
+});
+
+it("keeps parentCwd readable alongside cross-repo workspacePath and exposes readPaths on delegate", async () => {
+	const parentCwd = resolve(tmpdir(), "pi-adaptative-fixture");
+	const siblingCwd = resolve(tmpdir(), "BinaryAnalysis-fixture");
+	const baseProfile: OrchestrationProfile = {
+		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+		profileId: "cross-repo",
+		description: "Cross repo worker",
+		role: "implementer",
+		modelPolicy: { mode: "fixed", candidates: [{ provider: "openai", modelId: "gpt-4o", thinkingLevel: "off" }] },
+		capabilityCeiling: ["filesystem.read", "filesystem.write", "process.exec"],
+		toolNames: ["read", "write", "edit", "bash"],
+		workspacePath: siblingCwd,
+		resourceProfileNames: [],
+		dispatchProfileIds: [],
+		budget: {},
+		maxConcurrent: 1,
+		leaseTtlMs: 60_000,
+		requireIndependentVerification: false,
+		createdAt: "2026-01-01T00:00:00.000Z",
+		updatedAt: "2026-01-01T00:00:00.000Z",
+	};
+	const settings = resolveWorkerDelegationSettings({});
+	const crossRepoPlan = buildWorkerExecutionPlan({
+		profile: baseProfile,
+		settings,
+		cwd: parentCwd,
+		deniedPaths: [],
+		memoryEnabled: false,
+		parentCeiling: "unbounded",
+	});
+	expect(crossRepoPlan.readPaths).toEqual([siblingCwd, parentCwd]);
+	expect(crossRepoPlan.readConfined).toBe(false);
+
+	const explicitPlan = buildWorkerExecutionPlan({
+		profile: { ...baseProfile, readPaths: [siblingCwd] },
+		settings,
+		cwd: parentCwd,
+		deniedPaths: [],
+		memoryEnabled: false,
+		parentCeiling: "unbounded",
+	});
+	expect(explicitPlan.readPaths).toEqual([siblingCwd]);
+	expect(explicitPlan.readConfined).toBe(true);
+
+	const runWorkerDelegation = vi.fn(async () => ({ started: false }));
+	const tool = wrapToolDefinition(
+		createDelegateToolDefinition({
+			caller: { kind: "session_root" },
+			getDispatchCwd: () => parentCwd,
+			runWorkerDelegation,
+		}),
+	);
+	const args = {
+		action: "start" as const,
+		path: "../BinaryAnalysis-fixture",
+		readPaths: [".", "../BinaryAnalysis-fixture"],
+		instructions: "Inspect both repositories.",
+	};
+	expect(validateToolArguments(tool, { type: "toolCall", id: "rp", name: "delegate", arguments: args })).toBe(args);
+	await tool.execute("rp", args);
+	expect(runWorkerDelegation).toHaveBeenCalledWith(
+		expect.objectContaining({
+			authority: expect.objectContaining({
+				path: "../BinaryAnalysis-fixture",
+				readPaths: [parentCwd, siblingCwd],
+			}),
+		}),
+	);
+});
+
+it("accepts delegate transcript envelopes up to 48 KiB messages / 64 KiB control response", async () => {
+	const readWorkerAgentTranscript = vi.fn(() => ({
+		agentId: "worker-1",
+		cursor: 0,
+		messages: Array.from({ length: 64 }, (_, index) => ({
+			role: "user" as const,
+			content: `msg-${index}:${"x".repeat(600)}`,
+			timestamp: index + 1,
+		})),
+		omittedMessages: 0,
+		serializedBytes: 40_000,
+	}));
+	const tool = wrapToolDefinition(
+		createDelegateToolDefinition({
+			caller: { kind: "session_root" },
+			runWorkerDelegation: async () => ({ started: false }),
+			workerAgentControl: { readWorkerAgentTranscript } as unknown as WorkerAgentControlPort,
+		}),
+	);
+	const result = await tool.execute("tr", { action: "transcript", agentId: "worker-1", maxMessages: 64 });
+	expect(result.isError).toBeUndefined();
+	expect(readWorkerAgentTranscript).toHaveBeenCalledWith(
+		"worker-1",
+		expect.objectContaining({ maxMessages: 64, maxBytes: 48 * 1024 }),
+	);
 });

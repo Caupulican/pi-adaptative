@@ -30,7 +30,7 @@ import type { WorkerSavedIntent } from "./worker-saved-intent.ts";
 /** Upper bound on extra write roots one delegation may name. */
 export const MAX_WORKER_AUTHORITY_WRITE_PATHS = 16;
 /** Upper bound on read roots one delegation may name. */
-const MAX_WORKER_AUTHORITY_READ_PATHS = 16;
+export const MAX_WORKER_AUTHORITY_READ_PATHS = 16;
 
 /** Runtime-owned task correlation retained with a durable worker dispatch. Never model-settable. */
 export interface WorkerDelegationTaskContext {

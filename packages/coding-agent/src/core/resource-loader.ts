@@ -199,21 +199,18 @@ function refusedProjectInstructionMessage(path: string): string {
 	return `Project context files are disabled; refused project instruction path: ${path}`;
 }
 
-function isProjectInstructionLocation(candidatePath: string, cwd: string, projectRoots: string[]): boolean {
+function isProjectInstructionLocation(
+	candidatePath: string,
+	cwd: string,
+	projectRoots: string[],
+	agentDirs: readonly string[] = [],
+): boolean {
+	if (agentDirs.some((dir) => isPathWithin(candidatePath, dir))) return false;
 	if (projectRoots.some((root) => isPathWithin(candidatePath, root))) return true;
-	if (
-		PROJECT_CONTEXT_FILENAMES.has(basename(candidatePath).toLowerCase()) &&
-		isPathWithin(cwd, dirname(candidatePath))
-	) {
-		return true;
-	}
-
-	let current = resolvePath(cwd);
-	while (true) {
+	const lowerName = basename(candidatePath).toLowerCase();
+	if (PROJECT_CONTEXT_FILENAMES.has(lowerName) && isPathWithin(cwd, dirname(candidatePath))) return true;
+	for (let current = resolvePath(cwd), prev = ""; current !== prev; prev = current, current = dirname(current)) {
 		if (isPathWithin(candidatePath, join(current, CONFIG_DIR_NAME))) return true;
-		const parent = dirname(current);
-		if (parent === current) break;
-		current = parent;
 	}
 	return false;
 }
@@ -723,14 +720,15 @@ export class DefaultResourceLoader implements ResourceLoader {
 		if (!isLocalPath(resourcePath)) return false;
 		const resolvedCwd = resolvePath(this.cwd);
 		const canonicalCwd = this.canonicalInstructionPath(resolvedCwd);
+		const agentDirs = [this.agentDir, this.canonicalInstructionPath(this.agentDir)];
 		const canonicalRoots = this.projectInstructionRoots.map((root) => this.canonicalInstructionPath(root));
 		const candidates = new Set([resolvePath(resourcePath), resolvePath(resourcePath, this.cwd)]);
 		for (const candidate of candidates) {
 			if (this.isAlwaysTrustedInstructionLocation(candidate)) continue;
 			const canonicalCandidate = this.canonicalInstructionPath(candidate);
 			if (
-				isProjectInstructionLocation(candidate, resolvedCwd, this.projectInstructionRoots) ||
-				isProjectInstructionLocation(canonicalCandidate, canonicalCwd, canonicalRoots)
+				isProjectInstructionLocation(candidate, resolvedCwd, this.projectInstructionRoots, agentDirs) ||
+				isProjectInstructionLocation(canonicalCandidate, canonicalCwd, canonicalRoots, agentDirs)
 			) {
 				return true;
 			}

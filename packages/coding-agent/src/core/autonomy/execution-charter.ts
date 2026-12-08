@@ -59,6 +59,39 @@ export interface ExecutionCharter {
 	readonly notification?: "terminal_only" | "status_on_request";
 }
 
+export interface CharterAcquisitionGrant {
+	readonly shell_execution?: boolean;
+	readonly network_downloads?: boolean;
+	readonly package_installs?: boolean;
+	readonly allowShellExecution?: boolean;
+	readonly allowNetworkDownloads?: boolean;
+	readonly allowPackageInstalls?: boolean;
+}
+
+/**
+ * Resolves effective acquisition policy by combining the compiled start charter with any explicit
+ * live owner grant recorded during execution.
+ */
+export function resolveCharterAcquisitionPolicy(
+	charter: ExecutionCharter,
+	granted?: CharterAcquisitionGrant,
+): ExecutionCharterAcquisitionPolicy {
+	return {
+		shell_execution:
+			charter.acquisition.shell_execution ||
+			granted?.shell_execution === true ||
+			granted?.allowShellExecution === true,
+		network_downloads:
+			charter.acquisition.network_downloads ||
+			granted?.network_downloads === true ||
+			granted?.allowNetworkDownloads === true,
+		package_installs:
+			charter.acquisition.package_installs ||
+			granted?.package_installs === true ||
+			granted?.allowPackageInstalls === true,
+	};
+}
+
 export interface AuthorityBlockRecord {
 	readonly schema_version: "1.0";
 	readonly objective_id: string;
@@ -134,16 +167,24 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	const denyAcquisition = /\b(?:do\s+not|don'?t|never|no)\s+(?:install|download|fetch|add\s+(?:a\s+)?dependenc)/i.test(
 		prompt,
 	);
+	const grantFullAuthorization =
+		!/\b(?:do\s+not|don'?t|never|no|not|without)\s+full\s*authorization\b/i.test(prompt) &&
+		/\bfull\s*authorization\b/i.test(prompt);
 	const grantPackageInstalls =
 		!denyAcquisition &&
-		(/\b(?:install|npm\s+i(?:nstall)?|pip\s+install|add\s+(?:a\s+)?dependenc|set\s*up\s+dependenc)\b/i.test(prompt) ||
+		(grantFullAuthorization ||
+			/\b(?:install|npm\s+i(?:nstall)?|pip\s+install|add\s+(?:a\s+)?dependenc|set\s*up\s+dependenc)\b/i.test(
+				prompt,
+			) ||
 			Boolean(input.initialGrants?.acquisition?.package_installs));
 	const grantNetworkDownloads =
 		!denyAcquisition &&
-		(/\b(?:download|fetch|curl|wget|pull\s+(?:the\s+)?(?:image|binary|archive))\b/i.test(prompt) ||
+		(grantFullAuthorization ||
+			/\b(?:download|fetch|curl|wget|pull\s+(?:the\s+)?(?:image|binary|archive))\b/i.test(prompt) ||
 			grantPackageInstalls ||
 			Boolean(input.initialGrants?.acquisition?.network_downloads));
 	const grantShellExecution =
+		grantFullAuthorization ||
 		/\b(?:run|execute|build|test|compile|script)\b/i.test(prompt) ||
 		Boolean(input.initialGrants?.acquisition?.shell_execution);
 
@@ -200,10 +241,14 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 }
 
 /**
- * Mechanically evaluates an action against the compiled ExecutionCharter.
- * Returns allow or deny. Never returns an interactive approval prompt.
+ * Mechanically evaluates an action against the compiled ExecutionCharter (and optional live owner
+ * grants recorded mid-session). Returns allow or deny. Never returns an interactive approval prompt.
  */
-export function evaluateCharterAuthority(charter: ExecutionCharter, action: ProposedAction): AuthorityDecision {
+export function evaluateCharterAuthority(
+	charter: ExecutionCharter,
+	action: ProposedAction,
+	grantedAuthority?: CharterAcquisitionGrant,
+): AuthorityDecision {
 	// Destructive check
 	if (action.destructiveRequested || action.kind === "destructive" || action.kind.startsWith("destructive:")) {
 		return {
@@ -315,6 +360,101 @@ export function evaluateCharterAuthority(charter: ExecutionCharter, action: Prop
 				missingAuthority: "budget:cost_ceiling",
 			};
 		}
+	}
+
+	// External acquisition check: combine compiled charter grants with live mid-session owner grants
+	// so explicit mid-session authorization (e.g., package.install) is not blocked by stale start_only state.
+	const acquisition = resolveCharterAcquisitionPolicy(charter, grantedAuthority);
+	if (
+		action.kind === "package_install" ||
+		action.kind === "external_package_install" ||
+		action.kind === "external:package_install"
+	) {
+		if (!acquisition.package_installs) {
+			return {
+				outcome: "deny",
+				reason: "Package installs are not authorized in the execution charter",
+				missingAuthority: "acquisition:package_installs",
+			};
+		}
+		if (action.networkRequested && !acquisition.network_downloads) {
+			return {
+				outcome: "deny",
+				reason: "Network downloads are not authorized in the execution charter",
+				missingAuthority: "acquisition:network_downloads",
+			};
+		}
+		return {
+			outcome: "allow",
+			grantRef: charter.acquisition.package_installs
+				? "charter:acquisition.package_installs"
+				: "grant:acquisition.package_installs",
+		};
+	}
+
+	if (
+		action.networkRequested ||
+		action.kind === "network_download" ||
+		action.kind === "external_network_download" ||
+		action.kind === "external:network_download"
+	) {
+		if (!acquisition.network_downloads) {
+			return {
+				outcome: "deny",
+				reason: "Network downloads are not authorized in the execution charter",
+				missingAuthority: "acquisition:network_downloads",
+			};
+		}
+		return {
+			outcome: "allow",
+			grantRef: charter.acquisition.network_downloads
+				? "charter:acquisition.network_downloads"
+				: "grant:acquisition.network_downloads",
+		};
+	}
+
+	if (action.kind === "external_acquisition" || action.kind === "external:acquisition") {
+		if (!acquisition.package_installs) {
+			return {
+				outcome: "deny",
+				reason: "Package installs are not authorized in the execution charter",
+				missingAuthority: "acquisition:package_installs",
+			};
+		}
+		if (!acquisition.network_downloads) {
+			return {
+				outcome: "deny",
+				reason: "Network downloads are not authorized in the execution charter",
+				missingAuthority: "acquisition:network_downloads",
+			};
+		}
+		return {
+			outcome: "allow",
+			grantRef:
+				charter.acquisition.package_installs && charter.acquisition.network_downloads
+					? "charter:acquisition"
+					: "grant:acquisition",
+		};
+	}
+
+	if (
+		action.kind === "shell_execution" ||
+		action.kind === "external_shell_execution" ||
+		action.kind === "external:shell_execution"
+	) {
+		if (!acquisition.shell_execution) {
+			return {
+				outcome: "deny",
+				reason: "External shell execution is not authorized in the execution charter",
+				missingAuthority: "acquisition:shell_execution",
+			};
+		}
+		return {
+			outcome: "allow",
+			grantRef: charter.acquisition.shell_execution
+				? "charter:acquisition.shell_execution"
+				: "grant:acquisition.shell_execution",
+		};
 	}
 
 	// PH-104: Closed-world impact: unknown git/release/external/destructive action classes default DENY

@@ -1,6 +1,7 @@
-import type { Message, UserMessage } from "@caupulican/pi-ai";
+import type { ImageContent, Message, TextContent, UserMessage } from "@caupulican/pi-ai";
 import { measureJsonStringUtf8Bytes } from "../../kernel/provider-request-estimator.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
+import { stringifySessionJson } from "../../kernel/session/session-json.ts";
 import {
 	parseWorkerControlRecord,
 	stampWorkerControl,
@@ -9,30 +10,261 @@ import {
 } from "../../kernel/worker-control-stamp.ts";
 import { INLINE_WORKER_MESSAGE_CHARS } from "./worker-agent-message-options.ts";
 
-/** Inspection excludes provider replay signatures, never similarly named user/tool arguments. */
-export function projectWorkerTranscriptForInspection(message: Message): Message {
-	if (message.role !== "assistant") return message;
+const MAX_INSPECTION_MESSAGE_BYTES = 48 * 1024 - 2;
+const MAX_INSPECTION_TEXT_BYTES = 4096;
+const MAX_INSPECTION_THINKING_BYTES = 256;
+const MAX_INSPECTION_TOOL_ARG_STRING_BYTES = 384;
+const MAX_INSPECTION_TOOL_ARGS_BYTES = 24 * 1024;
+const MAX_INSPECTION_TOOL_CALL_KEY_BYTES = 128;
+const MAX_INSPECTION_TOOL_RESULT_TEXT_BYTES = 640;
+const MAX_INSPECTION_TOOL_RESULT_DETAILS_BYTES = 512;
+const MAX_INSPECTION_IMAGE_DATA_BYTES = 256;
+const CONTENT_OMISSION_RESERVE_BYTES = 64;
+
+function truncateUtf8WithByteMarker(text: string, maxBytes: number): string {
+	const totalBytes = Buffer.byteLength(text, "utf8");
+	if (totalBytes <= maxBytes) return text;
+	const zeroBudgetMarker = `[truncated ${totalBytes} bytes]`;
+	if (maxBytes <= 0) return zeroBudgetMarker;
+	const maxSuffixBytes = Buffer.byteLength(`... [truncated ${totalBytes} bytes]`, "utf8");
+	const prefixBudget = maxBytes - maxSuffixBytes;
+	if (prefixBudget <= 0) return zeroBudgetMarker;
+	let low = 0;
+	let high = Math.min(text.length, prefixBudget);
+	while (low < high) {
+		const mid = Math.ceil((low + high) / 2);
+		if (Buffer.byteLength(text.slice(0, mid), "utf8") <= prefixBudget) low = mid;
+		else high = mid - 1;
+	}
+	if (low > 0 && low < text.length) {
+		const lastCode = text.charCodeAt(low - 1);
+		if (lastCode >= 0xd800 && lastCode <= 0xdbff) low -= 1;
+	}
+	const prefix = text.slice(0, low);
+	const omittedBytes = totalBytes - Buffer.byteLength(prefix, "utf8");
+	return `${prefix}... [truncated ${omittedBytes} bytes]`;
+}
+
+function compactInspectionTextOrImageBlock(
+	block: TextContent | ImageContent,
+	maxTextBytes: number,
+): TextContent | ImageContent {
+	if (block.type === "text") {
+		const { textSignature: _signature, ...content } = block;
+		return { ...content, text: truncateUtf8WithByteMarker(block.text, maxTextBytes) };
+	}
+	const dataBytes = Buffer.byteLength(block.data, "utf8");
+	return dataBytes > MAX_INSPECTION_IMAGE_DATA_BYTES ? { ...block, data: `[truncated ${dataBytes} bytes]` } : block;
+}
+
+function defineOwnObjectProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+	Object.defineProperty(target, key, {
+		value,
+		writable: true,
+		enumerable: true,
+		configurable: true,
+	});
+}
+
+function setContainerEntry(container: Record<string, unknown> | unknown[], key: string | number, value: unknown): void {
+	if (Array.isArray(container)) {
+		container[key as number] = value;
+	} else {
+		defineOwnObjectProperty(container, key as string, value);
+	}
+}
+
+function compactNonPlainInspectionValue(value: object): unknown {
+	try {
+		const serialized = stringifySessionJson(value);
+		if (serialized === undefined) return "[non-json object]";
+		if (Buffer.byteLength(serialized, "utf8") <= MAX_INSPECTION_TOOL_ARG_STRING_BYTES) {
+			return JSON.parse(serialized) as unknown;
+		}
+		return truncateUtf8WithByteMarker(serialized, MAX_INSPECTION_TOOL_ARG_STRING_BYTES);
+	} catch {
+		return "[unserializable object]";
+	}
+}
+
+function truncatedToolCallArgs(args: Record<string, unknown>, limitBytes: number): Record<string, unknown> {
+	const serialized = stringifySessionJson(args);
+	const totalBytes = serialized ? Buffer.byteLength(serialized, "utf8") : limitBytes + 1;
 	return {
-		...message,
-		content: message.content.map((block) => {
-			switch (block.type) {
-				case "text": {
-					const { textSignature: _signature, ...content } = block;
-					return content;
-				}
-				case "thinking": {
-					const { thinkingSignature: _signature, ...content } = block;
-					return content;
-				}
-				case "toolCall": {
-					const { thoughtSignature: _signature, ...content } = block;
-					return content;
-				}
-				default:
-					throw new TypeError("Unsupported worker transcript content.");
-			}
-		}),
+		_truncated: `[truncated ${totalBytes} bytes]`,
+		keys: Object.keys(args)
+			.slice(0, 16)
+			.map((key) => truncateUtf8WithByteMarker(key, MAX_INSPECTION_TOOL_CALL_KEY_BYTES)),
 	};
+}
+
+/** Iterative compaction preserves deep structural test arguments while bounding oversized strings and blobs. */
+function compactInspectionToolCallArguments(args: Record<string, unknown>): Record<string, unknown> {
+	const rootProto = Object.getPrototypeOf(args);
+	if (rootProto !== Object.prototype && rootProto !== null) {
+		return { _truncated: compactNonPlainInspectionValue(args) };
+	}
+	const clone: Record<string, unknown> = {};
+	const pending: Array<{ container: Record<string, unknown> | unknown[]; key: string | number; value: unknown }> = [];
+	for (const key of Object.keys(args)) {
+		pending.push({ container: clone, key, value: args[key] });
+	}
+	const seen = new WeakSet<object>([args]);
+	while (pending.length > 0) {
+		const { container, key, value } = pending.pop()!;
+		if (typeof value === "string") {
+			setContainerEntry(container, key, truncateUtf8WithByteMarker(value, MAX_INSPECTION_TOOL_ARG_STRING_BYTES));
+		} else if (value === null || typeof value !== "object") {
+			setContainerEntry(container, key, value);
+		} else if (seen.has(value)) {
+			setContainerEntry(container, key, "[circular]");
+		} else if (Array.isArray(value)) {
+			seen.add(value);
+			const arr = new Array<unknown>(value.length);
+			setContainerEntry(container, key, arr);
+			for (let index = value.length - 1; index >= 0; index -= 1) {
+				pending.push({ container: arr, key: index, value: value[index] });
+			}
+		} else {
+			const prototype = Object.getPrototypeOf(value);
+			if (prototype !== Object.prototype && prototype !== null) {
+				setContainerEntry(container, key, compactNonPlainInspectionValue(value));
+				continue;
+			}
+			seen.add(value);
+			const obj: Record<string, unknown> = {};
+			setContainerEntry(container, key, obj);
+			const record = value as Record<string, unknown>;
+			for (const childKey of Object.keys(record)) {
+				pending.push({ container: obj, key: childKey, value: record[childKey] });
+			}
+		}
+	}
+	if (boundedTranscriptJsonBytes(clone, MAX_INSPECTION_TOOL_ARGS_BYTES) <= MAX_INSPECTION_TOOL_ARGS_BYTES) {
+		return clone;
+	}
+	return truncatedToolCallArgs(args, MAX_INSPECTION_TOOL_ARGS_BYTES);
+}
+
+function fitMessageContentBudget<TMessage extends { content: readonly Record<string, unknown>[] }>(
+	message: TMessage,
+	maxMessageBytes: number,
+): TMessage {
+	if (boundedTranscriptJsonBytes(message, maxMessageBytes) <= maxMessageBytes) {
+		return message;
+	}
+	const shellBytes = boundedTranscriptJsonBytes({ ...message, content: [] }, maxMessageBytes);
+	let remainingBytes = Math.max(0, maxMessageBytes - shellBytes);
+	const kept: Record<string, unknown>[] = [];
+	const blocks = message.content;
+	for (let index = 0; index < blocks.length; index += 1) {
+		const block = blocks[index]!;
+		const sepBytes = kept.length > 0 ? 1 : 0;
+		const reserve = index < blocks.length - 1 ? CONTENT_OMISSION_RESERVE_BYTES : 0;
+		const blockBudget = remainingBytes - sepBytes - reserve;
+		if (blockBudget <= 0) break;
+		let candidate = block;
+		let candidateBytes = boundedTranscriptJsonBytes(candidate, blockBudget);
+		if (candidateBytes > blockBudget && candidate.type === "toolCall") {
+			candidate = {
+				...candidate,
+				arguments: truncatedToolCallArgs(candidate.arguments as Record<string, unknown>, blockBudget),
+			};
+			candidateBytes = boundedTranscriptJsonBytes(candidate, blockBudget);
+		}
+		if (candidateBytes > blockBudget) break;
+		kept.push(candidate);
+		remainingBytes -= sepBytes + candidateBytes;
+	}
+	if (kept.length < blocks.length) {
+		const marker = { type: "text", text: `[truncated ${blocks.length - kept.length} content blocks]` };
+		const sepBytes = kept.length > 0 ? 1 : 0;
+		if (boundedTranscriptJsonBytes(marker, remainingBytes - sepBytes) <= remainingBytes - sepBytes) {
+			kept.push(marker);
+		}
+	}
+	return { ...message, content: kept };
+}
+
+/** Inspection strips provider signatures and usage, and bounds large payloads so full transcript pages fit cleanly. */
+export function projectWorkerTranscriptForInspection(message: Message): Message {
+	if (message.role === "user") {
+		if (typeof message.content === "string") {
+			const content = truncateUtf8WithByteMarker(message.content, MAX_INSPECTION_TEXT_BYTES);
+			return content === message.content ? message : { ...message, content };
+		}
+		return fitMessageContentBudget(
+			{
+				...message,
+				content: message.content.map((block) =>
+					compactInspectionTextOrImageBlock(block, MAX_INSPECTION_TEXT_BYTES),
+				),
+			} as unknown as { content: readonly Record<string, unknown>[] },
+			MAX_INSPECTION_MESSAGE_BYTES,
+		) as unknown as Message;
+	}
+	if (message.role === "toolResult") {
+		const { usage: _usage, details, ...rest } = message;
+		let remainingTextBytes = MAX_INSPECTION_TOOL_RESULT_TEXT_BYTES;
+		const content = message.content.map((block) => {
+			if (block.type !== "text") return compactInspectionTextOrImageBlock(block, 0);
+			const compacted = compactInspectionTextOrImageBlock(block, remainingTextBytes) as TextContent;
+			remainingTextBytes = Math.max(0, remainingTextBytes - Buffer.byteLength(block.text, "utf8"));
+			return compacted;
+		});
+		let boundedDetails = details;
+		if (
+			details !== undefined &&
+			boundedTranscriptJsonBytes(details, MAX_INSPECTION_TOOL_RESULT_DETAILS_BYTES) >
+				MAX_INSPECTION_TOOL_RESULT_DETAILS_BYTES
+		) {
+			const serialized = stringifySessionJson(details);
+			const totalBytes = serialized
+				? Buffer.byteLength(serialized, "utf8")
+				: MAX_INSPECTION_TOOL_RESULT_DETAILS_BYTES + 1;
+			boundedDetails = { _truncated: `[truncated ${totalBytes} bytes]` };
+		}
+		return fitMessageContentBudget(
+			{
+				...rest,
+				...(boundedDetails !== undefined ? { details: boundedDetails } : {}),
+				content,
+			} as unknown as { content: readonly Record<string, unknown>[] },
+			MAX_INSPECTION_MESSAGE_BYTES,
+		) as unknown as Message;
+	}
+	if (message.role !== "assistant") return message;
+	const { usage: _usage, errorMessage, ...rest } = message;
+	return fitMessageContentBudget(
+		{
+			...rest,
+			...(errorMessage !== undefined
+				? { errorMessage: truncateUtf8WithByteMarker(errorMessage, MAX_INSPECTION_TEXT_BYTES) }
+				: {}),
+			content: message.content.map((block) => {
+				switch (block.type) {
+					case "text": {
+						const { textSignature: _signature, ...content } = block;
+						return { ...content, text: truncateUtf8WithByteMarker(block.text, MAX_INSPECTION_TEXT_BYTES) };
+					}
+					case "thinking": {
+						const { thinkingSignature: _signature, ...content } = block;
+						return {
+							...content,
+							thinking: truncateUtf8WithByteMarker(block.thinking, MAX_INSPECTION_THINKING_BYTES),
+						};
+					}
+					case "toolCall": {
+						const { thoughtSignature: _signature, ...content } = block;
+						return { ...content, arguments: compactInspectionToolCallArguments(block.arguments) };
+					}
+					default:
+						throw new TypeError("Unsupported worker transcript content.");
+				}
+			}),
+		} as unknown as { content: readonly Record<string, unknown>[] },
+		MAX_INSPECTION_MESSAGE_BYTES,
+	) as unknown as Message;
 }
 
 /** Conservative JSON byte measurement that stops before an oversized message is cloned. */

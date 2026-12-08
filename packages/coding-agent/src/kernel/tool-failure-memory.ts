@@ -775,7 +775,10 @@ function isFailureStatusLine(line: string): boolean {
 		/^command (?:exited with code|timed out after|aborted|killed after)\b/i.test(line) ||
 		/^outcome:\s*(?:failed|aborted|timeout|output_limit)\b/i.test(line) ||
 		/^exitcode:\s*-?\d+\b/i.test(line) ||
-		/^(?:stdout|stderr):(?:\s*\(empty\))?$/i.test(line)
+		/^(?:stdout|stderr):(?:\s*\(empty\))?$/i.test(line) ||
+		/^\[(?:execute:\s|\d+\s+more calls not listed\]$)/i.test(line) ||
+		/^#\d+\s+\S+\s+(?:ok|error|refused|limit|cancelled)\s+\d+\s+ms\b/i.test(line) ||
+		/^Note:\s+An uncaught rejection aborted the script\b/i.test(line)
 	);
 }
 
@@ -871,7 +874,7 @@ function extractFailureDiagnostic(
 	if (lines.length === 0) return undefined;
 	const diagnosticPattern = requireStrongSignal
 		? strongDiagnosticPattern
-		: /(?:^|\b)(?:error|fatal|fail(?:ed|ure)?|invalid|unknown|unsupported|not found|no such|cannot|can't|missing|denied|refused|usage)(?:\b|:)/i;
+		: /(?:^|\b)(?:error|fatal|fail(?:ed|ure)?|invalid|unknown|unsupported|not found|no such|cannot|can't|missing|denied|refused|usage)(?:\b|:)|^[a-z][a-z0-9_.]*error(?::|$)/i;
 	const errnoLine = allowUnclassifiedFallback ? lines.find((line) => /^E[A-Z0-9_]+: /u.test(line)) : undefined;
 	const classified = requireStrongSignal
 		? lines.find((line) => diagnosticPattern.test(line))
