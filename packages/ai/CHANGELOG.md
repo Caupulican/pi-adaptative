@@ -5,6 +5,10 @@
 - Refreshed the generated text and image model catalogs from current provider sources.
 - Updated Antigravity, Command Code, and Grok request identities to client releases `1.5.26`, `1.96.0`, and `1.0.106`; recorded the exact reviewed Antigravity and Grok installation hashes.
 
+### Fixed
+
+- Consolidated scalar literal union (`const`/`enum`) validation errors so invalid fields list all allowed values together instead of reporting only the first branch.
+
 ## [0.105.23] - 2026-12-08
 
 ## [0.105.22] - 2026-12-07

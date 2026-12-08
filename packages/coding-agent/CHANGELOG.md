@@ -4,6 +4,16 @@
 
 - Updated bundled provider compatibility data for Antigravity `1.5.26`, Command Code `1.96.0`, and Grok `1.0.106`, and refreshed the generated text and image model catalogs.
 
+### Fixed
+
+- Fixed consecutive self-compaction handoffs stalling silently on every second compaction per turn and anchored self-compaction notice/warning thresholds to the hard compaction trigger while keeping `const note` Code Mode invocations ergonomic.
+- Fixed cross-repo peer-review obligation scoping, sibling-repo repair/materializer resolution, and overly broad `local_effects_unproven` lockouts, and compacted `pi_semantic_verification_obligations` and `pi_repository_work_evidence` deltas.
+- Fixed external acquisition gating so local Python/shell inspection is not misclassified as an acquisition and owner-authorized, URL/checksum-verified downloads are not forced into local synthesis.
+- Fixed `create_goal` explicit owner-goal admission after conversational prefixes and grounded goal referents across prior owner turns.
+- Fixed worker delegation `readPaths` inheritance and worktree lane `parentReadAnchor`/`authorityDigest` isolation, raised inspection transcript caps with block/message compaction, and admitted safe read-only `git ls-remote` queries.
+- Fixed symlinked user skills under the global agent directory being dropped when project instructions are off, prevented `harness-notice` `parent_note_request` turn loops and futile prior-day summary-recovery spins, and stopped post-pause `path_alias_legend` churn.
+- Preserved native JS error names in Code Mode failures so trace lines no longer mask real exceptions, and avoided double-fencing nested Code Mode tool results while keeping outer `execute` outputs fenced.
+
 ## [0.105.23] - 2026-12-08
 
 ### Fixed
