@@ -215,6 +215,16 @@ export const IMAGE_MODELS = {
 			output: ["image", "text"],
 			cost: { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 },
 		} satisfies ImagesModel<"openrouter-images">,
+		"google/gemini-nano-banana-3": {
+			id: "google/gemini-nano-banana-3",
+			name: "Google: Nano Banana 3",
+			api: "openrouter-images",
+			provider: "openrouter",
+			baseUrl: "https://openrouter.ai/api/v1",
+			input: ["image", "text"],
+			output: ["image", "text"],
+			cost: { input: 1.5, output: 7.5, cacheRead: 0, cacheWrite: 0 },
+		} satisfies ImagesModel<"openrouter-images">,
 		"krea/k3-edit": {
 			id: "krea/k3-edit",
 			name: "Krea: K3 Edit",
