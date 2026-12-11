@@ -2,7 +2,7 @@
 
 ### Fixed
 
-- Tool permission checks use existing authority or return a refusal. Foreground, delegated, and remote-owner runs no longer open approval prompts. Held phone drafts send a status notice without approval controls.
+- Tool permission checks use existing authority or return a refusal. Foreground, delegated, and remote-owner runs no longer open approval prompts. Immediate and delayed phone notices report blocked actions without requesting approval.
 - The standalone updater stops on installer download failure, waits at the platform installer lock, and rejects malformed release versions before attempting an update.
 - Code Mode rejects a script passed entirely as a string with guidance to submit executable code. The local-test guard detects named probes, benchmarks, and test runners reached through package scripts.
 - Claude compatibility discovery fingerprints the installed executable without running it. Unreviewed builds continue to use the packaged compatibility profile.

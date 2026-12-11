@@ -389,6 +389,7 @@ export const NOTICES = {
 				`${count} atualização(ões) não foram enviadas por causa de channels.${name}.ownerPushPerHour.`,
 			waitingOn: (space: string, calls: readonly string[], more: number) =>
 				`Esperando por você em ${space}: ${calls.join("; ")}${more > 0 ? `; e mais ${more}` : ""}`,
+			blockedAction: (space: string, call: string) => `Atualização de ${space}: ${call}`,
 			unnamedSpace: "uma sessão",
 			hiddenCall: "uma chamada que só você pode decidir (o texto dela aparece apenas no terminal)",
 			atRest: (phase: string, space: string, minutes: number, waiting: number) => {

@@ -69,7 +69,9 @@ function callLine(words: OwnerWords, call: OwnerWaitingCall): string {
 /** The notice of one waiting call, in the interface language: the directory its session works in and the call's one line. */
 export function waitingNoticeText(cwd: string, call: OwnerWaitingCall): string {
 	const words = interfaceText().notices.channels.owner;
-	return words.waitingOn(spaceName(words, cwd), [callLine(words, call)], 0);
+	const space = spaceName(words, cwd);
+	const line = callLine(words, call);
+	return call.source === "outward_draft" ? words.blockedAction(space, line) : words.waitingOn(space, [line], 0);
 }
 
 /** The push key of a session come to rest after a stretch of work. */

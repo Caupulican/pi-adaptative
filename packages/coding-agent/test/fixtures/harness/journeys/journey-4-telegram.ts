@@ -1971,7 +1971,8 @@ export async function runJourney4TelegramWaitingPhase(world: HarnessWorld): Prom
 	const api = new FakeBotApi(() => journal().seen.map((entry) => entry.d));
 	const warningsBefore = world.warnings.length;
 	const ownerChat = String(OWNER_ID);
-	const notice = `Waiting on you in ${basename(HARNESS_PROJECT_CWD)}: Action held for your approval: bash`;
+	const statusNotice = `Waiting on you in ${basename(HARNESS_PROJECT_CWD)}: Action blocked: bash`;
+	const notice = `Update from ${basename(HARNESS_PROJECT_CWD)}: Action blocked: bash`;
 	/** The notices told so far, by the session each is of: the push key names a digest of the session id. */
 	const toldFor = (sessionId: string) =>
 		(journal().ownerPushes ?? []).filter((push) =>
@@ -2075,7 +2076,7 @@ export async function runJourney4TelegramWaitingPhase(world: HarnessWorld): Prom
 		// The `status` word lists what waits on the owner in the session that answers it.
 		api.deliver(ownerLegUpdate(4, OWNER_ID, "status"));
 		await withDeadline(trace, "the status reply reaches the chat", api.untilSent(3));
-		expect(String(api.sent[2]?.body.text).split("\n"), "status names the waiting call").toContain(notice);
+		expect(String(api.sent[2]?.body.text).split("\n"), "status names the waiting call").toContain(statusNotice);
 		trace.mark("root", "telegram-waiting.told-once");
 
 		// The end of work: a turn that worked for two minutes is told once it has rested for two more.

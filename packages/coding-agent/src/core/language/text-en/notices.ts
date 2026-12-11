@@ -453,6 +453,7 @@ export const NOTICES = {
 			/** The calls waiting on the owner in the hosting session (`space` its directory): a push, and a `status` line. */
 			waitingOn: (space: string, calls: readonly string[], more: number) =>
 				`Waiting on you in ${space}: ${calls.join("; ")}${more > 0 ? `; and ${more} more` : ""}`,
+			blockedAction: (space: string, call: string) => `Update from ${space}: ${call}`,
 			/** A directory whose name is not sent (`waitingOn`, `atRest`). */
 			unnamedSpace: "a session",
 			/** A waiting call whose text is not sent. */

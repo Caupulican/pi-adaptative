@@ -211,7 +211,7 @@ function draftItem(draft: OwnerDraftPort): OwnerDecisionItem {
 	return makeItem(
 		"outward_draft",
 		draft.record.id,
-		phrase("Action held for your approval", draft.record.toolName),
+		phrase("Action blocked", draft.record.toolName),
 		draft.record.preparedAt,
 		draft.record.id,
 	);
