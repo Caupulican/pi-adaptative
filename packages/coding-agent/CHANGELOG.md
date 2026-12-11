@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Fixed
+
+- Code Mode reports `ReferenceError` and `TypeError` for invalid identifier and property operations, with the diagnostic ahead of execution trace lines.
+- This patch ships the permission, self-update, and provider compatibility fixes first tagged in v0.105.27.
+
 ## [0.105.27] - 2026-12-11
 
 ### Fixed

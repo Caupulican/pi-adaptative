@@ -154,17 +154,17 @@ export function declareBinding(
 
 export function readIdentifier(env: Env, name: string): unknown {
 	const b = findBinding(env, name);
-	if (!b) throw new CodeModeRuntimeError(`${name} is not defined`);
-	if (!b.initialized) throw new CodeModeRuntimeError(`Cannot access '${name}' before initialization`);
+	if (!b) throw new ReferenceError(`${name} is not defined`);
+	if (!b.initialized) throw new ReferenceError(`Cannot access '${name}' before initialization`);
 	return b.value;
 }
 
 export function writeIdentifier(env: Env, name: string, value: unknown): void {
 	const b = findBinding(env, name);
-	if (!b) throw new CodeModeRuntimeError(`Assignment to undeclared variable '${name}'`);
-	if (!b.initialized) throw new CodeModeRuntimeError(`Cannot access '${name}' before initialization`);
+	if (!b) throw new ReferenceError(`Assignment to undeclared variable '${name}'`);
+	if (!b.initialized) throw new ReferenceError(`Cannot access '${name}' before initialization`);
 	if (b.kind === "const" || b.kind === "readonly") {
-		throw new CodeModeRuntimeError(`Assignment to constant variable '${name}'`);
+		throw new TypeError(`Assignment to constant variable '${name}'`);
 	}
 	b.value = value;
 }

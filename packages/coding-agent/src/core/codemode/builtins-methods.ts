@@ -588,7 +588,7 @@ export function getMemberProperty(target: unknown, prop: string, budget: Builtin
 		target = result.text;
 	}
 	if (target === null || target === undefined) {
-		throw new CodeModeRuntimeError(`Cannot read properties of ${target} (reading '${prop}')`);
+		throw new TypeError(`Cannot read properties of ${target} (reading '${prop}')`);
 	}
 	if (isVMHostFn(target)) {
 		return Object.hasOwn(target.props, prop) ? target.props[prop] : undefined;
@@ -659,10 +659,10 @@ export function writeMemberProperty(target: unknown, key: string, value: unknown
 	assertAllowedPropertyKey(key);
 	target = scriptScalar(target);
 	if (target === null || target === undefined) {
-		throw new CodeModeRuntimeError(`Cannot set properties of ${target} (setting '${key}')`);
+		throw new TypeError(`Cannot set properties of ${target} (setting '${key}')`);
 	}
 	if (typeof target !== "object") {
-		throw new CodeModeRuntimeError(`Cannot create property '${key}' on primitive`);
+		throw new TypeError(`Cannot create property '${key}' on primitive`);
 	}
 	if (isVMClosure(target) || isVMHostFn(target)) {
 		throw new CodeModeSecurityError("Cannot mutate properties on VM function objects");
