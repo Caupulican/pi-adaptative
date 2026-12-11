@@ -3,6 +3,7 @@
 ### Changed
 
 - Antigravity requests identify as AGY `1.5.28`, with its exact installation hash reviewed: the OAuth start, config, completion and scope-selection owners are unchanged from `1.5.26`, and the newly serialized token save has Pi's existing single-flight refresh as its analogue.
+- Refreshed the generated text and image model catalogs from current provider sources: added Claude Mythos 5 through 5.2, GPT-5.6 Cyber and GPT-5.2 Chat on OpenRouter, Qwen3.8 Omni Flash on OpenCode, Muse Ember 1.1, SubQ Savant 1.4 and MiMo V2.6 on Command Code, GLM 5.3 Flex Spot and Kimi K3 Spot on Fireworks, batch variants of current Anthropic and OpenAI models, and the Nano Banana 3 image model; removed Stealth Tinsel Alpha, Flint 40B and Particle 1, which the sources no longer list.
 
 ## [0.105.24] - 2026-12-08
 
