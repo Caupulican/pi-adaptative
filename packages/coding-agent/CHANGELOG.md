@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### Added
+
+- Custom OpenAI-compatible and Anthropic models on a private network now count as local execution. RFC1918, CGNAT/Tailscale, link-local, IPv6 unique-local and `.local`/`.home.arpa`/`.lan` endpoints skip managed-runtime detect, spawn and client-RAM checks, warm their prefix, show the local badge and report `local` access and egress instead of being treated as cloud providers.
+
+### Changed
+
+- Private-network prefix warmup sends the model's resolved text tool protocol at temperature 0, and withholds tools when the tool probe recorded no working path.
+
 ## [0.105.25] - 2026-12-11
 
 ### Fixed

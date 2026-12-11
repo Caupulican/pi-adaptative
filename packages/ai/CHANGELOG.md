@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Local OpenAI-compatible servers that answer with `exceed_context_size_error` are detected as context overflow, so the turn compacts instead of failing.
+
 ## [0.105.25] - 2026-12-11
 
 ### Changed
