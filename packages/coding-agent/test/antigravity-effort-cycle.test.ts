@@ -104,6 +104,6 @@ it.each([true, false])("applies a preset switch through the session model policy
 			await session.disposeAndWait();
 		}
 	} finally {
-		await rm(root, { recursive: true, force: true });
+		await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	}
 });
