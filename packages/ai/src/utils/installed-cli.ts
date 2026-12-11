@@ -59,48 +59,6 @@ export async function findInstalledCli(
 	return undefined;
 }
 
-/** Query only version metadata. Process output is bounded and never used as a shell command. */
-export async function readInstalledCliVersion(
-	installation: InstalledCli,
-	pattern: RegExp,
-	signal?: AbortSignal,
-): Promise<string> {
-	if (typeof process === "undefined" || typeof process.getBuiltinModule !== "function") {
-		throw new Error("Installed CLI discovery is unavailable in this runtime");
-	}
-	const { execFile } = process.getBuiltinModule("node:child_process");
-	return new Promise((resolve, reject) => {
-		let closed = false;
-		let result: { version: string } | { error: Error } | undefined;
-		const settle = () => {
-			if (!closed || !result) return;
-			if ("error" in result) reject(result.error);
-			else resolve(result.version);
-		};
-		const child = execFile(
-			installation.path,
-			["--version"],
-			{ encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL", maxBuffer: 1024, windowsHide: true, signal },
-			(error, stdout) => {
-				if (error) {
-					result = { error: new Error("Installed CLI version query failed") };
-				} else {
-					const match = pattern.exec(stdout.trim());
-					result = match
-						? { version: match[1] }
-						: { error: new Error("Installed CLI returned an unsupported version format") };
-				}
-				settle();
-			},
-		);
-		child.stdin?.end();
-		child.once("close", () => {
-			closed = true;
-			settle();
-		});
-	});
-}
-
 const MAX_INSTALLED_CLI_BYTES = 512 * 1024 * 1024;
 
 /** Compute bounded SHA-256 of an inspected executable without loading the whole file in memory. */

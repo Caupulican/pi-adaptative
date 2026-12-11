@@ -77,16 +77,14 @@ export class AnthropicCompatibilityResolver {
 	private snapshot(result: ClaudeInstallationInspection): AnthropicCompatibilitySnapshot {
 		const reviewed =
 			result.status === "inspected"
-				? REVIEWED_CLAUDE_INSTALLATIONS.find(
-						(profile) => profile.version === result.version && profile.sha256 === result.sha256,
-					)
+				? REVIEWED_CLAUDE_INSTALLATIONS.find((profile) => profile.sha256 === result.sha256)
 				: undefined;
 		const identity = reviewed?.identity ?? PACKAGED_ANTHROPIC_IDENTITY;
 		const inspection = reviewed ? "reviewed" : result.status === "inspected" ? "unreviewed" : result.status;
-		const installedVersion = result.status === "inspected" ? result.version : undefined;
+		const installedVersion = reviewed?.version;
 		const warning =
 			inspection === "unreviewed"
-				? `Installed Claude ${installedVersion} has not been verified for login and token refresh. Using packaged Claude ${identity.version} compatibility; Pi needs a compatibility update.`
+				? `The installed Claude executable has no reviewed fingerprint. Using packaged Claude ${identity.version} compatibility.`
 				: inspection === "unavailable"
 					? `Claude compatibility inspection was unavailable. Using packaged Claude ${identity.version} compatibility.`
 					: undefined;

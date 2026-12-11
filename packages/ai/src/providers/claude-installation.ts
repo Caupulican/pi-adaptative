@@ -3,16 +3,15 @@ import {
 	findInstalledCli,
 	fingerprintInstalledCli,
 	type InstalledCliEnvironment,
-	readInstalledCliVersion,
 } from "../utils/installed-cli.ts";
 import { awaitAuthorizationInput } from "../utils/oauth/authorization-input.ts";
 
 export type ClaudeInstallationInspection =
 	| { status: "absent" }
 	| { status: "unavailable" }
-	| { status: "inspected"; version: string; sha256: string };
+	| { status: "inspected"; sha256: string };
 
-/** Node adapter: bounded --version execution, byte-only compatibility inspection, inert browser imports. */
+/** Node adapter for bounded, byte-only compatibility inspection with inert browser imports. */
 export class ClaudeInstallationInspector {
 	private previous: { fileIdentity: string; checkedAt: number; result: ClaudeInstallationInspection } | undefined;
 	private readonly active = new Set<Promise<ClaudeInstallationInspection>>();
@@ -49,16 +48,11 @@ export class ClaudeInstallationInspector {
 		)
 			return this.previous.result;
 		if (installation.size > 512 * 1024 * 1024) return { status: "unavailable" };
-		const version = await readInstalledCliVersion(
-			installation,
-			/^(\d{1,6}\.\d{1,6}\.\d{1,6}) \(Claude Code\)$/,
-			signal,
-		);
 		const sha256 = await fingerprintInstalledCli(installation, signal);
 		const current = await findInstalledCli("claude", override, signal, context);
 		signal.throwIfAborted();
 		if (current?.fileIdentity !== installation.fileIdentity) return { status: "unavailable" };
-		const result: ClaudeInstallationInspection = { status: "inspected", version, sha256 };
+		const result: ClaudeInstallationInspection = { status: "inspected", sha256 };
 		this.previous = { fileIdentity: installation.fileIdentity, checkedAt: performance.now(), result };
 		return result;
 	}

@@ -1,4 +1,8 @@
+import { createHash } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { get } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { streamAnthropic } from "../src/providers/anthropic.ts";
 import { getAnthropicOAuthUsage } from "../src/providers/anthropic-account.ts";
@@ -9,6 +13,7 @@ import {
 } from "../src/providers/anthropic-compatibility-profile.ts";
 import { resolveAnthropicCompatibility } from "../src/providers/anthropic-identity.ts";
 import { resolveAnthropicOAuthAuthentication } from "../src/providers/anthropic-oauth-headers.ts";
+import { ClaudeInstallationInspector } from "../src/providers/claude-installation.ts";
 import type { Model } from "../src/types.ts";
 import { anthropicOAuthProvider, loginAnthropic } from "../src/utils/oauth/anthropic.ts";
 import { startAnthropicCallback } from "../src/utils/oauth/anthropic-callback.ts";
@@ -387,7 +392,7 @@ describe("Claude authorization", () => {
 		>("../src/providers/anthropic-identity.ts");
 		const current = REVIEWED_CLAUDE_INSTALLATIONS.find((row) => row.version === "2.1.329")!;
 		const resolver = new AnthropicCompatibilityResolver({
-			inspect: async () => ({ status: "inspected", version: current.version, sha256: current.sha256 }),
+			inspect: async () => ({ status: "inspected", sha256: current.sha256 }),
 		});
 		const result = await resolver.resolve("local");
 		expect(result.inspection).toBe("reviewed");
@@ -396,13 +401,39 @@ describe("Claude authorization", () => {
 		expect(result.source).toBe("packaged");
 	});
 
+	it("inspects local Claude compatibility from bytes without executing the file", async () => {
+		const root = await mkdtemp(join(tmpdir(), "pi-claude-inspection-"));
+		try {
+			const executable = join(root, "claude");
+			const bytes = "Synthetic installed file with no executable version command.";
+			await writeFile(executable, bytes, { mode: 0o700 });
+			const inspected = await new ClaudeInstallationInspector().inspect(executable);
+			expect(inspected).toEqual({ status: "inspected", sha256: createHash("sha256").update(bytes).digest("hex") });
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps the packaged identity when a local executable has no reviewed fingerprint", async () => {
+		const { AnthropicCompatibilityResolver } = await vi.importActual<
+			typeof import("../src/providers/anthropic-identity.ts")
+		>("../src/providers/anthropic-identity.ts");
+		const resolver = new AnthropicCompatibilityResolver({
+			inspect: async () => ({ status: "inspected", sha256: "0".repeat(64) }),
+		});
+		const result = await resolver.resolve("unreviewed");
+		expect(result).toMatchObject({ inspection: "unreviewed", source: "packaged" });
+		expect(result.installedVersion).toBeUndefined();
+		expect(result.identity).toBe(PACKAGED_ANTHROPIC_IDENTITY);
+	});
+
 	it("selects the reviewed 2.1.334 external identity for Messages and usage", async () => {
 		const { AnthropicCompatibilityResolver } = await vi.importActual<
 			typeof import("../src/providers/anthropic-identity.ts")
 		>("../src/providers/anthropic-identity.ts");
 		const current = REVIEWED_CLAUDE_INSTALLATIONS.find((row) => row.version === "2.1.334")!;
 		const resolver = new AnthropicCompatibilityResolver({
-			inspect: async () => ({ status: "inspected", version: current.version, sha256: current.sha256 }),
+			inspect: async () => ({ status: "inspected", sha256: current.sha256 }),
 		});
 
 		const result = await resolver.resolve("reviewed-2.1.334");
