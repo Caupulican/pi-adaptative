@@ -618,9 +618,11 @@ export class SessionEdgeIntentController {
 		return standingOnly ? standingEdgeGrants(this.edgeDeps()) : sessionEdgeGrants(this.edgeDeps());
 	}
 
-	getOwnerEdgeGrants(): EdgeGrantView[] {
+	canWriteSettings(): boolean {
 		const deps = this.edgeDeps();
-		return ownerEdgeGrants(deps, deps.getRunOrigin?.());
+		return ownerEdgeGrants(deps, deps.getRunOrigin?.()).some(
+			(grant) => grant.class === "settings.authority" && grant.scopeKey === undefined,
+		);
 	}
 
 	writtenRuleText(): string {

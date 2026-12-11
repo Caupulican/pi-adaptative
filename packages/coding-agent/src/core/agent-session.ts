@@ -2108,10 +2108,7 @@ export class AgentSession {
 				this._caps.writesOwnerSettings
 					? createProactivityToolDefinition(
 							() => this.settingsManager,
-							() =>
-								this._edgeIntent
-									.getOwnerEdgeGrants()
-									.some((grant) => grant.class === "settings.authority" && grant.scopeKey === undefined),
+							() => this._edgeIntent.canWriteSettings(),
 						)
 					: undefined,
 			getBackgroundLaneTools: () => this._backgroundLanes.createBackgroundLaneTools(),

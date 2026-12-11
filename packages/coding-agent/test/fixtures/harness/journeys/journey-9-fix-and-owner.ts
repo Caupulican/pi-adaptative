@@ -141,7 +141,7 @@ export async function runJourney9FixAndOwnerPhase(world: HarnessWorld): Promise<
 			status: "blocked",
 			blocker: "needs_owner_decision",
 			next: "ask_owner",
-			question: "the worker needs an authority or a decision only you can give",
+			question: "the worker needs a decision only you can give",
 			required: [],
 			exit: "E3",
 		},
@@ -191,7 +191,7 @@ export async function runJourney9FixAndOwnerPhase(world: HarnessWorld): Promise<
 			{
 				source: "worker_question",
 				id: owner.outcomeId,
-				what: queueWords("the worker needs an authority or a decision only you can give"),
+				what: queueWords("the worker needs a decision only you can give"),
 			},
 		],
 	});

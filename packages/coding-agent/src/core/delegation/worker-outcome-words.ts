@@ -53,7 +53,7 @@ const BLOCKER_WORDS: Readonly<Record<BlockerCode, string>> = {
 	needs_root_answer: "the lead agent's answer is needed",
 	external_unavailable: "an outside service is unavailable",
 	scope_denied: "the work reached outside its allowed area",
-	owner_authority_required: "your permission is needed",
+	owner_authority_required: "the worker's authority did not cover the action",
 	verification_pending: "waiting for an independent check",
 	unverified_result: "the result has not been checked",
 	budget_exhausted: "the budget ran out",

@@ -159,7 +159,7 @@ function submitReportSchema(blockerCodes: readonly WorkerDeclarableBlocker[]) {
 					blockerCodes.map((code) => Type.Literal(code)),
 					{
 						description:
-							"With a blocker only: missing_input (an input you need was not given), dependency_wrong (something the task depends on is wrong), needs_owner_decision (only the owner can choose), scope_denied (the work needs files or tools outside your grant), owner_authority_required (the owner must permit it), external_unavailable (an outside service is down).",
+							"With a blocker only: missing_input (an input you need was not given), dependency_wrong (something the task depends on is wrong), needs_owner_decision (only the owner can choose), scope_denied (the work needs files or tools outside your grant), owner_authority_required (the current authority does not cover the action), external_unavailable (an outside service is down).",
 					},
 				),
 			),
