@@ -177,15 +177,15 @@ export function readOwnerControlStatus(
 	return { drafts, calls, ordinaryWork, hasUnconfirmedReply };
 }
 
-function headLine(view: OwnerDraftView): string {
+function headLine(view: OwnerDraftView, prefix = "Held for your decision"): string {
 	const held = englishText().interactive.edgeOperation({ operation: view.toolName, purpose: view.purpose });
-	return `Held for your decision: ${held} (${classLabels(view, englishText())}), draft ${view.id}.`;
+	return `${prefix}: ${held} (${classLabels(view, englishText())}), draft ${view.id}.`;
 }
 
 /** The phone presentation with the complete call fenced; undefined when the call has no complete rendering. */
-function fencedPresentation(view: OwnerDraftView): string | undefined {
+function fencedPresentation(view: OwnerDraftView, prefix?: string): string | undefined {
 	if (view.rendering === undefined) return undefined;
-	return `${headLine(view)}\n${wrapUntrustedText(view.rendering, `held-call:${view.id}`, { nonce: digest(`${view.id}:${view.rendering}`).slice(0, 32) })}\nReply approve ${view.id} or deny ${view.id}.`;
+	return `${headLine(view, prefix)}\n${wrapUntrustedText(view.rendering, `held-call:${view.id}`, { nonce: digest(`${view.id}:${view.rendering}`).slice(0, 32) })}`;
 }
 
 /**
@@ -212,7 +212,8 @@ export function classLabels(view: Pick<OwnerDraftView, "classes">, text: Interfa
  */
 function draftPresentation(view: OwnerDraftView, terminalOnlyClasses: readonly EdgeClass[]): string {
 	const fenced = fencedPresentation(view);
-	if (fenced !== undefined && !terminalOnly(view, terminalOnlyClasses)) return fenced;
+	if (fenced !== undefined && !terminalOnly(view, terminalOnlyClasses))
+		return `${fenced}\nReply approve ${view.id} or deny ${view.id}.`;
 	const why =
 		fenced === undefined
 			? "the complete call does not fit a phone message"
@@ -395,7 +396,7 @@ export function syncOwnerAuthorityNotice(options: {
 	}));
 }
 
-/** Present one newly held draft to the chat whose owner turn opened its run. */
+/** Report a blocked call to the chat whose owner turn opened its run, without approval controls. */
 export async function presentHeldChannelDraft(options: {
 	readonly view: OwnerDraftView;
 	readonly runtimes: ReadonlyMap<string, { readonly holding: boolean }>;
@@ -424,7 +425,12 @@ export async function presentHeldChannelDraft(options: {
 			await present(
 				name,
 				view.id,
-				presentDraft(view, policy.ownerTerminalOnlyClasses),
+				{
+					text: terminalOnly(view, policy.ownerTerminalOnlyClasses)
+						? headLine(view, "Action blocked")
+						: (fencedPresentation(view, "Action blocked") ?? headLine(view, "Action blocked")),
+					choices: [],
+				},
 				batch.conversationKey,
 				batch.senderDigest,
 				true,

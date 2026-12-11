@@ -314,8 +314,8 @@ export interface ParentExecutionPolicy {
 		toolName: string,
 		args: unknown,
 		executionCwd: string,
-		purpose?: NestedCallPurpose,
-	): Promise<BeforeToolCallResult | undefined>;
+		origin: TurnOriginRecord | undefined,
+	): BeforeToolCallResult | undefined;
 	/**
 	 * The parent's semantic duplicate review of code a worker's edit or write added. Its note is appended
 	 * to that tool result so the worker reuses existing logic, exactly as the root's own edits are steered.

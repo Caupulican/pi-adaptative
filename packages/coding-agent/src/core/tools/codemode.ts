@@ -89,7 +89,7 @@ const codeModeExecuteSchema = Type.Object(
 			minLength: 1,
 			maxLength: MAX_SCRIPT_BYTES,
 			description:
-				"JavaScript script run in a confined VM with `tools` and `search`. Supports async/await, top-level await, and top-level `return <value>`. Prefer Promise.allSettled(...) for independent batches (uncaught Promise.all rejection cancels siblings) and String.raw`...` for bash/regex strings with backslashes. Every `tools.<name>(args)` returns `Promise<string>` (or rejects with ToolRefused / ToolFailed / ToolLimit / ToolCancelled).",
+				"JavaScript script run in a confined VM with `tools` and `search`. Submit executable JavaScript directly. Supports async/await, top-level await, and top-level `return <value>`. Prefer Promise.allSettled(...) for independent batches (uncaught Promise.all rejection cancels siblings) and String.raw`...` inside bash/regex arguments with backslashes. Every `tools.<name>(args)` returns `Promise<string>` (or rejects with ToolRefused / ToolFailed / ToolLimit / ToolCancelled).",
 		}),
 		timeout: Type.Optional(
 			Type.Number({
@@ -215,7 +215,7 @@ function classifyExecutionFailure(error: unknown): {
 		return {
 			failureCode: "codemode_syntax",
 			errorKind: "tool_failure",
-			message: `${error.message}. Use String.raw\`...\` for bash/regex strings with backslashes (or write deeply nested scripts to a file) and fix the JavaScript before retrying.`,
+			message: `${error.message}. Submit JavaScript directly; use String.raw\`...\` only inside bash/regex arguments with backslashes (or write deeply nested scripts to a file), then fix the JavaScript before retrying.`,
 		};
 	}
 	if (error instanceof CodeModeSecurityError) {
@@ -367,7 +367,7 @@ export function createCodeModeExecuteToolDefinition(
 			"Run JavaScript in a confined VM with `tools` and `search`. Batch file reads, searches, parallel async calls, and multi-step edits in one call instead of round-tripping.",
 		promptSnippet: "Execute JavaScript in a confined VM with tools.*",
 		promptGuidelines: [
-			"Batch multi-file reads, searches, and disjoint-file edits in parallel inside execute() with Promise.allSettled(...) (uncaught Promise.all rejections cancel siblings), use String.raw`...` for bash/regex strings with backslashes, and return only the distilled result.",
+			"Batch multi-file reads, searches, and disjoint-file edits in parallel inside execute() with Promise.allSettled(...) (uncaught Promise.all rejections cancel siblings), use String.raw`...` inside bash/regex arguments with backslashes, and return only the distilled result. Submit executable JavaScript directly.",
 			"Every tools.<name>(args) call returns Promise<string> (or rejects with ToolRefused, ToolFailed, ToolLimit, or ToolCancelled); search(queryOrOpts) / tools.search(queryOrOpts) returns { total, matches, text }.",
 		],
 		parameters: codeModeExecuteSchema,

@@ -148,7 +148,6 @@ describe("LocalRuntimeController remote LAN guards", () => {
 				existsFn: () => false,
 			},
 			getLastAssistantMessage: () => undefined,
-			getUIContext: () => undefined,
 			emit: () => {},
 			resolveConfiguredTierModel: () => undefined,
 			formatModel: (model) => `${model.provider}/${model.id}`,

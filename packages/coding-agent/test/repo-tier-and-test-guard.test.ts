@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { collectEdgeGrants } from "../src/core/autonomy/edge-policy.ts";
 import {
 	classifyTier1BoundaryOperations,
 	enforceRepoTierBoundary,
@@ -119,7 +120,7 @@ describe("repo-tier two-tier approval policy", () => {
 		).toHaveLength(1);
 	});
 
-	it("hard-gates pushes, PR writes, and discards on client and shared repos even in yolo", async () => {
+	it("hard-gates pushes, PR writes, and discards on client and shared repos even in yolo", () => {
 		const scopeCwd = "/tmp/acme-app";
 		for (const command of ["git push origin main", "gh pr create --fill", "git reset --hard HEAD"]) {
 			expect(
@@ -132,20 +133,18 @@ describe("repo-tier two-tier approval policy", () => {
 				}),
 			).toHaveLength(1);
 		}
-		const headlessBlock = await enforceRepoTierBoundary(
+		const blocked = enforceRepoTierBoundary(
 			{
 				getRepoTier: () => "client",
 				getCwd: () => scopeCwd,
-				standing: { asksOwnerLive: false },
-				getConfirmation: () => undefined,
 			},
 			"bash",
 			{ command: "git push origin main" },
 			scopeCwd,
-			undefined,
+			() => [],
 		);
-		expect(headlessBlock?.block).toBe(true);
-		expect(headlessBlock?.reason).toContain("Tier 1 gate (client repo)");
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("Tier 1 gate (client repo)");
 	});
 
 	it("resolves directory-profile edge.repoTier before global without trusting repo settings", () => {
@@ -169,6 +168,8 @@ describe("local-test-on-demand guard", () => {
 			"npx vitest run",
 			"npm run check:harness-journeys",
 			"cargo test",
+			"cargo bench",
+			"sh scripts/check-probe.sh",
 			"pytest -q",
 			"node --test a.test.mjs",
 		]) {
@@ -204,6 +205,26 @@ describe("local-test-on-demand guard", () => {
 		});
 		expect(allowed).toBeUndefined();
 	});
+
+	it("follows non-test package script names and npm pre-hooks", () => {
+		const cwd = mkdtempSync(join(tmpdir(), "pi-script-policy-"));
+		try {
+			writeFileSync(
+				join(cwd, "package.json"),
+				JSON.stringify({
+					scripts: { build: "tsc", prebuild: "npm run verify", verify: "node --test smoke.mjs" },
+				}),
+			);
+			expect(classifyTestExecutionCommand("bash", { command: "npm run build" }, cwd)?.runner).toContain(
+				"node --test",
+			);
+			expect(
+				classifyTestExecutionCommand("bash", { command: "npm run build --ignore-scripts" }, cwd),
+			).toBeUndefined();
+		} finally {
+			rmSync(cwd, { force: true, recursive: true });
+		}
+	});
 });
 
 describe("repo-tier base-directory rules and owner grants", () => {
@@ -231,21 +252,17 @@ describe("repo-tier base-directory rules and owner grants", () => {
 		}
 	});
 
-	it("an owner grant for the class clears the Tier 1 boundary without a confirmation handler", async () => {
+	it("an existing owner grant clears the Tier 1 boundary", () => {
 		const cwd = process.cwd();
-		const result = await enforceRepoTierBoundary(
+		const result = enforceRepoTierBoundary(
 			{
 				getRepoTier: () => "shared",
 				getCwd: () => cwd,
-				standing: { asksOwnerLive: false },
-				getConfirmation: () => undefined,
-				getEdgeRecords: () => [],
-				getSettingsAllow: () => ["git.publish"],
 			},
 			"bash",
 			{ command: "git push origin main" },
 			cwd,
-			undefined,
+			() => collectEdgeGrants([], ["git.publish"]),
 		);
 		expect(result).toBeUndefined();
 	});

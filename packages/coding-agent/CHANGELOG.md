@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+### Fixed
+
+- Tool permission checks use existing authority or return a refusal. Foreground, delegated, and remote-owner runs no longer open approval prompts. Held phone drafts send a status notice without approval controls.
+- The standalone updater stops on installer download failure, waits at the platform installer lock, and rejects malformed release versions before attempting an update.
+- Code Mode rejects a script passed entirely as a string with guidance to submit executable code. The local-test guard detects named probes, benchmarks, and test runners reached through package scripts.
+- Restored Antigravity 1.5.26 as the latest reviewed client configuration while 1.5.28 still needs review.
+
 ## [0.105.26] - 2026-12-11
 
 ### Added

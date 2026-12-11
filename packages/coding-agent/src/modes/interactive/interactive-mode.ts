@@ -710,21 +710,6 @@ export class InteractiveMode {
 			onSelectChatTarget: (target) => this.botTeamChat.selectTargetFromUi(target),
 			onSwitchChat: () => this.showBotTeamSelector(),
 		});
-		// The edge asks here, once, with one key: an ungranted operation waits for the answer in the
-		// workbench instead of failing the model's call. Escape declines.
-		this.session.setEdgeConfirmation(async (request, signal) => {
-			const words = interfaceText().interactive;
-			const choices = [words.allowOnce, words.allowForSession, words.deny];
-			const choice = await this.extensionUiHost.showExtensionSelector(
-				words.edgeTitle(request.class, words.edgeOperation(request), request.reason),
-				choices,
-				signal ? { signal } : undefined,
-			);
-			this.refreshActivityLane();
-			if (choice === choices[0]) return "allow-once";
-			if (choice === choices[1]) return "allow-session";
-			return "deny";
-		});
 		this.footer.setAutoCompactEnabled(this.session.autoCompactionEnabled);
 
 		// Load hide thinking block setting

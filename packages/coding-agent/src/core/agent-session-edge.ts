@@ -1,6 +1,6 @@
 /**
- * The edge, bound to one session: grants live on the branch, the confirmation handler belongs to
- * the interactive host, and a child session never asks. The coordinator (agent-session.ts) only
+ * The edge, bound to one session: grants live on the branch, and permission checks settle from the
+ * authority available to the run. The coordinator (agent-session.ts) only
  * supplies these dependencies; the classification itself is `autonomy/edge-policy.ts`.
  */
 
@@ -17,8 +17,6 @@ import {
 	EDGE_GRANT_CUSTOM_TYPE,
 	EDGE_REVOKE_CUSTOM_TYPE,
 	type EdgeClass,
-	type EdgeConfirmationHandler,
-	type EdgeDecision,
 	type EdgeGrantRecord,
 	type EdgeGrantView,
 	type EdgeOperation,
@@ -64,6 +62,7 @@ export interface SessionEdgeDeps {
 	/** The branch's edge grant and revoke records in order, read incrementally (see `getCustomEntriesOnBranch`). */
 	getEdgeRecords(): readonly SessionEntry[];
 	getSettingsAllow(): readonly string[];
+	getOwnerSettingsAllow?(): readonly string[];
 	/** `edge.thirdPartyAllow` (`ResolvedEdgeSettings.thirdPartyAllow`): settings grants that stand for a third party's run. */
 	getThirdPartySettingsAllow?(): readonly string[];
 	getDenyCommands?(): readonly string[];
@@ -71,11 +70,8 @@ export interface SessionEdgeDeps {
 	getRepoTier?(): RepoTier | undefined;
 	appendCustomEntry(customType: string, data: unknown): void;
 	getCwd(): string;
-	/** Whether the session may ask the owner live. */
+	/** Session capabilities used by host integrations. */
 	readonly standing: Pick<SessionCapabilities, "asksOwnerLive">;
-	getConfirmation(): EdgeConfirmationHandler | undefined;
-	/** Writes the refused operation's owner follow-up where the session keeps them (`keepsOwnerFollowUps`); its id or undefined. */
-	deferOwnerOperation?(operation: EdgeOperation): string | undefined;
 	/**
 	 * Whether the worktree currently holds changes at paths this session never wrote. Resolves the
 	 * `unowned_worktree_changes` condition. Absent means the state cannot be read, and a conditional
@@ -118,7 +114,7 @@ export interface SessionEdgeDeps {
 	 * uses the session's grants and the terminal's classification. Absent means guarded.
 	 */
 	isOwnerChannelFull?(origin: TurnOriginRecord): boolean;
-	/** Shows a draft held on a remote-owner run to the owner's phone; the notice in the session is written either way. */
+	/** Reports a held draft to its channel without soliciting an approval. */
 	presentOwnerDraft?(view: OwnerDraftView): void;
 	/**
 	 * The sender digest of the owner identity whose message opened the remote-owner run `origin` names: only that
@@ -287,6 +283,16 @@ export function effectiveEdgeGrants(
 	if (thirdPartyRunOrigin(deps)) return standingEdgeGrants(deps);
 	const remote = remoteOwnerRunOrigin(deps);
 	return remote ? remoteOwnerRunGrants(deps, remote) : sessionEdgeGrants(deps);
+}
+
+/** Owner-only actions require a recorded grant or an explicit host setting, even with default routine grants. */
+export function ownerEdgeGrants(deps: SessionEdgeDeps, origin: TurnOriginRecord | undefined): EdgeGrantView[] {
+	if (origin && isRemoteOwnerOrigin(origin) && deps.isOwnerChannelLive?.(origin) !== true) return [];
+	return effectiveEdgeGrants({
+		...deps,
+		getRunOrigin: () => origin,
+		getSettingsAllow: () => deps.getOwnerSettingsAllow?.() ?? [],
+	});
 }
 
 /** Where a run's words came from, in English for the model's lines (the notices catalogue's `heldActionOrigin`). */
@@ -853,7 +859,7 @@ function holdForOwner(
 	});
 	return {
 		reason: boundedHeldLine(
-			final ? "Not run: " : "Held for your approval: ",
+			"Not run: ",
 			heldPurpose(operations),
 			operations.map(describedOperation),
 			`, asked from ${originLabel(origin)}; no grant of the owner covers ${classes.join(", ")}.`,
@@ -869,9 +875,7 @@ function holdForOwner(
 						: prepared
 							? "No draft was kept: the session's pending drafts are full."
 							: "This session keeps no drafts.",
-					terminalOnly
-						? "Report the held action in your answer and continue with the rest; do not issue it again from this run."
-						: "Report the held action in your answer and continue with the rest; issue the same call again only once the owner approves it.",
+					"Report the blocked action and continue with the rest without asking for permission. Do not retry it on this run.",
 				].join(" "),
 	};
 }
@@ -952,7 +956,7 @@ async function enforceRemoteOwnerEdge(
 		const unclassified = remoteOwnerUnclassifiedAction(toolName, args);
 		if (unclassified) classified.push(unclassified);
 	}
-	// What YOLO asks the owner about on every call: no grant covers it here either, only the approval of this call.
+	// Repository deletion needs an existing exact owner decision on the remote channel.
 	if (boundary?.kind === "confirm")
 		classified.push({
 			class: "destructive.fs",
@@ -1005,7 +1009,8 @@ export async function enforceSessionEdgeOperation(
 	toolName = "operation",
 	signal?: AbortSignal,
 	call?: EdgeCall,
-): Promise<{ authorized: boolean; decision?: EdgeDecision; reason?: string; correction?: string }> {
+): Promise<{ authorized: boolean; reason?: string; correction?: string }> {
+	signal?.throwIfAborted();
 	const origin = thirdPartyRunOrigin(deps);
 	if (origin) {
 		return isEdgeOperationGranted(operation, effectiveEdgeGrants(deps))
@@ -1031,27 +1036,7 @@ export async function enforceSessionEdgeOperation(
 	if (isEdgeOperationGranted(operation, grants)) {
 		return { authorized: true };
 	}
-	const handler = deps.standing.asksOwnerLive ? deps.getConfirmation() : undefined;
-	if (!handler) {
-		const followUp = deps.deferOwnerOperation?.(operation);
-		return {
-			authorized: false,
-			reason: `${edgeBlockReason(operation, false)}${followUp ? ` Owner follow-up: ${followUp}.` : ""}`,
-		};
-	}
-	const decision = await handler({ ...operation, toolName }, signal);
-	signal?.throwIfAborted();
-	if (decision === "deny") {
-		return { authorized: false, decision, reason: edgeBlockReason(operation, true) };
-	}
-	if (decision === "allow-session") {
-		recordEdgeGrant(deps, operation.class, "operator", {
-			scopeKey: operation.scopeKey,
-			note: "allowed at the prompt",
-			prompt: true,
-		});
-	}
-	return { authorized: true, decision };
+	return { authorized: false, reason: edgeBlockReason(operation) };
 }
 
 /**
@@ -1086,8 +1071,7 @@ async function resolveEdgeConditions(
 
 /**
  * Enforce the edge for one tool call. Ordinary work and granted classes pass; an ungranted class
- * asks the interactive host once (allow once, allow for the session, deny) and is blocked with the
- * reason when nobody can answer — a child session never asks. A call the owner's own run is allowed
+ * returns a refusal immediately. A call the owner's own run is allowed
  * to make releases the pending drafts it performs.
  */
 export async function enforceSessionEdge(
@@ -1104,8 +1088,7 @@ export async function enforceSessionEdge(
 		const prepared = await enforceThirdPartyEdge(deps, origin, toolName, args, executionCwd, signal, purpose);
 		return prepared ?? enforceEdgeRules(deps, toolName, args, executionCwd, signal, purpose);
 	}
-	// A run opened from an owner channel is decided by its own gate alone: YOLO, the confirmation handler and the
-	// owner's terminal release stand for the owner at the terminal.
+	// A run opened from an owner channel is decided by its own gate alone: its own grants and explicit draft decisions do not inherit the terminal's authority.
 	const remote = remoteOwnerRunOrigin(deps);
 	if (remote) return enforceRemoteOwnerEdge(deps, remote, toolName, args, executionCwd, signal, purpose);
 	const decided = await enforceEdgeRules(deps, toolName, args, executionCwd, signal, purpose);
@@ -1135,7 +1118,10 @@ async function enforceEdgeRules(
 	signal: AbortSignal | undefined,
 	purpose?: NestedCallPurpose,
 ): Promise<BeforeToolCallResult | undefined> {
-	const tierBlock = await enforceRepoTierBoundary(deps, toolName, args, executionCwd, signal, purpose);
+	signal?.throwIfAborted();
+	const tierBlock = enforceRepoTierBoundary(deps, toolName, args, executionCwd, () =>
+		ownerEdgeGrants(deps, deps.getRunOrigin?.()),
+	);
 	if (tierBlock) return tierBlock;
 	const scopeCwd = deps.getCwd();
 	if (deps.getMode?.() === "yolo") {
@@ -1147,21 +1133,7 @@ async function enforceEdgeRules(
 			denyCommands: deps.getDenyCommands?.(),
 		});
 		if (!boundary) return undefined;
-		if (boundary.kind === "block") return { block: true, reason: `YOLO hardline: ${boundary.reason}` };
-		const handler = deps.standing.asksOwnerLive ? deps.getConfirmation() : undefined;
-		if (!handler) return { block: true, reason: `Owner approval required: ${boundary.reason}` };
-		const decision = await handler(
-			{
-				class: "destructive.fs",
-				operation: String((args as { command?: unknown })?.command ?? toolName),
-				reason: boundary.reason,
-				toolName,
-				...(purpose ? { purpose } : {}),
-			},
-			signal,
-		);
-		signal?.throwIfAborted();
-		return decision === "deny" ? { block: true, reason: `Owner denied: ${boundary.reason}` } : undefined;
+		return { block: true, reason: `YOLO boundary: ${boundary.reason}` };
 	}
 	const classified = classifyAllEdgeOperations(
 		{ toolName, args, cwd: executionCwd ?? scopeCwd, scopeCwd },
@@ -1170,29 +1142,7 @@ async function enforceEdgeRules(
 	if (classified.length === 0) return undefined;
 	const operations = withPurpose(await resolveEdgeConditions(deps, classified, signal), purpose);
 	if (operations.length === 0) return undefined;
-	const grants = sessionEdgeGrants(deps);
-	const ungranted = operations.filter((op) => !isEdgeOperationGranted(op, grants));
-	if (ungranted.length === 0) return undefined;
-
-	const allowOnceOps = new Set<EdgeOperation>();
-	for (const operation of ungranted) {
-		if (isEdgeOperationGranted(operation, sessionEdgeGrants(deps))) continue;
-		const result = await enforceSessionEdgeOperation(deps, operation, toolName, signal);
-		if (!result.authorized) {
-			return { block: true, reason: result.reason, correction: result.correction };
-		}
-		if (result.decision === "allow-once") {
-			allowOnceOps.add(operation);
-		}
-	}
-
-	const currentGrants = sessionEdgeGrants(deps);
-	for (const operation of operations) {
-		if (allowOnceOps.has(operation)) continue;
-		if (!isEdgeOperationGranted(operation, currentGrants)) {
-			return { block: true, reason: edgeBlockReason(operation, false) };
-		}
-	}
-
-	return undefined;
+	const grants = effectiveEdgeGrants(deps);
+	const ungranted = operations.find((operation) => !isEdgeOperationGranted(operation, grants));
+	return ungranted ? { block: true, reason: edgeBlockReason(ungranted) } : undefined;
 }

@@ -11,7 +11,6 @@ import {
 	type EdgeClass,
 	type EdgeGrantView,
 	edgeClassDescriptions,
-	edgeClassRequiresConfirmation,
 	isEdgeClass,
 } from "../../core/autonomy/edge-policy.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
@@ -74,8 +73,7 @@ export async function handleEdgeCommand(host: EdgeHost, text: string): Promise<v
 				words.summary(grants.size, EDGE_CLASSES.length),
 				...EDGE_CLASSES.map((cls) => {
 					const grant = grants.get(cls);
-					const pending = edgeClassRequiresConfirmation(cls) ? words.asks : words.runs;
-					return `${grant ? "✓" : "·"} ${cls} — ${descriptions[cls]}\n   ${grant ? describeGrant(grant) : pending}`;
+					return `${grant ? "✓" : "·"} ${cls} — ${descriptions[cls]}\n   ${grant ? describeGrant(grant) : words.ungranted}`;
 				}),
 				EDGE_USAGE,
 			].join("\n"),
@@ -105,13 +103,7 @@ export async function handleEdgeCommand(host: EdgeHost, text: string): Promise<v
 		for (const cls of targets.classes) (await host.revokeEdge(cls)) ? revoked.push(cls) : untouched.push(cls);
 		host.showStatus(
 			[
-				revoked.length > 0
-					? `${words.revoked(revoked.join(", "))}${
-							revoked.some((cls) => edgeClassRequiresConfirmation(cls))
-								? words.revokedAsksAgain(revoked.length === 1)
-								: "."
-						}`
-					: "",
+				revoked.length > 0 ? words.revoked(revoked.join(", ")) : "",
 				untouched.length > 0 ? words.notGranted(untouched.join(", "), untouched.length === 1) : "",
 			]
 				.filter(Boolean)

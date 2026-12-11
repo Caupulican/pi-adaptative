@@ -18,6 +18,7 @@ import {
 	keepOutwardDraft,
 	MAX_OUTWARD_DRAFTS,
 	ownerDraftView,
+	ownerEdgeGrants,
 	recordEdgeGrant,
 	recordEdgeRevoke,
 	remoteOwnerEdgeGrants,
@@ -26,19 +27,13 @@ import {
 	sessionEdgeGrants,
 	standingEdgeGrants,
 } from "./agent-session-edge.ts";
-import {
-	EDGE_CLASSES,
-	type EdgeClass,
-	type EdgeConfirmationHandler,
-	type EdgeGrantView,
-} from "./autonomy/edge-policy.ts";
+import { EDGE_CLASSES, type EdgeClass, type EdgeGrantView } from "./autonomy/edge-policy.ts";
 import { appendOutwardDraftReleased, registerOutwardDraftRelease } from "./autonomy/owner-draft-decisions.ts";
 import { createSessionBoundaryGates } from "./autonomy/repo-tier-policy.ts";
 import type { WorkerEdgeSource } from "./delegation/worker-edge-policy.ts";
 import type { ToolInfo } from "./extensions/index.ts";
 import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
 import { type HarnessNoticeController, wordedNotice } from "./harness-notice.ts";
-import { englishText } from "./language/interface-text.ts";
 import { resolveRuleAuthorityAndTrackOverride } from "./learning/agents-md-stewardship.ts";
 import type { OwnerWords } from "./learning/owner-evidence-ledger.ts";
 import type { ModelRegistry } from "./model-registry.ts";
@@ -81,7 +76,6 @@ import { DelegationGate, type DirectorySource, orchestrationDirectoriesOf } from
 import type { OperationCaller, OperationGate } from "./system-one/operation-gate.ts";
 import { createSessionOperationGate, prewarmOperationGate } from "./system-one/operation-gate-wiring.ts";
 import { OwnerPolicyQueue, type PendingOwnerRequest } from "./system-one/owner-policy-queue.ts";
-import { sessionOwnerFollowUpWriter } from "./system-one/owner-question-routing.ts";
 import { SYSTEM_ONE_NO_ENGINE_CAUSE } from "./system-one/semantic-plane-health.ts";
 import {
 	MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS,
@@ -252,7 +246,6 @@ export class SessionEdgeIntentController {
 	/** Claimed draft states (`in-use` before start, `unrecorded` if start release failed). */
 	private readonly claimedApprovals = new Map<string, "in-use" | "unrecorded">();
 	private delegationGateInstance?: DelegationGate;
-	private edgeConfirmation?: EdgeConfirmationHandler;
 	/** The committed optional-tool judgment in flight (one at a time: the owner-policy queue runs them); its paused entry heads the chain. */
 	private committedIntentAbort?: AbortController;
 	/**
@@ -443,7 +436,8 @@ export class SessionEdgeIntentController {
 			getOperationGate: () => this.operationGate,
 			localCommitBranch: () => this.localCommitBranch(),
 			getModelPolicy: () => this.modelPolicy,
-			checkWorkerBoundary: this.boundaryGates.checkWorkerBoundary,
+			checkWorkerBoundary: (tool, args, cwd, origin) =>
+				this.boundaryGates.checkWorkerBoundary(tool, args, cwd, () => ownerEdgeGrants(this.edgeDeps(), origin)),
 		};
 	}
 
@@ -568,23 +562,13 @@ export class SessionEdgeIntentController {
 			getBranch: () => this.deps.getSessionManager().getBranch(),
 			getEdgeRecords: () => edgeRecordsOnBranch(this.deps.getSessionManager()),
 			getSettingsAllow: () => this.deps.getSettingsManager().getEdgeSettings().allow,
+			getOwnerSettingsAllow: () => this.deps.getSettingsManager().getEdgeSettings().ownerAllow ?? [],
 			getThirdPartySettingsAllow: () => this.deps.getSettingsManager().getEdgeSettings().thirdPartyAllow,
 			getDenyCommands: () => this.deps.getSettingsManager().getEdgeSettings().deny,
 			...this.boundaryGates.edgeDeps,
 			appendCustomEntry: (customType, data) => this.deps.getSessionManager().appendCustomEntry(customType, data),
 			getCwd: () => this.deps.getCwd(),
 			standing: this.deps.standing,
-			getConfirmation: () => (this.handoffValue ? undefined : this.edgeConfirmation),
-			deferOwnerOperation: (operation) =>
-				this.handoffValue && this.deps.standing.keepsOwnerFollowUps
-					? sessionOwnerFollowUpWriter(this.deps.getAgentDir(), () =>
-							this.deps.getSessionManager().getSessionId(),
-						)({
-							question: `Authorize ${operation.class}: ${englishText().interactive.edgeOperation(operation)}?`,
-							reason: operation.reason,
-							request: this.deps.getLastUserRequest(),
-						})
-					: undefined,
 			mayHoldUnownedWorktreeChanges: (signal) =>
 				mayHoldUnownedWorktreeChanges(this.deps.getCwd(), [...this.deps.getWrittenMutationPaths()], signal),
 			getRunOrigin: () => this.deps.getForegroundRun().turnOrigin.origin(),
@@ -607,7 +591,6 @@ export class SessionEdgeIntentController {
 								),
 							},
 				);
-				// A draft held on a remote-owner run is also shown on the owner's phone, once, when it is first kept.
 				if (held.added && isRemoteOwnerOrigin(draft.origin))
 					this.deps.ownerChannel?.presentOwnerDraft?.(ownerDraftView({ record: held.added, state: "pending" }));
 				return { ...(held.kept ? { id: held.id } : {}), ...(held.state ? { state: held.state } : {}), told };
@@ -630,13 +613,14 @@ export class SessionEdgeIntentController {
 		};
 	}
 
-	setEdgeConfirmation(handler: EdgeConfirmationHandler | undefined): void {
-		this.edgeConfirmation = handler;
-	}
-
 	/** The session's grants, or with `standingOnly` the owner's standing grants alone. */
 	getEdgeGrants(standingOnly = false): EdgeGrantView[] {
 		return standingOnly ? standingEdgeGrants(this.edgeDeps()) : sessionEdgeGrants(this.edgeDeps());
+	}
+
+	getOwnerEdgeGrants(): EdgeGrantView[] {
+		const deps = this.edgeDeps();
+		return ownerEdgeGrants(deps, deps.getRunOrigin?.());
 	}
 
 	writtenRuleText(): string {

@@ -6,6 +6,7 @@ import type { AssistantMessage } from "@caupulican/pi-ai";
 import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
 import { resolveCodeModeToolByName, searchCodeModeCatalog } from "../src/core/codemode/catalog.ts";
+import { runConfinedScript } from "../src/core/codemode/evaluator.ts";
 import { CodeModeLedger } from "../src/core/codemode/ledger.ts";
 import {
 	MAX_CODEMODE_CONCURRENT_ADMISSIONS,
@@ -48,6 +49,12 @@ import { projectToolsForProvider } from "../src/kernel/provider-tool-projection.
 import { assessToolFailure } from "../src/kernel/tool-failure-memory.ts";
 
 const argumentsSchema = Type.Object({ path: Type.String() });
+
+it("rejects a script wrapped in a string while permitting an explicit string result", async () => {
+	await expect(runConfinedScript("String.raw`return 1;`")).rejects.toThrow("The entire script is a string literal");
+	await expect(runConfinedScript("return String.raw`report`;")).resolves.toMatchObject({ value: "report" });
+});
+
 function fixtureTool(
 	name: string,
 	body: (path: string, signal?: AbortSignal) => string | Promise<string>,

@@ -21,11 +21,6 @@ const THINKING_LEVEL: Readonly<Record<string, string>> = {
 };
 
 export const INTERACTIVE = {
-	allowOnce: "Permitir uma vez",
-	allowForSession: "Permitir nesta sessão",
-	deny: "Negar",
-	edgeTitle: (edgeClass: string, operation: string, reason: string) =>
-		`Fronteira · ${edgeClass}\n${operation}\n${reason}`,
 	edgeOperation: ({ operation, purpose }: { operation: string; purpose?: NestedCallPurpose }) =>
 		purpose
 			? `A verificação que a espera "${purpose.watchId}" faria, armada por uma chamada ${purpose.parentToolName}: ${operation}`

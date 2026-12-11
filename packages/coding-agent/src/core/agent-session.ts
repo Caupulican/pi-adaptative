@@ -63,7 +63,7 @@ import type {
 	WorkerClaim,
 	WorkerRequest,
 } from "./autonomy/contracts.ts";
-import type { EdgeClass, EdgeConfirmationHandler, EdgeGrantView } from "./autonomy/edge-policy.ts";
+import type { EdgeClass, EdgeGrantView } from "./autonomy/edge-policy.ts";
 import type { ExecutionCharter } from "./autonomy/execution-charter.ts";
 import { buildForegroundEnvelope } from "./autonomy/foreground-envelope.ts";
 import { evaluateToolGate } from "./autonomy/gates.ts";
@@ -1068,7 +1068,6 @@ export class AgentSession {
 			agentDir: this._agentDir,
 			localRuntimeDeps: config.localRuntimeDeps,
 			getLastAssistantMessage: () => this._findLastAssistantMessage(),
-			getUIContext: () => this._extensionUIContext,
 			emit: (event) => this._emit(event),
 			resolveConfiguredTierModel: (tier) => this._modelRouter.resolveConfiguredTierModel(tier),
 			formatModel: (model) => formatModelRouterModel(model),
@@ -2106,7 +2105,15 @@ export class AgentSession {
 			getSelfCompactTool: () =>
 				this._caps.compactsOwnContext ? createSelfCompactToolDefinition(() => this._selfCompaction) : undefined,
 			getProactivityTool: () =>
-				this._caps.writesOwnerSettings ? createProactivityToolDefinition(() => this.settingsManager) : undefined,
+				this._caps.writesOwnerSettings
+					? createProactivityToolDefinition(
+							() => this.settingsManager,
+							() =>
+								this._edgeIntent
+									.getOwnerEdgeGrants()
+									.some((grant) => grant.class === "settings.authority" && grant.scopeKey === undefined),
+						)
+					: undefined,
 			getBackgroundLaneTools: () => this._backgroundLanes.createBackgroundLaneTools(),
 			getBaseToolsOverride: () => this._baseToolsOverride,
 			getShellOperations: () => this._shellOperations,
@@ -3127,11 +3134,6 @@ export class AgentSession {
 
 	private _edgeDeps(): SessionEdgeDeps {
 		return this._edgeIntent.edgeDeps();
-	}
-
-	/** The interactive host answers ungranted edge operations; a child or headless session cannot ask. */
-	setEdgeConfirmation(handler: EdgeConfirmationHandler | undefined): void {
-		this._edgeIntent.setEdgeConfirmation(handler);
 	}
 
 	getEdgeGrants(): EdgeGrantView[] {

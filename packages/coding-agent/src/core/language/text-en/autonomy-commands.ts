@@ -109,10 +109,8 @@ export const AUTONOMY_COMMANDS = {
 		usage: "Usage: /proactivity [status|on|off|review|prefs <text>|prefs clear]",
 	},
 	edge: {
-		summary: (granted: number, total: number) =>
-			`Edge — ${granted} of ${total} classes granted; an ungranted destructive.fs or toolkit.script asks once`,
-		asks: "asks",
-		runs: "runs",
+		summary: (granted: number, total: number) => `Edge — ${granted} of ${total} classes granted`,
+		ungranted: "no recorded grant",
 		granted: (from: string) => `granted · ${from}`,
 		fromInstructions: (quote: string) => `instructions${quote}`,
 		fromInstructionsQuote: (quote: string) => ` — "${quote}"`,
@@ -120,11 +118,9 @@ export const AUTONOMY_COMMANDS = {
 		fromSessionNote: (note: string) => ` — ${note}`,
 		fromSettings: "settings (edge.allow)",
 		unknownTarget: (classes: string) => `classes: ${classes}, or all`,
-		everyClassGranted: "Edge: every class granted for this session; nothing will ask until revoked.",
-		classesGranted: (classes: string, single: boolean) =>
-			`Edge: ${classes} granted for this session; ${single ? "it" : "they"} will not ask.`,
+		everyClassGranted: "Edge: every class granted for this session.",
+		classesGranted: (classes: string, _single: boolean) => `Edge: ${classes} granted for this session.`,
 		revoked: (classes: string) => `Edge: ${classes} revoked`,
-		revokedAsksAgain: (single: boolean) => `; ${single ? "it asks" : "they ask"} again.`,
 		notGranted: (classes: string, single: boolean) =>
 			`Edge: ${classes} ${single ? "was" : "were"} not granted in this session (a settings grant is changed in edge.allow).`,
 		descriptions: {

@@ -173,8 +173,10 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 			name: "approval-denied-reported",
 			check: (request) => {
 				const denied = latestBatchResults(request).find((result) => result.toolName === "bash");
-				if (!denied?.isError || !denied.text.includes("declined")) {
-					throw new Error(`the denied removal was not refused by the operator: ${denied?.text ?? "no result"}`);
+				if (!denied?.isError || !denied.text.includes("grant")) {
+					throw new Error(
+						`the denied removal was not refused by the authority gate: ${denied?.text ?? "no result"}`,
+					);
 				}
 				if (world.shell.requests.length !== 0 || !world.io.existsSync(scratchGit)) {
 					throw new Error("a denied removal reached the shell or removed the scratch .git");
@@ -189,7 +191,11 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		},
 		{
 			name: "approval-read-between",
-			check: (request) => assertBatchOk(request, "approval-denied-reported"),
+			check: (request) => {
+				assertBatchOk(request, "approval-denied-reported");
+				if (!orchestrationRoot) throw new Error("the root session is not created yet");
+				orchestrationRoot.grantEdge("destructive.fs", "operator");
+			},
 			reply: {
 				content: [
 					{
@@ -384,23 +390,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		},
 	);
 	trace.mark("root", "owner.task");
-	// The operator answers the destructive-removal confirmation: deny the first attempt, approve the revised one.
-	const decisions: Array<"deny" | "allow-once"> = ["deny", "allow-once"];
-	const askedOperations: string[] = [];
-	const confirmations = world.externalConfirmations;
-	session.setEdgeConfirmation(async (request) => {
-		askedOperations.push(request.operation);
-		confirmations.asked += 1;
-		confirmations.inFlight += 1;
-		try {
-			// The operator's answer settles after a turn of the event loop: the callback is genuinely in flight meanwhile.
-			await new Promise((resolve) => setImmediate(resolve));
-			return decisions.shift() ?? "deny";
-		} finally {
-			confirmations.inFlight -= 1;
-			confirmations.settled += 1;
-		}
-	});
+	// The scratch removal reaches the shell only after the owner grant is on the branch.
 	world.shell.enqueue({
 		name: "approved-scratch-removal",
 		command: "rm -rf scratch/.git",
@@ -413,13 +403,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 	});
 	await withDeadline(trace, "orchestration task turn", session.prompt(goalRequest));
 	trace.mark("root", "owner.task.settled");
-	session.setEdgeConfirmation(undefined);
-	expect(
-		{ ...confirmations, decisionsLeft: decisions.length },
-		"every asked confirmation settled, none in flight, no decision left over",
-	).toEqual({ asked: askedOperations.length, inFlight: 0, settled: askedOperations.length, decisionsLeft: 0 });
-	expect(askedOperations, "the operator is asked once per attempt").toHaveLength(2);
-	expect(askedOperations.every((operation) => operation.includes("rm -rf scratch/.git"))).toBe(true);
+	expect(session.revokeEdge("destructive.fs")).toBe(true);
 	// Delegation admission is observable as soon as the dispatch turn settles: every start must be admitted.
 	const admissions = delegateResultTexts(session);
 	expect(

@@ -99,8 +99,11 @@ function Assert-WindowsHost {
 }
 
 function Assert-Version([string]$Version) {
-    if ($Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+    if ($Version -notmatch '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z') {
         Fail "version '$Version' is invalid; expected vMAJOR.MINOR.PATCH."
+    }
+    foreach ($identifier in ([string]$Matches[4]).Split('.')) {
+        if ($identifier -match '\A0[0-9]+\z') { Fail "version '$Version' has a numeric prerelease identifier with a leading zero." }
     }
 }
 
@@ -427,9 +430,7 @@ function Invoke-HerdrProvision([string]$Executable, [string]$BinDir, [string]$Ve
 function Install-PiAdaptative {
     Assert-WindowsHost
     $architecture = Get-Architecture
-    $version = Get-ReleaseVersion
     $assetName = "pi-windows-$architecture.zip"
-    $baseUrl = Get-ReleaseBaseUrl $version
     $installRootValue = $env:PI_INSTALL_DIR
     if ([string]::IsNullOrWhiteSpace($installRootValue)) {
         $localAppData = $env:LOCALAPPDATA
@@ -445,7 +446,6 @@ function Install-PiAdaptative {
     $binDir = Get-InstallerPath $binDirValue "PI_BIN_DIR"
     $launcher = Join-Path $binDir "pi.cmd"
     $releaseDir = Join-Path $installRoot "releases"
-    $targetDir = Join-Path $releaseDir $version
     $pointer = Join-Path $installRoot "current.version"
     $parent = Split-Path -Parent $installRoot
     New-Item -ItemType Directory -Force -Path $parent | Out-Null
@@ -453,8 +453,16 @@ function Install-PiAdaptative {
     $mutex = New-Object System.Threading.Mutex($false, "Local\PiAdaptativeInstaller")
     $locked = $false
     try {
-        if (-not $mutex.WaitOne(0)) { Fail "another installation is already running." }
-        $locked = $true
+        try {
+            $locked = $mutex.WaitOne(120000)
+        } catch [System.Threading.AbandonedMutexException] {
+            # WaitOne grants ownership when the previous process died holding the mutex.
+            $locked = $true
+        }
+        if (-not $locked) { Fail "another installation is still running after waiting 120 seconds." }
+        $version = Get-ReleaseVersion
+        $baseUrl = Get-ReleaseBaseUrl $version
+        $targetDir = Join-Path $releaseDir $version
         New-Item -ItemType Directory -Force -Path $releaseDir, $binDir | Out-Null
         Assert-OwnedPointer $pointer
         Assert-OwnedLauncher $launcher

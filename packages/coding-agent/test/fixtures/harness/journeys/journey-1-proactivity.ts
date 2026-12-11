@@ -4,7 +4,6 @@ import { expect, vi } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { sessionSemanticUsageOf } from "../../../../src/core/cost/semantic-usage-delivery.ts";
 import { resolveSemanticUsageEntry } from "../../../../src/core/cost/usage-records.ts";
-import type { ExtensionUIContext } from "../../../../src/core/extensions/types.ts";
 import { HARNESS_NOTICE_CUSTOM_TYPE } from "../../../../src/core/harness-notice.ts";
 import { feedbackRecordOf, foldFeedback } from "../../../../src/core/proactivity/proactivity-feedback.ts";
 import { SessionUnsettledLadderController } from "../../../../src/core/session-unsettled-ladder-controller.ts";
@@ -563,71 +562,20 @@ export async function runJourney1ProactivityPhase(world: HarnessWorld): Promise<
 		await withDeadline(trace, label, off.session.prompt("Update my proactive review preferences."));
 	};
 	expect(off.session.getActiveToolNames(), "the preferences tool is available by default").toContain("proactivity");
-	await toolTurn("preferences-unattended", "turn_on", "owner confirmation is unavailable");
-	expect(settings.getProactivitySettings().enabled, "without an owner UI, the tool cannot enable reviews").toBe(false);
-	let decision: "decline" | "accept" | "conflict" | "other-setting" | "cancel" = "decline";
-	let confirmations = 0;
-	const confirmationReached = createBarrier();
-	const finishConfirmation = createBarrier();
-	const ui = {
-		askQuestions: world.humanInput.ui.askQuestions,
-		confirm: async (_title: string, message: string) => {
-			confirmations += 1;
-			expect(message, "the owner sees the concrete proposed change").toContain("Allow the assistant to");
-			if (decision === "conflict") {
-				settings.setProactivitySettings({
-					...settings.getProactivitySettings(),
-					preferences: "Owner edited meanwhile.",
-				});
-			}
-			if (decision === "other-setting") {
-				settings.setProactivitySettings({ ...settings.getProactivitySettings(), maxRunsPerSession: 7 });
-			}
-			if (decision === "cancel") {
-				confirmationReached.release();
-				await finishConfirmation.promise;
-			}
-			return decision !== "decline";
-		},
-	} as unknown as ExtensionUIContext;
-	await off.session.bindExtensions({ uiContext: ui });
-	await toolTurn("preferences-declined", "set_preferences", "owner did not confirm", "No nightly reminders.");
-	expect(settings.getProactivitySettings().preferences, "declining preserves the preferences").toBe("");
-	decision = "conflict";
-	await toolTurn("preferences-conflict", "set_preferences", "changed during confirmation", "No nightly reminders.");
-	expect(settings.getProactivitySettings().preferences, "a stale confirmation cannot replace an owner edit").toBe(
-		"Owner edited meanwhile.",
-	);
-	decision = "other-setting";
-	await toolTurn("preferences-accepted", "set_preferences", "Saved.", "No nightly reminders.");
-	expect(settings.getProactivitySettings().preferences, "the confirmed text is saved").toBe("No nightly reminders.");
-	expect(settings.getProactivitySettings().maxRunsPerSession, "an unrelated concurrent setting is retained").toBe(7);
-	decision = "accept";
+	await toolTurn("preferences-ungranted", "turn_on", "no explicit settings.authority grant");
+	expect(settings.getProactivitySettings().enabled).toBe(false);
+	off.session.grantEdge("settings.authority", "operator");
+	settings.setProactivitySettings({ ...settings.getProactivitySettings(), maxRunsPerSession: 7 });
+	await toolTurn("preferences-granted", "set_preferences", "Saved.", "No nightly reminders.");
+	expect(settings.getProactivitySettings().preferences).toBe("No nightly reminders.");
+	expect(settings.getProactivitySettings().maxRunsPerSession).toBe(7);
 	await toolTurn("preferences-read", "view", "No nightly reminders.");
-	expect(confirmations, "reading requires no confirmation").toBe(3);
 	await toolTurn("preferences-clear", "clear_preferences", "Saved.");
-	expect(settings.getProactivitySettings().preferences, "the confirmed clear removes the text").toBe("");
+	expect(settings.getProactivitySettings().preferences).toBe("");
 	await toolTurn("preferences-enable", "turn_on", "Saved.");
-	expect(settings.getProactivitySettings().enabled, "the owner can enable reviews through the tool").toBe(true);
+	expect(settings.getProactivitySettings().enabled).toBe(true);
 	await toolTurn("preferences-disable", "turn_off", "Saved.");
-	expect(settings.getProactivitySettings().enabled, "the owner can disable reviews through the tool").toBe(false);
-
-	// Abort after the confirmation boundary was reached, even if a late affirmative answer arrives.
-	decision = "cancel";
-	world.systemOne.enterPhase("preferences-cancel", OWNER_POLICY_JUDGMENTS);
-	world.provider.enqueue(
-		"root",
-		calls("preferences-cancel-call", [
-			{ id: "preferences-cancel", name: "proactivity", arguments: { action: "turn_on" } },
-		]),
-	);
-	const cancelledTurn = off.session.prompt("Enable proactive reviews.");
-	await withDeadline(trace, "preferences cancellation reaches confirmation", confirmationReached.promise);
-	const abort = off.session.abort("owner cancelled proactivity confirmation");
-	finishConfirmation.release();
-	await withDeadline(trace, "preferences cancellation settles", Promise.all([abort, cancelledTurn]));
-	expect(settings.getProactivitySettings().enabled, "a cancelled request cannot save a late confirmation").toBe(false);
-	expect(confirmations, "every mutating call reached the expected owner boundary exactly once").toBe(7);
+	expect(settings.getProactivitySettings().enabled).toBe(false);
 	expect(await world.disposeSessionInBody(off.session), "the off session closes cleanly").toBeUndefined();
 	trace.mark("root", "proactivity.done");
 	await runJourney1ProactivityInvestigation(world);

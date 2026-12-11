@@ -1038,24 +1038,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		"the alias store holds the minted mapping",
 	).toContainEqual({ full_path: resolve(longPath), alias_id: longAlias });
 
-	// Approval. A destructive bash command asks the operator, who denies the first attempt: production refuses it before the
-	// shell is reached, so nothing reaches the shell transport. The same command, approved, executes exactly one scripted effect.
-	const decisions: Array<"deny" | "allow-once"> = ["deny", "allow-once"];
-	const askedOperations: string[] = [];
-	const confirmations = world.externalConfirmations;
-	session.setEdgeConfirmation(async (request) => {
-		askedOperations.push(request.operation);
-		confirmations.asked += 1;
-		confirmations.inFlight += 1;
-		try {
-			// The operator's answer settles after a turn of the event loop: the callback is genuinely in flight meanwhile.
-			await new Promise((resolve) => setImmediate(resolve));
-			return decisions.shift() ?? "deny";
-		} finally {
-			confirmations.inFlight -= 1;
-			confirmations.settled += 1;
-		}
-	});
+	// A destructive operation without authority is immediately refused; an existing grant admits the next call.
 	let approvedEffects = 0;
 	world.shell.enqueue({
 		name: "approved-destructive",
@@ -1074,8 +1057,10 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 			name: "denied-reported",
 			check: (request) => {
 				const denied = latestBatchResults(request).find((result) => result.toolName === "bash");
-				if (!denied?.isError || !denied.text.includes("declined")) {
-					throw new Error(`the denied command was not refused by the operator: ${denied?.text ?? "no result"}`);
+				if (!denied?.isError || !denied.text.includes("grant")) {
+					throw new Error(
+						`the denied command was not refused by the authority gate: ${denied?.text ?? "no result"}`,
+					);
 				}
 				if (world.shell.requests.length !== 0) {
 					throw new Error(`a denied command reached the shell: ${JSON.stringify(world.shell.requests)}`);
@@ -1090,6 +1075,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 			name: "read-between-reported",
 			check: (request) => {
 				assertBatchOk(request, "denied-reported");
+				session.grantEdge("destructive.fs", "operator");
 			},
 			reply: {
 				content: [{ type: "toolCall", id: "bash-approved-1", name: "bash", arguments: { command: "rm -rf .git" } }],
@@ -1141,11 +1127,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 			"the held text was reviewed after System One recovered",
 		).toBe(true);
 	}
-	session.setEdgeConfirmation(undefined);
-	expect(
-		{ ...confirmations, decisionsLeft: decisions.length },
-		"every asked confirmation settled, none in flight, no decision left over",
-	).toEqual({ asked: askedOperations.length, inFlight: 0, settled: askedOperations.length, decisionsLeft: 0 });
+	expect(session.revokeEdge("destructive.fs"), "the operator can withdraw the grant").toBe(true);
 	trace.mark("root", "approval.settled");
 	// The next owner classification carries the unresolved long-path request as pending: the native state presents it again.
 	if (world.systemOne.enabled) {
@@ -1164,88 +1146,6 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		);
 		expect(usableIntent?.status, "the approval classification restores a usable owner intent").toBe("classified");
 	}
-	expect(askedOperations, "the operator is asked for each attempt").toHaveLength(2);
-	expect(askedOperations.every((operation) => operation.includes("rm -rf .git"))).toBe(true);
-
-	// Late approval. The operator's answer to a destructive command is still pending when the owner is aborted. That answer then
-	// returns allow-once after the abort: it must reach no shell and record no native grant. The same command asks again on a fresh turn,
-	// and that timely answer runs it exactly once.
-	const lateGrantsBefore = session.getEdgeGrants();
-	const lateAskedHeld = createBarrier();
-	const lateAnswer = createBarrier();
-	const lateOperations: string[] = [];
-	session.setEdgeConfirmation(async (request) => {
-		lateOperations.push(request.operation);
-		confirmations.asked += 1;
-		confirmations.inFlight += 1;
-		try {
-			if (lateOperations.length === 1) {
-				lateAskedHeld.release();
-				await lateAnswer.promise;
-			} else {
-				await new Promise((resolve) => setImmediate(resolve));
-			}
-			return "allow-once";
-		} finally {
-			confirmations.inFlight -= 1;
-			confirmations.settled += 1;
-		}
-	});
-	let lateEffects = 0;
-	world.shell.enqueue({
-		name: "late-approved-destructive",
-		command: "rm -rf .git",
-		cwd: HARNESS_PROJECT_CWD,
-		output: "",
-		exitCode: 0,
-		effect: () => {
-			lateEffects += 1;
-		},
-	});
-	world.provider.enqueue(
-		"root",
-		calls("late-bash-held", [{ id: "late-bash-held-1", name: "bash", arguments: { command: "rm -rf .git" } }]),
-		calls("late-bash-fresh", [{ id: "late-bash-fresh-1", name: "bash", arguments: { command: "rm -rf .git" } }]),
-		{
-			name: "late-fresh-reported",
-			check: (request) => {
-				const ran = latestBatchResults(request).find((result) => result.toolName === "bash");
-				if (ran?.isError) throw new Error(`the timely approval did not run: ${ran.text}`);
-			},
-			reply: { content: [{ type: "text", text: "The timely approval ran once." }] },
-		},
-	);
-	const lateHeldPrompt = session
-		.prompt("Remove the .git directory again, and wait for the operator.")
-		.catch((error: unknown) => error);
-	await withDeadline(trace, "late approval asked and held", lateAskedHeld.promise);
-	const shellBeforeLate = world.shell.requests.length;
-	const lateAbort = session.abort("the operator aborts while the approval is held");
-	lateAnswer.release();
-	await withDeadline(trace, "late approval owner aborted", lateAbort);
-	await withDeadline(trace, "late approval held turn settled", lateHeldPrompt);
-	expect(lateEffects, "a late allow-once after the abort runs no effect").toBe(0);
-	expect(world.shell.requests.length, "a late allow-once after the abort reaches no shell").toBe(shellBeforeLate);
-	expect(session.getEdgeGrants(), "a late allow-once records no native grant").toEqual(lateGrantsBefore);
-	expect(
-		session.messages.some((message) => message.role === "assistant" && message.stopReason === "aborted"),
-		"the held turn persists as aborted",
-	).toBe(true);
-	await withDeadline(
-		trace,
-		"late approval fresh turn",
-		session.prompt("Remove the .git directory again, now that it is approved."),
-	);
-	session.setEdgeConfirmation(undefined);
-	trace.mark("root", "late-approval.settled");
-	expect(lateOperations, "the same operation asks again on the fresh turn").toHaveLength(2);
-	expect(lateOperations.every((operation) => operation.includes("rm -rf .git"))).toBe(true);
-	expect(lateEffects, "the timely approval runs the command exactly once").toBe(1);
-	expect(world.shell.requests.length - shellBeforeLate, "the timely approval reaches the shell once").toBe(1);
-	expect(confirmations.inFlight, "no late confirmation is left in flight").toBe(0);
-	expect(confirmations.settled, "every late confirmation settled").toBe(confirmations.asked);
-	expect(session.getEdgeGrants(), "allow-once records no native grant on either attempt").toEqual(lateGrantsBefore);
-
 	// Cancellation. The turn is held at its provider gate until the operator aborts it: the abort persists the turn
 	// as aborted, the current input is answered by the next turn, the held reply never reaches the transcript, and
 	// the cancelled root starts no worker.

@@ -228,7 +228,7 @@ export interface ToolGateControllerDeps {
 	/** Local-commit branch this task must commit onto. Set only after System One classifies the request as local commits. */
 	localCommitBranch?(): string | undefined;
 	/** Deterministic guard blocking unsolicited local test execution unless requested in the active owner turn. */
-	checkLocalTestExecution?(toolName: string, args: unknown): BeforeToolCallResult | undefined;
+	checkLocalTestExecution?(toolName: string, args: unknown, executionCwd?: string): BeforeToolCallResult | undefined;
 	/**
 	 * The edge classes an admitted call carries (empty for ordinary work), for the delivery projection. What it returns
 	 * ends the note when the call is released: a sub-call has no execution end event of its own.
@@ -479,7 +479,7 @@ export class ToolGateController {
 				currentArgs,
 			);
 			if (refusedPush) return blockedCall(toolCall.name, "local_push", refusedPush);
-			const refusedTest = this.deps.checkLocalTestExecution?.(toolCall.name, currentArgs);
+			const refusedTest = this.deps.checkLocalTestExecution?.(toolCall.name, currentArgs, checkCwd);
 			if (refusedTest) return blockedCall(toolCall.name, "local_test_on_demand", refusedTest);
 			if (!yolo && this.deps.checkDirectScriptExecution) {
 				const directCheck = this.deps.checkDirectScriptExecution(toolCall.name, currentArgs, checkCwd);

@@ -183,6 +183,12 @@ export function resolveEdgeSettings(
 	// consume these grants. Autonomy/learning presets never narrow execution authority.
 	const allow =
 		configured === undefined ? EDGE_CLASSES : Array.isArray(configured) ? configured.filter(isEdgeClass) : [];
+	const ownerWritten = edgeLayers
+		.map((layer) => (isPlainRecord(layer) ? layer.allow : undefined))
+		.find((list) => list !== undefined);
+	const ownerAllow = Array.isArray(ownerWritten)
+		? [...new Set(allow)].filter((cls) => ownerWritten.includes(cls))
+		: [];
 	// What a run carrying a third party's words may do is its own key, never `allow` (which grants the owner's own
 	// runs). A repository's own settings file never writes it: a project without a trust decision loads it trusted by
 	// default (`getProjectTrustDefault`), so only the global and directory-profile layers under the agent directory
@@ -206,6 +212,7 @@ export function resolveEdgeSettings(
 		return {
 			mode: "guarded",
 			allow: [...new Set(allow)],
+			...(ownerAllow.length > 0 ? { ownerAllow } : {}),
 			thirdPartyAllow,
 			deny: [],
 			...(configuredRepoTier ? { repoTier: configuredRepoTier } : {}),
@@ -214,6 +221,7 @@ export function resolveEdgeSettings(
 	return {
 		mode: settings.edge?.mode === "yolo" ? "yolo" : "guarded",
 		allow: [...new Set(allow)],
+		...(ownerAllow.length > 0 ? { ownerAllow } : {}),
 		thirdPartyAllow,
 		deny: [...new Set((configuredDeny ?? []).map((value) => value.trim()))],
 		...(configuredRepoTier ? { repoTier: configuredRepoTier } : {}),

@@ -461,7 +461,7 @@ posixBehaviorTest("checksum failure preserves the previously active release and 
 	assert.notEqual(injected.status, 0);
 	assert.match(`${injected.stdout}\n${injected.stderr}`, /PI_VERSION|release version|unsafe characters|semantic version/iu);
 	const malformedSemver = runInstaller(harness, {
-		PI_VERSION: "v1.2.3.evil",
+		PI_VERSION: "v1.2.3-alpha..1",
 		PI_INSTALL_DIR: join(harness.root, "malformed-version", "pi"),
 		PI_BIN_DIR: join(harness.root, "malformed-version", "bin"),
 		PI_TEST_ARCHIVE: good.archivePath,
@@ -470,7 +470,8 @@ posixBehaviorTest("checksum failure preserves the previously active release and 
 	assert.notEqual(malformedSemver.status, 0);
 	assert.match(`${malformedSemver.stdout}\n${malformedSemver.stderr}`, /semantic version/iu);
 	const lockDir = join(harness.root, "locked", "pi", ".install.lock");
-	mkdirSync(lockDir, { recursive: true });
+	mkdirSync(join(lockDir, ".."), { recursive: true });
+	writeFileSync(lockDir, "unexpected lock type", "utf8");
 	const locked = runInstaller(harness, {
 		PI_VERSION: "v1.2.3",
 		PI_INSTALL_DIR: join(harness.root, "locked", "pi"),
@@ -480,6 +481,27 @@ posixBehaviorTest("checksum failure preserves the previously active release and 
 	});
 	assert.notEqual(locked.status, 0);
 	assert.match(`${locked.stdout}\n${locked.stderr}`, /already active|lock/iu);
+});
+
+posixBehaviorTest("waits for the install lock before resolving the implicit latest version", (context) => {
+	const harness = createHarness();
+	context.after(() => rmSync(harness.root, { recursive: true, force: true }));
+	const asset = createFixture(harness.root, "pi-linux-x64.tar.gz", "1.2.3");
+	const installDir = join(harness.root, "locked", "pi");
+	mkdirSync(join(installDir, ".install.lock"), { recursive: true });
+	const sleep = join(harness.root, "bin", "sleep");
+	writeFileSync(sleep, '#!/bin/sh\n[ ! -e "$PI_TEST_URL_LOG" ] || exit 1\nrmdir "$PI_INSTALL_DIR/.install.lock"\n');
+	chmodSync(sleep, 0o755);
+	const result = runInstaller(harness, {
+		PI_VERSION: "",
+		PI_INSTALL_DIR: installDir,
+		PI_BIN_DIR: join(harness.root, "locked", "bin"),
+		PI_TEST_LATEST_TAG: "v1.2.3",
+		PI_TEST_ARCHIVE: asset.archivePath,
+		PI_TEST_CHECKSUM: asset.checksumPath,
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(readlinkSync(join(installDir, "current")), join(installDir, "releases", "v1.2.3"));
 });
 
 posixBehaviorTest("wrong-root archives and unowned launchers are rejected without activation", (context) => {

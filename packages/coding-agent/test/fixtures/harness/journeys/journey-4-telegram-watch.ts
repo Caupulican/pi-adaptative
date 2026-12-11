@@ -210,7 +210,7 @@ export async function runJourney4TelegramWatchPhase(world: HarnessWorld): Promis
 				expect(firstResult?.isError, "the routine call reports the held check").toBe(true);
 				const heldLine = refusalDiagnostic(firstResult?.text ?? "");
 				expect(heldLine, "the hold names the watch").toContain(
-					`Held for your approval: The check watch "${WATCH_ID}" would run, armed by a routine call: `,
+					`Not run: The check watch "${WATCH_ID}" would run, armed by a routine call: `,
 				);
 				expect(heldLine, "the held line keeps its tail").toContain(
 					", asked from the telegram channel; no grant of the owner covers operation.irreversible.",
@@ -229,7 +229,7 @@ export async function runJourney4TelegramWatchPhase(world: HarnessWorld): Promis
 				);
 				const presentation = api.texts().find((text) => text.includes(`draft ${draftId}.`)) ?? "";
 				expect(presentation, "the phone is told which watch's check waits").toContain(
-					`Held for your decision: The check watch "${WATCH_ID}" would run, armed by a routine call: bash`,
+					`Action blocked: The check watch "${WATCH_ID}" would run, armed by a routine call: bash`,
 				);
 				trace.mark("root", "telegram-watch.held");
 

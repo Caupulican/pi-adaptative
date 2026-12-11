@@ -159,8 +159,8 @@ export function decideNextAction(facts: LadderFacts): LadderDecision {
 			remedy: `independent verification rejected the result (${facts.reviewRejection}); change the step it checked, then it is verified again`,
 		});
 	if (remedy) return done("E2", { kind: "fix_request", remedy });
-	if (blocker === "owner_authority_required" || blocker === "needs_owner_decision")
-		return askOwner("E3", "the worker needs an authority or a decision only you can give");
+	if (blocker === "owner_authority_required") return done("E3", { kind: "abandon", reason: "stopped" });
+	if (blocker === "needs_owner_decision") return askOwner("E3", "the worker needs a decision only you can give");
 	if (blocker === "needs_root_answer") {
 		return facts.scope === "leader"
 			? done("E3b", { kind: "ask_root", question: "the worker needs an answer from the lead agent" })

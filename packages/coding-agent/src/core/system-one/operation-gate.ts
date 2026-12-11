@@ -212,7 +212,7 @@ export class OperationGate {
 			this.deps.notify(stopped(interfaceText()));
 			return {
 				block: true,
-				reason: `${refusal} ${actor === "worker" ? "Report the unresolved boundary to the parent or do the work another way." : "Ask the owner before running it, or do the work another way."}`,
+				reason: `${refusal} ${actor === "worker" ? "Report the unresolved boundary to the parent or do the work another way." : "Continue with work covered by the current authority and report the blocked action."}`,
 			};
 		}
 		harnessLog.warn("edge", "an operation is held for the operator", () => ({

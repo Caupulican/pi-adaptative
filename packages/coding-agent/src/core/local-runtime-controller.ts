@@ -3,9 +3,8 @@
  *
  * Extracted verbatim from agent-session.ts (god-file decomposition). Owns the cached, per-server
  * {@link OllamaRuntime} instances, the "confirmed up this session" flag, and the router's readiness
- * gate for a turn routed to a local (`ollama`) model — including the #31 install-on-consent flow and
- * the #27 graceful tier-escalation fallback. Takes narrow deps (agent dir, a last-assistant-message
- * accessor, the session's UI context/event emitter, and the router's own tier resolver) rather than
+ * gate for a turn routed to a local (`ollama`) model and graceful tier-escalation fallback. Takes narrow deps (agent dir, a last-assistant-message
+ * accessor, the session's event emitter, and the router's own tier resolver) rather than
  * the whole AgentSession.
  */
 
@@ -13,7 +12,6 @@ import { totalmem } from "node:os";
 import type { Api, AssistantMessage, Model } from "@caupulican/pi-ai";
 import type { AgentSessionEvent } from "./agent-session-contracts.ts";
 import type { RouteDecision } from "./autonomy/contracts.ts";
-import type { ExtensionUIContext } from "./extensions/index.ts";
 import { type PrismLlamaCppDeps, PrismLlamaCppRuntime } from "./models/llamacpp-runtime.ts";
 import { HF_TRANSFORMERS_PROVIDER, OLLAMA_PROVIDER } from "./models/local-registration.ts";
 import {
@@ -44,9 +42,6 @@ import { KeyedSingleFlight } from "./models/runtime-operation-coordinator.ts";
  * it has no place in the escalation ladder (#27's ensureRouteModelReady walks this forward only). */
 const MODEL_ROUTER_TIER_ORDER: readonly ("cheap" | "medium" | "expensive")[] = ["cheap", "medium", "expensive"];
 
-/** How long the #31 "install ollama now?" confirm waits before auto-dismissing (same as a "No") —
- * long enough to read and decide, short enough that an unattended session doesn't hang a turn on it. */
-const OLLAMA_INSTALL_CONFIRM_TIMEOUT_MS = 30_000;
 const LOCAL_MODEL_ANTI_THRASH_MS = 5 * 60_000;
 const RUNTIME_RECONCILED_REASON = "runtime_reconciled";
 
@@ -64,10 +59,6 @@ interface LocalRuntimeReadiness {
 	ready: boolean;
 	reason: string;
 	installGuide?: string[];
-}
-
-interface LocalRuntimeInstallReadiness extends LocalRuntimeReadiness {
-	installAttemptError?: string;
 }
 
 function parseWrongOllamaStoreReason(
@@ -96,14 +87,12 @@ export interface LocalRuntimeControllerDeps {
 	/** The session's last assistant message, to detect a just-failed local call and drop a stale
 	 * "confirmed up" flag. */
 	getLastAssistantMessage(): AssistantMessage | undefined;
-	/** The session's live interactive UI context, if any — undefined in headless/RPC/print modes. */
-	getUIContext(): ExtensionUIContext | undefined;
-	/** Emits a session event (only ever `warning` / `routing_start` / `routing_end` from this controller). */
+	/** Emits a warning when a runtime is unavailable or route selection changes. */
 	emit(event: AgentSessionEvent): void;
 	/** Resolves the model configured for a router tier, respecting configured auth — owned by the
 	 * router itself, not this controller. */
 	resolveConfiguredTierModel(tier: "medium" | "expensive"): Model<Api> | undefined;
-	/** `${provider}/${id}` label for a model, for warning/confirm text. */
+	/** `${provider}/${id}` label for warnings. */
 	formatModel(model: Model<Api>): string;
 	/** Check whether an operator disabled a given local runtime in settings. */
 	isRuntimeDisabled?(runtime: "ollama" | "llamacpp" | "transformers"): boolean;
@@ -227,22 +216,6 @@ export class LocalRuntimeController {
 		return this.ensurePrismLlamaCppModelReady(model);
 	}
 
-	/** Consent-gated install dispatch, paired with {@link ensureManagedLocalReadiness}. Prism
-	 * llama.cpp has no consent step here: unlike Ollama's #31 first-run "install the binary?" and
-	 * Transformers' "install the runtime?" prompts (which handle a runtime that was NEVER installed),
-	 * a prism model only reaches this gate after a prior `/models add` already installed the runtime
-	 * and the curated-menu pick already WAS the consent (same doctrine as the Transformers
-	 * precedent) — a later self-heal (re-download a missing file, restart a dead server) is
-	 * maintaining an install the user already approved, not a fresh one needing to be asked again. */
-	private async maybeInstallManagedLocalOnConsent(
-		model: Model<Api>,
-		readiness: LocalRuntimeReadiness,
-	): Promise<LocalRuntimeInstallReadiness> {
-		if (model.provider === OLLAMA_PROVIDER) return this.maybeInstallOllamaOnConsent(model, readiness);
-		if (model.provider === HF_TRANSFORMERS_PROVIDER) return this.maybeInstallTransformersOnConsent(model, readiness);
-		return readiness;
-	}
-
 	/**
 	 * ALWAYS scoped to both the server AND the exact model — never bare `serverUrl`. A single Ollama
 	 * (or prism) server can host several models, and a serverUrl-only key let the FIRST model
@@ -310,19 +283,6 @@ export class LocalRuntimeController {
 
 	private refusedResidency(result: { reason?: string }): { ready: false; reason: string } {
 		return { ready: false, reason: result.reason ?? "residency_refused" };
-	}
-
-	private async confirmManagedRuntimeInstall(
-		ui: ExtensionUIContext,
-		title: string,
-		message: string,
-	): Promise<boolean> {
-		this.deps.emit({ type: "routing_end" });
-		try {
-			return await ui.confirm(title, message, { timeout: OLLAMA_INSTALL_CONFIRM_TIMEOUT_MS });
-		} finally {
-			this.deps.emit({ type: "routing_start" });
-		}
 	}
 
 	private ollamaResidencyAdapterId(serverUrl: string): string {
@@ -469,17 +429,13 @@ export class LocalRuntimeController {
 
 	/**
 	 * Readiness gate for a manually selected/default foreground model when no router route owns the
-	 * turn. Interactive sessions may offer the same managed-install consent as routed turns; the
-	 * selected model is never silently replaced.
+	 * turn. Missing runtimes are reported with their installation guidance.
 	 */
 	async ensureForegroundModelReady(model: Model<Api>): Promise<void> {
 		if (!this.isManagedLocalModel(model)) return;
-		let readiness: LocalRuntimeInstallReadiness = await this.ensureManagedLocalReadiness(model);
-		if (!readiness.ready) {
-			readiness = await this.maybeInstallManagedLocalOnConsent(model, readiness);
-		}
+		const readiness = await this.ensureManagedLocalReadiness(model);
 		if (readiness.ready) return;
-		const detail = readiness.installAttemptError ?? readiness.installGuide?.join("\n") ?? readiness.reason;
+		const detail = readiness.installGuide?.join("\n") ?? readiness.reason;
 		throw new Error(`Managed local model ${this.deps.formatModel(model)} is unavailable: ${detail}`);
 	}
 
@@ -638,8 +594,7 @@ export class LocalRuntimeController {
 	 * {@link ensurePrismModelFilesThenServe} — the sole path allowed to call `runtime.serve()` for
 	 * this model) -> proceed; any stage fails -> the turn fails with that stage's error and
 	 * llama-server is never spawned half-configured. No consent dialog here (contrast
-	 * maybeInstallOllamaOnConsent/maybeInstallTransformersOnConsent) — see
-	 * maybeInstallManagedLocalOnConsent's doc comment for why. Reuses the model's already-registered
+	 * foreground runtime installation). Reuses the model's already-registered
 	 * `contextWindow` for a re-serve rather than re-deriving from current host RAM, so a restarted
 	 * server can never end up with a different served context than the rest of the session (e.g.
 	 * compaction) already assumes.
@@ -699,103 +654,6 @@ export class LocalRuntimeController {
 	}
 
 	/**
-	 * #31: the ONE case a routed local model's unreadiness can be fixed automatically is a missing
-	 * ollama binary — an unreachable server can't be helped by installing, so that reason is left to
-	 * the graceful-fallback warning below unchanged. Only offered when there's an interactive UI to
-	 * ask through: headless/RPC/print sessions have no UI context and fall straight through, same as
-	 * declining or timing out (both resolve confirm() to false). Reverses "pi never runs installers
-	 * itself" specifically for this one path — the user is asked first, the download is pi's own
-	 * (never curl|sh), and it lands in pi's own runtimes dir (see OllamaRuntime.installManaged).
-	 *
-	 * Pauses/resumes the routing working-indicator around the confirm dialog itself (re-emitting
-	 * routing_end/routing_start — both already idempotent, see interactive-mode.ts's handlers) so an
-	 * animated spinner doesn't fight a dialog the user is trying to read and answer; the indicator
-	 * comes back for the download/extract that follows a "yes", which is genuine processing feedback.
-	 */
-	private async maybeInstallOllamaOnConsent(
-		model: Model<Api>,
-		readiness: LocalRuntimeReadiness,
-	): Promise<LocalRuntimeInstallReadiness> {
-		const ui = this.deps.getUIContext();
-		if (!ui || readiness.ready || readiness.reason !== "binary_missing") return readiness;
-
-		const serverUrl = this.deriveOllamaServerUrl(model.baseUrl);
-		const fence = this.captureRuntimeOperation(model, serverUrl);
-		const modelLabel = this.deps.formatModel(model);
-		const confirmed = await this.confirmManagedRuntimeInstall(
-			ui,
-			"Install Ollama?",
-			`Ollama isn't installed, so the local model "${modelLabel}" can't run. Pi can download and ` +
-				"install it now (a large one-time download, possibly over 1 GB depending on your platform) " +
-				"into its own runtimes folder — never curl|sh, never touching anything outside pi's own " +
-				"directory. Install it now?",
-		);
-		if (!confirmed) return readiness;
-		if (!this.isRuntimeOperationCurrent(fence)) return this.reconciledReadiness();
-
-		const runtime = this.getLocalRuntime(serverUrl);
-		const isCurrent = this.trackRuntimeOperation(fence, () => this._runtimes.get(serverUrl) === runtime);
-		let installResult: { ok: boolean; error?: string };
-		try {
-			installResult = await runtime.installManaged((status) => ui.setStatus("ollama-install", status));
-		} finally {
-			ui.setStatus("ollama-install", undefined);
-		}
-		if (!isCurrent()) return this.reconciledReadiness();
-		if (!installResult.ok) {
-			return { ready: false, reason: "install_failed", installAttemptError: installResult.error };
-		}
-		return this.ensureLocalModelReady(model);
-	}
-
-	private async maybeInstallTransformersOnConsent(
-		model: Model<Api>,
-		readiness: LocalRuntimeReadiness,
-	): Promise<LocalRuntimeInstallReadiness> {
-		const ui = this.deps.getUIContext();
-		if (!ui || readiness.ready || readiness.reason !== "runtime_missing") return readiness;
-
-		const serverUrl = this.deriveOpenAICompatServerUrl(model.baseUrl);
-		const fence = this.captureRuntimeOperation(model, serverUrl);
-		const modelLabel = this.deps.formatModel(model);
-		const confirmed = await this.confirmManagedRuntimeInstall(
-			ui,
-			"Install Transformers runtime?",
-			`The Hugging Face model "${modelLabel}" needs a pi-managed Python venv with Transformers ` +
-				"and CPU PyTorch before it can run. Pi will install those packages into its own runtimes " +
-				"folder, download the model into a pi-owned Hugging Face cache, and leave system Python, " +
-				"your Ollama models, and your user HF cache untouched. Install it now?",
-		);
-		if (!confirmed) return readiness;
-		if (!this.isRuntimeOperationCurrent(fence)) return this.reconciledReadiness();
-
-		const runtime = this.getTransformersRuntime(model.id, serverUrl);
-		const runtimeKey = this._transformersRuntimeKey(model.id, serverUrl);
-		const isCurrent = this.trackRuntimeOperation(fence, () => this._transformersRuntimes.get(runtimeKey) === runtime);
-		let installResult: { ok: boolean; error?: string };
-		try {
-			installResult = await runtime.installManaged((status) => ui.setStatus("transformers-install", status));
-		} finally {
-			ui.setStatus("transformers-install", undefined);
-		}
-		if (!isCurrent()) return this.reconciledReadiness();
-		if (!installResult.ok) {
-			return { ready: false, reason: "install_failed", installAttemptError: installResult.error };
-		}
-		let downloadResult: { ok: boolean; error?: string };
-		try {
-			downloadResult = await runtime.downloadModel((status) => ui.setStatus("transformers-download", status));
-		} finally {
-			ui.setStatus("transformers-download", undefined);
-		}
-		if (!isCurrent()) return this.reconciledReadiness();
-		if (!downloadResult.ok) {
-			return { ready: false, reason: "download_failed", installAttemptError: downloadResult.error };
-		}
-		return this.ensureTransformersModelReady(model);
-	}
-
-	/**
 	 * Router-swap gate (#27): a turn routed to a local model (any tier, including an executor-direct
 	 * route — both carry tier "cheap") must not dead-end the turn just because ollama isn't up.
 	 * Never a SILENT swap: every fallback is announced in a warning that states (i) the local model
@@ -805,22 +663,13 @@ export class LocalRuntimeController {
 	 * unconfigured intermediate tier, reusing the router's own existing "model unavailable"
 	 * resolution (resolveConfiguredTierModel) rather than inventing a new fallback mechanism.
 	 * Escalation is bounded: tier strictly increases each hop, so it terminates within two hops.
-	 *
-	 * Before the warning/escalation below: #31's consent gate gets one shot at fixing a missing
-	 * binary interactively (see maybeInstallOllamaOnConsent) — declining, timing out, running
-	 * headless, or the install attempt itself failing all fall through here unchanged, just with an
-	 * honest reason (an install that failed is worded as a failed install, not re-labeled as if
-	 * nothing was ever tried).
 	 */
 	async ensureRouteModelReady(
 		resolved: { decision: RouteDecision; model: Model<Api> } | undefined,
 	): Promise<{ decision: RouteDecision; model: Model<Api> } | undefined> {
 		let current = resolved;
 		while (current && this.isManagedLocalModel(current.model)) {
-			let readiness: LocalRuntimeInstallReadiness = await this.ensureManagedLocalReadiness(current.model);
-			if (!readiness.ready) {
-				readiness = await this.maybeInstallManagedLocalOnConsent(current.model, readiness);
-			}
+			const readiness = await this.ensureManagedLocalReadiness(current.model);
 			if (readiness.ready) return current;
 
 			// Walk the remaining tiers in order (never back down to cheap) and take the first one that
@@ -845,20 +694,18 @@ export class LocalRuntimeController {
 						? "Transformers"
 						: "prism llama.cpp";
 			const wrongStore = parseWrongOllamaStoreReason(readiness.reason);
-			const whyText = readiness.installAttemptError
-				? `pi tried to install it just now, but the install attempt failed: ${readiness.installAttemptError}`
-				: readiness.installGuide
-					? [
-							current.model.provider === OLLAMA_PROVIDER
-								? "the ollama binary is not installed."
-								: "the pi-managed Transformers runtime is not installed.",
-							...readiness.installGuide,
-						].join("\n")
-					: wrongStore
-						? `an Ollama server is already running with store ${wrongStore.activePath} (${wrongStore.modelCount} model(s)); pi's owned store is ${wrongStore.ownedPath}. Stop the other server or run /models import, then retry.`
-						: current.model.provider === OLLAMA_PROVIDER
-							? `its ${localRuntimeName} server is not reachable (${readiness.reason}) — check that ollama is running.`
-							: `its ${localRuntimeName} server is not reachable (${readiness.reason}) — check that the runtime is running.`;
+			const whyText = readiness.installGuide
+				? [
+						current.model.provider === OLLAMA_PROVIDER
+							? "the ollama binary is not installed."
+							: "the pi-managed Transformers runtime is not installed.",
+						...readiness.installGuide,
+					].join("\n")
+				: wrongStore
+					? `an Ollama server is already running with store ${wrongStore.activePath} (${wrongStore.modelCount} model(s)); pi's owned store is ${wrongStore.ownedPath}. Stop the other server or run /models import, then retry.`
+					: current.model.provider === OLLAMA_PROVIDER
+						? `its ${localRuntimeName} server is not reachable (${readiness.reason}) — check that ollama is running.`
+						: `its ${localRuntimeName} server is not reachable (${readiness.reason}) — check that the runtime is running.`;
 			const fallbackText = escalated
 				? `Falling back to the ${escalated.tier} tier for this turn.`
 				: "No other tier is configured — falling back to the session's default model.";

@@ -112,10 +112,8 @@ export const AUTONOMY_COMMANDS = {
 		usage: "Uso: /proactivity [status|on|off|review|prefs <text>|prefs clear]",
 	},
 	edge: {
-		summary: (granted: number, total: number) =>
-			`Fronteira: ${granted} de ${total} classes concedidas; uma destructive.fs ou toolkit.script não concedida pergunta uma vez`,
-		asks: "pergunta",
-		runs: "roda",
+		summary: (granted: number, total: number) => `Fronteira: ${granted} de ${total} classes concedidas`,
+		ungranted: "sem autorização registrada",
 		granted: (from: string) => `concedida · ${from}`,
 		fromInstructions: (quote: string) => `instruções${quote}`,
 		fromInstructionsQuote: (quote: string) => `: "${quote}"`,
@@ -123,11 +121,10 @@ export const AUTONOMY_COMMANDS = {
 		fromSessionNote: (note: string) => `: ${note}`,
 		fromSettings: "configurações (edge.allow)",
 		unknownTarget: (classes: string) => `classes: ${classes}, ou all`,
-		everyClassGranted: "Fronteira: todas as classes concedidas para esta sessão; nada vai perguntar até revogar.",
+		everyClassGranted: "Fronteira: todas as classes concedidas para esta sessão.",
 		classesGranted: (classes: string, single: boolean) =>
-			`Fronteira: ${classes} ${single ? "concedida" : "concedidas"} para esta sessão; ${single ? "ela não vai perguntar" : "elas não vão perguntar"}.`,
+			`Fronteira: ${classes} ${single ? "concedida" : "concedidas"} para esta sessão.`,
 		revoked: (classes: string) => `Fronteira: ${classes} revogadas`,
-		revokedAsksAgain: (single: boolean) => `; ${single ? "ela pergunta" : "elas perguntam"} de novo.`,
 		notGranted: (classes: string, single: boolean) =>
 			`Fronteira: ${classes} ${single ? "não foi concedida" : "não foram concedidas"} nesta sessão (uma concessão das configurações muda em edge.allow).`,
 		descriptions: {

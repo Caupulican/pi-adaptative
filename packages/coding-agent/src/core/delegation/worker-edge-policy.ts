@@ -8,10 +8,10 @@
 
 import type { Api, Model } from "@caupulican/pi-ai";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
+import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { EdgeGrantView } from "../autonomy/edge-policy.ts";
 import type { ModelPoolPolicyView } from "../model-router/owner-model-policy.ts";
 import type { OperationGate } from "../system-one/operation-gate.ts";
-import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
 import type { ParentExecutionPolicy } from "./parent-execution-context.ts";
 
 export interface WorkerEdgeSource {
@@ -29,8 +29,8 @@ export interface WorkerEdgeSource {
 		toolName: string,
 		args: unknown,
 		executionCwd: string,
-		purpose?: NestedCallPurpose,
-	): Promise<BeforeToolCallResult | undefined>;
+		origin: TurnOriginRecord | undefined,
+	): BeforeToolCallResult | undefined;
 }
 
 export function createWorkerEdgePolicy(
@@ -44,7 +44,7 @@ export function createWorkerEdgePolicy(
 		...(settleOwnerPolicy ? { settleOwnerPolicy: () => settleOwnerPolicy() } : {}),
 		...(checkWorkerBoundary
 			? {
-					checkWorkerBoundary: (tool, args, cwd, purpose) => checkWorkerBoundary(tool, args, cwd, purpose),
+					checkWorkerBoundary: (tool, args, cwd, origin) => checkWorkerBoundary(tool, args, cwd, origin),
 				}
 			: {}),
 		checkOperation: (tool, args, cwd, thirdParty, purpose) =>

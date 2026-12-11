@@ -633,6 +633,8 @@ export interface EdgeSettings {
 export interface ResolvedEdgeSettings {
 	mode: "guarded" | "yolo";
 	allow: EdgeClass[];
+	/** Explicit owner settings under the agent directory, bounded by the effective allow list. */
+	ownerAllow?: EdgeClass[];
 	/** `edge.thirdPartyAllow` from the global and directory-profile settings: the settings grants that stand for a third party's run. */
 	thirdPartyAllow: EdgeClass[];
 	deny: string[];

@@ -582,23 +582,21 @@ unconfirmed execution until restored. Explicit owner authorization is reused dir
 model confirmation prompts. A class granted by the
 task instructions (`goal grant_edge` with the operator's exact words, verified verbatim against a
 user message on the branch — a paraphrase grants nothing, and scoped toolkit script grants match on
-their derived scope key), by the operator in this session (`/edge allow <class…|all>`, or *allow for
-this session* at the prompt) or by the machine (`edge.allow` in settings) never asks. An omitted
+their derived scope key), by the operator in this session (`/edge allow <class…|all>`) or by the machine (`edge.allow` in settings) never asks. An omitted
 `edge.allow` resolves to all registered classes as standing edge authority, independently
 of the learning preset. `edge.mode` remains `guarded` unless set to `yolo`, which bypasses routine harness
 execution permission checks for foreground and delegated lanes without deleting guarded paths. YOLO
-still blocks catastrophic machine commands and explicit command denies; repository deletion needs a
-fresh owner decision and cannot inherit a standing class grant.
+still blocks catastrophic machine commands, repository deletion, and explicit command denies.
 An explicit edge class list, including `[]`, replaces the default grants. Malformed or
 unreadable policies withhold standing grants while ordinary diagnostic requests remain available;
 reload and compaction preserve the resolved authority. Provider context reuses those grants and
 tool/self-modification prose cannot introduce another confirmation. The edge contract's restricted
 fixtures now explicitly select `edge.allow: []`; they still prove that missing authority blocks and
 that worker grants remain bounded. A session or
-instruction grant is a durable record on the session branch and lasts until revoked, so a full grant
-covers the whole work, and a commit is ordinary work that never asks. An ungranted `destructive.fs`
-or `toolkit.script` asks the interactive operator once with one key and the tool call waits for the
-answer; a headless or child session blocks it with a reason that names every way to grant. The former keyword `risk_assessment`
+instruction grant is a durable record on the session branch and lasts until revoked. All tool
+permission checks settle with existing authority or return a refusal. The harness does not pause a
+call, create a deferred question, or show a phone approval control for a missing grant. The owner can
+inspect and explicitly resolve a held draft outside the refused call. The former keyword `risk_assessment`
 gate (regular expressions over command text that turned "token", "clean", "delete" or a Python
 `subprocess`/`shutil` mention into a block under a capability envelope) is gone on purpose: it
 asked questions the owner had already answered with the handoff. What remains is structural — the

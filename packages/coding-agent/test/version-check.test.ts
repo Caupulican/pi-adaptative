@@ -23,4 +23,13 @@ it("never calls an unparsable version newer", () => {
 	expect(comparePackageVersions("nightly", "0.105.24")).toBeUndefined();
 	expect(isNewerPackageVersion("nightly", "0.105.24")).toBe(false);
 	expect(isNewerPackageVersion("0.105.24", "nightly")).toBe(false);
+	for (const malformed of ["v0.106.0-rc..1", "v00.106.0", "v0.106.0-rc.01", "v0.106.0+"]) {
+		expect(comparePackageVersions(malformed, "0.105.24")).toBeUndefined();
+		expect(isNewerPackageVersion(malformed, "0.105.24")).toBe(false);
+	}
+});
+
+it("orders integers beyond the number precision limit", () => {
+	expect(comparePackageVersions("1.0.0-9007199254740993", "1.0.0-9007199254740992")).toBe(1);
+	expect(comparePackageVersions("9007199254740993.0.0", "9007199254740992.0.0")).toBe(1);
 });

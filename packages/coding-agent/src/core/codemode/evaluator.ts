@@ -779,6 +779,32 @@ export async function runConfinedScript(
 	const rawTimeoutMs = options?.timeoutMs ?? DEFAULT_CODEMODE_TIMEOUT_SECONDS * 1000;
 	const timeoutMs = Math.max(1, Math.min(rawTimeoutMs, MAX_CODEMODE_TIMEOUT_SECONDS * 1000));
 	const program: Program = parseScript(code);
+	const statements = program.body.filter((statement) => statement.type !== "EmptyStatement");
+	const expression =
+		statements.length === 1 && statements[0]?.type === "ExpressionStatement" ? statements[0].expression : undefined;
+	let stringTemplate = expression?.type === "TemplateLiteral" ? expression : undefined;
+	if (
+		expression?.type === "TaggedTemplateExpression" &&
+		expression.tag.type === "MemberExpression" &&
+		expression.tag.object.type === "Identifier" &&
+		expression.tag.object.name === "String" &&
+		(expression.tag.property === "raw" ||
+			(typeof expression.tag.property === "object" &&
+				expression.tag.property.type === "Literal" &&
+				expression.tag.property.value === "raw"))
+	) {
+		stringTemplate = expression.quasi;
+	}
+	if (
+		(expression?.type === "Literal" && typeof expression.value === "string") ||
+		(stringTemplate && stringTemplate.expressions.length === 0)
+	) {
+		throw new CodeModeSyntaxError(
+			"The entire script is a string literal and would execute no code. Submit JavaScript directly. Use String.raw only inside command arguments, or return the string explicitly.",
+			expression?.line,
+			expression?.column,
+		);
+	}
 
 	const { promise: abortPromise, reject: rejectAbort } = Promise.withResolvers<never>();
 	const lifetime = new AbortController();

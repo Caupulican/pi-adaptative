@@ -99,28 +99,17 @@ case "$OS:$ARCH" in
 	*) fail "unsupported platform: $OS $ARCH" ;;
 esac
 
-if [ -n "$VERSION" ]; then
-	case "$VERSION" in
-		v[0-9]*|[0-9]*) RELEASE_TAG=${VERSION#v}; RELEASE_TAG="v$RELEASE_TAG" ;;
-		*) fail "PI_VERSION must be a release version" ;;
-	esac
-else
-	LATEST_JSON=$(mktemp "${TMPDIR:-/tmp}/pi-release.XXXXXX") || fail "could not create latest-release staging file"
-	trap 'rm -f "$LATEST_JSON"' EXIT HUP INT TERM
-	download_file "$API_LATEST" "$LATEST_JSON" 60 || fail "could not resolve the latest release"
-	RELEASE_TAG=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"/]*\)".*/\1/p' "$LATEST_JSON" | head -n 1)
-	rm -f "$LATEST_JSON"
-	trap - EXIT HUP INT TERM
-	[ -n "$RELEASE_TAG" ] || fail "latest release did not contain a tag"
-fi
-
-printf '%s\n' "$RELEASE_TAG" | awk '/^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?(\+[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$/ { found = 1 } END { exit(found ? 0 : 1) }' ||
-	fail "release tag is not a safe semantic version: $RELEASE_TAG"
-case "$RELEASE_TAG" in *[!A-Za-z0-9._-]*) fail "release tag contains unsafe characters" ;; esac
-
 mkdir -p "$INSTALL_DIR" "$BIN_DIR" || fail "could not create user-local install roots"
 LOCK_DIR="$INSTALL_DIR/.install.lock"
-mkdir "$LOCK_DIR" 2>/dev/null || fail "another install is already active"
+# Lock acquisition owns contention for both explicit and startup updates.
+LOCK_WAIT=0
+until mkdir "$LOCK_DIR" 2>/dev/null; do
+	[ ! -L "$LOCK_DIR" ] || fail "installation lock must not be a symlink"
+	[ ! -e "$LOCK_DIR" ] || [ -d "$LOCK_DIR" ] || fail "installation lock must be a directory"
+	[ "$LOCK_WAIT" -lt 120 ] || fail "another install is still active after waiting 120 seconds"
+	sleep 1
+	LOCK_WAIT=$((LOCK_WAIT + 1))
+done
 STAGE=$(mktemp -d "$INSTALL_DIR/.staging.XXXXXX") || {
 	rmdir "$LOCK_DIR" 2>/dev/null || true
 	fail "could not create same-filesystem staging directory"
@@ -140,7 +129,37 @@ cleanup() {
 	rm -rf "$STAGE"
 	rmdir "$LOCK_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+if [ -n "$VERSION" ]; then
+	case "$VERSION" in
+		v[0-9]*|[0-9]*) RELEASE_TAG=${VERSION#v}; RELEASE_TAG="v$RELEASE_TAG" ;;
+		*) fail "PI_VERSION must be a release version" ;;
+	esac
+else
+	LATEST_JSON="$STAGE/latest-release.json"
+	download_file "$API_LATEST" "$LATEST_JSON" 60 || fail "could not resolve the latest release"
+	RELEASE_TAG=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"/]*\)".*/\1/p' "$LATEST_JSON" | head -n 1)
+	rm -f "$LATEST_JSON"
+	[ -n "$RELEASE_TAG" ] || fail "latest release did not contain a tag"
+fi
+
+printf '%s\n' "$RELEASE_TAG" | awk '
+	/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/ {
+		version = $0
+		sub(/\+.*/, "", version)
+		if (sub(/^v[0-9]+\.[0-9]+\.[0-9]+-/, "", version)) {
+			count = split(version, identifiers, /\./)
+			for (part = 1; part <= count; part++)
+				if (identifiers[part] ~ /^0[0-9]+$/) exit 1
+		}
+		valid = 1
+	}
+	END { exit(NR == 1 && valid ? 0 : 1) }
+' ||
+	fail "release tag is not a safe semantic version: $RELEASE_TAG"
+case "$RELEASE_TAG" in *[!A-Za-z0-9._+-]*) fail "release tag contains unsafe characters" ;; esac
 
 DOWNLOAD_BASE="$REPOSITORY/releases/download/$RELEASE_TAG"
 ARCHIVE_URL="$DOWNLOAD_BASE/$ASSET"

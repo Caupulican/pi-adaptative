@@ -14,12 +14,9 @@ import type { BeforeToolCallResult } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
 import { collectMutatedPaths } from "../tool-gate-controller.ts";
-import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
 import { expandPath } from "../tools/path-utils.ts";
 import {
-	collectEdgeGrants,
-	type EdgeConfirmationHandler,
-	type EdgeGrantSourceEntry,
+	type EdgeGrantView,
 	type EdgeOperation,
 	extractToolShellArgvs,
 	GH_READ_ONLY,
@@ -568,26 +565,19 @@ export interface RepoTierBoundaryDeps {
 	getRepoTier?(): RepoTier | undefined;
 	getCwd(): string;
 	getProtectedWritePaths?(): ProtectedWritePaths;
-	readonly standing: { readonly asksOwnerLive: boolean };
-	getConfirmation(): EdgeConfirmationHandler | undefined;
-	/** The branch's grant records: a class the owner granted needs no second confirmation at this boundary. */
-	getEdgeRecords?(): readonly EdgeGrantSourceEntry[];
-	getSettingsAllow?(): readonly string[];
-	getThirdPartySettingsAllow?(): readonly string[];
 }
 
 /**
  * Enforce Tier 1 repo-tier operations before YOLO short-circuits.
- * Prompts live at the terminal when available and blocks in headless or worker contexts.
+ * Runs use their existing grants or receive a refusal immediately.
  */
-export async function enforceRepoTierBoundary(
+export function enforceRepoTierBoundary(
 	deps: RepoTierBoundaryDeps,
 	toolName: string,
 	args: unknown,
 	executionCwd: string | undefined,
-	signal: AbortSignal | undefined,
-	purpose?: NestedCallPurpose,
-): Promise<BeforeToolCallResult | undefined> {
+	getGrants: () => readonly EdgeGrantView[],
+): BeforeToolCallResult | undefined {
 	const repoTier = deps.getRepoTier?.();
 	if (!repoTier) return undefined;
 	const scopeCwd = deps.getCwd();
@@ -600,32 +590,14 @@ export async function enforceRepoTierBoundary(
 		protectedWrites: deps.getProtectedWritePaths?.(),
 	});
 	if (ops.length === 0) return undefined;
-	// A grant the owner made (or the settings carry) is that explicit confirmation for its class; only the rest asks.
-	const granted = deps.getEdgeRecords
-		? collectEdgeGrants(deps.getEdgeRecords(), deps.getSettingsAllow?.() ?? [], deps.getThirdPartySettingsAllow?.())
-		: [];
-	const ungoverned = ops.filter((op) => !isEdgeOperationGranted(op, granted));
-	if (ungoverned.length === 0) return undefined;
-	const handler = deps.standing.asksOwnerLive ? deps.getConfirmation() : undefined;
-	if (!handler) {
-		return {
-			block: true,
-			failureCode: "owner_authorization_required",
-			reason: `Tier 1 gate (${repoTier} repo): ${ungoverned[0]!.operation} — ${ungoverned[0]!.reason}. Explicit owner confirmation is required.`,
-		};
-	}
-	for (const op of ungoverned) {
-		const decision = await handler({ ...op, toolName, ...(purpose ? { purpose } : {}) }, signal);
-		signal?.throwIfAborted();
-		if (decision === "deny") {
-			return {
-				block: true,
-				failureCode: "owner_authorization_required",
-				reason: `Owner denied Tier 1 operation (${repoTier} repo): ${op.operation} (${op.reason}).`,
-			};
-		}
-	}
-	return undefined;
+	const grants = getGrants();
+	const ungranted = ops.find((op) => !isEdgeOperationGranted(op, grants));
+	if (!ungranted) return undefined;
+	return {
+		block: true,
+		failureCode: "owner_authorization_required",
+		reason: `Tier 1 gate (${repoTier} repo): ${ungranted.operation} — ${ungranted.reason}. No existing owner grant covers this action.`,
+	};
 }
 
 /** Build root + worker repo-tier and local-test-on-demand boundary gates for `SessionEdgeIntentController`. */
@@ -638,13 +610,17 @@ export function createSessionBoundaryGates(deps: {
 	getSessionManager: () => SessionManager;
 }): {
 	readonly edgeDeps: { getRepoTier: () => RepoTier | undefined; getProtectedWritePaths: () => ProtectedWritePaths };
-	checkLocalTestExecution: (toolName: string, args: unknown) => BeforeToolCallResult | undefined;
+	checkLocalTestExecution: (
+		toolName: string,
+		args: unknown,
+		executionCwd?: string,
+	) => BeforeToolCallResult | undefined;
 	checkWorkerBoundary: (
 		toolName: string,
 		args: unknown,
 		executionCwd: string,
-		purpose?: NestedCallPurpose,
-	) => Promise<BeforeToolCallResult | undefined>;
+		getGrants: () => readonly EdgeGrantView[],
+	) => BeforeToolCallResult | undefined;
 } {
 	const resolveRepoTierForCwd = (cwd = deps.getCwd()): RepoTier | undefined =>
 		resolveRepoTier({
@@ -657,32 +633,31 @@ export function createSessionBoundaryGates(deps: {
 	const checkLocalTestExecution = createLocalTestExecutionChecker({
 		getOwnerRules: deps.getOwnerRulePolicies,
 		getAgentDir: deps.getAgentDir,
+		getCwd: deps.getCwd,
 		getOwnerTurnText: deps.getLastUserRequest,
 	});
 	const checkRepoBoundary = (
 		toolName: string,
 		args: unknown,
 		executionCwd: string,
-		purpose?: NestedCallPurpose,
-	): Promise<BeforeToolCallResult | undefined> =>
+		getGrants: () => readonly EdgeGrantView[],
+	): BeforeToolCallResult | undefined =>
 		enforceRepoTierBoundary(
 			{
 				getRepoTier: () => resolveRepoTierForCwd(executionCwd),
 				getCwd: () => executionCwd,
 				getProtectedWritePaths: () => getProtectedWritePaths(executionCwd),
-				standing: { asksOwnerLive: false },
-				getConfirmation: () => undefined,
 			},
 			toolName,
 			args,
 			executionCwd,
-			undefined,
-			purpose,
+			getGrants,
 		);
 	return {
 		edgeDeps: { getRepoTier: () => resolveRepoTierForCwd(), getProtectedWritePaths: () => getProtectedWritePaths() },
 		checkLocalTestExecution,
-		checkWorkerBoundary: async (toolName, args, executionCwd, purpose) =>
-			checkLocalTestExecution(toolName, args) ?? checkRepoBoundary(toolName, args, executionCwd, purpose),
+		checkWorkerBoundary: (toolName, args, executionCwd, getGrants) =>
+			checkLocalTestExecution(toolName, args, executionCwd) ??
+			checkRepoBoundary(toolName, args, executionCwd, getGrants),
 	};
 }

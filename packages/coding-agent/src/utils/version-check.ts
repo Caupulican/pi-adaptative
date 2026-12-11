@@ -10,23 +10,35 @@ export interface LatestPiRelease {
 }
 
 interface ParsedVersion {
-	major: number;
-	minor: number;
-	patch: number;
+	major: string;
+	minor: string;
+	patch: string;
 	prerelease?: string;
 }
 
 function parsePackageVersion(version: string): ParsedVersion | undefined {
-	const match = version.trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/);
+	const match = version
+		.trim()
+		.match(
+			/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/,
+		);
 	if (!match) {
 		return undefined;
 	}
+	if (match[4]?.split(".").some((part) => /^0\d+$/.test(part))) return undefined;
 	return {
-		major: Number.parseInt(match[1], 10),
-		minor: Number.parseInt(match[2], 10),
-		patch: Number.parseInt(match[3], 10),
+		major: match[1],
+		minor: match[2],
+		patch: match[3],
 		prerelease: match[4],
 	};
+}
+
+/** Decimal identifiers stay exact even when they exceed JavaScript's safe integer range. */
+function compareNumericIdentifiers(left: string, right: string): number {
+	if (left.length !== right.length) return left.length < right.length ? -1 : 1;
+	if (left === right) return 0;
+	return left < right ? -1 : 1;
 }
 
 /** SemVer prerelease precedence: numeric identifiers compare numerically and rank below alphanumeric ones. */
@@ -41,8 +53,8 @@ function comparePrereleaseIdentifiers(left: string, right: string): number {
 		const leftNumeric = /^\d+$/.test(leftPart);
 		const rightNumeric = /^\d+$/.test(rightPart);
 		if (leftNumeric && rightNumeric) {
-			const difference = Number(leftPart) - Number(rightPart);
-			if (difference !== 0) return difference < 0 ? -1 : 1;
+			const difference = compareNumericIdentifiers(leftPart, rightPart);
+			if (difference !== 0) return difference;
 			continue;
 		}
 		if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
@@ -58,9 +70,9 @@ export function comparePackageVersions(leftVersion: string, rightVersion: string
 		return undefined;
 	}
 
-	if (left.major !== right.major) return left.major - right.major;
-	if (left.minor !== right.minor) return left.minor - right.minor;
-	if (left.patch !== right.patch) return left.patch - right.patch;
+	if (left.major !== right.major) return compareNumericIdentifiers(left.major, right.major);
+	if (left.minor !== right.minor) return compareNumericIdentifiers(left.minor, right.minor);
+	if (left.patch !== right.patch) return compareNumericIdentifiers(left.patch, right.patch);
 	if (left.prerelease === right.prerelease) return 0;
 	if (!left.prerelease) return 1;
 	if (!right.prerelease) return -1;

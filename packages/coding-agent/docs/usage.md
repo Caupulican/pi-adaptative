@@ -234,6 +234,8 @@ pi config                    # Enable/disable package resources
 
 These commands manage pi packages and the standalone CLI. Plain `pi update` updates extensions, then downloads and runs the current verified Linux `install.sh` or Windows `install.ps1` installer. Use `pi update --extensions` for the extension/package-only path. `pi update --self` pulls and runs that installer instead of npm. `--force` remains a compatibility flag and still runs the installer. To uninstall pi itself, see [Quickstart](quickstart.md#uninstall).
 
+The installer download must finish successfully before it runs. Concurrent explicit and startup updates wait up to two minutes for the installer's platform lock, then report an error if it remains occupied. A stale Linux lock is preserved for inspection.
+
 See [Pi Packages](packages.md) for package sources and security notes.
 
 ### Modes

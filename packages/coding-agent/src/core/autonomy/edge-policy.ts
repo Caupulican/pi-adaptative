@@ -51,11 +51,6 @@ export function edgeClassDescriptions(): Readonly<Record<EdgeClass, string>> {
 	return interfaceText().autonomyCommands.edge.descriptions;
 }
 
-/** Classes a tool call can still make the operator confirm. The other names stay for grants. */
-export function edgeClassRequiresConfirmation(edgeClass: EdgeClass): boolean {
-	return edgeClass === "destructive.fs" || edgeClass === "toolkit.script" || edgeClass === "operation.irreversible";
-}
-
 export function isEdgeClass(value: unknown): value is EdgeClass {
 	return typeof value === "string" && (EDGE_CLASSES as readonly string[]).includes(value);
 }
@@ -1143,16 +1138,6 @@ export function collectEdgeGrants(
 	return [...grants.values()];
 }
 
-export type EdgeDecision = "allow-once" | "allow-session" | "deny";
-
-/** The operation the operator is asked about, with the tool whose call holds it. */
-export interface EdgeConfirmationRequest
-	extends Pick<EdgeOperation, "class" | "operation" | "reason" | "scopeKey" | "purpose"> {
-	toolName: string;
-}
-
-export type EdgeConfirmationHandler = (request: EdgeConfirmationRequest, signal?: AbortSignal) => Promise<EdgeDecision>;
-
 export const EDGE_CONFIRMATION_REQUIRED = "edge_confirmation_required";
 
 /** One line of at most `bound` characters: the action is shortened, never the head or the tail. */
@@ -1196,7 +1181,6 @@ export function thirdPartyEdgeRefusal(operations: readonly EdgeOperation[]): { r
 }
 
 /** The reason a blocked call carries: what stopped it and each way to grant it, pointers first. */
-export function edgeBlockReason(operation: EdgeOperation, denied: boolean): string {
-	const verdict = denied ? "the operator declined" : "needs the operator";
-	return `Edge [${EDGE_CONFIRMATION_REQUIRED}]: ${operation.operation} — ${operation.class} (${operation.reason}) ${verdict}. Grant: /edge allow ${operation.class} (operator), or goal grant_edge with edgeClass "${operation.class}" and the operator's exact words (instructions). Do not retry unchanged.`;
+export function edgeBlockReason(operation: EdgeOperation): string {
+	return `Edge [${EDGE_CONFIRMATION_REQUIRED}]: ${operation.operation} — ${operation.class} (${operation.reason}) No existing owner grant covers this action. Grant: /edge allow ${operation.class} (operator), or goal grant_edge with edgeClass "${operation.class}" and the operator's exact words (instructions). Continue with authorized work and report the blocked action. Do not retry unchanged.`;
 }

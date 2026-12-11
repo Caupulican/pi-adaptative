@@ -89,7 +89,7 @@ export function getStandaloneInstallerCommand(
 				"-ExecutionPolicy",
 				"Bypass",
 				"-Command",
-				`irm ${PI_ADAPTATIVE_WINDOWS_INSTALLER_URL} | iex`,
+				`& { $ErrorActionPreference = 'Stop'; $installer = Invoke-RestMethod -UseBasicParsing -Uri '${PI_ADAPTATIVE_WINDOWS_INSTALLER_URL}'; & ([scriptblock]::Create($installer)) }`,
 			],
 			url: PI_ADAPTATIVE_WINDOWS_INSTALLER_URL,
 		};
@@ -97,7 +97,10 @@ export function getStandaloneInstallerCommand(
 	if (platform === "linux") {
 		return {
 			command: "sh",
-			args: ["-c", `curl -fsSL ${PI_ADAPTATIVE_LINUX_INSTALLER_URL} | sh`],
+			args: [
+				"-c",
+				`(set -eu; installer=$(mktemp); trap 'rm -f "$installer"' EXIT; trap 'exit 1' HUP INT TERM; curl -fsSL --connect-timeout 10 --max-time 60 -o "$installer" ${PI_ADAPTATIVE_LINUX_INSTALLER_URL}; sh "$installer")`,
+			],
 			url: PI_ADAPTATIVE_LINUX_INSTALLER_URL,
 		};
 	}
@@ -105,11 +108,9 @@ export function getStandaloneInstallerCommand(
 }
 
 export function getStandaloneInstallInstruction(platform: NodeJS.Platform = process.platform): string {
-	if (platform === "win32") {
-		return `Install the standalone release with: irm ${PI_ADAPTATIVE_WINDOWS_INSTALLER_URL} | iex`;
-	}
-	if (platform === "linux") {
-		return `Install the standalone release with: curl -fsSL ${PI_ADAPTATIVE_LINUX_INSTALLER_URL} | sh`;
+	const installer = getStandaloneInstallerCommand(platform);
+	if (installer) {
+		return `Install the standalone release with: ${installer.args.at(-1)}`;
 	}
 	return `Standalone installers support Linux and Windows only. Download a supported release from: ${PI_ADAPTATIVE_RELEASES_URL}`;
 }

@@ -4469,10 +4469,9 @@ export class WorkerDelegationController {
 				assertReceiptAdmission,
 				request.receiptOriginAnchor,
 			);
-			// A root start carries the run it is made in: a run with a third party's words taints the worker it starts. The
-			// runtime's own starts (`carriesOwnOrigin`) carry theirs.
+			// Retain channel provenance so a delegated Tier 1 action uses the dispatching run's authority.
 			const runOrigin = carriesOwnOrigin(request) ? undefined : this.deps.getRunTurnOrigin?.();
-			if (runOrigin?.thirdParty) capturedRequest.turnOrigin ??= runOrigin;
+			if (runOrigin?.thirdParty || runOrigin?.k === "owner-channel") capturedRequest.turnOrigin ??= runOrigin;
 		}
 		return capturedRequest;
 	}
@@ -5269,7 +5268,7 @@ export class WorkerDelegationController {
 					if (isEdgeOperationGranted(operation, parentGrants)) return { authorized: true };
 					return thirdParty
 						? { authorized: false, ...thirdPartyEdgeRefusal([operation]) }
-						: { authorized: false, reason: edgeBlockReason(operation, false) };
+						: { authorized: false, reason: edgeBlockReason(operation) };
 				},
 			};
 		}
@@ -5380,12 +5379,20 @@ export class WorkerDelegationController {
 					args,
 				);
 				if (refusedPush) return refusedPush;
-				const boundaryRefusal = await this.deps.checkWorkerBoundary?.(toolName, args, executionCwd, purpose);
+				const snapshot = this.lifecycle.getTaskRuntimeSnapshot();
+				const attempt = snapshot.attempts[durableHandle.attemptId];
+				const conversationOrigin = attempt ? conversationTurnOrigin(snapshot, attempt) : undefined;
+				const carriesThirdParty = conversationOrigin?.thirdParty === true;
+				const origin = carriesThirdParty
+					? conversationOrigin
+					: (attempt?.dispatch.turnOrigin ?? conversationOrigin);
+				const boundaryRefusal = this.deps.checkWorkerBoundary?.(toolName, args, executionCwd, origin);
 				if (boundaryRefusal) return boundaryRefusal;
+				const edgeGrants = this.deps.getEdgeGrants?.(carriesThirdParty) ?? [];
 				// YOLO is no grant: a run carrying a third party's words acts only under the owner's standing grants, on
 				// the session gate's outward classification (`enforceThirdPartyEdge`), refused instead of prepared. The
 				// session's closed table of reading actions is not applied: it names the parent's tools, not a worker's.
-				if (this.carriesThirdPartyWords(durableHandle.attemptId)) {
+				if (carriesThirdParty) {
 					runManifest?.noteThirdParty();
 					// The broker granted before a steer tainted the attempt reads the owner's memory: refused from then on.
 					if (WORKER_MEMORY_BROKER_TOOL_NAME_SET.has(toolName)) {
@@ -5414,7 +5421,6 @@ export class WorkerDelegationController {
 							reason: `${toolName} is refused: this worker carries a third party's words, and the owner's settings and bots are not reached for them.`,
 						};
 					}
-					const standing = this.deps.getEdgeGrants?.(true) ?? [];
 					const ungranted = classifyOutwardEdgeOperations({
 						toolName,
 						args,
@@ -5425,7 +5431,7 @@ export class WorkerDelegationController {
 							this.deps.getAgentDir(),
 							this.deps.getSessionManager(),
 						),
-					}).filter((operation) => !isEdgeOperationGranted(operation, standing));
+					}).filter((operation) => !isEdgeOperationGranted(operation, edgeGrants));
 					if (ungranted.length > 0) {
 						runManifest?.refuse({
 							tool: toolName,
@@ -5438,14 +5444,13 @@ export class WorkerDelegationController {
 					return this.deps.checkOperation?.(toolName, args, executionCwd, true, purpose);
 				}
 				if (this.deps.getSettingsManager().getEdgeSettings().mode === "yolo") return undefined;
-				const parentGrants = this.deps.getEdgeGrants?.() ?? [];
 				const operation = classifyAllEdgeOperations({
 					toolName,
 					args,
 					cwd: executionCwd,
 					scopeCwd: this.deps.getCwd(),
-				}).find((candidate) => !isEdgeOperationGranted(candidate, parentGrants));
-				if (operation) return { block: true, reason: edgeBlockReason(operation, false) };
+				}).find((candidate) => !isEdgeOperationGranted(candidate, edgeGrants));
+				if (operation) return { block: true, reason: edgeBlockReason(operation) };
 				return this.deps.checkOperation?.(toolName, args, executionCwd, false, purpose);
 			},
 			initialUsage,

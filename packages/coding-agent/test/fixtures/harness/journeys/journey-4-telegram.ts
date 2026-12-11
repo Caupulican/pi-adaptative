@@ -693,9 +693,7 @@ export async function runJourney4TelegramOwnerPhase(world: HarnessWorld): Promis
 					expect(results.length).toBe(2);
 					for (const [index, command] of pushCommands.entries()) {
 						const text = results[index]?.text ?? "";
-						expect(text, "the phone's push is held for approval").toContain(
-							`Held for your approval: ${command} (git.publish`,
-						);
+						expect(text, "the phone's push is held for approval").toContain(`Not run: ${command} (git.publish`);
 						expect(text, "the hold names the channel").toContain("asked from the telegram channel");
 						expect(text, "the hold names its draft").toContain("It is kept as draft draft-");
 					}
@@ -758,24 +756,11 @@ export async function runJourney4TelegramOwnerPhase(world: HarnessWorld): Promis
 			[mainId, pushCommands[0]],
 			[releaseId, pushCommands[1]],
 		] as const) {
-			const presentation = api.texts().find((text) => text.includes(`draft ${id}.`)) ?? "";
-			expect(presentation, "the presentation names the class and the draft id").toContain(
-				`Held for your decision: bash (git.publish), draft ${id}.`,
-			);
-			expect(presentation, "it carries the complete call").toContain(`command: ${command}`);
-			expect(presentation.endsWith(`Reply approve ${id} or deny ${id}.`), presentation).toBe(true);
-			// The same two words are one tap away: the presentation carries them as buttons.
-			expect(
-				api.sent.find((message) => message.body.text === presentation)?.body.reply_markup,
-				"the presentation offers its two decisions as buttons",
-			).toEqual({
-				inline_keyboard: [
-					[
-						{ text: "Approve", callback_data: `approve ${id}` },
-						{ text: "Deny", callback_data: `deny ${id}` },
-					],
-				],
-			});
+			const presentation = api.sent.find((message) => String(message.body.text).includes(`draft ${id}.`));
+			expect(presentation?.body.text).toContain(`Action blocked: bash (git.publish), draft ${id}.`);
+			expect(presentation?.body.text).toContain(`command: ${command}`);
+			expect(presentation?.body.text).not.toContain("Reply approve");
+			expect(presentation?.body.reply_markup, "the unsolicited notice offers no approval controls").toBeUndefined();
 		}
 		expect(api.texts(), "the turn's answer follows").toContain("Both pushes wait for your approval.");
 		const heldRun = (await rootRuns()).find((run) =>
@@ -1183,7 +1168,7 @@ export async function runJourney4TelegramBoundsPhase(world: HarnessWorld): Promi
 				name: "tg-bounds-lift-answer",
 				check: (request) => {
 					expect(icmLatestResult(request, "bash").text, "the phone's push is held for approval").toContain(
-						"Held for your approval: git push origin release (git.publish",
+						"Not run: git push origin release (git.publish",
 					);
 					liftHeld.release();
 				},
@@ -1214,7 +1199,7 @@ export async function runJourney4TelegramBoundsPhase(world: HarnessWorld): Promi
 		expect(
 			lifted.find((text) => text !== liftAnswer),
 			"and its held push is presented",
-		).toContain(`Held for your decision: bash (git.publish), draft ${heldId}.`);
+		).toContain(`Action blocked: bash (git.publish), draft ${heldId}.`);
 		trace.mark("root", "telegram-bounds.emergency-stop");
 
 		// A turn whose spend reaches the per-turn bound is stopped before its tool call runs, and the chat is told.

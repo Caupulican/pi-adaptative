@@ -3610,8 +3610,6 @@ export class HarnessWorld {
 	>();
 	/** Violations recorded as each window closes; close reports them. */
 	private readonly systemOneWindowFailures: string[] = [];
-	/** The external approval port's own callbacks (setEdgeConfirmation): asked, in flight and settled. Native human input is separate. */
-	readonly externalConfirmations = { asked: 0, inFlight: 0, settled: 0 };
 	private readonly warningSubscriptions: Array<() => void> = [];
 	/** The public isolated completions the owners started, in start order: the original promises the owners hold. */
 	readonly isolatedCompletions: Promise<unknown>[] = [];
@@ -4352,14 +4350,6 @@ export class HarnessWorld {
 						throw new Error(`session ${index} still has a pending native human input: ${pending.status}`);
 					}
 				});
-			});
-			attempt(() => {
-				const { asked, inFlight, settled } = this.externalConfirmations;
-				if (inFlight !== 0 || settled !== asked) {
-					throw new Error(
-						`external approval callbacks not settled: asked ${asked}, settled ${settled}, in flight ${inFlight}`,
-					);
-				}
 			});
 			for (const check of checks) attempt(check);
 		} finally {
