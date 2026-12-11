@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Antigravity requests identify as AGY `1.5.28`, with its exact installation hash reviewed: the OAuth start, config, completion and scope-selection owners are unchanged from `1.5.26`, and the newly serialized token save has Pi's existing single-flight refresh as its analogue.
+
 ## [0.105.24] - 2026-12-08
 
 ### Changed

@@ -1,4 +1,4 @@
 export const ANTIGRAVITY_CLIENT_CONFIG = {
-	version: "1.5.26",
-	userAgentPrefix: "antigravity/cli/1.5.26",
+	version: "1.5.28",
+	userAgentPrefix: "antigravity/cli/1.5.28",
 } as const;
