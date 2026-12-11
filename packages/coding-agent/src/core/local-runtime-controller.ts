@@ -22,6 +22,7 @@ import {
 	resolveTransformersBaseUrl,
 	TransformersRuntime,
 } from "./models/local-runtime.ts";
+import { isLoopbackModelEndpoint } from "./models/model-endpoint.ts";
 import { matchesInstalledLocalModel } from "./models/model-ref.ts";
 import {
 	ensurePrismModelFilesThenServe,
@@ -201,7 +202,8 @@ export class LocalRuntimeController {
 	 * see {@link isPiManagedPrismLlamaCppModel}, which never matches a user's own hand-configured
 	 * `llama-cpp` entry such as the built-in `llama-cpp/local` catalog model). */
 	private isManagedLocalModel(model: Model<Api>): boolean {
-		return this.isManagedLocalProvider(model.provider) || isPiManagedPrismLlamaCppModel(model);
+		if (this.isManagedLocalProvider(model.provider)) return isLoopbackModelEndpoint(model.baseUrl);
+		return isPiManagedPrismLlamaCppModel(model);
 	}
 
 	/** Three-way readiness dispatch shared by ensureIsolatedModelReady/ensureForegroundModelReady/
@@ -491,6 +493,9 @@ export class LocalRuntimeController {
 		if (model.provider !== OLLAMA_PROVIDER) {
 			return Promise.resolve({ ready: true, reason: "not_local" });
 		}
+		if (!isLoopbackModelEndpoint(model.baseUrl)) {
+			return Promise.resolve({ ready: true, reason: "remote_external_server" });
+		}
 		const serverUrl = this.deriveOllamaServerUrl(model.baseUrl);
 		return this._readiness.run(this.confirmationKey(model, serverUrl), () =>
 			this.ensureLocalModelReadyTransaction(model, serverUrl),
@@ -574,6 +579,9 @@ export class LocalRuntimeController {
 	): Promise<{ ready: boolean; reason: string; installGuide?: string[] }> {
 		if (model.provider !== HF_TRANSFORMERS_PROVIDER) {
 			return Promise.resolve({ ready: true, reason: "not_transformers" });
+		}
+		if (!isLoopbackModelEndpoint(model.baseUrl)) {
+			return Promise.resolve({ ready: true, reason: "remote_external_server" });
 		}
 		const serverUrl = this.deriveOpenAICompatServerUrl(model.baseUrl);
 		return this._readiness.run(this.confirmationKey(model, serverUrl), () =>
@@ -923,7 +931,7 @@ export class LocalRuntimeController {
 
 		const eligibleOllamaServers = new Set(
 			eligibleModels
-				.filter((model) => model.provider === OLLAMA_PROVIDER)
+				.filter((model) => model.provider === OLLAMA_PROVIDER && isLoopbackModelEndpoint(model.baseUrl))
 				.map((model) => this.deriveOllamaServerUrl(model.baseUrl)),
 		);
 		for (const [serverUrl, runtime] of this._runtimes) {
@@ -935,7 +943,7 @@ export class LocalRuntimeController {
 
 		const eligibleTransformersRuntimeKeys = new Set(
 			eligibleModels
-				.filter((model) => model.provider === HF_TRANSFORMERS_PROVIDER)
+				.filter((model) => model.provider === HF_TRANSFORMERS_PROVIDER && isLoopbackModelEndpoint(model.baseUrl))
 				.map((model) => this._transformersRuntimeKey(model.id, this.deriveOllamaServerUrl(model.baseUrl))),
 		);
 		for (const [runtimeKey, runtime] of this._transformersRuntimes) {

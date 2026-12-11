@@ -214,7 +214,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `goal-loop-controller.ts` | yes | Goal auto-continuation loop. |
 | `human-input-controller.ts` | no | (no header comment) |
 | `live-reload-custody.ts` | no | Publishes live prompt and tool changes through cache custody at a safe foreground boundary. |
-| `local-prefix-warm-controller.ts` | no | Best-effort, preemptible standing-prefix warmup for loopback OpenAI-compatible models. |
+| `local-prefix-warm-controller.ts` | no | Best-effort, preemptible standing-prefix warmup for local and private-network OpenAI-compatible models. |
 | `local-runtime-controller.ts` | no | Local-runtime (Ollama) lifecycle controller. |
 | `memory-controller.ts` | no | Owns memory and knowledge projections; provider-request context admits and commits each versioned plan. |
 | `model-router-controller.ts` | no | Model-router turn routing: the session's model-selection subsystem — the owner-message route (every owner message is answered by the session model: `talker` once one is chosen, else `direct`; the `opening`, `side_trip` and `toolkit` kinds are no longer produced by {@link routeOwnerMessage}, see its note), the regex rou |

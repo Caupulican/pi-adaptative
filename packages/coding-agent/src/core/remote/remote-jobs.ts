@@ -17,6 +17,7 @@ import type { ManagedLaneView } from "../delegation/managed-lane-views.ts";
 import type { PersistentBotLiveState } from "../delegation/persistent-bot-team-store.ts";
 import { OWNER_STOPPED_REASON } from "../delegation/worker-fleet-stop.ts";
 import type { RemoteBackendPort } from "../fleet/remote-admit.ts";
+import { isLocalExecutionModel } from "../models/model-endpoint.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type { PlacementCapacitySource } from "../placement/capacity-source.ts";
 import type { SessionCapabilities } from "../session-standing.ts";
@@ -101,7 +102,12 @@ export function modelFacts(
 		facts.set(`${provider}/${modelClass}`, {
 			provider,
 			modelClass,
-			access: LOCAL_PROVIDERS.has(provider) ? "local" : usesSubscription(model) ? "subscription" : "api",
+			access:
+				LOCAL_PROVIDERS.has(provider) || isLocalExecutionModel(model)
+					? "local"
+					: usesSubscription(model)
+						? "subscription"
+						: "api",
 			headroom: "unknown",
 		});
 	}

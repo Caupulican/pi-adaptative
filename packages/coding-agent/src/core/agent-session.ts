@@ -1083,6 +1083,7 @@ export class AgentSession {
 			getRequiredRequestAuth: (model) => this._modelAccess.getRequiredRequestAuth(model),
 			getRequestAuthResolver: () => this.agent.resolveProviderRequestAuth,
 			ensureManagedModelReady: (model) => this._localRuntimeController.ensureIsolatedModelReady(model),
+			resolveToolProtocol: (model) => this._toolProtocol.resolveModelToolProtocol(model),
 		});
 		this._systemPromptBuilder = new SystemPromptBuilder({
 			getCwd: () => this._cwd,

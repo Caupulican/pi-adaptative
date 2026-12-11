@@ -13,6 +13,7 @@ import {
 import type { AuthStatus } from "../../../core/auth-storage.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { antigravityGeminiEffortFamily } from "../../../core/models/antigravity-effort.ts";
+import { isLocalExecutionModel } from "../../../core/models/model-endpoint.ts";
 import type { ModelFavorite } from "../../../core/settings/settings-schema.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import { formatSelectorActionHints, keyHint, keyText } from "../../../presentation/keybinding-hints.ts";
@@ -375,10 +376,12 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		);
 	}
 
-	/** The credential behind a provider's models; auth is per provider, so it is read once per provider. */
+	/** The credential behind a provider's models; auth is keyed per provider and locality so mixed endpoints cache accurately. */
 	private authInfo(item: ModelItem): ProviderAuthInfo {
 		const text = interfaceText().selectors.model;
-		const cached = this.providerAuth.get(item.provider);
+		const isLocalModel = isLocalExecutionModel(item.model);
+		const cacheKey = `${item.provider}\0${isLocalModel ? "local" : "remote"}`;
+		const cached = this.providerAuth.get(cacheKey);
 		if (cached) return cached;
 		const label = this.modelRegistry.getProviderDisplayName(item.provider);
 		const status = this.modelRegistry.getProviderAuthStatus(item.provider);
@@ -389,11 +392,12 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			info = { category: "subscription", badge: text.badgeOAuth, label };
 		else if (
 			LOCAL_PROVIDERS.has(item.provider) ||
+			isLocalModel ||
 			(status.source === "runtime" && status.label === "no API key required")
 		)
 			info = { category: "local", badge: text.badgeLocal, label };
 		else info = { category: "api", badge: apiBadge(status), label };
-		this.providerAuth.set(item.provider, info);
+		this.providerAuth.set(cacheKey, info);
 		return info;
 	}
 

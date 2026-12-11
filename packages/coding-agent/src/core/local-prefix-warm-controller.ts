@@ -1,4 +1,4 @@
-/** Best-effort, preemptible standing-prefix warmup for loopback OpenAI-compatible models. */
+/** Best-effort, preemptible standing-prefix warmup for local and private-network OpenAI-compatible models. */
 
 import type { Api, Model, SimpleStreamOptions } from "@caupulican/pi-ai";
 import type { AgentLoopConfig, StreamFn } from "../kernel/index.ts";
@@ -8,7 +8,7 @@ import { sealSystemPrompt } from "../kernel/sealed-directives.ts";
 import type { AgentTool } from "../kernel/types.ts";
 import { formatModelRouterModel } from "./model-router-controller.ts";
 import { HF_TRANSFORMERS_PROVIDER, OLLAMA_PROVIDER } from "./models/local-registration.ts";
-import { isLoopbackModelEndpoint } from "./models/model-endpoint.ts";
+import { isLoopbackModelEndpoint, isPrivateNetworkModelEndpoint } from "./models/model-endpoint.ts";
 import type { RequestAuth } from "./request-auth.ts";
 
 export interface LocalPrefixWarmControllerDeps {
@@ -20,10 +20,14 @@ export interface LocalPrefixWarmControllerDeps {
 	getRequiredRequestAuth(model: Model<Api>): Promise<RequestAuth>;
 	getRequestAuthResolver?(): AgentLoopConfig["resolveProviderRequestAuth"];
 	ensureManagedModelReady(model: Model<Api>): Promise<void>;
+	resolveToolProtocol?(model: Model<Api>): {
+		protocol: SimpleStreamOptions["textToolCallProtocol"];
+		reasonCode?: string;
+	};
 }
 
 export function isWarmableLocalModel(model: Model<Api>): boolean {
-	return model.api === "openai-completions" && isLoopbackModelEndpoint(model.baseUrl);
+	return model.api === "openai-completions" && isPrivateNetworkModelEndpoint(model.baseUrl);
 }
 
 export class LocalPrefixWarmController {
@@ -79,16 +83,28 @@ export class LocalPrefixWarmController {
 			Object.assign(options, auth);
 			if (!isWarmableLocalModel(model)) return;
 			if (controller.signal.aborted) return;
-			if (model.provider === OLLAMA_PROVIDER || model.provider === HF_TRANSFORMERS_PROVIDER) {
+			if (
+				(model.provider === OLLAMA_PROVIDER || model.provider === HF_TRANSFORMERS_PROVIDER) &&
+				isLoopbackModelEndpoint(model.baseUrl)
+			) {
 				await this.deps.ensureManagedModelReady(model);
 			}
 			if (controller.signal.aborted) return;
+			const toolProtocol = this.deps.resolveToolProtocol?.(model);
+			if (toolProtocol?.protocol) {
+				options.textToolCallProtocol = toolProtocol.protocol;
+				options.temperature = 0;
+			}
+			const tools =
+				toolProtocol?.reasonCode === "probe_no_working_path"
+					? undefined
+					: projectToolsForProvider(this.deps.getTools());
 			auth.requestGuard?.(model, controller.signal);
 			const stream = await streamFn(
 				model,
 				{
 					systemPrompt: sealSystemPrompt(this.deps.getSystemPrompt()),
-					tools: projectToolsForProvider(this.deps.getTools()),
+					...(tools ? { tools } : {}),
 					messages: [],
 				},
 				options,

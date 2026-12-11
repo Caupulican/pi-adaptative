@@ -12,9 +12,9 @@ import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AuthCredential } from "./auth-storage.ts";
 import { accountWindowsFor } from "./fleet/capacity/account-window.ts";
 import { constrainStreamIdleToHttpTimeout } from "./http-dispatcher.ts";
-import { isWarmableLocalModel } from "./local-prefix-warm-controller.ts";
 import { formatModelRouterModel } from "./model-router-controller.ts";
 import type { ModelAdaptationStore } from "./models/adaptation-store.ts";
+import { isLocalExecutionModel } from "./models/model-endpoint.ts";
 import {
 	DEFAULT_ADAPTIVE_STREAM_IDLE_CEILING_MS,
 	estimateContextPromptTokens,
@@ -286,7 +286,7 @@ export function buildSessionStreamFn(input: SessionStreamChainInput): StreamFn {
 			base: httpBounded.options,
 			profile,
 			promptTokens: estimateContextPromptTokens(context),
-			localClass: isWarmableLocalModel(model),
+			localClass: isLocalExecutionModel(model),
 			provider: model.provider,
 			allowCloudConnectReduction:
 				stallBudget.modelClass === "cloud" &&

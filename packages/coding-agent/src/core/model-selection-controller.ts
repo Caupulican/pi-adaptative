@@ -24,6 +24,7 @@ import { antigravityGeminiEffortFamily } from "./models/antigravity-effort.ts";
 import { FitnessStore } from "./models/fitness-store.ts";
 import { OLLAMA_PROVIDER } from "./models/local-registration.ts";
 import type { OllamaRuntime } from "./models/local-runtime.ts";
+import { isLoopbackModelEndpoint } from "./models/model-endpoint.ts";
 import { matchesInstalledLocalModel } from "./models/model-ref.ts";
 import { isProbeAllFailed } from "./research/model-fitness.ts";
 
@@ -190,7 +191,7 @@ export class ModelSelectionController {
 			// advisory only; a lookup failure must never block a manual model choice
 		}
 
-		if (model.provider !== OLLAMA_PROVIDER) return;
+		if (model.provider !== OLLAMA_PROVIDER || !isLoopbackModelEndpoint(model.baseUrl)) return;
 		try {
 			const serverUrl = this.deps.deriveOllamaServerUrl(model.baseUrl);
 			const installed = await this.deps.getLocalRuntime(serverUrl).list();
