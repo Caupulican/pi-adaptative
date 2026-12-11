@@ -29,6 +29,28 @@ function parsePackageVersion(version: string): ParsedVersion | undefined {
 	};
 }
 
+/** SemVer prerelease precedence: numeric identifiers compare numerically and rank below alphanumeric ones. */
+function comparePrereleaseIdentifiers(left: string, right: string): number {
+	const leftParts = left.split(".");
+	const rightParts = right.split(".");
+	for (let index = 0; index < Math.max(leftParts.length, rightParts.length); index++) {
+		const leftPart = leftParts[index];
+		const rightPart = rightParts[index];
+		if (leftPart === undefined) return -1;
+		if (rightPart === undefined) return 1;
+		const leftNumeric = /^\d+$/.test(leftPart);
+		const rightNumeric = /^\d+$/.test(rightPart);
+		if (leftNumeric && rightNumeric) {
+			const difference = Number(leftPart) - Number(rightPart);
+			if (difference !== 0) return difference < 0 ? -1 : 1;
+			continue;
+		}
+		if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
+		if (leftPart !== rightPart) return leftPart < rightPart ? -1 : 1;
+	}
+	return 0;
+}
+
 export function comparePackageVersions(leftVersion: string, rightVersion: string): number | undefined {
 	const left = parsePackageVersion(leftVersion);
 	const right = parsePackageVersion(rightVersion);
@@ -42,15 +64,13 @@ export function comparePackageVersions(leftVersion: string, rightVersion: string
 	if (left.prerelease === right.prerelease) return 0;
 	if (!left.prerelease) return 1;
 	if (!right.prerelease) return -1;
-	return left.prerelease.localeCompare(right.prerelease);
+	return comparePrereleaseIdentifiers(left.prerelease, right.prerelease);
 }
 
 export function isNewerPackageVersion(candidateVersion: string, currentVersion: string): boolean {
 	const comparison = comparePackageVersions(candidateVersion, currentVersion);
-	if (comparison !== undefined) {
-		return comparison > 0;
-	}
-	return candidateVersion.trim() !== currentVersion.trim();
+	// An unparsable candidate never proves newer; a string difference alone would retry the installer forever.
+	return comparison !== undefined && comparison > 0;
 }
 
 export async function getLatestPiRelease(

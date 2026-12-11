@@ -1,9 +1,12 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import chalk from "chalk";
 import { selectConfig } from "./cli/config-selector.ts";
 import {
 	APP_NAME,
 	detectInstallMethod,
 	getAgentDir,
+	getManagedInstallDir,
 	getSelfUpdateUnavailableInstruction,
 	getStandaloneInstallerCommand,
 	getStandaloneInstallInstruction,
@@ -317,11 +320,19 @@ function isInstallerManaged(dependencies: PackageCommandDependencies): boolean {
 	return (dependencies.installMethod ?? detectInstallMethod()) !== "unknown";
 }
 
+/** The installer's own lock; a concurrent update waits on it instead of failing inside the installer. */
+function standaloneInstallLockPath(platform: NodeJS.Platform = process.platform): string {
+	return join(getManagedInstallDir(platform), ".install.lock");
+}
+
 async function runStandaloneInstaller(dependencies: PackageCommandDependencies): Promise<void> {
 	const platform = dependencies.platform ?? process.platform;
 	const installer = getStandaloneInstallerCommand(platform);
 	if (!installer) {
 		throw new Error(getStandaloneInstallInstruction(platform));
+	}
+	if (existsSync(standaloneInstallLockPath(platform))) {
+		throw new Error(`Another ${APP_NAME} update is already running; wait for it to finish and retry.`);
 	}
 
 	const exitCode = await (dependencies.runInstaller ?? runInstaller)(installer.command, installer.args);
@@ -336,6 +347,10 @@ export async function updateRunningStandaloneRelease(): Promise<{ status: "unava
 	}
 	const installer = getStandaloneInstallerCommand();
 	if (!installer) {
+		return { status: "unavailable" };
+	}
+	// Another session already runs the installer; leave it to finish rather than collecting its exit code.
+	if (existsSync(standaloneInstallLockPath())) {
 		return { status: "unavailable" };
 	}
 	const child = spawnProcess(installer.command, installer.args, { stdio: "pipe" });

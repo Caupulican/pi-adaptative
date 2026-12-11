@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Fixed
+
+- Concurrent Pi self-updates no longer fail inside the standalone installer: an update that meets the installer's own lock now reports that another update is already running, and a session's automatic update skips quietly until it finishes.
+- Pi version comparison follows SemVer prerelease precedence, and an unparsable release tag is never treated as newer, so it can no longer retry the installer on every start.
+
 ## [0.105.24] - 2026-12-08
 
 ### Changed
