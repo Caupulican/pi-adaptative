@@ -205,3 +205,48 @@ describe("local-test-on-demand guard", () => {
 		expect(allowed).toBeUndefined();
 	});
 });
+
+describe("repo-tier base-directory rules and owner grants", () => {
+	it("a trailing /** rule also covers its base directory", () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-repo-tier-base-"));
+		try {
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const workspace = join(root, "mine");
+			mkdirSync(workspace, { recursive: true });
+			writeFileSync(
+				join(agentDir, "repo-tiers.json"),
+				JSON.stringify({
+					schemaVersion: 1,
+					defaultTier: "shared",
+					precedence: ["overrides", "client", "shared", "personal", "defaultTier"],
+					rules: [{ tier: "personal", matchPaths: [join(workspace, "**")] }],
+					overrides: [],
+				}),
+			);
+			expect(resolveRepoTier({ cwd: workspace, agentDir, remotes: [] })).toBe("personal");
+			expect(resolveRepoTier({ cwd: join(workspace, "app"), agentDir, remotes: [] })).toBe("personal");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("an owner grant for the class clears the Tier 1 boundary without a confirmation handler", async () => {
+		const cwd = process.cwd();
+		const result = await enforceRepoTierBoundary(
+			{
+				getRepoTier: () => "shared",
+				getCwd: () => cwd,
+				standing: { asksOwnerLive: false },
+				getConfirmation: () => undefined,
+				getEdgeRecords: () => [],
+				getSettingsAllow: () => ["git.publish"],
+			},
+			"bash",
+			{ command: "git push origin main" },
+			cwd,
+			undefined,
+		);
+		expect(result).toBeUndefined();
+	});
+});

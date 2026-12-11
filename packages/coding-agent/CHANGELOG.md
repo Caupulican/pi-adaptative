@@ -4,6 +4,7 @@
 
 - Concurrent Pi self-updates no longer fail inside the standalone installer: an update that meets the installer's own lock now reports that another update is already running, and a session's automatic update skips quietly until it finishes.
 - Pi version comparison follows SemVer prerelease precedence, and an unparsable release tag is never treated as newer, so it can no longer retry the installer on every start.
+- Tier 1 repo gating now accepts an owner grant as the confirmation for its class, and a trailing `/**` rule covers its base directory, so a personal workspace root no longer demands confirmation for a granted push.
 
 ## [0.105.24] - 2026-12-08
 

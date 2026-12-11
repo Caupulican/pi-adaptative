@@ -17,10 +17,13 @@ import { collectMutatedPaths } from "../tool-gate-controller.ts";
 import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
 import { expandPath } from "../tools/path-utils.ts";
 import {
+	collectEdgeGrants,
 	type EdgeConfirmationHandler,
+	type EdgeGrantSourceEntry,
 	type EdgeOperation,
 	extractToolShellArgvs,
 	GH_READ_ONLY,
+	isEdgeOperationGranted,
 	type ProtectedWritePaths,
 } from "./edge-policy.ts";
 import { thirdPartyProtectedWritePaths } from "./lane-private-paths.ts";
@@ -76,7 +79,10 @@ function expandRepoPatternPath(pattern: string): string {
 }
 
 function compilePatternRegex(pattern: string, isPath: boolean): RegExp {
-	const normalized = isPath ? expandRepoPatternPath(pattern) : pattern.trim();
+	let normalized = isPath ? expandRepoPatternPath(pattern) : pattern.trim();
+	// A trailing "/**" names the base directory and everything beneath it, so it covers the base itself.
+	const coversBase = normalized.endsWith("/**");
+	if (coversBase) normalized = normalized.slice(0, -3);
 	let regex = "^";
 	for (let i = 0; i < normalized.length; i++) {
 		const ch = normalized[i]!;
@@ -108,7 +114,7 @@ function compilePatternRegex(pattern: string, isPath: boolean): RegExp {
 		}
 		regex += ch.replace(/[.+^${}()|\\]/g, "\\$&");
 	}
-	regex += "$";
+	regex += coversBase ? "(?:/.*)?$" : "$";
 	return new RegExp(regex, "i");
 }
 
@@ -564,6 +570,10 @@ export interface RepoTierBoundaryDeps {
 	getProtectedWritePaths?(): ProtectedWritePaths;
 	readonly standing: { readonly asksOwnerLive: boolean };
 	getConfirmation(): EdgeConfirmationHandler | undefined;
+	/** The branch's grant records: a class the owner granted needs no second confirmation at this boundary. */
+	getEdgeRecords?(): readonly EdgeGrantSourceEntry[];
+	getSettingsAllow?(): readonly string[];
+	getThirdPartySettingsAllow?(): readonly string[];
 }
 
 /**
@@ -590,15 +600,21 @@ export async function enforceRepoTierBoundary(
 		protectedWrites: deps.getProtectedWritePaths?.(),
 	});
 	if (ops.length === 0) return undefined;
+	// A grant the owner made (or the settings carry) is that explicit confirmation for its class; only the rest asks.
+	const granted = deps.getEdgeRecords
+		? collectEdgeGrants(deps.getEdgeRecords(), deps.getSettingsAllow?.() ?? [], deps.getThirdPartySettingsAllow?.())
+		: [];
+	const ungoverned = ops.filter((op) => !isEdgeOperationGranted(op, granted));
+	if (ungoverned.length === 0) return undefined;
 	const handler = deps.standing.asksOwnerLive ? deps.getConfirmation() : undefined;
 	if (!handler) {
 		return {
 			block: true,
 			failureCode: "owner_authorization_required",
-			reason: `Tier 1 gate (${repoTier} repo): ${ops[0]!.operation} — ${ops[0]!.reason}. Explicit owner confirmation is required.`,
+			reason: `Tier 1 gate (${repoTier} repo): ${ungoverned[0]!.operation} — ${ungoverned[0]!.reason}. Explicit owner confirmation is required.`,
 		};
 	}
-	for (const op of ops) {
+	for (const op of ungoverned) {
 		const decision = await handler({ ...op, toolName, ...(purpose ? { purpose } : {}) }, signal);
 		signal?.throwIfAborted();
 		if (decision === "deny") {
