@@ -4,9 +4,11 @@
  * Implements reference/goal-compatibility-adapter.ts and STRICT_RULES.md.
  */
 
+import { refuseGoalAction } from "../goals/goal-refusal.ts";
 import type { GoalEvidenceKind, GoalEvidenceOutcome } from "../goals/goal-state.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import type { SystemOneController } from "../system-one/controller.ts";
+import { isPositiveSafeInteger } from "../util/value-guards.ts";
 
 /**
  * @deprecated Shape of the legacy goal action API; replaced by the objective-execution types. Remove with GoalCompatibilityAdapter when no caller sends legacy goal actions.
@@ -50,6 +52,31 @@ export interface GoalCompatibilityAdapterDeps {
 	getActiveGoalId?(): string | undefined;
 }
 
+/** @deprecated Use DurableTaskRuntime directly once both goal actions and saved goals have migrated. */
+export function ensureLegacyGoalObjective(
+	runtime: DurableTaskRuntime,
+	{ goalId, userGoal, tokenBudget }: LegacyGoalStart,
+	projection = runtime.getSnapshot(),
+) {
+	const existing = projection.objectives[goalId];
+	if (existing) return existing.objective;
+	if (tokenBudget !== undefined && !isPositiveSafeInteger(tokenBudget)) {
+		throw new RangeError(refuseGoalAction({ kind: "start_token_budget_invalid" }).error);
+	}
+	return runtime.createObjective({
+		objectiveId: goalId,
+		title: userGoal,
+		description: userGoal,
+		riskBudget: { maxCostUsd: 10, ...(tokenBudget !== undefined ? { maxTokens: tokenBudget } : {}) },
+	});
+}
+
+/** @deprecated Use CreateTaskInput once both goal actions and saved goals have migrated. */
+export function legacyGoalTask(objectiveId: string, id: string, description: string) {
+	const taskId = id.startsWith("task_") ? id : `task_${id}`;
+	return { taskId, objectiveId, title: description, description, role: "implementer" as const };
+}
+
 export class GoalCompatibilityAdapter {
 	private readonly runtime: DurableTaskRuntime;
 	private readonly systemOne: SystemOneController;
@@ -65,23 +92,8 @@ export class GoalCompatibilityAdapter {
 	 * Translates goal start into DurableTaskRuntime objective creation.
 	 */
 	async start(input: LegacyGoalStart): Promise<{ objectiveId: string; status: string }> {
-		const existingProjection = this.runtime.getSnapshot();
-		const existing = existingProjection.objectives[input.goalId];
-
-		if (existing) {
-			return { objectiveId: input.goalId, status: existing.objective.status };
-		}
-
-		await this.runtime.createObjective({
-			objectiveId: input.goalId,
-			title: input.userGoal,
-			description: input.userGoal,
-			riskBudget: {
-				maxCostUsd: 10.0,
-			},
-		});
-
-		return { objectiveId: input.goalId, status: "pending" };
+		const { objectiveId, status } = ensureLegacyGoalObjective(this.runtime, input);
+		return { objectiveId, status };
 	}
 
 	/**
@@ -93,64 +105,34 @@ export class GoalCompatibilityAdapter {
 			throw new Error("Cannot add requirement without an active objective.");
 		}
 
-		const taskId = input.id.startsWith("task_") ? input.id : `task_${input.id}`;
-		await this.runtime.createTask({
-			taskId,
-			objectiveId,
-			title: input.description,
-			description: input.description,
-			role: "implementer",
-		});
-
-		return { taskId };
+		const task = legacyGoalTask(objectiveId, input.id, input.description);
+		await this.runtime.createTask(task);
+		return { taskId: task.taskId };
 	}
 
-	/**
-	 * Ingests legacy evidence by verifying and recording it in SystemOneController as a host observation.
-	 */
+	/** Legacy reports carry no host receipt for the claimed kind or outcome. */
 	async addEvidence(input: LegacyEvidence): Promise<{ observationId: string; verified: boolean }> {
-		const observationId = `obs_${input.id}`;
-		const isVerified = input.outcome === "succeeded" || input.kind === "test";
-
-		if (this.systemOne.store) {
-			this.systemOne.store.recordObservation({
-				text: `[${input.kind}] ${input.summary}${input.path ? ` (${input.path})` : ""}`,
-				source: {
-					kind: input.kind === "test" ? "test" : "tool_output",
-					locator: input.path ?? `evidence://${input.id}`,
-					trust: isVerified ? "authoritative" : "repository_untrusted_text",
-				},
-			});
-		}
-
-		return { observationId, verified: isVerified };
+		const observation = this.systemOne.store.recordObservation({
+			text: `[${input.kind}] ${input.summary}${input.path ? ` (${input.path})` : ""}`,
+			source: {
+				kind: input.kind === "test" ? "test" : "tool_output",
+				locator: input.path ?? `evidence://${input.id}`,
+				trust: "repository_untrusted_text",
+			},
+		});
+		return { observationId: observation.id, verified: false };
 	}
 
-	/**
-	 * Evaluates a requirement satisfaction proposal without granting autonomous completion (Rule 18).
-	 */
+	/** Only the live goal host can bind the proposed citations to the current requirement. */
 	async satisfyRequirement(_input: LegacySatisfyRequirement): Promise<{
 		accepted: boolean;
 		authoritativeSatisfied: boolean;
 		reason: string;
 	}> {
-		// Proposals require mechanical/host verification; worker assertion alone is non-authoritative.
-		const state = this.systemOne.store?.snapshot();
-		const failedVerifications = (state?.verification ?? []).filter((v) => v.status === "failed");
-
-		if (failedVerifications.length > 0) {
-			return {
-				accepted: true,
-				authoritativeSatisfied: false,
-				reason:
-					"Requirement satisfaction proposed; pending verification obligations must pass before satisfaction is committed.",
-			};
-		}
-
 		return {
 			accepted: true,
-			authoritativeSatisfied: true,
-			reason: "Requirement satisfaction registered with passing verification obligations.",
+			authoritativeSatisfied: false,
+			reason: "The goal host must verify that the cited evidence proves this requirement.",
 		};
 	}
 

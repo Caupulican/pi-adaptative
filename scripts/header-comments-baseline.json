@@ -642,7 +642,6 @@
     "packages/coding-agent/src/core/tools/delegate-events.ts",
     "packages/coding-agent/src/core/tools/delegate-status.ts",
     "packages/coding-agent/src/core/tools/delegate.ts",
-    "packages/coding-agent/src/core/tools/early-powershell-session.ts",
     "packages/coding-agent/src/core/tools/edit-byte-codec.ts",
     "packages/coding-agent/src/core/tools/edit.ts",
     "packages/coding-agent/src/core/tools/extensionify-runtime.ts",

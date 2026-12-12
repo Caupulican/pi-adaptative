@@ -558,13 +558,11 @@ export function searchCodeModeCatalog(
  * Deterministic, sorted, 1-line-per-namespace/category tool index suitable for stable system prompts.
  */
 export function buildCodeModePromptIndex(tools: readonly CodeModeSourceTool[]): string {
-	const bindings = resolveCodeModeToolBindings(tools);
-	if (bindings.length === 0) return "";
 	const groups = new Map<string, string[]>();
-	for (const binding of bindings) {
-		const { entry, member } = binding;
-		const groupKey = entry.namespace === "core" ? entry.category : entry.namespace;
-		const displayName = entry.namespace === "core" ? entry.name : member;
+	for (const { name } of deduplicateTools(tools)) {
+		const { namespace, member } = splitNamespace(name);
+		const groupKey = namespace === "core" ? inferCategory(name, namespace) : namespace;
+		const displayName = namespace === "core" ? name : member;
 		const list = groups.get(groupKey);
 		if (list) list.push(displayName);
 		else groups.set(groupKey, [displayName]);

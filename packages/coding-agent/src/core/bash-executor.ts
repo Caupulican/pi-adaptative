@@ -6,20 +6,15 @@
  * - Direct calls from modes that need bash execution
  */
 
-import { resolve as resolvePath } from "node:path";
 import { getAgentDir } from "../config.ts";
 import { sanitizeBinaryOutput } from "../kernel/utils/shell-output.ts";
 import { stripAnsi } from "../utils/ansi.ts";
 import { getProcessWorkRun } from "../utils/work-directory.ts";
-import { classifyGitCommand, executeFilteredGit } from "./tools/git-filter.ts";
+import { prepareFilteredGit } from "./tools/git-filter.ts";
 import { prepareFilteredGitDisplay } from "./tools/git-filter-display.ts";
 import { OutputAccumulator } from "./tools/output-accumulator.ts";
 import type { BashOperations, BashResult } from "./tools/schemas/bash.ts";
 import { createShellOutputDecoder } from "./tools/shell-output-decoder.ts";
-
-// ============================================================================
-// Types
-// ============================================================================
 
 export interface BashExecutorOptions {
 	/** Callback for streaming output chunks (already sanitized) */
@@ -28,17 +23,15 @@ export interface BashExecutorOptions {
 	signal?: AbortSignal;
 	/** Enable conservative pi-native git output filtering for local default execution paths */
 	enableGitFilter?: boolean;
+	/** The local shell owns the directory used by filtered Git. */
+	sessionKey?: string;
 	/** Wall-clock timeout in seconds. Direct interactive/RPC callers provide the same bounded default as the agent tool. */
 	timeout?: number;
 	/** Explicit process environment for both the filtered Git and shell execution paths. */
 	environment?: NodeJS.ProcessEnv;
-	/** Decode valid UTF-8 plus isolated Windows-1252 bytes from native Windows programs. */
-	windowsCompatibleEncoding?: boolean;
+	/** Select the shell's directory owner and native output encoding. */
+	platform?: NodeJS.Platform;
 }
-
-// ============================================================================
-// Implementation
-// ============================================================================
 
 function createBashOutputAccumulator(): OutputAccumulator {
 	return new OutputAccumulator({
@@ -47,51 +40,40 @@ function createBashOutputAccumulator(): OutputAccumulator {
 	});
 }
 
-/**
- * Execute a bash command using custom BashOperations.
- * Used for remote execution (SSH, containers, etc.).
- */
+async function recordFilteredGit(
+	git: NonNullable<ReturnType<typeof prepareFilteredGit>>,
+	directory: string,
+	options?: BashExecutorOptions,
+): Promise<BashResult> {
+	const res = await git.run(directory);
+	const { display, raw, partial, toolText, fullOutputPath } = await prepareFilteredGitDisplay(
+		res,
+		res.exitCode === 0 ? git.tailStage : undefined,
+		createBashOutputAccumulator(),
+	);
+	// BashExecutionMessage adds the raw file reference when this result enters the next prompt.
+	const text = fullOutputPath ? display.content : toolText;
+	options?.onChunk?.(text);
+	return {
+		output: text,
+		exitCode: res.exitCode,
+		cancelled: options?.signal?.aborted ?? false,
+		truncated: partial || raw?.truncation.truncated === true,
+		fullOutputPath,
+	};
+}
+
+/** Direct commands use the session shell. A supplied remote backend receives the original command. */
 export async function executeBashWithOperations(
 	command: string,
 	cwd: string,
 	operations: BashOperations,
 	options?: BashExecutorOptions,
 ): Promise<BashResult> {
-	if (options?.enableGitFilter) {
-		const classification = classifyGitCommand(command, process.env);
-		if (classification.eligible && classification.subcommand) {
-			// Per-command backends have no persistent session: `cd <path> &&` only scopes this command.
-			const gitCwd = classification.cwdPrefix !== undefined ? resolvePath(cwd, classification.cwdPrefix) : cwd;
-			const res = await executeFilteredGit(
-				gitCwd,
-				classification.subcommand,
-				classification.globalOptions || [],
-				classification.subcommandArgs || [],
-				{ signal: options.signal, timeout: options.timeout, environment: options.environment },
-			);
-			if (res.exitCode !== -100) {
-				const output = createBashOutputAccumulator();
-				const { display, raw, partial, toolText, fullOutputPath } = await prepareFilteredGitDisplay(
-					res,
-					classification.tailStage,
-					output,
-				);
-				// BashExecutionMessage adds the raw file reference when this result enters the next prompt.
-				const text = fullOutputPath ? display.content : toolText;
-				options.onChunk?.(text);
-				return {
-					output: text,
-					exitCode: res.exitCode,
-					cancelled: options.signal?.aborted ?? false,
-					truncated: partial || raw?.truncation.truncated === true,
-					fullOutputPath,
-				};
-			}
-		}
-	}
-
+	const git = options?.enableGitFilter ? prepareFilteredGit(command, cwd, options) : undefined;
+	if (git && !git.cd) return recordFilteredGit(git, git.directory, options);
 	const output = createBashOutputAccumulator();
-	const decoder = createShellOutputDecoder(options?.windowsCompatibleEncoding);
+	const decoder = createShellOutputDecoder(options?.platform === "win32");
 	let acceptingOutput = true;
 
 	const appendDecodedOutput = (decoded: string) => {
@@ -101,10 +83,8 @@ export async function executeBashWithOperations(
 
 		output.append(Buffer.from(text, "utf-8"));
 
-		// Stream to callback
-		if (options?.onChunk) {
-			options.onChunk(text);
-		}
+		// A successful cd is internal to the filtered command. Publish its output only if it fails.
+		if (!git) options?.onChunk?.(text);
 	};
 	const onData = (data: Buffer) => {
 		if (!acceptingOutput) return;
@@ -115,9 +95,22 @@ export async function executeBashWithOperations(
 		acceptingOutput = false;
 		appendDecodedOutput(decoder.decode());
 	};
+	const publish = async (exitCode?: number | null): Promise<BashResult> => {
+		const snapshot = await output.publishSnapshot();
+		if (git && snapshot.content) options?.onChunk?.(snapshot.content);
+		const cancelled = options?.signal?.aborted ?? false;
+		return {
+			output: snapshot.content,
+			exitCode: cancelled ? undefined : (exitCode ?? undefined),
+			cancelled,
+			truncated: snapshot.truncation.truncated,
+			fullOutputPath: snapshot.fullOutputPath,
+		};
+	};
 
 	try {
-		const result = await operations.exec(command, cwd, {
+		const source = git?.cd?.command ?? command;
+		const result = await operations.exec(source, cwd, {
 			onData,
 			signal: options?.signal,
 			timeout: options?.timeout,
@@ -125,29 +118,14 @@ export async function executeBashWithOperations(
 		});
 		finishDecoding();
 
-		const snapshot = await output.publishSnapshot();
-		const cancelled = options?.signal?.aborted ?? false;
-
-		return {
-			output: snapshot.content,
-			exitCode: cancelled ? undefined : (result.exitCode ?? undefined),
-			cancelled,
-			truncated: snapshot.truncation.truncated,
-			fullOutputPath: snapshot.fullOutputPath,
-		};
+		if (!git || result.exitCode !== 0 || options?.signal?.aborted) return await publish(result.exitCode);
+		if (!result.cwd) throw new Error(`The shell reported no working directory for '${source}'.`);
+		output.finish();
+		await output.discardTempFile();
+		return recordFilteredGit(git, result.cwd, options);
 	} catch (err) {
 		finishDecoding();
-		// Check if it was an abort
-		if (options?.signal?.aborted) {
-			const snapshot = await output.publishSnapshot();
-			return {
-				output: snapshot.content,
-				exitCode: undefined,
-				cancelled: true,
-				truncated: snapshot.truncation.truncated,
-				fullOutputPath: snapshot.fullOutputPath,
-			};
-		}
+		if (options?.signal?.aborted) return publish();
 
 		output.finish();
 		await output.discardTempFile();

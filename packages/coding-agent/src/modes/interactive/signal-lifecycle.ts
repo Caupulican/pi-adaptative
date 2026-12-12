@@ -20,9 +20,7 @@ import { writeRejectionRecord } from "../../core/crash-record.ts";
 import { disposeHttpDispatcher, HTTP_DISPOSAL_GRACE_MS } from "../../core/http-dispatcher.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { declareExit, exitProcess, type ProcessEndReason } from "../../core/process-end-recorder.ts";
-import { runBoundedShutdownStep } from "../../core/session-shutdown.ts";
 import { describeCause, errorDetail, neutralizeControls } from "../../core/terminal-warnings.ts";
-import { disposeUnclaimedCliPowerShellWarmStart } from "../../core/tools/early-powershell-session.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
@@ -120,7 +118,6 @@ const MAX_REJECTION_DETAIL = 2_000;
 export const SIGNAL_SHUTDOWN_DEADLINE_MS = 20_000;
 const TERMINAL_DRAIN_MS = 1_000;
 const SIGNAL_EXIT_RESERVE_MS = 250;
-const SIGNAL_WARM_START_GRACE_MS = 1_000;
 
 /**
  * Owns the process-level lifecycle state of an interactive session: whether shutdown has begun and the
@@ -247,9 +244,6 @@ export class SignalLifecycle {
 		this.unregisterTerminationSignals();
 		const stopProbes = ["startup tool probes", () => this.port.stopStartupTools?.()] as const;
 
-		// Both paths run the same cleanup steps, each attempted once. The first is the CLI's PowerShell warm-start disposal: the CLI
-		// warm-starts a host before the runtime graph loads, and a session that never runs a shell command never claims it, so
-		// nothing else reaps it. Without this it outlives pi.
 		if (options?.fromSignal) {
 			// Signal-triggered shutdown (SIGTERM/SIGHUP). Emit extension cleanup
 			// (session_shutdown) BEFORE touching the terminal. Extension teardown
@@ -265,15 +259,6 @@ export class SignalLifecycle {
 			const terminalReserve = TERMINAL_DRAIN_MS + SIGNAL_EXIT_RESERVE_MS;
 			try {
 				await this.runCleanupSteps([
-					[
-						"PowerShell warm-start disposal",
-						() =>
-							runBoundedShutdownStep(
-								"PowerShell warm-start disposal",
-								disposeUnclaimedCliPowerShellWarmStart,
-								SIGNAL_WARM_START_GRACE_MS,
-							),
-					],
 					stopProbes,
 					[
 						"session runtime disposal",
@@ -313,7 +298,6 @@ export class SignalLifecycle {
 		const forceRemovals = this.installForceListeners();
 		try {
 			await this.runCleanupSteps([
-				["PowerShell warm-start disposal", () => disposeUnclaimedCliPowerShellWarmStart()],
 				stopProbes,
 				["terminal input drain", () => this.port.ui.terminal.drainInput(TERMINAL_DRAIN_MS)],
 				["terminal restoration", () => this.stopOnce()],

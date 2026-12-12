@@ -40,7 +40,7 @@ import {
 	workspaceRecoveryTarget,
 } from "./file-failure-recovery.ts";
 import { releaseExclusiveHold, withExclusiveMutationBarrier } from "./file-mutation-queue.ts";
-import { classifyGitCommand, executeFilteredGit } from "./git-filter.ts";
+import { prepareFilteredGit } from "./git-filter.ts";
 import { prepareFilteredGitDisplay } from "./git-filter-display.ts";
 import { prepareManagedShellEnvironment } from "./managed-shell-preparation.ts";
 import { OutputAccumulator } from "./output-accumulator.ts";
@@ -80,7 +80,7 @@ import {
 	shellOutputProjectionPreview,
 	shellOutputProjectionRequiresRaw,
 } from "./shell-output-projection.ts";
-import { type ShellPrewarmScheduler, scheduleShellPrewarm } from "./shell-prewarm.ts";
+import { prewarmPowerShell, type ShellPrewarmScheduler, scheduleShellPrewarm } from "./shell-prewarm.ts";
 import { acquirePersistentShellSession, buildBashOneShotWire } from "./shell-session.ts";
 import { classifyShellVerificationCommand } from "./shell-test-command.ts";
 import { TestVerificationOutput } from "./test-verification-output.ts";
@@ -645,27 +645,12 @@ function createShellToolDefinition(
 		routesWindowsContract && pythonEngineEnabled
 			? createWindowsShellEngineOperations(sessionKey, options?.windowsShellEngineOptions)
 			: undefined;
-	// Warm the tier that will actually run commands. With the engine on it is the engine (every
-	// Windows bash call routes there, and its Python coordinator would otherwise start on the
-	// user's first command); with the engine off it is the PowerShell floor, as before.
 	if (options?.prewarmWindowsShell && process.platform === "win32" && routesWindowsContract && !options.operations) {
-		if (pythonEngineEnabled && engineOperations) {
-			scheduleShellPrewarm(options?.scheduleWarmup, async () => {
-				const context = resolveSpawnContext("", cwd, spawnHook, options?.getShellSessionContext);
-				await engineOperations.prewarm(context.env);
-			});
-		} else if (backendShell === "powershell" && options.shellPath === undefined) {
-			scheduleShellPrewarm(options?.scheduleWarmup, async () => {
-				const laneKey = await sessionLanes.pool.acquire();
-				try {
-					sessionLanes.pool.assertLeased(laneKey);
-					const context = resolveSpawnContext("", cwd, spawnHook, options?.getShellSessionContext);
-					context.env = mergeEffectiveEnv(getOrCreateWindowsShellState(sessionKey), context.env);
-					await acquirePersistentShellSession(laneKey, backendShell).prewarm(context.cwd, context.env);
-				} finally {
-					sessionLanes.pool.release(laneKey);
-				}
-			});
+		const context = () => resolveSpawnContext("", cwd, spawnHook, options.getShellSessionContext);
+		if (engineOperations) {
+			scheduleShellPrewarm(options.scheduleWarmup, () => engineOperations.prewarm(context().env));
+		} else if (backendShell === "powershell" && !options.shellPath) {
+			scheduleShellPrewarm(options.scheduleWarmup, () => prewarmPowerShell(sessionLanes.pool, context));
 		}
 	}
 	const contractDescription = options?.forceCwd
@@ -1120,20 +1105,21 @@ function createShellToolDefinition(
 					}
 				}
 				if (fullOutput !== true && filterContext && filterContext.command === command) {
-					const classification = classifyGitCommand(command, filterContext.env);
-					if (classification.eligible && classification.subcommand) {
-						let gitCwd = options?.forceCwd
-							? filterContext.cwd
-							: routesWindowsContract
-								? resolveEffectiveCwd(getOrCreateWindowsShellState(sessionKey), cwd)
-								: (sessionLanes.currentCwd ?? filterContext.cwd);
-						if (classification.cwdPrefix !== undefined) {
-							// `cd <path> && git …`: the filtered git run is spawned directly (it never touches
-							// the shell), so the directory the cd lands in has to come from the shell itself.
-							const cdCommand = `cd ${shellQuoteArgument(classification.cwdPrefix)}`;
+					const git = prepareFilteredGit(command, filterContext.cwd, {
+						sessionKey: options?.forceCwd ? undefined : sessionKey,
+						platform: contractPlatform,
+						hostCwd: cwd,
+						signal,
+						timeout: effectiveTimeoutSeconds,
+						environment: filterContext.env,
+						outputDirectory: options?.outputDirectory,
+					});
+					if (git) {
+						let gitCwd = git.directory;
+						if (git.cd) {
+							const cdCommand = git.cd.command;
 							const cdChunks: Buffer[] = [];
 							const collectCd = (data: Buffer) => cdChunks.push(data);
-							// The cd failed: that is the command's outcome, reported like any non-zero exit.
 							const failedCd = async (exitCode: number | null, reportedCwd: string) => {
 								for (const chunk of cdChunks) output.append(chunk);
 								const snapshot = await finishOutput();
@@ -1141,19 +1127,11 @@ function createShellToolDefinition(
 								return createExitError(cdText, exitCode ?? 1, reportedCwd, exitDetails(exitCode));
 							};
 							if (background === true) {
-								// A detached command runs in its own child shell and must leave the session
-								// exactly where it stood, so the landing directory is observed rather than
-								// entered: the probe runs through the same detached path the command itself
-								// takes (starting from the pool's directory), and the absolute path it prints
-								// is where the filtered git runs. No lane and no session directory move.
-								//
-								// Every tier gets the probe in its own grammar. The Bash contract (POSIX
-								// shells, and the Windows engine, which speaks Bash) reads `cd … && pwd`; the
-								// PowerShell floor has no `&&` to route, so it gets the PowerShell program
-								// that answers the same question.
+								// Ask the detached shell for its directory without moving the session.
+								// The PowerShell floor needs its own spelling of the Bash probe.
 								const probe = await runInSession(`${cdCommand} && pwd`, collectCd, {
 									detached: true,
-									floorCommand: `Set-Location -LiteralPath '${classification.cwdPrefix.replaceAll("'", "''")}'; (Get-Location).Path`,
+									floorCommand: `Set-Location -LiteralPath '${git.cd.path.replaceAll("'", "''")}'; (Get-Location).Path`,
 								});
 								const printed = lastPrintedLine(Buffer.concat(cdChunks).toString("utf-8"));
 								if (probe.exitCode !== 0) throw await failedCd(probe.exitCode, probe.spawnCwd);
@@ -1162,52 +1140,36 @@ function createShellToolDefinition(
 								}
 								gitCwd = printed;
 							} else {
-								// A foreground `cd` is the shell's own state change: the session moves with it,
-								// exactly as it would have without the filter, and the filtered run happens
-								// where it landed.
+								// Foreground cd moves the session even when Git later fails.
 								const moved = await runInSession(cdCommand, collectCd);
 								const movedCwd = moved.cwd ?? moved.spawnCwd;
 								if (moved.exitCode !== 0) throw await failedCd(moved.exitCode, movedCwd);
 								gitCwd = movedCwd;
 							}
 						}
-						const res = await executeFilteredGit(
-							gitCwd,
-							classification.subcommand,
-							classification.globalOptions || [],
-							classification.subcommandArgs || [],
-							{
-								signal,
-								timeout: effectiveTimeoutSeconds,
-								environment: filterContext.env,
-								outputDirectory: options?.outputDirectory,
-							},
+						const res = await git.run(gitCwd);
+						const { raw, partial, toolText, fullOutputPath, fullOutputError } = await prepareFilteredGitDisplay(
+							res,
+							res.exitCode === 0 ? git.tailStage : undefined,
+							output,
 						);
-						if (res.exitCode !== -100) {
-							const { raw, partial, toolText, fullOutputPath, fullOutputError } =
-								await prepareFilteredGitDisplay(
-									res,
-									res.exitCode === 0 ? classification.tailStage : undefined,
-									output,
-								);
-							if (res.exitCode !== 0) {
-								const text = raw ? formatOutput(raw).text : toolText;
-								// A spilled query has no complete stream in this accumulator. Preserve the retained
-								// error signature without writing its head to a second recovery file.
-								const retainedSignature = raw ? undefined : sha256Base64Url(res.rawOut);
-								throw createExitError(text, res.exitCode, gitCwd, exitDetails(res.exitCode), retainedSignature);
-							}
-							return {
-								content: [{ type: "text", text: toolText }],
-								details: {
-									...(raw?.truncation.truncated ? { truncation: raw.truncation } : {}),
-									...(fullOutputPath ? { fullOutputPath } : {}),
-									...(fullOutputError ? { fullOutputError } : {}),
-									displayTruncated: partial,
-									...exitDetails(res.exitCode),
-								},
-							};
+						if (res.exitCode !== 0) {
+							const text = raw ? formatOutput(raw).text : toolText;
+							// A spilled query has no complete stream in this accumulator. Preserve the retained
+							// error signature without writing its head to a second recovery file.
+							const retainedSignature = raw ? undefined : sha256Base64Url(res.rawOut);
+							throw createExitError(text, res.exitCode, gitCwd, exitDetails(res.exitCode), retainedSignature);
 						}
+						return {
+							content: [{ type: "text", text: toolText }],
+							details: {
+								...(raw?.truncation.truncated ? { truncation: raw.truncation } : {}),
+								...(fullOutputPath ? { fullOutputPath } : {}),
+								...(fullOutputError ? { fullOutputError } : {}),
+								displayTruncated: partial,
+								...exitDetails(res.exitCode),
+							},
+						};
 					}
 				}
 				let runResult: Awaited<ReturnType<typeof runInSession>>;

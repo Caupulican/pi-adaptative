@@ -245,7 +245,7 @@ export class HarnessTrace {
 }
 
 /** Bounded wait for a completion the scenario expects. A stall names the trace position, not a sleep. */
-export async function withDeadline<T>(trace: HarnessTrace, label: string, work: Promise<T>, ms = 15_000): Promise<T> {
+export async function withDeadline<T>(trace: HarnessTrace, label: string, work: Promise<T>, ms = 12_000): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const deadline = new Promise<never>((_resolve, reject) => {
 		timer = setTimeout(

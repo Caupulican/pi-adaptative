@@ -41,6 +41,7 @@ export async function runWindowsPrewarmShutdownJourney(world: HarnessWorld): Pro
 		expect(await world.disposeSessionInBody(root.session)).toBeUndefined();
 		release.release();
 		await withDeadline(world.trace, "H29 prewarm joins after shutdown", prewarm);
+		await withDeadline(world.trace, "H29 disposed session ignores warm-up", root.session.prewarmShell());
 		expect(world.windowsShell.spawns.slice(before).filter((spawn) => spawn.kind === "engine-daemon")).toEqual([]);
 		for (const spawn of world.windowsShell.spawns.slice(before))
 			expect(world.processTable.isAlive(spawn.pid)).toBe(false);
@@ -65,6 +66,10 @@ export async function runWindowsPrewarmShutdownJourney(world: HarnessWorld): Pro
 	});
 	const healthyBefore = world.windowsShell.spawns.length;
 	try {
+		await withDeadline(world.trace, "H29 warm the root engine", healthy.session.prewarmShell());
+		expect(
+			world.windowsShell.spawns.slice(healthyBefore).filter((spawn) => spawn.kind === "engine-daemon"),
+		).toHaveLength(1);
 		world.shell.enqueue({
 			name: "h29-healthy-command",
 			command: "echo h29-healthy",
@@ -88,7 +93,7 @@ export async function runWindowsPrewarmShutdownJourney(world: HarnessWorld): Pro
 		expect(await world.disposeSessionInBody(healthy.session)).toBeUndefined();
 	}
 	const children = world.windowsShell.spawns.slice(healthyBefore);
-	expect(children.some((spawn) => spawn.kind === "engine-daemon")).toBe(true);
+	expect(children.filter((spawn) => spawn.kind === "engine-daemon")).toHaveLength(1);
 	for (const spawn of children) expect(world.processTable.isAlive(spawn.pid)).toBe(false);
 }
 
@@ -104,6 +109,9 @@ async function verifyHealthyFloor(world: HarnessWorld): Promise<void> {
 	const before = world.windowsShell.spawns.length;
 	const requests = world.windowsShell.floorRequests.length;
 	try {
+		await withDeadline(world.trace, "H29 warm the root floor", root.session.prewarmShell());
+		const warmed = world.windowsShell.spawns.slice(before);
+		expect(warmed).toMatchObject([{ kind: "powershell-floor", cwd: HARNESS_PROJECT_CWD }]);
 		world.shell.enqueue({
 			name: "h29-floor-healthy",
 			command: route.command,
@@ -119,13 +127,15 @@ async function verifyHealthyFloor(world: HarnessWorld): Promise<void> {
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toContain("h29-floor-healthy");
 		expect(world.windowsShell.floorRequests.slice(requests)).toMatchObject([
-			{ command: route.command, outcome: "completed" },
+			{ pid: warmed[0]!.pid, command: route.command, outcome: "completed" },
 		]);
 	} finally {
 		expect(await world.disposeSessionInBody(root.session)).toBeUndefined();
 	}
+	await withDeadline(world.trace, "H29 closed floor stays closed", root.session.prewarmShell());
 	const children = world.windowsShell.spawns.slice(before);
-	expect(children.some((spawn) => spawn.kind === "powershell-floor")).toBe(true);
+	expect(children).toHaveLength(1);
+	expect(children[0]?.kind).toBe("powershell-floor");
 	for (const child of children) expect(world.processTable.isAlive(child.pid)).toBe(false);
 }
 

@@ -448,22 +448,19 @@ its whole life, every sibling bash/python parked behind it, the turn hung 30 min
 nothing; the shell half was only found by a live run after the barrier half was fixed.
 Enforced by: prose only
 
-**Commands emitted together run together.** Foreground bash calls take lanes from an elastic pool
-of reusable persistent shells (three kept warm per session, more created on demand up to eight,
-idle extras retired after a minute; the pool owns the working directory so a `cd` on any lane
-moves the next command wherever it runs, exported variables reach every lane through the export ledger), and the
-mutation barrier is a group lock: announced command runs hold it together, file mutations hold it
-together, the two groups never overlap, admission is in emission order, and an unannounced run stays
-exclusive. Orderly shutdown starts independent resource closes together and aggregates failures. A late
-producer retains custody of its bundle and the dependencies it still owns. Independent shutdown
-can finish once that work has an explicit late-settlement owner. Repeated terminal hangups join
-that same cleanup.
-Explicit force signals and the total process-cleanup deadline may end the process with work pending,
-but retain a forced or failed outcome and never claim completed cleanup. Why: one persistent shell
-plus a FIFO writer lock turned
-three commands emitted in one message into three sequential waits, and fail-fast cleanup later let a
-session terminal race a sibling shell close.
-Enforced by: prose only
+**Commands emitted together run together.** A session owns its shell pool, current directory and
+export history. Windows starts only the selected backend. Startup joins the first lane, so a
+command can reuse it and shutdown can close it. A closed session cannot start another process.
+Warm-up applies the session's restrictions without loading project credentials. Direct and model
+commands use the same shell policy. A filtered Git command inherits the live directory and resolves
+eligibility before executing any directory change.
+
+Foreground commands share the pool's three initial lanes. It grows to eight lanes and retires
+idle extras after a minute. Commands and file mutations each run in groups. The groups never overlap,
+admission follows emission order and unannounced work stays exclusive. Shutdown begins independent
+closes together, reports every failure and keeps late producers with their dependencies until
+settlement. Repeated hangups join that cleanup. A forced or timed-out exit cannot certify cleanup.
+Enforced by: packages/coding-agent/test/fixtures/harness/journeys/journey-1-windows-prewarm-shutdown.ts (warm-up, reuse and shutdown), packages/coding-agent/test/git-filter-display.test.ts (shell directory), packages/coding-agent/test/agent-session-runtime.test.ts (environment)
 
 **A maintenance terminal covers every durable mutation it admitted.** Independent reconciliation
 mutations all start, all settle, and only then report one failure or their aggregate; `waitForIdle`
@@ -645,7 +642,9 @@ results; their quotient is never a failure rate. Bounded retention discloses sat
 and missing or conflicting evidence never certifies success.
 Enforced by: prose only
 
-**Verification is a typed host receipt, not a claim in prose.** Goal test evidence must resolve
+**The host verifies evidence.** A legacy SDK report records an observation and returns its actual ID.
+Satisfaction proposals need independent host proof. Goal migration preserves the current evidence
+rules, including worker admission and check freshness. Goal test evidence must resolve
 to a passing receipt on the active branch; complete user quotations resolve only to user-role
 records. An unrelated successful command never clears a failed test. Literal argv and actual
 execution directory identify a check; opaque shell expressions retain their exact source.
@@ -661,7 +660,7 @@ relationships. Historical receipts without that proof remain unresolved.
 The executor's receipt is captured before hooks and survives hook mutation, replacement, failure,
 and background handoff. A hook cannot turn an executed failure into a passing witness or invent
 a witness for an opaque result; ordinary content and policy overrides remain available.
-Enforced by: .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-2-orchestration.ts (asserts only that an older or other-directory pass does not clear a newer failure)
+Enforced by: .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-2-orchestration.ts (receipt order and scope), packages/coding-agent/test/orchestration-composition.test.ts (legacy reports), packages/coding-agent/test/goal-state-migration.test.ts (imported evidence)
 
 **Completion includes receipts in transit.** A failed background check owned or cited by the
 goal can hold completion before the conversation receives it. Replay orders checks by known start,

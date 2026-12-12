@@ -34,6 +34,8 @@ export interface SessionCommandEnvironment {
 	 * the session gets.
 	 */
 	spawnEnvironment(cwd: string): NodeJS.ProcessEnv;
+	/** Apply session policy to a backend's own base. Warm-up has no command directory or project credentials. */
+	shellEnvironment(base: NodeJS.ProcessEnv, cwd?: string): NodeJS.ProcessEnv;
 	readonly spawnHook: BashSpawnHook;
 	readonly python: {
 		readonly environment: (cwd: string) => NodeJS.ProcessEnv;
@@ -86,8 +88,8 @@ export function createSessionCommandEnvironment(
 				)
 			: undefined;
 	const added = (cwd: string): NodeJS.ProcessEnv => (denied ? {} : (credentialEnvironment(cwd) ?? {}));
-	const shellEnvironment = (base: NodeJS.ProcessEnv, cwd: string): NodeJS.ProcessEnv => {
-		const env = { ...(run ? run.commandEnvironment(base) : base), ...added(cwd) };
+	const shellEnvironment = (base: NodeJS.ProcessEnv, cwd?: string): NodeJS.ProcessEnv => {
+		const env = { ...(run ? run.commandEnvironment(base) : base), ...(cwd === undefined ? {} : added(cwd)) };
 		delete env[VAULT_SESSION_VARIABLE];
 		return env;
 	};
@@ -95,6 +97,7 @@ export function createSessionCommandEnvironment(
 	return {
 		credentialExposure,
 		sessionContext,
+		shellEnvironment,
 		spawnEnvironment: (cwd) => resolveSpawnContext("", cwd, spawnHook, sessionContext).env,
 		spawnHook,
 		python: {

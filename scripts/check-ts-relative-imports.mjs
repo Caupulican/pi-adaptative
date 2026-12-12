@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
 	isCallExpression,
@@ -29,12 +30,14 @@ try {
 	const project = snapshot.getProject(configPath);
 	if (!project) throw new Error(`TypeScript project was not loaded from ${configPath}`);
 
+	const loaded = new Set(project.program.getSourceFileNames());
 	for (const file of [...project.rootFiles].sort()) {
 		if (file.endsWith(".d.ts")) continue;
+		// Avoid transferring a whole syntax tree when the source cannot spell a .js suffix.
+		// Keep escaped characters, line continuations and non-UTF-8 input for TypeScript to decode.
+		if (loaded.has(file) && !/\.js\b|\\[.jsxu0-7\r\n\u2028\u2029]|[\0\ufffd]/u.test(readFileSync(file, "utf8"))) continue;
 		const sourceFile = project.program.getSourceFile(file);
 		if (!sourceFile) throw new Error(`TypeScript project did not return its root file ${file}`);
-		// An escaped specifier can spell .js without any literal suffix in the source.
-		if (!/\.js|\\/.test(sourceFile.text)) continue;
 
 		function checkSpecifier(node) {
 			if (!isRelativeJavaScriptSpecifier(node.text)) return;

@@ -28,7 +28,7 @@ import { runJourney1WorkerToolStreamsPhase } from "./journey-1-worker-tool-strea
 import { runJourney1WriteReservationsPhase } from "./journey-1-write-reservations.ts";
 import { JOURNEY_CLEANUP_MS, journeyBudget, LIMITS_PATH, runJourney } from "./shared.ts";
 
-const MODE_BUDGET_MS = 240_000;
+const MODE_BUDGET_MS = 210_000;
 export const STANDALONE_TIMEOUT_MS = MODE_BUDGET_MS + JOURNEY_CLEANUP_MS;
 
 export async function runJourney1(modes: readonly boolean[] = [true, false]): Promise<void> {

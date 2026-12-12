@@ -85,7 +85,6 @@ import { hostedSessionRefusal, hostedSessionRefusalOf } from "./core/session-swi
 import { SettingsManager } from "./core/settings-manager.ts";
 import { describeCause, neutralizeControls, TerminalWarnings } from "./core/terminal-warnings.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
-import { startCliPowerShellWarmStart } from "./core/tools/early-powershell-session.ts";
 import { ProjectTrustStore, resolveProjectTrust } from "./core/trust-manager.ts";
 import { getBoundWorktreeLaneKey } from "./core/worktree-sync/lane-binding.ts";
 import { CiSessionResource } from "./host/ci/ci-session-resource.ts";
@@ -230,8 +229,6 @@ async function createSessionManager(
 	settingsManager: SettingsManager,
 	hasHumanUI: boolean,
 ): Promise<SessionManager> {
-	if (parsed.noSession || parsed.help || parsed.listModels !== undefined) return inMemorySession(cwd);
-
 	const localSessions = parsed.sessionId ? await listSessions(cwd, sessionDir) : undefined;
 	const target = localSessions?.find((session) => session.id === parsed.sessionId);
 	if (target) {
@@ -498,9 +495,6 @@ export async function main(args: string[], options?: MainOptions) {
 		if (await superviseInteractiveRuntime(args)) return;
 	}
 	const shouldTakeOverStdout = appMode !== "interactive";
-	if (!parsed.help && parsed.listModels === undefined && !parsed.export && !parsed.version) {
-		startCliPowerShellWarmStart({ cwd: process.cwd(), env: process.env });
-	}
 	if (shouldTakeOverStdout) {
 		takeOverStdout();
 	}
@@ -529,6 +523,7 @@ export async function main(args: string[], options?: MainOptions) {
 	}
 
 	validateSessionFlags(parsed);
+	const runsSession = !parsed.help && parsed.listModels === undefined;
 
 	// Run migrations (pass cwd for project-local migrations)
 	const { migratedAuthProviders: migratedProviders, deprecationWarnings } = runMigrations(process.cwd());
@@ -552,7 +547,10 @@ export async function main(args: string[], options?: MainOptions) {
 		(parsed.sessionDir ? normalizePath(parsed.sessionDir) : undefined) ??
 		(envSessionDir ? expandTildePath(envSessionDir) : undefined) ??
 		startupSettingsManager.getSessionDir();
-	let sessionManager = await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager, hasHumanUI);
+	let sessionManager =
+		parsed.noSession || !runsSession
+			? inMemorySession(cwd)
+			: await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager, hasHumanUI);
 	const missingSessionCwdIssue = getMissingSessionCwdIssue(sessionManager, cwd);
 	if (missingSessionCwdIssue) {
 		if (hasHumanUI) {
@@ -575,14 +573,14 @@ export async function main(args: string[], options?: MainOptions) {
 	}
 	time("createSessionManager");
 
-	const trustPromptMode: AppMode = parsed.help || parsed.listModels !== undefined || !hasHumanUI ? "print" : appMode;
+	const trustPromptMode: AppMode = runsSession && hasHumanUI ? appMode : "print";
 	const projectTrustedForSession = resolveProjectTrusted({
 		cwd: sessionManager.getCwd(),
 		trustStore,
 		trustDefault,
 		trustOverride: parsed.projectTrustOverride,
 		appMode: trustPromptMode,
-		runsSession: !parsed.help && parsed.listModels === undefined,
+		runsSession,
 	});
 
 	const resolvedExtensionPaths = resolveCliPaths(cwd, parsed.extensions);
@@ -841,9 +839,6 @@ export async function main(args: string[], options?: MainOptions) {
 		await runtime.dispose();
 		throw new Error("Core restart resolved a different session; automatic continuation refused.");
 	}
-	// This session will run commands: warm its shell alongside the rest of startup so the first one
-	// does not pay the Windows engine's coordinator start (every Windows bash call runs on it).
-	void session.prewarmShell();
 	const { settingsManager, modelRegistry, resourceLoader } = services;
 	configureHttpDispatcher(settingsManager.getHttpIdleTimeoutMs());
 	if (parsed.resume || parsed.continue || parsed.session !== undefined) {
@@ -912,16 +907,12 @@ export async function main(args: string[], options?: MainOptions) {
 		}
 	}
 
-	// A read-only command (--help, --list-models) uses an in-memory session and has nothing to
-	// supervise. Do not start either runtime: even an awaited startup would create needless state
-	// and violate the read-only zero-write contract.
-	const isReadOnlyCommand = parsed.help || parsed.listModels !== undefined;
-
 	// Session-owned supervision is replaced with /new, /resume, and /fork. This keeps notices,
 	// process identity, orphan recovery, and worktree watchers bound to the active session instead
 	// of retaining the initial session after it has been disposed.
 	let retentionSweep: Promise<void> | undefined;
-	if (!isReadOnlyCommand) {
+	if (runsSession) {
+		void session.prewarmShell();
 		const supervision = new SessionSupervisionRuntime({
 			agentDir,
 			orchestrationProfileId: parsed.orchestrationProfile?.trim() || undefined,

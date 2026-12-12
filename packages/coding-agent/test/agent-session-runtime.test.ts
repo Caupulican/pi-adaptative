@@ -8,6 +8,7 @@ import {
 	createAgentSessionServices,
 } from "../src/core/agent-session-services.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import { createSessionCommandEnvironment } from "../src/core/autonomy/session-command-environment.ts";
 import { applyResourceProfileOptions } from "../src/core/resource-profile-blocks.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
@@ -141,3 +142,18 @@ it.each(["cli", "sdk"] as const)(
 		expect(disposed).toHaveBeenCalledTimes(factory.mock.calls.length);
 	},
 );
+
+it("warms a shell without requesting project credentials and applies session policy to a custom backend", () => {
+	const lookup = vi.fn((cwd: string) => ({ PROJECT: cwd }));
+	const commands = createSessionCommandEnvironment(undefined, "warm", lookup, () => ({}));
+	const base = { PATH: "provided", BW_SESSION: "fixture" };
+	try {
+		expect(commands.shellEnvironment(base)).toEqual({ PATH: "provided" });
+		expect(lookup).not.toHaveBeenCalled();
+		expect(commands.shellEnvironment(base, "chosen")).toEqual({ PATH: "provided", PROJECT: "chosen" });
+		expect(lookup).toHaveBeenCalledOnce();
+		expect(base.BW_SESSION).toBe("fixture");
+	} finally {
+		commands.dispose();
+	}
+});

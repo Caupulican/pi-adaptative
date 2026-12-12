@@ -73,7 +73,7 @@ for (const name of ["lock", "lockSync", "unlock", "unlockSync", "check", "checkS
 }
 
 // Let the journey report its last trace step before Vitest stops the file.
-const JOURNEY_BUDGET_MS = 150_000;
+const JOURNEY_BUDGET_MS = 120_000;
 export const JOURNEY_CLEANUP_MS = 10_000;
 export const JOURNEY_TIMEOUT_MS = JOURNEY_BUDGET_MS + JOURNEY_CLEANUP_MS;
 

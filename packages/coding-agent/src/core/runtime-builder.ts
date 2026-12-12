@@ -660,7 +660,7 @@ export class RuntimeBuilder {
 	private _mutationAdmissionClosed = false;
 	private _activeMutation: { writer: RuntimeMutationLease; completion: Promise<void> } | undefined;
 	private readonly _credentialManager: CredentialManager;
-	private readonly _commandEnvironment: SessionCommandEnvironment;
+	readonly commandEnvironment: SessionCommandEnvironment;
 	private readonly _credentialExposureBoundary: CredentialExposureBoundary;
 	private readonly _credentialBootstrapFiles: readonly string[];
 	private readonly _credentialDiscoveryRoots: readonly string[];
@@ -740,7 +740,7 @@ export class RuntimeBuilder {
 				disposeShellExecutionSession(deps.mutationIdentity.mutationAnnouncer);
 			},
 		});
-		this._commandEnvironment = createSessionCommandEnvironment(
+		this.commandEnvironment = createSessionCommandEnvironment(
 			privatePathScope,
 			deps.mutationIdentity.mutationAnnouncer,
 			(cwd) => this._credentialManager.getEnvironmentForCwd(cwd),
@@ -767,7 +767,7 @@ export class RuntimeBuilder {
 			// The harness's own memory, skills and sessions are searchable without a file glob.
 			agentDir: deps.getAgentDir(),
 		};
-		const held = { boundary: this._credentialExposureBoundary, commands: this._commandEnvironment };
+		const held = { boundary: this._credentialExposureBoundary, commands: this.commandEnvironment };
 		this.sessionConfinement = buildSessionConfinement(deps.getCwd(), privatePathScope, this._pathEnvelopes, held);
 		this._fileMutationIntents = new FileMutationIntentController(deps.mutationIdentity);
 		this._taskAutomationAdapter = new TaskAutomationRuntimeAdapter({
@@ -907,7 +907,7 @@ export class RuntimeBuilder {
 				this.deps.getSettingsManager().getEdgeSettings().mode === "yolo"
 					? undefined
 					: deriveCompositeChildEnvelope("context_scout", ["read", "grep", "find"], envelope);
-			const exposureMode = this._commandEnvironment.credentialExposure;
+			const exposureMode = this.commandEnvironment.credentialExposure;
 			const controller = new ScoutController({
 				resolveScoutModel: async () =>
 					resolveScoutModel(
@@ -1028,7 +1028,7 @@ export class RuntimeBuilder {
 				() => this._fileMutationIntents.dispose(),
 				() => this._taskDirectories.dispose(),
 				() => removeWorkRun(this._toolStreamsWorkRun),
-				() => this._commandEnvironment.dispose(holdWarning),
+				() => this.commandEnvironment.dispose(holdWarning),
 			],
 			"Runtime resource disposal failed",
 		);
@@ -1207,7 +1207,7 @@ export class RuntimeBuilder {
 				bound,
 				this.deps.getCwd(),
 				this._credentialExposureBoundary,
-				this._commandEnvironment.credentialExposure,
+				this.commandEnvironment.credentialExposure,
 				harnessTools.has(tool),
 			);
 			let scoped = guarded;
@@ -1475,10 +1475,10 @@ export class RuntimeBuilder {
 				...bash,
 				sessionKey: this.deps.mutationIdentity.mutationAnnouncer,
 				...this.deps.mutationIdentity,
-				getShellSessionContext: this._commandEnvironment.sessionContext,
-				spawnHook: this._commandEnvironment.spawnHook,
+				getShellSessionContext: this.commandEnvironment.sessionContext,
+				spawnHook: this.commandEnvironment.spawnHook,
 			},
-			python: { outputReduction, ...this._commandEnvironment.python, ...this.deps.mutationIdentity },
+			python: { outputReduction, ...this.commandEnvironment.python, ...this.deps.mutationIdentity },
 			write: { intentController: this._fileMutationIntents },
 			edit: { intentController: this._fileMutationIntents, fileEncodings },
 			grep: { artifactStore: toolArtifactStore },
@@ -1719,7 +1719,7 @@ export class RuntimeBuilder {
 							createRunProcessToolDefinition(cwd, {
 								policy,
 								maxWallClockMs: orchestrationProfile.budget.maxWallClockMs ?? 0,
-								...this._commandEnvironment.runProcess,
+								...this.commandEnvironment.runProcess,
 							}),
 						),
 					);

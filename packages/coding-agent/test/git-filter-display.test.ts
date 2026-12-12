@@ -5,9 +5,17 @@ import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { executeBashWithOperations } from "../src/core/bash-executor.ts";
 import { createBashTool } from "../src/core/tools/bash.ts";
-import { executeFilteredGit } from "../src/core/tools/git-filter.ts";
+import { classifyGitCommand, executeFilteredGit } from "../src/core/tools/git-filter.ts";
 import { prepareFilteredGitDisplay } from "../src/core/tools/git-filter-display.ts";
 import { OutputAccumulator } from "../src/core/tools/output-accumulator.ts";
+import type { BashOperations } from "../src/core/tools/schemas/bash.ts";
+import { disposeShellExecutionSessionAndWait } from "../src/core/tools/shell-execution-session.ts";
+import { acquireShellSessionLanes } from "../src/core/tools/shell-lane-pool.ts";
+import {
+	applyEngineFrame,
+	getOrCreateWindowsShellState,
+	resolveEffectiveCwd,
+} from "../src/core/tools/windows-shell-state.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "../src/kernel/utils/truncate.ts";
 
 describe("filtered Git output for Bash and recorded commands", () => {
@@ -20,6 +28,10 @@ describe("filtered Git output for Bash and recorded commands", () => {
 	});
 
 	it("gates interactive commits and keeps failed Git output out of success summaries", async () => {
+		expect(classifyGitCommand("cd sub && git commit").eligible).toBe(false);
+		expect(classifyGitCommand("cd sub && git commit -- -m").eligible).toBe(false);
+		expect(classifyGitCommand("cd sub && git commit -m message").eligible).toBe(true);
+		expect(classifyGitCommand("yadm status").eligible).toBe(false);
 		expect((await executeFilteredGit(directory, "commit", [], [])).exitCode).toBe(-100);
 		execFileSync("git", ["init", "--quiet"], { cwd: directory });
 		const list = await executeFilteredGit(directory, "worktree", [], []);
@@ -29,6 +41,59 @@ describe("filtered Git output for Bash and recorded commands", () => {
 		expect(failed.exitCode).toBeGreaterThan(0);
 		expect(failed.output).toBe(failed.rawOut);
 		expect(failed.rawOut.trim()).not.toBe("");
+	});
+
+	it("uses the same live directory for recorded and model Git and leaves unsupported commands intact", async () => {
+		const repo = join(directory, "actual");
+		execFileSync("git", ["init", "--quiet", repo], { cwd: directory });
+		await writeFile(join(repo, "live-file"), "here");
+		execFileSync("git", ["add", "--force", "live-file"], { cwd: repo });
+		for (const platform of ["linux", "win32"] as const) {
+			const sessionKey = `${directory}-${platform}`;
+			const exec = vi.fn<BashOperations["exec"]>(async (command, cwd, { onData }) => {
+				if (command === "cd missing") {
+					onData(Buffer.from("missing directory"));
+					return { exitCode: 1 };
+				}
+				if (command === "cd alias") {
+					onData(Buffer.from("cd diagnostic"));
+					if (platform === "win32") {
+						const state = getOrCreateWindowsShellState(sessionKey);
+						resolveEffectiveCwd(state, cwd);
+						applyEngineFrame(state, { cwd: repo, envDelta: {} });
+					} else acquireShellSessionLanes(sessionKey).currentCwd = repo;
+				}
+				return { exitCode: 0, cwd: repo };
+			});
+			const onChunk = vi.fn();
+			const run = (command: string) =>
+				executeBashWithOperations(
+					command,
+					directory,
+					{ exec },
+					{ enableGitFilter: true, sessionKey, platform, onChunk },
+				);
+			try {
+				const moved = await run("cd alias && git status");
+				expect(moved.output).toContain("live-file");
+				expect(onChunk.mock.calls).toEqual([[moved.output]]);
+				expect((await run("git status")).output).toContain("live-file");
+				expect(await run("cd missing && git status")).toMatchObject({ exitCode: 1, output: "missing directory" });
+				const tool = createBashTool(directory, { sessionKey, platform, outputDirectory: directory });
+				const status = await tool.execute("live-git", { command: "git status" });
+				expect(status.content).toEqual([expect.objectContaining({ text: expect.stringContaining("live-file") })]);
+				await run("yadm status");
+				await run("cd sub && git commit");
+				expect(exec.mock.calls.map(([command]) => command)).toEqual([
+					"cd alias",
+					"cd missing",
+					"yadm status",
+					"cd sub && git commit",
+				]);
+			} finally {
+				await disposeShellExecutionSessionAndWait(sessionKey);
+			}
+		}
 	});
 
 	it("bounds filtered output at both model entry points and reports Git failures", async () => {

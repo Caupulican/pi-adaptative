@@ -121,6 +121,23 @@ export class ShellLanePool {
 		return this.waitForLane(signal);
 	}
 
+	/** Register warm-up on the lane's serialized queue. A command can then join it instead of starting a second shell. */
+	async prewarm(start: (lane: string, sessionKey: string) => Promise<void>): Promise<void> {
+		try {
+			const lane = await this.acquire();
+			let ready: Promise<void>;
+			try {
+				this.assertLeased(lane);
+				ready = start(lane, this.sessionKey);
+			} finally {
+				this.release(lane);
+			}
+			await ready;
+		} catch {
+			// Owner disposal can cancel warm-up. A real command retries and reports startup failures.
+		}
+	}
+
 	/**
 	 * Give a lane back. The oldest waiter takes it over directly; otherwise the lane goes idle and,
 	 * when it is one of the on-demand lanes, arms its retirement.

@@ -5,7 +5,11 @@ import { join, resolve } from "node:path";
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
-import { resolveCodeModeToolByName, searchCodeModeCatalog } from "../src/core/codemode/catalog.ts";
+import {
+	buildCodeModePromptIndex,
+	resolveCodeModeToolByName,
+	searchCodeModeCatalog,
+} from "../src/core/codemode/catalog.ts";
 import { runConfinedScript } from "../src/core/codemode/evaluator.ts";
 import { CodeModeLedger } from "../src/core/codemode/ledger.ts";
 import {
@@ -206,6 +210,16 @@ it("admits native execute recovery through leaf tools and keeps independent leaf
 		correction: expect.stringContaining("Inspect the referenced command, script, worker scope or destination"),
 	});
 	expect(observe).toHaveBeenCalledTimes(1);
+});
+
+it("groups prompt names by category and namespace without reading tool schemas", () => {
+	const names = ["read", "edit", "read", "notes.set", "notes/set", "notes:get", "mcp_git__issue", "search", "execute"];
+	const tools = names.map((name) => fixtureTool(name, (path) => path));
+	const readSchema = vi.fn(() => argumentsSchema);
+	Object.defineProperty(tools[0]!, "parameters", { get: readSchema });
+
+	expect(buildCodeModePromptIndex(tools)).toBe("files: edit, read\nmcp_git: issue\nnotes: get, set");
+	expect(readSchema).not.toHaveBeenCalled();
 });
 
 it("discovers exact TS signatures and detached full schemas by query, category and namespace", async () => {

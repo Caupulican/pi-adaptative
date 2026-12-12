@@ -6,7 +6,9 @@
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
+import { projectCanonicalTruth } from "../system-one/canonical-truth.ts";
 import type { SystemOneController } from "../system-one/controller.ts";
+import { ensureLegacyGoalObjective, legacyGoalTask } from "./goal-compatibility-adapter.ts";
 
 export const GOAL_MIGRATION_SCHEMA_VERSION = "1.0" as const;
 export const CURRENT_GOAL_MIGRATION_VERSION = "1.0.0" as const;
@@ -87,48 +89,21 @@ export async function migrateGoalState(
 	try {
 		if (deps.runtime) {
 			const projection = deps.runtime.getSnapshot();
-			const existingObjective = projection.objectives[objectiveId];
-
-			if (!existingObjective) {
-				await deps.runtime.createObjective({
-					objectiveId,
-					title: legacyState.userGoal,
-					description: legacyState.userGoal,
-					riskBudget: {
-						maxCostUsd: 10.0,
-					},
-				});
-			}
-
-			// Map requirements to tasks
-			if (legacyState.requirements) {
-				for (const req of legacyState.requirements) {
-					const taskId = req.id.startsWith("task_") ? req.id : `task_${req.id}`;
-					if (!projection.tasks[taskId]) {
-						await deps.runtime.createTask({
-							taskId,
-							objectiveId,
-							title: req.text,
-							description: req.text,
-							role: "implementer",
-						});
-					}
-				}
+			await ensureLegacyGoalObjective(deps.runtime, legacyState, projection);
+			for (const req of legacyState.requirements ?? []) {
+				const task = legacyGoalTask(objectiveId, req.id, req.text);
+				if (!projection.tasks[task.taskId]) await deps.runtime.createTask(task);
 			}
 		}
 
-		// Map evidence to SystemOne observations
-		if (deps.systemOne?.store && legacyState.evidence) {
-			for (const ev of legacyState.evidence) {
-				deps.systemOne.store.recordObservation({
-					text: `[${ev.kind}] ${ev.summary}${ev.uri ? ` (${ev.uri})` : ""}`,
-					source: {
-						kind: ev.kind === "test" ? "test" : "tool_output",
-						locator: ev.uri ?? `evidence://${ev.id}`,
-						trust: ev.outcome === "succeeded" ? "authoritative" : "repository_untrusted_text",
-					},
-				});
-			}
+		if (deps.systemOne && legacyState.evidence?.length) {
+			const { store } = deps.systemOne;
+			// Migration has no live tool reader. Preserve those reports without certifying the saved summary.
+			const { observations } = projectCanonicalTruth({
+				goal: legacyState,
+				currentRevision: store.getRepo().current_revision,
+			});
+			store.importObservations(observations);
 		}
 
 		return { ...identity, status: "migrated", ...mapped };

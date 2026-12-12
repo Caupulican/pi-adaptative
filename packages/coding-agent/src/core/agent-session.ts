@@ -2343,7 +2343,7 @@ export class AgentSession {
 			...sessionManagers,
 			isStreaming,
 			getShellSessionKey: () => this._shellSessionKey,
-			getEnvironment: (cwd) => this._runtimeBuilder.credentialManager.getEnvironmentForCwd(cwd) ?? {},
+			shellEnvironment: this._runtimeBuilder.commandEnvironment.shellEnvironment,
 			redactSensitiveText: (text) => this._runtimeBuilder.credentialManager.redactSensitiveText(text),
 			getShellOperations: () => this._shellOperations,
 		});
@@ -4446,7 +4446,7 @@ export class AgentSession {
 
 	/** Warm this session's shell so the first command does not pay startup. */
 	prewarmShell(): Promise<void> {
-		return this._bash.prewarmShell();
+		return this._disposed ? Promise.resolve() : this._bash.prewarmShell();
 	}
 
 	async executeBash(

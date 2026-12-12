@@ -69,7 +69,6 @@ import {
 	type ShellExportLedger,
 } from "../../utils/shell.ts";
 import { parseShellSentinel, SENTINEL_BYTE } from "../../utils/shell-sentinel-parser.ts";
-import { claimCliPowerShellWarmStart } from "./early-powershell-session.ts";
 import { PersistentProcessCoordinator } from "./persistent-process-coordinator.ts";
 import { appendShellBytes, emitShellPrefix } from "./shell-output-decoder.ts";
 
@@ -646,18 +645,16 @@ export class PersistentShellSession {
 	}
 
 	private async spawnChild(cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
-		let spawnedCwd = cwd;
-		let spawnedEnv = env;
 		if (this.kind === "powershell") {
-			({ cwd: spawnedCwd, env: spawnedEnv } = await this.spawnPowerShellChild(cwd, env));
+			await this.spawnPowerShellChild(cwd, env);
 		} else {
 			const { shell } = getShellConfig(undefined, this.kind);
 			const args = basename(shell).toLowerCase().includes("bash") ? ["--noprofile", "--norc"] : [];
 			await this.spawnBashChild(shell, args, cwd, env);
 		}
-		this.childEnv = { ...spawnedEnv };
-		this.lastRequestedCwd = spawnedCwd;
-		this.lastReportedCwd = spawnedCwd;
+		this.childEnv = { ...env };
+		this.lastRequestedCwd = cwd;
+		this.lastReportedCwd = cwd;
 		// A fresh process holds the spawn environment: the ledger's baseline, nothing applied yet.
 		this.lastReportedExports = undefined;
 		this.appliedExportVersion = 0;
@@ -746,24 +743,13 @@ export class PersistentShellSession {
 		});
 	}
 
-	private async spawnPowerShellChild(
-		cwd: string,
-		env: NodeJS.ProcessEnv,
-	): Promise<{ cwd: string; env: NodeJS.ProcessEnv }> {
-		const warmStart = await claimCliPowerShellWarmStart();
-		if (warmStart) {
-			try {
-				this.attachReadyChild(warmStart.child);
-			} finally {
-				warmStart.releaseStartupListeners();
-			}
-			return { cwd: warmStart.cwd, env: warmStart.env };
-		}
+	private async spawnPowerShellChild(cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
 		const failures: string[] = [];
 		for (const candidate of this.resolvePowerShellCandidates()) {
+			if (this.disposed) throw new Error(`Shell session "${this.key}" is disposed`);
 			try {
 				await this.spawnPowerShellCandidate(candidate.shell, cwd, env);
-				return { cwd, env };
+				return;
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				failures.push(`${candidate.shell}: ${message}`);

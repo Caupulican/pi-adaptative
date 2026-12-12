@@ -102,11 +102,9 @@ import {
 	CONTINUOUS_CHAT_CAUSAL_VIEW_HIGH_BYTES,
 	CONTINUOUS_CHAT_CAUSAL_VIEW_LOW_BYTES,
 	CONTINUOUS_CHAT_RECENT_CUE_COUNT,
-	type ContinuousChatViewKind,
 	type ContinuousChatViewState,
 	continuousChatViewBytes,
 	createContinuousChatView,
-	refreshContinuousChatView,
 	refreshContinuousChatViewEntry,
 	renderContinuousChatView,
 } from "./continuous-chat-view.ts";
@@ -116,7 +114,6 @@ import {
 	persistView,
 	presentContinuousChatNodes,
 	proposeContinuousChatViewFit,
-	readViewFile,
 	settleContinuousChatViews,
 	type ViewPair,
 	viewFileName,
@@ -934,21 +931,6 @@ export class ContinuousChatStore {
 			continuousChatViewBytes(causal) > causal.highBytes,
 		);
 		return { ...renderContinuousChatView(causal, nodes, this.viewProjection()), viewedMessages: viewed };
-	}
-
-	async readView(kind: ContinuousChatViewKind): Promise<ContinuousChatViewState> {
-		if (this.lease) {
-			const current = (await this.readReconciledState()).views[kind === "turn" ? 0 : 1];
-			return { ...current, entries: [...current.entries] };
-		}
-		const meta = (await this.readProjection())?.meta();
-		if (meta && meta.revision !== meta.derivedRevision)
-			throw new Error("Continuous-chat projection views require writer reconciliation.");
-		const root = await loadRoot(this.rootFile);
-		const view = await readViewFile(this.rootDir, kind, root.nextId);
-		if (view === undefined) return createContinuousChatView(kind);
-		const nodes = await presentContinuousChatNodes(this.viewPort().readNode, view.entries, true);
-		return refreshContinuousChatView(view, nodes, "background");
 	}
 
 	async readMessageById(id: number, context?: MemoryReadContext): Promise<ContinuousChatRecord | undefined> {

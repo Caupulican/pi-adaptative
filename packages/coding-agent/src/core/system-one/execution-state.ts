@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { asRecord } from "@caupulican/pi-ai";
 import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { PolicyPackRef } from "../hooks/index.ts";
@@ -457,6 +458,32 @@ export class ExecutionStore {
 		this.state.updated_at = new Date().toISOString();
 	}
 
+	/** Import canonical IDs once. A contradictory replay must leave the entire batch unapplied. */
+	importObservations(rows: readonly Observation[]): void {
+		const byId = new Map(this.state.observations.map((row) => [row.id, row]));
+		const additions: Observation[] = [];
+		for (const row of rows) {
+			const prior = byId.get(row.id);
+			if (prior) {
+				// A retry cannot redate an observation or undo later invalidation or supersession.
+				const replay = {
+					...row,
+					source: { ...row.source, revision: prior.source.revision },
+					freshness: prior.freshness === "invalidated" ? prior.freshness : row.freshness,
+					status: prior.status === "superseded" ? prior.status : row.status,
+				};
+				if (!isDeepStrictEqual(prior, replay))
+					throw new Error(`Conflicting observation ${row.id} during migration`);
+				continue;
+			}
+			byId.set(row.id, row);
+			additions.push(row);
+		}
+		if (!additions.length) return;
+		this.state.observations = this.state.observations.concat(structuredClone(additions));
+		this.state.updated_at = new Date().toISOString();
+	}
+
 	/**
 	 * Record an observed fact with immutable locator and sha256 content hash.
 	 * R-009 / R-010: Evidence MUST include an immutable locator and content hash.
@@ -466,8 +493,11 @@ export class ExecutionStore {
 		source: Omit<SourceRef, "content_hash"> & { content_hash?: string; content?: string };
 		tags?: string[];
 	}): Observation {
-		this.observationCounter++;
-		const id = `OBS-${this.observationCounter}`;
+		let id: string;
+		do {
+			// Canonical imports reserve OBS-<evidence id>, including numeric evidence IDs.
+			id = `LIVE-OBS-${++this.observationCounter}`;
+		} while (this.state.observations.some((row) => row.id === id));
 		let contentHash = input.source.content_hash;
 		if (!contentHash && input.source.content !== undefined) {
 			contentHash = sha256Hex(input.source.content);

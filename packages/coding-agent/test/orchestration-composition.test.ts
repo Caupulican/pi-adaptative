@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempDisposableSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ import type { WorkerAdmission } from "../src/core/delegation/worker-fit-route.ts
 import { pendingVerifierSlots } from "../src/core/delegation/worker-fleet-limits.ts";
 import { projectWorkerLaneRecords } from "../src/core/delegation/worker-lane-projection.ts";
 import { WorkerLifecycle } from "../src/core/delegation/worker-lifecycle.ts";
+import { GoalCompatibilityAdapter } from "../src/core/objective-execution/goal-compatibility-adapter.ts";
 import { nativeAgentIdForAttempt, workerIdForAttempt } from "../src/core/orchestration/attempt-agent-identity.ts";
 import { EMPTY_ATTEMPT_USAGE } from "../src/core/orchestration/attempt-usage.ts";
 import { ATTEMPT_STATUSES, ORCHESTRATION_SCHEMA_VERSION } from "../src/core/orchestration/contracts.ts";
@@ -45,6 +46,8 @@ import {
 	terminalAttemptStatus,
 	terminalTaskStatus,
 } from "../src/core/orchestration/task-runtime-state.ts";
+import { SystemOneController } from "../src/core/system-one/controller.ts";
+import { ExecutionStore } from "../src/core/system-one/execution-state.ts";
 
 it("distinguishes missing and invalid durable values before decoding other fields", () => {
 	expect(() => evidenceFromPayload({ evidence: { kind: "" } })).toThrow("evidence.kind is required.");
@@ -94,6 +97,75 @@ it("keeps failed tasks terminal across replay and distinguishes blocked attempts
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("reports the durable goal on start and replay while leaving proof to the host", async () => {
+	using home = mkdtempDisposableSync(join(tmpdir(), "pi-legacy-goal-"));
+	const events = new OrchestrationEventStore({
+		orchestrationHome: ownerOrchestrationHome(home.path),
+		sessionId: "legacy",
+	});
+	const runtime = new DurableTaskRuntime({ store: events });
+	const goal = { goalId: "legacy", userGoal: "Verify delivery", tokenBudget: 1_200 };
+	const store = new ExecutionStore({
+		run_id: goal.goalId,
+		repo: { root: home.path, baseline_revision: "base" },
+		objective: {
+			request: goal.userGoal,
+			normalized_goal: goal.userGoal,
+			acceptance_criteria: [{ id: "r", text: "Delivery succeeded" }],
+		},
+	});
+	const systemOne = new SystemOneController({
+		store,
+		adapter: {
+			async evaluate() {
+				throw new Error("Legacy proposals cannot trigger evaluation");
+			},
+		},
+	});
+	const legacy = new GoalCompatibilityAdapter({ runtime, systemOne });
+	const started = await legacy.start(goal);
+	const { objectiveId, status, riskBudget } = runtime.getSnapshot().objectives[goal.goalId]!.objective;
+	expect(started).toEqual({ objectiveId, status });
+	expect(riskBudget).toEqual({ maxCostUsd: 10, maxTokens: goal.tokenBudget });
+	expect(await legacy.start(goal)).toEqual(started);
+	expect(await legacy.start({ ...goal, tokenBudget: 2_000 })).toEqual(started);
+	expect(runtime.getSnapshot().objectives[goal.goalId]!.objective.riskBudget).toEqual(riskBudget);
+	await expect(legacy.start({ ...goal, goalId: "invalid", tokenBudget: 0 })).rejects.toThrow(RangeError);
+	await legacy.addRequirement({ id: "r", description: "Delivery succeeded" });
+	const ordinal = events.lastCommittedOrdinal();
+	const ids: string[] = [];
+	for (const report of [
+		{ kind: "test" },
+		{ kind: "test", outcome: "failed" },
+		{ kind: "test", outcome: "canceled" },
+		{ kind: "test", outcome: "succeeded" },
+		{ kind: "tool", outcome: "succeeded" },
+	] as const) {
+		const receipt = await legacy.addEvidence({ ...report, id: "report", summary: "Claimed success" });
+		expect(receipt.verified).toBe(false);
+		ids.push(receipt.observationId);
+	}
+	const { observations } = store.snapshot();
+	expect(observations.map((item) => item.id)).toEqual(ids);
+	expect(new Set(ids).size).toBe(ids.length);
+	expect(observations.every((item) => item.source.trust === "repository_untrusted_text")).toBe(true);
+
+	const proposal = { requirementId: "r", evidenceIds: ["report"] };
+	const pending = { accepted: true, authoritativeSatisfied: false };
+	expect(await legacy.satisfyRequirement(proposal)).toMatchObject(pending);
+	store.recordVerification({ kind: "unit_test", status: "unavailable", covers_acceptance_ids: ["r"] });
+	store.recordVerification({ kind: "unit_test", status: "passed", covers_acceptance_ids: ["other"] });
+	expect(await legacy.satisfyRequirement(proposal)).toMatchObject(pending);
+	expect(store.snapshot().objective.acceptance_criteria[0]?.status).toBe("unverified");
+	const proof = store.recordVerification({ kind: "unit_test", status: "passed", covers_acceptance_ids: ["r"] });
+	expect(await legacy.satisfyRequirement({ requirementId: "r", evidenceIds: ["missing"] })).toMatchObject(pending);
+	expect(store.snapshot().objective.acceptance_criteria[0]).toMatchObject({
+		status: "satisfied",
+		evidence_ids: [proof.id],
+	});
+	expect(events.lastCommittedOrdinal()).toBe(ordinal);
 });
 
 it("replays a verification with the written reason and recognizes the same historical verdict", () => {

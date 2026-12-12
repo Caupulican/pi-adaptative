@@ -588,16 +588,6 @@ function acquireWindowsShellEngineSession(
 	return session;
 }
 
-/** Materialize a lane resource only while the pool still owns its acquired lane. */
-function acquireLeasedWindowsShellEngineSession(
-	pool: ShellLanePool,
-	laneKey: string,
-	options: WindowsShellEngineOptions,
-): PersistentWindowsShellEngineSession {
-	pool.assertLeased(laneKey);
-	return acquireWindowsShellEngineSession(laneKey, options);
-}
-
 /**
  * Kill and forget a Python coordinator, together with the lane pool keyed to it. The next call for
  * this key starts clean processes.
@@ -657,7 +647,8 @@ async function execOnEngineLane(
 	const { pool, laneOptions } = acquireEngineLanes(sessionKey, options);
 	const laneKey = await pool.acquire(execOptions.signal);
 	try {
-		return await acquireLeasedWindowsShellEngineSession(pool, laneKey, laneOptions).exec(command, cwd, execOptions);
+		pool.assertLeased(laneKey);
+		return await acquireWindowsShellEngineSession(laneKey, laneOptions).exec(command, cwd, execOptions);
 	} finally {
 		pool.release(laneKey);
 	}
@@ -712,21 +703,9 @@ export function createWindowsShellEngineOperations(
 			execOptions.detached === true
 				? execOnDetachedEngineSession(sessionKey, options, command, cwd, execOptions)
 				: execOnEngineLane(sessionKey, options, command, cwd, execOptions),
-		// Warms the first lane, which is also the lane every sequential command lands on. Going
-		// through the pool is what registers that lane for disposal instead of leaving a coordinator
-		// nobody owns behind.
-		prewarm: async (env) => {
-			const { pool, laneOptions } = prewarmLanes;
-			let laneKey: string | undefined;
-			try {
-				laneKey = await pool.acquire();
-				await acquireLeasedWindowsShellEngineSession(pool, laneKey, laneOptions).prewarm(env);
-			} catch {
-				// Prewarming is silent by contract. In particular, disposal can reject a scheduled warm-up;
-				// the next real command resolves the current pool and surfaces its own actionable error.
-			} finally {
-				if (laneKey !== undefined) pool.release(laneKey);
-			}
-		},
+		prewarm: (env) =>
+			prewarmLanes.pool.prewarm((lane) =>
+				acquireWindowsShellEngineSession(lane, prewarmLanes.laneOptions).prewarm(env),
+			),
 	};
 }

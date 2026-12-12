@@ -25,6 +25,7 @@
 		"packages/coding-agent/test/extension-external-editor.test.ts",
 		"packages/coding-agent/test/file-range-digest.test.ts",
 		"packages/coding-agent/test/foreground-history-work.test.ts",
+		"packages/coding-agent/test/git-filter-display.test.ts",
 		"packages/coding-agent/test/goal-check-retention.test.ts",
 		"packages/coding-agent/test/goal-loop-controller.test.ts",
 		"packages/coding-agent/test/goal-state-migration.test.ts",

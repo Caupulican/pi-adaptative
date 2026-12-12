@@ -108,20 +108,49 @@ export function projectCanonicalTruth(input: CanonicalTruthInput): CanonicalHydr
 	const request = goal?.userGoal ?? runtimeObjective?.objective.title ?? "";
 	const normalized_goal = goal?.userGoal ?? runtimeObjective?.objective.description ?? "";
 
-	let acceptance_criteria: AcceptanceCriterion[];
+	const now = new Date().toISOString();
+	const verification: VerificationRun[] = (input.verificationObligations ?? []).map((obligation) => ({
+		id: `VR-${obligation.id}`,
+		kind: verificationKindForCommand(obligation.command),
+		status: "failed",
+		timestamp: now,
+		command: obligation.command ?? null,
+		artifact_ref: null,
+		covers_acceptance_ids: [],
+		observation_ids: [],
+	}));
+
+	const currentChecks = new Set<string>();
+	let acceptance_criteria: AcceptanceCriterion[] = [];
 	if (goal) {
-		acceptance_criteria = goal.requirements.map((requirement) => ({
-			id: requirement.id,
-			text: requirement.text,
-			required: true,
-			status: criterionStatus(
-				requirement.status === "satisfied" && getTrustedRequirementEvidence(goal, requirement).length === 0
-					? "open"
-					: requirement.status,
-			),
-			evidence_ids: getTrustedRequirementEvidence(goal, requirement).map((item) => item.id),
-			waiver_id: null,
-		}));
+		for (const requirement of goal.requirements) {
+			const evidence_ids = getTrustedRequirementEvidence(goal, requirement).map((item) => item.id);
+			acceptance_criteria.push({
+				id: requirement.id,
+				text: requirement.text,
+				required: true,
+				status: criterionStatus(
+					requirement.status === "satisfied" && !evidence_ids.length ? "open" : requirement.status,
+				),
+				evidence_ids,
+				waiver_id: null,
+			});
+			if (!requirement.check) continue;
+			// Measurements retain their outcome. Only accepted proof grants coverage.
+			const latest = currentRequirementCheckEvidence(goal, requirement);
+			const current = latest && hasCurrentWorkerGeneration(goal, latest) ? latest : undefined;
+			if (current) currentChecks.add(current.id);
+			verification.push({
+				id: `VR-check-${requirement.id}`,
+				kind: verificationKindForCommand(requirement.check.command),
+				status: current ? (current.outcome === "succeeded" ? "passed" : "failed") : "unavailable",
+				timestamp: current?.createdAt ?? now,
+				command: requirement.check.command,
+				artifact_ref: null,
+				covers_acceptance_ids: current && evidence_ids.includes(current.id) ? [requirement.id] : [],
+				observation_ids: current ? [`OBS-${current.id}`] : [],
+			});
+		}
 	} else {
 		acceptance_criteria = (runtimeObjective?.objective.acceptanceCriteria ?? []).map((criterion) => ({
 			id: criterion.id,
@@ -141,17 +170,9 @@ export function projectCanonicalTruth(input: CanonicalTruthInput): CanonicalHydr
 		verified: false,
 	}));
 
-	const now = new Date().toISOString();
 	const observations: Observation[] = [];
 	if (goal) {
-		const accepted = new Set(
-			goal.requirements.flatMap((requirement) =>
-				getTrustedRequirementEvidence(goal, requirement).map((item) => item.id),
-			),
-		);
-		const currentChecks = new Set(
-			goal.requirements.map((requirement) => currentRequirementCheckEvidence(goal, requirement)?.id),
-		);
+		const accepted = new Set(acceptance_criteria.flatMap(({ evidence_ids }) => evidence_ids));
 		for (const evidence of goal.evidence) {
 			let observed: string | undefined;
 			if (
@@ -200,36 +221,6 @@ export function projectCanonicalTruth(input: CanonicalTruthInput): CanonicalHydr
 			},
 			freshness: "fresh",
 			status: "observed",
-		});
-	}
-
-	const verification: VerificationRun[] = (input.verificationObligations ?? []).map((obligation) => ({
-		id: `VR-${obligation.id}`,
-		kind: verificationKindForCommand(obligation.command),
-		status: "failed",
-		timestamp: now,
-		command: obligation.command ?? null,
-		artifact_ref: null,
-		covers_acceptance_ids: [],
-		observation_ids: [],
-	}));
-	// Measurements retain their outcome. Acceptance coverage is projected only from the proof owner.
-	for (const requirement of goal?.requirements ?? []) {
-		if (!requirement.check) continue;
-		const latest = goal && currentRequirementCheckEvidence(goal, requirement);
-		const current = latest && hasCurrentWorkerGeneration(goal!, latest) ? latest : undefined;
-		verification.push({
-			id: `VR-check-${requirement.id}`,
-			kind: verificationKindForCommand(requirement.check.command),
-			status: current ? (current.outcome === "succeeded" ? "passed" : "failed") : "unavailable",
-			timestamp: current?.createdAt ?? now,
-			command: requirement.check.command,
-			artifact_ref: null,
-			covers_acceptance_ids:
-				goal && getTrustedRequirementEvidence(goal, requirement).some((item) => item.id === current?.id)
-					? [requirement.id]
-					: [],
-			observation_ids: current ? [`OBS-${current.id}`] : [],
 		});
 	}
 

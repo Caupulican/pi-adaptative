@@ -15,6 +15,7 @@ import { SessionAppendCommittedError } from "../kernel/session/session-append-re
 import { getShellEnv } from "../utils/shell.ts";
 import type { ManagedToolResolver } from "../utils/tools-manager.ts";
 import { classifyYoloBoundary } from "./autonomy/edge-policy.ts";
+import type { SessionCommandEnvironment } from "./autonomy/session-command-environment.ts";
 import { executeBashWithOperations } from "./bash-executor.ts";
 import { withoutHarnessLaunchEnv } from "./harness-environment.ts";
 import type { ResolvedEdgeSettings } from "./settings/settings-schema.ts";
@@ -26,6 +27,8 @@ import {
 } from "./tools/bash.ts";
 import { prepareManagedShellEnvironment } from "./tools/managed-shell-preparation.ts";
 import type { BashOperations, BashResult } from "./tools/schemas/bash.ts";
+import { acquireShellSessionLanes } from "./tools/shell-lane-pool.ts";
+import { prewarmPowerShell } from "./tools/shell-prewarm.ts";
 import { createWindowsShellEngineOperations } from "./tools/windows-shell-engine.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
@@ -42,8 +45,7 @@ export interface BashExecutionControllerDeps {
 	isStreaming(): boolean;
 	/** Per-agent persistent shell session key — user `!` commands share the agent's shell state. */
 	getShellSessionKey?(): string;
-	/** Owner-authorized credential environment resolved for the current project. */
-	getEnvironment?(cwd: string): NodeJS.ProcessEnv;
+	shellEnvironment: SessionCommandEnvironment["shellEnvironment"];
 	/** The host's configured shell backend, shared with model-facing tools and worker lanes. */
 	getShellOperations?(): BashOperations | undefined;
 	/** Exact-value redaction applied before owner shell results enter model/session history. */
@@ -75,22 +77,27 @@ export class BashExecutionController {
 		this.shellSessionKey = deps.getShellSessionKey?.() ?? `bash-controller:${randomUUID()}`;
 	}
 
-	/**
-	 * Start the session's Windows shell engine before anything asks it to run a command. Every
-	 * Windows bash call runs on the engine, so without this the first command of a session pays its
-	 * Python coordinator start. Silent and platform-gated: off Windows, with the engine disabled, or
-	 * before settings exist there is nothing to warm, and a real failure is raised by the first
-	 * command, which retries the whole resolution and reports the actionable runtime error.
-	 */
+	private localEnvironment(platform: NodeJS.Platform, cwd?: string): NodeJS.ProcessEnv {
+		return this.deps.shellEnvironment(getShellEnv(undefined, platform, buildShellSessionContext(this.deps)), cwd);
+	}
+
+	/** Warm only the backend that will run this session's commands. */
 	async prewarmShell(platform: NodeJS.Platform = process.platform): Promise<void> {
-		if (this.deps.getShellOperations?.()) return;
-		if (platform !== "win32") return;
+		if (platform !== "win32" || this.deps.getShellOperations?.()) return;
 		try {
-			const windowsShell = this.deps.getSettingsManager().getWindowsShellSettings();
-			if (!windowsShell.pythonEngine) return;
-			await createWindowsShellEngineOperations(this.shellSessionKey, {
-				gnuToolsDir: windowsShell.gnuToolsDir,
-			}).prewarm();
+			const { shellPath, windowsShellPythonEngine, windowsShellEngineOptions } = readShellSettings(
+				this.deps.getSettingsManager(),
+			);
+			if (windowsShellPythonEngine) {
+				await createWindowsShellEngineOperations(this.shellSessionKey, windowsShellEngineOptions).prewarm(
+					this.localEnvironment(platform),
+				);
+			} else if (!shellPath) {
+				await prewarmPowerShell(acquireShellSessionLanes(this.shellSessionKey).pool, () => ({
+					cwd: this.deps.getSessionManager().getCwd(),
+					env: this.localEnvironment(platform),
+				}));
+			}
 		} catch {
 			// The first command retries and surfaces the complete failure.
 		}
@@ -129,15 +136,9 @@ export class BashExecutionController {
 					);
 				}
 			}
-			const inheritedEnvironment: NodeJS.ProcessEnv = withoutHarnessLaunchEnv({
-				...process.env,
-				...this.deps.getEnvironment?.(cwd),
-			});
-			const environment: NodeJS.ProcessEnv =
-				shellOperations === undefined
-					? getShellEnv(inheritedEnvironment, platform, buildShellSessionContext(this.deps))
-					: inheritedEnvironment;
-			delete environment.BW_SESSION;
+			const environment = shellOperations
+				? this.deps.shellEnvironment(withoutHarnessLaunchEnv(process.env), cwd)
+				: this.localEnvironment(platform, cwd);
 			const operations = createLocalPlatformShellOperations(
 				{
 					shellPath,
@@ -160,7 +161,8 @@ export class BashExecutionController {
 				enableGitFilter,
 				timeout: resolveCommandTimeoutSeconds(options?.timeout),
 				environment: preparedEnvironment,
-				windowsCompatibleEncoding: platform === "win32",
+				sessionKey: this.shellSessionKey,
+				platform,
 			});
 
 			this.recordBashResult(command, result, options);

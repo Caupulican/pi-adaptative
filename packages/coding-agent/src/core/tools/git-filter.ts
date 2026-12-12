@@ -13,8 +13,15 @@ import {
 	getScopedToolStreamsDirectory,
 	MaskedOutputStream,
 } from "./persisted-output-mask.ts";
-import { hasShellOnlySyntax, isChangeDirectoryInvocation, parseShellCommandSequence } from "./shell-command-parser.ts";
+import {
+	hasShellOnlySyntax,
+	isChangeDirectoryInvocation,
+	parseShellCommandSequence,
+	shellWord,
+} from "./shell-command-parser.ts";
+import { acquireShellSessionLanes } from "./shell-lane-pool.ts";
 import { createShellOutputDecoder } from "./shell-output-decoder.ts";
+import { getOrCreateWindowsShellState, resolveEffectiveCwd } from "./windows-shell-state.ts";
 
 export { isComplexShellCommand, parseCommandPrefixes, tokenizeCommand } from "./shell-command-parser.ts";
 
@@ -283,17 +290,19 @@ export async function runGitQuery(
 
 export type GitTailStage = { kind: "head" | "tail"; lines: number } | { kind: "cat" };
 
-export interface GitCommandClassification {
-	eligible: boolean;
-	subcommand?: string;
-	globalOptions?: string[];
-	subcommandArgs?: string[];
-	localEnv?: Record<string, string>;
-	/** `cd <path> &&` before the git invocation: replayed into the shell session before the filtered run. */
-	cwdPrefix?: string;
-	/** A final `| head -N`, `| tail -N` or `| cat` stage, applied to the filtered output. */
-	tailStage?: GitTailStage;
-}
+export type GitCommandClassification =
+	| { eligible: false }
+	| {
+			eligible: true;
+			subcommand: string;
+			globalOptions: string[];
+			subcommandArgs: string[];
+			localEnv: Record<string, string>;
+			/** `cd <path> &&` before the git invocation: replayed into the shell session before the filtered run. */
+			cwdPrefix?: string;
+			/** A final `| head -N`, `| tail -N` or `| cat` stage, applied to the filtered output. */
+			tailStage?: GitTailStage;
+	  };
 
 const INELIGIBLE: GitCommandClassification = { eligible: false };
 
@@ -376,7 +385,7 @@ export function classifyGitCommand(command: string, parentEnv?: NodeJS.ProcessEn
 	);
 	if (envKeys.length > 0) return INELIGIBLE;
 	const cmdName = coreCommandTokens[0];
-	if (cmdName !== "git" && cmdName !== "yadm") return INELIGIBLE;
+	if (cmdName !== "git") return INELIGIBLE;
 	let idx = 1;
 	const globalOptions: string[] = [];
 	while (idx < coreCommandTokens.length) {
@@ -402,15 +411,40 @@ export function classifyGitCommand(command: string, parentEnv?: NodeJS.ProcessEn
 	}
 	if (idx === coreCommandTokens.length) return INELIGIBLE;
 	const subcommand = coreCommandTokens[idx];
-	if (!GIT_HANDLERS.has(subcommand)) return INELIGIBLE;
+	const subcommandArgs = coreCommandTokens.slice(idx + 1);
+	if (!gitHandler(subcommand, subcommandArgs)) return INELIGIBLE;
 	return {
 		eligible: true,
 		subcommand,
 		globalOptions,
-		subcommandArgs: coreCommandTokens.slice(idx + 1),
+		subcommandArgs,
 		localEnv: envVars,
 		...(cwdPrefix !== undefined ? { cwdPrefix } : {}),
 		...(tailStage !== undefined ? { tailStage } : {}),
+	};
+}
+
+/** Decide eligibility before a prefix can move the shell. Only the shell can report where a cd landed. */
+export function prepareFilteredGit(
+	command: string,
+	cwd: string,
+	options: GitFilterOptions & { sessionKey?: string; platform?: NodeJS.Platform; hostCwd?: string },
+) {
+	const git = classifyGitCommand(command, options.environment);
+	if (!git.eligible) return undefined;
+	const { subcommand, globalOptions, subcommandArgs, cwdPrefix, tailStage } = git;
+	const { sessionKey, platform = process.platform } = options;
+	const directory =
+		sessionKey === undefined
+			? cwd
+			: platform === "win32"
+				? resolveEffectiveCwd(getOrCreateWindowsShellState(sessionKey), options.hostCwd ?? cwd)
+				: (acquireShellSessionLanes(sessionKey).currentCwd ?? cwd);
+	return {
+		directory,
+		cd: cwdPrefix === undefined ? undefined : { command: `cd ${shellWord(cwdPrefix)}`, path: cwdPrefix },
+		tailStage,
+		run: (where: string) => executeFilteredGit(where, subcommand, globalOptions, subcommandArgs, options),
 	};
 }
 
@@ -702,10 +736,6 @@ async function runCombinedQuery(
 }
 
 const handleCommit: GitHandler = (cwd, globalOptions, args, options) => {
-	const hasMsg = args.some(
-		(arg) => arg === "-m" || arg === "-F" || arg.startsWith("--message") || arg.startsWith("--file"),
-	);
-	if (!hasMsg) return Promise.resolve({ output: "", exitCode: -100, rawOut: "" });
 	return runCombinedQuery(cwd, globalOptions, ["commit", ...args], options, (rawOut) => {
 		if (rawOut.includes("nothing to commit") || rawOut.includes("working tree clean"))
 			return "nothing to commit, working tree clean";
@@ -816,7 +846,6 @@ const GIT_HANDLERS = new Map<string, GitHandler>([
 	["diff", handleDiff],
 	["show", handleShow],
 	["add", handleAdd],
-	["commit", handleCommit],
 	["push", handlePush],
 	combinedCommand("pull", summarizePull),
 	["branch", handleBranch],
@@ -825,6 +854,17 @@ const GIT_HANDLERS = new Map<string, GitHandler>([
 	["worktree", handleWorktree],
 ]);
 
+function gitHandler(subcommand: string, args: string[]): GitHandler | undefined {
+	if (subcommand === "commit") {
+		for (const arg of args) {
+			if (arg === "--") break;
+			if (arg === "-m" || arg === "-F" || /^--(?:message|file)(?:=|$)/u.test(arg)) return handleCommit;
+		}
+		return undefined;
+	}
+	return GIT_HANDLERS.get(subcommand);
+}
+
 export async function executeFilteredGit(
 	cwd: string,
 	subcommand: string,
@@ -832,6 +872,6 @@ export async function executeFilteredGit(
 	subcommandArgs: string[],
 	options?: GitFilterOptions,
 ): Promise<FilterResult> {
-	const handler = GIT_HANDLERS.get(subcommand);
+	const handler = gitHandler(subcommand, subcommandArgs);
 	return handler ? handler(cwd, globalOptions, subcommandArgs, options) : { output: "", exitCode: -100, rawOut: "" };
 }
