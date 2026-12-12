@@ -4,7 +4,9 @@ The invariants this harness enforces on itself. Each entry names the rule and wh
 suite was removed on 2026-10-04 and is rebuilt by area, so no entry is pinned by a test until a rebuilt
 test is registered in `contracts.json`. A contract test or its registration may only change in a commit that
 also changes this file (`npm run check:contract-doctrine` refuses anything else), so a superseded rule
-is superseded here, in words, before its test moves.
+is superseded here, in words, before its test moves. The hook reads the staged manifest and staged
+paths together. CI checks the destination commit of the push. Unstaged files cannot satisfy a missing
+registration or change which contracts a commit must preserve.
 
 Behavior tests, everything not listed in `contracts.json`, follow the design and may be rewritten
 freely when the design changes.

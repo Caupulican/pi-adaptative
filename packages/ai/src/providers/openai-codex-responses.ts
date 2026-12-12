@@ -1302,11 +1302,7 @@ function webSocketFrameAdmissionBytes(data: unknown): number {
 		assertWebSocketFrameSize(data.length, "character");
 		return utf8ByteLength(data);
 	}
-	if (data instanceof ArrayBuffer) {
-		assertWebSocketFrameSize(data.byteLength, "byte");
-		return data.byteLength;
-	}
-	if (ArrayBuffer.isView(data)) {
+	if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
 		assertWebSocketFrameSize(data.byteLength, "byte");
 		return data.byteLength;
 	}
@@ -1338,7 +1334,8 @@ async function decodeWebSocketData(data: unknown): Promise<string | null> {
 	}
 	if (!(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data)) return null;
 	assertWebSocketFrameSize(data.byteLength, "byte");
-	return new TextDecoder("utf-8", { fatal: true }).decode(data);
+	const bytes = data instanceof ArrayBuffer ? data : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+	return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
 async function* parseWebSocket(

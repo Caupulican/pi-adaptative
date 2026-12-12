@@ -20992,6 +20992,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 		const sentFrames: string[] = [];
 		let socketsConstructed = 0;
 		let fetchCalls = 0;
+		const reply = "olá 🌎";
 		class WarmMockWebSocket {
 			static OPEN = 1;
 			OPEN = 1;
@@ -21031,14 +21032,14 @@ describe("fork session scoping and terminal branch dedupe", () => {
 						item_id: "item-1",
 						part: { type: "output_text", text: "" },
 					},
-					{ type: "response.output_text.delta", item_id: "item-1", delta: "ok" },
+					{ type: "response.output_text.delta", item_id: "item-1", delta: reply },
 					{
 						type: "response.output_item.done",
 						item: {
 							id: "item-1",
 							type: "message",
 							role: "assistant",
-							content: [{ type: "output_text", text: "ok" }],
+							content: [{ type: "output_text", text: reply }],
 						},
 					},
 					{
@@ -21056,7 +21057,14 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					},
 				];
 				for (const ev of events) {
-					queueMicrotask(() => this.emit("message", { data: JSON.stringify(ev) }));
+					let frame: string | DataView = JSON.stringify(ev);
+					if (sentFrames.length === 1) {
+						const bytes = new TextEncoder().encode(frame);
+						const buffer = new SharedArrayBuffer(bytes.length + 2);
+						new Uint8Array(buffer).fill(0xff).set(bytes, 1);
+						frame = new DataView(buffer, 1, bytes.length);
+					}
+					queueMicrotask(() => this.emit("message", { data: frame }));
 				}
 			}
 			close() {
@@ -21089,6 +21097,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			);
 			const warmRes = await warmStream.result();
 			expect(warmRes.stopReason).toBe("stop");
+			expect(warmRes.content).toContainEqual(expect.objectContaining({ type: "text", text: reply }));
 			expect(socketsConstructed).toBe(1);
 			expect(sentFrames).toHaveLength(1);
 
